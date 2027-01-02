@@ -79,6 +79,15 @@ export function WorkflowImportPanel({
       !step.assigneeHint || !bindableOptionSet.has(step.assigneeHint.trim()),
   );
 
+  const draftMatchesCheck = state.checkedYaml === state.yamlDraft;
+  const hasCurrentValidCheck = Boolean(
+    draftMatchesCheck && state.validateResult?.valid,
+  );
+  const hasCurrentInvalidCheck = Boolean(
+    draftMatchesCheck && state.validateResult && !state.validateResult.valid,
+  );
+  const hasCurrentDiff = Boolean(draftMatchesCheck && state.diffResult);
+
   return (
     <div className="space-y-3" data-testid="ops-canvas-workflow-import-panel">
       <div className="flex items-center justify-between gap-2">
@@ -176,16 +185,16 @@ export function WorkflowImportPanel({
         </span>
       </Button>
 
-      {state.validateResult && !state.validateResult.valid ? (
+      {hasCurrentInvalidCheck ? (
         <WorkflowValidationErrorsBox issues={validationIssues} />
       ) : null}
 
-      {state.validateResult?.valid ? (
+      {hasCurrentValidCheck ? (
         <div className="flex items-center gap-2">
           <StatusPill tone="success">
             {t(p3.importValidationPassedBadge)}
           </StatusPill>
-          {state.validateResult.template?.name ? (
+          {state.validateResult?.template?.name ? (
             <span className="truncate text-xs font-medium text-app-ink">
               {state.validateResult.template.name}
             </span>
@@ -193,7 +202,7 @@ export function WorkflowImportPanel({
         </div>
       ) : null}
 
-      {state.diffResult ? (
+      {hasCurrentDiff && state.diffResult ? (
         <OpsCanvasWorkflowDiffView
           diff={state.diffResult}
           disabled={importing}
@@ -202,7 +211,7 @@ export function WorkflowImportPanel({
         />
       ) : null}
 
-      {state.validateResult?.valid ? (
+      {hasCurrentValidCheck ? (
         <WorkflowStepBindingsSection
           bindableOptions={bindableOptions}
           disabled={importing || readOnly}
@@ -212,7 +221,7 @@ export function WorkflowImportPanel({
         />
       ) : null}
 
-      {state.validateResult?.valid && state.diffResult && !readOnly ? (
+      {hasCurrentValidCheck && hasCurrentDiff && !readOnly ? (
         <WorkflowImportActionsFooter
           applyAllowed={applyAllowed}
           dryRunPending={dryRunPending}

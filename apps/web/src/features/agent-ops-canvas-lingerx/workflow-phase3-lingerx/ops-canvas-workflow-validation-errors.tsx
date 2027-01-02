@@ -5,7 +5,10 @@ import { useT } from "@/i18n/use-translation";
 
 import type { OpsCanvasWorkflowValidationIssue } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
-import { describeWorkflowValidationIssue } from "./ops-canvas-workflow-model";
+import {
+  describeWorkflowValidationIssue,
+  formatWorkflowFieldLabel,
+} from "./ops-canvas-workflow-model";
 
 export function WorkflowValidationErrorsBox({
   issues,
@@ -30,21 +33,17 @@ export function WorkflowValidationErrorsBox({
           <li
             className="rounded-xl border border-(--app-status-danger-border) bg-app-surface px-2.5 py-2"
             data-validation-code={issue.code}
+            data-validation-field={issue.field}
             key={`${issue.field}:${issue.code}:${issue.message}`}
           >
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="rounded border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-2xs text-app-muted">
-                {issue.field}
+              <span className="rounded border border-border bg-app-surface-soft px-1.5 py-0.5 text-2xs text-app-muted">
+                {formatWorkflowFieldLabel(issue.field, t)}
               </span>
               <span className="font-medium text-(--app-status-danger-text)">
                 {describeWorkflowValidationIssue(issue, t)}
               </span>
             </div>
-            {issue.message ? (
-              <p className="mt-1 text-2xs leading-4 text-app-muted">
-                {issue.message}
-              </p>
-            ) : null}
           </li>
         ))}
       </ul>

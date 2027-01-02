@@ -28,6 +28,7 @@ import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import {
   OPS_CANVAS_WORKFLOW_MAX_BYTES,
   canApplyWorkflowDiff,
+  formatBindingSourceKind,
   formatWorkflowByteSize,
   generateWorkflowImportOperationId,
   utf8ByteLength,
@@ -59,6 +60,8 @@ export interface BindableCanvasOption {
 
 export interface WorkflowImportState {
   readonly yamlDraft: string;
+  readonly checkSeq: number;
+  readonly checkedYaml: string | null;
   readonly checking: boolean;
   readonly validateResult: OpsCanvasWorkflowValidateResponse | null;
   readonly diffResult: OpsCanvasWorkflowDiffResponse | null;
@@ -77,17 +80,26 @@ export type WorkflowImportAction =
       readonly localError?: string | null;
     }
   | { readonly type: "set_local_error"; readonly error: string | null }
-  | { readonly type: "check_start" }
+  | { readonly type: "check_start"; readonly seq: number }
   | {
       readonly type: "check_validated";
+      readonly seq: number;
+      readonly yaml: string;
       readonly result: OpsCanvasWorkflowValidateResponse;
     }
   | {
       readonly type: "check_diffed";
+      readonly seq: number;
+      readonly yaml: string;
       readonly result: OpsCanvasWorkflowDiffResponse;
     }
-  | { readonly type: "check_error"; readonly error: OpsCanvasActionError }
-  | { readonly type: "check_done" }
+  | {
+      readonly type: "check_error";
+      readonly seq: number;
+      readonly yaml: string;
+      readonly error: OpsCanvasActionError;
+    }
+  | { readonly type: "check_done"; readonly seq: number }
   | { readonly type: "set_elevated_confirmed"; readonly confirmed: boolean }
   | { readonly type: "set_replace_existing"; readonly replaceExisting: boolean }
   | {
@@ -103,6 +115,8 @@ export type WorkflowImportAction =
   | { readonly type: "import_error"; readonly error: OpsCanvasActionError };
 
 export const INITIAL_IMPORT_STATE: WorkflowImportState = {
+  checkSeq: 0,
+  checkedYaml: null,
   checking: false,
   diffResult: null,
   dryRunResult: null,
@@ -129,6 +143,9 @@ export function workflowImportReducer(
     case "set_yaml":
       return {
         ...state,
+        checkSeq: state.checkSeq + 1,
+        checkedYaml: null,
+        checking: false,
         diffResult: null,
         dryRunResult: null,
         elevatedConfirmed: false,
@@ -140,6 +157,9 @@ export function workflowImportReducer(
     case "set_local_error":
       return {
         ...state,
+        checkSeq: state.checkSeq + 1,
+        checkedYaml: null,
+        checking: false,
         diffResult: null,
         dryRunResult: null,
         elevatedConfirmed: false,
@@ -150,6 +170,8 @@ export function workflowImportReducer(
     case "check_start":
       return {
         ...state,
+        checkSeq: action.seq,
+        checkedYaml: null,
         checking: true,
         diffResult: null,
         dryRunResult: null,
@@ -159,12 +181,33 @@ export function workflowImportReducer(
         validateResult: null,
       };
     case "check_validated":
-      return { ...state, validateResult: action.result };
+      if (action.seq !== state.checkSeq || action.yaml !== state.yamlDraft) {
+        return state;
+      }
+      return {
+        ...state,
+        checkedYaml: action.yaml,
+        validateResult: action.result,
+      };
     case "check_diffed":
-      return { ...state, diffResult: action.result, elevatedConfirmed: false };
+      if (action.seq !== state.checkSeq || action.yaml !== state.yamlDraft) {
+        return state;
+      }
+      return {
+        ...state,
+        checkedYaml: action.yaml,
+        diffResult: action.result,
+        elevatedConfirmed: false,
+      };
     case "check_error":
+      if (action.seq !== state.checkSeq || action.yaml !== state.yamlDraft) {
+        return state;
+      }
       return { ...state, importError: action.error };
     case "check_done":
+      if (action.seq !== state.checkSeq) {
+        return state;
+      }
       return { ...state, checking: false };
     case "set_elevated_confirmed":
       return { ...state, elevatedConfirmed: action.confirmed };
@@ -172,6 +215,8 @@ export function workflowImportReducer(
       return {
         ...state,
         dryRunResult: null,
+        elevatedConfirmed: false,
+        importError: null,
         replaceExisting: action.replaceExisting,
       };
     case "set_binding": {
@@ -181,7 +226,13 @@ export function workflowImportReducer(
       } else {
         delete next[action.stepId];
       }
-      return { ...state, stepBindings: next };
+      return {
+        ...state,
+        dryRunResult: null,
+        elevatedConfirmed: false,
+        importError: null,
+        stepBindings: next,
+      };
     }
     case "import_start":
       return { ...state, importError: null, localValidationError: null };
@@ -198,6 +249,7 @@ export function useWorkflowDrawerController({
   onImportApplied,
   projectedById,
   readOnly,
+  simple,
   tenantId,
 }: Pick<
   OpsCanvasWorkflowDrawerProps,
@@ -206,6 +258,7 @@ export function useWorkflowDrawerController({
   | "onImportApplied"
   | "projectedById"
   | "readOnly"
+  | "simple"
   | "tenantId"
 >) {
   const t = useT();
@@ -229,7 +282,8 @@ export function useWorkflowDrawerController({
   const mountedRef = useRef(true);
   const activeTenantRef = useRef(tenantId);
   const exportInFlightRef = useRef(false);
-  const validateInFlightRef = useRef(false);
+  const checkSeqRef = useRef(0);
+  const activeCheckSeqRef = useRef<number | null>(null);
   const importInFlightRef = useRef(false);
   const operationIdRef = useRef<string | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
@@ -239,8 +293,12 @@ export function useWorkflowDrawerController({
   useEffect(() => {
     mountedRef.current = true;
     activeTenantRef.current = tenantId;
+    checkSeqRef.current += 1;
+    activeCheckSeqRef.current = null;
     return () => {
       mountedRef.current = false;
+      checkSeqRef.current += 1;
+      activeCheckSeqRef.current = null;
       if (copyResetTimerRef.current !== null) {
         window.clearTimeout(copyResetTimerRef.current);
         copyResetTimerRef.current = null;
@@ -265,6 +323,13 @@ export function useWorkflowDrawerController({
     operationIdRef.current = generateWorkflowImportOperationId();
   };
 
+  const handleChangeYaml = (nextYaml: string) => {
+    checkSeqRef.current += 1;
+    activeCheckSeqRef.current = null;
+    rotateOperationId();
+    dispatchImport({ type: "set_yaml", yaml: nextYaml });
+  };
+
   const bindableOptions = useMemo<BindableCanvasOption[]>(() => {
     const out: BindableCanvasOption[] = [];
     const seen = new Set<string>();
@@ -278,10 +343,13 @@ export function useWorkflowDrawerController({
         projectedById.get(node.id)?.title ?? node.title ?? source.id,
         28,
       );
-      out.push({ key, label: `${title} (${source.kind})`, source });
+      const label = simple
+        ? title
+        : `${title} · ${formatBindingSourceKind(source.kind, t)}`;
+      out.push({ key, label, source });
     }
     return out;
-  }, [nodes, projectedById]);
+  }, [nodes, projectedById, simple, t]);
 
   const bindableOptionSet = useMemo(
     () => new Set(bindableOptions.map((item) => item.key)),
@@ -335,6 +403,10 @@ export function useWorkflowDrawerController({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    checkSeqRef.current += 1;
+    activeCheckSeqRef.current = null;
+    const requestedTenant = tenantId;
+    const filePickSeq = checkSeqRef.current;
     if (file.size > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
       rotateOperationId();
       dispatchImport({
@@ -347,7 +419,15 @@ export function useWorkflowDrawerController({
     }
     void file.text().then(
       (content) => {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          activeTenantRef.current !== requestedTenant ||
+          checkSeqRef.current !== filePickSeq
+        ) {
+          return;
+        }
+        checkSeqRef.current += 1;
+        activeCheckSeqRef.current = null;
         rotateOperationId();
         const byteCount = utf8ByteLength(content);
         dispatchImport({
@@ -362,7 +442,13 @@ export function useWorkflowDrawerController({
         });
       },
       (err: unknown) => {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          activeTenantRef.current !== requestedTenant ||
+          checkSeqRef.current !== filePickSeq
+        ) {
+          return;
+        }
         dispatchImport({
           error: extractOpsCanvasError(err),
           type: "import_error",
@@ -372,9 +458,10 @@ export function useWorkflowDrawerController({
   };
 
   const handleValidateAndDiff = () => {
-    if (!runtime || validateInFlightRef.current) return;
+    if (!runtime || activeCheckSeqRef.current !== null) return;
     const yaml = importState.yamlDraft;
     if (!yaml.trim()) {
+      checkSeqRef.current += 1;
       dispatchImport({
         error: t(p3.importEmptyError),
         type: "set_local_error",
@@ -383,6 +470,7 @@ export function useWorkflowDrawerController({
     }
     const byteCount = utf8ByteLength(yaml);
     if (byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
+      checkSeqRef.current += 1;
       dispatchImport({
         error: t(p3.importTooLargeError, {
           size: formatWorkflowByteSize(byteCount),
@@ -392,9 +480,16 @@ export function useWorkflowDrawerController({
       return;
     }
 
-    validateInFlightRef.current = true;
+    const seq = checkSeqRef.current + 1;
+    checkSeqRef.current = seq;
+    activeCheckSeqRef.current = seq;
     const requestedTenant = tenantId;
-    dispatchImport({ type: "check_start" });
+    const isStillCurrent = () =>
+      mountedRef.current &&
+      activeTenantRef.current === requestedTenant &&
+      checkSeqRef.current === seq;
+
+    dispatchImport({ seq, type: "check_start" });
     void (async () => {
       try {
         const valRes = await validateOpsCanvasWorkflow(
@@ -402,35 +497,44 @@ export function useWorkflowDrawerController({
           requestedTenant,
           { yaml },
         );
-        if (!mountedRef.current || activeTenantRef.current !== requestedTenant)
-          return;
-        dispatchImport({ result: valRes, type: "check_validated" });
+        if (!isStillCurrent()) return;
+        dispatchImport({ result: valRes, seq, type: "check_validated", yaml });
         if (!valRes?.valid) return;
         const diffRes = await diffOpsCanvasWorkflow(
           runtime.client,
           requestedTenant,
           { nextYaml: yaml },
         );
-        if (!mountedRef.current || activeTenantRef.current !== requestedTenant)
-          return;
-        dispatchImport({ result: diffRes, type: "check_diffed" });
+        if (!isStillCurrent()) return;
+        dispatchImport({ result: diffRes, seq, type: "check_diffed", yaml });
       } catch (err: unknown) {
-        if (!mountedRef.current || activeTenantRef.current !== requestedTenant)
-          return;
+        if (!isStillCurrent()) return;
         dispatchImport({
           error: extractOpsCanvasError(err),
+          seq,
           type: "check_error",
+          yaml,
         });
       } finally {
-        validateInFlightRef.current = false;
-        if (mountedRef.current && activeTenantRef.current === requestedTenant)
-          dispatchImport({ type: "check_done" });
+        if (activeCheckSeqRef.current === seq) {
+          activeCheckSeqRef.current = null;
+        }
+        if (isStillCurrent()) {
+          dispatchImport({ seq, type: "check_done" });
+        }
       }
     })();
   };
 
   const handleRunImport = (dryRun: boolean) => {
     if (readOnly || importInFlightRef.current) return;
+    const yaml = importState.yamlDraft;
+    if (
+      importState.checkedYaml !== yaml ||
+      !importState.validateResult?.valid
+    ) {
+      return;
+    }
     if (
       !dryRun &&
       !canApplyWorkflowDiff(
@@ -439,9 +543,9 @@ export function useWorkflowDrawerController({
       )
     )
       return;
-    const yaml = importState.yamlDraft;
     const byteCount = utf8ByteLength(yaml);
     if (!yaml.trim() || byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
+      checkSeqRef.current += 1;
       dispatchImport({
         error:
           byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES
@@ -518,6 +622,7 @@ export function useWorkflowDrawerController({
     exportError,
     exportPreviewOpen,
     exporting,
+    handleChangeYaml,
     handleCopyYaml,
     handleFileChange,
     handleRunImport,

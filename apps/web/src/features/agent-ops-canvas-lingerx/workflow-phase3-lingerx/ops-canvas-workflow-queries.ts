@@ -57,10 +57,49 @@ export async function diffOpsCanvasWorkflow(
   );
 }
 
+const DEFAULT_WORKFLOW_DOWNLOAD_FILENAME =
+  "linger-ops-canvas.linger-workflow.yaml";
+
+/**
+ * Sanitizes a workflow export filename to a safe single-segment `.yaml` name:
+ * - Strips path segments (`/` and `\`), `..` traversal sequences, and leading dots.
+ * - Keeps only `[A-Za-z0-9._-]`.
+ * - Ensures a single `.yaml` suffix (never `.yaml.yaml`).
+ * - Falls back to `linger-ops-canvas.linger-workflow.yaml` when empty or degenerate.
+ */
+export function sanitizeWorkflowDownloadFilename(filename?: string): string {
+  const raw = typeof filename === "string" ? filename.trim() : "";
+  if (!raw) return DEFAULT_WORKFLOW_DOWNLOAD_FILENAME;
+  const segments = raw.split(/[/\\]+/).filter(Boolean);
+  let base = segments[segments.length - 1] ?? "";
+  base = base
+    .replace(/\.\.+/g, ".")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/[.-]+$/, "");
+  if (!base) return DEFAULT_WORKFLOW_DOWNLOAD_FILENAME;
+
+  const hasYamlSuffix = /\.ya?ml$/i.test(base);
+  const hasLingerWorkflowSuffix = /\.linger-workflow(?:\.ya?ml)+$/i.test(base);
+  const stem = base
+    .replace(/(?:\.linger-workflow)?(?:\.ya?ml)+$/gi, "")
+    .replace(/^[.-]+/, "")
+    .replace(/[.-]+$/, "");
+  if (!stem) return DEFAULT_WORKFLOW_DOWNLOAD_FILENAME;
+
+  if (hasLingerWorkflowSuffix) {
+    return `${stem}.linger-workflow.yaml`;
+  }
+  if (hasYamlSuffix) {
+    return `${stem}.yaml`;
+  }
+  return `${stem}.linger-workflow.yaml`;
+}
+
 /** Downloads an exported `.linger-workflow.yaml` file and immediately revokes its object URL. */
 export function downloadWorkflowYamlFile(
   yaml: string,
-  filename = "linger-ops-canvas.linger-workflow.yaml",
+  filename = DEFAULT_WORKFLOW_DOWNLOAD_FILENAME,
 ): boolean {
   if (
     typeof document === "undefined" ||
@@ -69,9 +108,7 @@ export function downloadWorkflowYamlFile(
   ) {
     return false;
   }
-  const safeName = filename.trim().endsWith(".yaml")
-    ? filename.trim()
-    : `${filename.trim() || "ops-canvas"}.linger-workflow.yaml`;
+  const safeName = sanitizeWorkflowDownloadFilename(filename);
   const blob = new Blob([yaml], { type: "application/yaml;charset=utf-8" });
   /* oxlint-disable react-doctor/no-create-object-url-without-revoke -- revoked synchronously in finally */
   const objectUrl = URL.createObjectURL(blob);

@@ -131,6 +131,11 @@ export const opsCanvasPhase3Messages = defineMessages(
     importStepBindingDefaultOption: "Use template hint ({hint})",
     importStepBindingNoneOption: "Keep unbound",
     importStepBindingSelectAria: "Bind step {stepName} to a canvas item",
+    bindingKindRoom: "Room",
+    bindingKindAgent: "Assistant",
+    bindingKindTask: "Task",
+    bindingKindSideChat: "Side chat",
+    bindingKindItem: "Canvas item",
     importReplaceExistingLabel: "Replace existing auto-handoff wires",
     importReplaceExistingHint:
       "Turns off and replaces current canvas handoffs that are not in this template.",
@@ -144,6 +149,8 @@ export const opsCanvasPhase3Messages = defineMessages(
       "Template applied: created {created}, updated {updated}, removed {removed} handoff wires.",
 
     // Risk-tiered Diff View
+    diffRiskBadgeLow: "Low risk",
+    diffRiskBadgeElevated: "Elevated risk",
     diffLowRiskTitle: "Low risk · Safe update",
     diffLowRiskSubtitle:
       "Only names, descriptions, or instructions changed. Review gates, tools, permissions, and limits stay safe.",
@@ -189,6 +196,33 @@ export const opsCanvasPhase3Messages = defineMessages(
     diffReasonGenericDesc:
       "This update changes a safety guardrail on your workflow.",
 
+    // Diff change descriptions & values
+    diffChangeMetadataModified: "Updated template details",
+    diffChangeStepAdded: "Added a workflow step",
+    diffChangeStepRemoved: "Removed a workflow step",
+    diffChangeStepModified: "Updated step settings",
+    diffChangeStepFieldModified: "Updated step {field}",
+    diffChangeHandoffAdded: "Added a handoff connection",
+    diffChangeHandoffRemoved: "Removed a handoff connection",
+    diffChangeHandoffModified: "Updated handoff settings",
+    diffChangeHandoffFieldModified: "Updated handoff {field}",
+    diffChangeGeneric: "Updated workflow configuration",
+    diffValueEnabled: "Enabled",
+    diffValueDisabled: "Disabled",
+
+    // Human-friendly field category labels
+    fieldCategorySteps: "Step settings",
+    fieldCategoryHandoffs: "Handoff settings",
+    fieldCategoryPrompt: "Instructions",
+    fieldCategoryTools: "Tools",
+    fieldCategoryPermissions: "Permissions",
+    fieldCategoryReviewGate: "Review gate",
+    fieldCategorySendBackLimit: "Send-back limit",
+    fieldCategoryMaxHops: "Max handoff hops",
+    fieldCategoryAssignee: "Assignee binding",
+    fieldCategoryMetadata: "Template details",
+    fieldCategoryYaml: "Workflow file",
+
     // Validation error plain-language labels
     valIssueForbiddenVocabulary:
       "Uses developer or infrastructure terms not allowed in everyday team templates",
@@ -199,6 +233,17 @@ export const opsCanvasPhase3Messages = defineMessages(
     valIssueMaxHopsExceeded:
       "Workflow chain exceeds the 5-hop automatic safety cap",
     valIssuePayloadTooLarge: "Template exceeds the 256 KiB size ceiling",
+    valIssueEmptyDocument: "Workflow template is empty",
+    valIssueYamlSyntax:
+      "Template YAML formatting is invalid; check indentation and syntax",
+    valIssueMultipleDocuments:
+      "Only a single workflow document is allowed per file",
+    valIssueDuplicateKey: "Duplicate field name found in the template",
+    valIssueUnknownField: "Template contains an unrecognized field",
+    valIssueOutOfRange: "A numeric limit is outside the allowed range",
+    valIssueYamlUnsafeFeature:
+      "Template uses unsupported YAML anchors, aliases, or nesting",
+    valIssueInvalidType: "A template field has an unexpected value type",
     valIssueGeneric: "Template field check failed",
   },
 );

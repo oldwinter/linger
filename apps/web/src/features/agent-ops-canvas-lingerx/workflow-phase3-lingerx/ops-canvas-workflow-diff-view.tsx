@@ -14,7 +14,9 @@ import { cn } from "@/lib/cn";
 import type { OpsCanvasWorkflowDiffResponse } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import {
+  describeWorkflowDiffChange,
   describeWorkflowDiffReason,
+  formatWorkflowDiffValue,
   isElevatedWorkflowDiff,
   safeWorkflowDiffChanges,
   safeWorkflowDiffReasons,
@@ -98,7 +100,7 @@ export function OpsCanvasWorkflowDiffView({
           </div>
         </div>
         <StatusPill tone={elevated ? "danger" : "success"}>
-          {elevated ? "elevated" : "low"}
+          {t(elevated ? p3.diffRiskBadgeElevated : p3.diffRiskBadgeLow)}
         </StatusPill>
       </div>
 
@@ -156,11 +158,6 @@ export function OpsCanvasWorkflowDiffView({
                   <p className="mt-1 leading-4 text-app-ink">
                     {info.description}
                   </p>
-                  {reason.message && reason.message !== info.description ? (
-                    <p className="mt-0.5 text-2xs leading-4 text-app-muted">
-                      {reason.message}
-                    </p>
-                  ) : null}
                 </li>
               );
             })}
@@ -184,6 +181,11 @@ export function OpsCanvasWorkflowDiffView({
             {changes.map((change) => {
               const scope = change.stepId || change.handoffKey;
               const isHigh = change.riskImpact === "elevated";
+              const beforeLabel = formatWorkflowDiffValue(
+                change.beforeValue,
+                t,
+              );
+              const afterLabel = formatWorkflowDiffValue(change.afterValue, t);
               return (
                 <li
                   className={cn(
@@ -192,11 +194,12 @@ export function OpsCanvasWorkflowDiffView({
                       ? "border-(--app-status-danger-border)"
                       : "border-border",
                   )}
+                  data-diff-change-kind={change.kind}
                   key={`${change.kind}:${scope ?? ""}:${change.field ?? ""}:${change.beforeValue ?? ""}:${change.afterValue ?? ""}:${change.message}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="font-medium text-app-ink">
-                      {change.message || change.kind}
+                      {describeWorkflowDiffChange(change, t)}
                     </span>
                     {scope ? (
                       <span className="rounded border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-2xs text-app-muted">
@@ -204,23 +207,23 @@ export function OpsCanvasWorkflowDiffView({
                       </span>
                     ) : null}
                   </div>
-                  {change.beforeValue || change.afterValue ? (
+                  {beforeLabel || afterLabel ? (
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
-                      {change.beforeValue ? (
+                      {beforeLabel ? (
                         <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono">
-                          {change.beforeValue}
+                          {beforeLabel}
                         </span>
                       ) : null}
-                      {change.beforeValue && change.afterValue ? (
+                      {beforeLabel && afterLabel ? (
                         <Icon
                           className="shrink-0"
                           icon={ArrowRight01Icon}
                           size={10}
                         />
                       ) : null}
-                      {change.afterValue ? (
+                      {afterLabel ? (
                         <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono text-app-ink">
-                          {change.afterValue}
+                          {afterLabel}
                         </span>
                       ) : null}
                     </div>

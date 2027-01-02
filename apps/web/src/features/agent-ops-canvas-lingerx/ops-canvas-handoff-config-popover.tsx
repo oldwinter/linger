@@ -191,6 +191,7 @@ function HandoffYouReviewField({
           checked={youReview}
           className="size-4 accent-primary"
           data-testid="ops-canvas-handoff-you-review"
+          data-voice-readonly=""
           id={youReviewToggleId}
           onChange={(event) => onToggleYouReview(event.target.checked)}
           type="checkbox"
@@ -514,6 +515,7 @@ export function OpsCanvasHandoffConfigPopover({
               checked={requireOwnerApproval}
               className="size-4 accent-primary"
               data-testid="ops-canvas-handoff-require-approval"
+              data-voice-readonly=""
               id={approvalToggleId}
               onChange={(event) => {
                 setRequireOwnerApproval(event.target.checked);

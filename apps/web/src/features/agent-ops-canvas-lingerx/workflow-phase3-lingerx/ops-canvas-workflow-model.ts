@@ -333,14 +333,131 @@ export function describeWorkflowDiffReason(
       };
     default:
       return {
-        description: reason.message || t(p3.diffReasonGenericDesc),
+        description: t(p3.diffReasonGenericDesc),
         isElevated,
         title: t(p3.diffReasonGenericTitle),
       };
   }
 }
 
-/** Translates structured workflow validation codes into plain everyday guidance. */
+/** Maps a raw schema field path (e.g. `steps[0].prompt`) to a localized human category label. */
+export function formatWorkflowFieldLabel(
+  rawField: string | null | undefined,
+  t: Phase3Translator,
+): string {
+  const normalized =
+    typeof rawField === "string" ? rawField.trim().toLowerCase() : "";
+  if (!normalized || normalized === "yaml" || normalized === "document") {
+    return t(p3.fieldCategoryYaml);
+  }
+  if (normalized.includes("you_review") || normalized.includes("youreview")) {
+    return t(p3.fieldCategoryReviewGate);
+  }
+  if (
+    normalized.includes("send_back_limit") ||
+    normalized.includes("sendbacklimit")
+  ) {
+    return t(p3.fieldCategorySendBackLimit);
+  }
+  if (normalized.includes("max_hops") || normalized.includes("maxhops")) {
+    return t(p3.fieldCategoryMaxHops);
+  }
+  if (normalized.includes("permission")) {
+    return t(p3.fieldCategoryPermissions);
+  }
+  if (normalized.includes("tool")) {
+    return t(p3.fieldCategoryTools);
+  }
+  if (normalized.includes("prompt")) {
+    return t(p3.fieldCategoryPrompt);
+  }
+  if (
+    normalized.includes("assignee") ||
+    normalized.includes("agent_role") ||
+    normalized.includes("binding")
+  ) {
+    return t(p3.fieldCategoryAssignee);
+  }
+  if (normalized.startsWith("handoff") || normalized.includes("handoff")) {
+    return t(p3.fieldCategoryHandoffs);
+  }
+  if (normalized.startsWith("step") || normalized.includes("step")) {
+    return t(p3.fieldCategorySteps);
+  }
+  if (
+    normalized === "name" ||
+    normalized === "description" ||
+    normalized === "id" ||
+    normalized === "schema_version"
+  ) {
+    return t(p3.fieldCategoryMetadata);
+  }
+  return t(p3.fieldCategoryYaml);
+}
+
+/** Maps a workflow diff change record into localized plain language without leaking raw backend prose. */
+export function describeWorkflowDiffChange(
+  change: OpsCanvasWorkflowDiffChange,
+  t: Phase3Translator,
+): string {
+  const hasField = Boolean(change.field && change.field.trim());
+  const fieldLabel = hasField ? formatWorkflowFieldLabel(change.field, t) : "";
+  switch (change.kind) {
+    case "metadata_modified":
+      return t(p3.diffChangeMetadataModified);
+    case "step_added":
+      return t(p3.diffChangeStepAdded);
+    case "step_removed":
+      return t(p3.diffChangeStepRemoved);
+    case "step_modified":
+      return hasField
+        ? t(p3.diffChangeStepFieldModified, { field: fieldLabel })
+        : t(p3.diffChangeStepModified);
+    case "handoff_added":
+      return t(p3.diffChangeHandoffAdded);
+    case "handoff_removed":
+      return t(p3.diffChangeHandoffRemoved);
+    case "handoff_modified":
+      return hasField
+        ? t(p3.diffChangeHandoffFieldModified, { field: fieldLabel })
+        : t(p3.diffChangeHandoffModified);
+    default:
+      return t(p3.diffChangeGeneric);
+  }
+}
+
+/** Formats scalar diff values cleanly (localizing boolean literals). */
+export function formatWorkflowDiffValue(
+  rawValue: string | null | undefined,
+  t: Phase3Translator,
+): string {
+  if (typeof rawValue !== "string") return "";
+  const trimmed = rawValue.trim();
+  if (trimmed === "true") return t(p3.diffValueEnabled);
+  if (trimmed === "false") return t(p3.diffValueDisabled);
+  return trimmed;
+}
+
+/** Localizes a bindable canvas node kind so dropdown labels never leak raw English `(room)`/`(agent)`/`(task)`. */
+export function formatBindingSourceKind(
+  kind: string | null | undefined,
+  t: Phase3Translator,
+): string {
+  switch (kind) {
+    case "room":
+      return t(p3.bindingKindRoom);
+    case "agent":
+      return t(p3.bindingKindAgent);
+    case "task":
+      return t(p3.bindingKindTask);
+    case "side_chat":
+      return t(p3.bindingKindSideChat);
+    default:
+      return t(p3.bindingKindItem);
+  }
+}
+
+/** Translates structured workflow validation codes into plain everyday guidance without raw backend prose. */
 export function describeWorkflowValidationIssue(
   issue: OpsCanvasWorkflowValidationIssue,
   t: Phase3Translator,
@@ -357,8 +474,33 @@ export function describeWorkflowValidationIssue(
     case "payload_too_large":
     case "OPS_CANVAS_PAYLOAD_TOO_LARGE":
       return t(p3.valIssuePayloadTooLarge);
+    case "empty_document":
+      return t(p3.valIssueEmptyDocument);
+    case "yaml_syntax_error":
+    case "invalid_utf8":
+    case "illegal_control_character":
+    case "root_not_mapping":
+    case "schema_decode_error":
+      return t(p3.valIssueYamlSyntax);
+    case "multiple_documents":
+      return t(p3.valIssueMultipleDocuments);
+    case "duplicate_key":
+      return t(p3.valIssueDuplicateKey);
+    case "unknown_field":
+      return t(p3.valIssueUnknownField);
+    case "out_of_range":
+      return t(p3.valIssueOutOfRange);
+    case "yaml_anchor_forbidden":
+    case "yaml_alias_forbidden":
+    case "yaml_merge_forbidden":
+    case "yaml_node_limit_exceeded":
+    case "yaml_depth_exceeded":
+      return t(p3.valIssueYamlUnsafeFeature);
+    case "invalid_type":
+    case "non_string_key":
+      return t(p3.valIssueInvalidType);
     default:
-      return issue.message || t(p3.valIssueGeneric);
+      return t(p3.valIssueGeneric);
   }
 }
 

@@ -593,6 +593,7 @@ function HandoffInspectorEditForm({
         <input
           checked={requireOwnerApproval}
           className="size-4 accent-primary"
+          data-voice-readonly=""
           disabled={readOnly}
           id={approvalToggleId}
           onChange={(event) =>
@@ -618,6 +619,7 @@ function HandoffInspectorEditForm({
             checked={youReview}
             className="size-4 accent-primary"
             data-testid="ops-canvas-handoff-inspector-you-review"
+            data-voice-readonly=""
             disabled={readOnly}
             id={youReviewToggleId}
             onChange={(event) =>

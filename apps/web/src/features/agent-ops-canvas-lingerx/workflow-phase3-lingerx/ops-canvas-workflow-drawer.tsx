@@ -79,6 +79,7 @@ export default function OpsCanvasWorkflowDrawer({
     exportError,
     exportPreviewOpen,
     exporting,
+    handleChangeYaml,
     handleCopyYaml,
     handleFileChange,
     handleRunImport,
@@ -98,6 +99,7 @@ export default function OpsCanvasWorkflowDrawer({
     onImportApplied,
     projectedById,
     readOnly,
+    simple,
     tenantId,
   });
 
@@ -105,6 +107,7 @@ export default function OpsCanvasWorkflowDrawer({
   const draftOverLimit = draftBytes > OPS_CANVAS_WORKFLOW_MAX_BYTES;
   const applyAllowed =
     !readOnly &&
+    importState.checkedYaml === importState.yamlDraft &&
     Boolean(importState.validateResult?.valid) &&
     canApplyWorkflowDiff(
       importState.diffResult,
@@ -247,10 +250,7 @@ export default function OpsCanvasWorkflowDrawer({
                       ?.source ?? null);
               dispatchImport({ source: chosen, stepId, type: "set_binding" });
             }}
-            onChangeYaml={(next) => {
-              rotateOperationId();
-              dispatchImport({ type: "set_yaml", yaml: next });
-            }}
+            onChangeYaml={handleChangeYaml}
             onElevatedConfirmedChange={(confirmed) =>
               dispatchImport({ confirmed, type: "set_elevated_confirmed" })
             }

@@ -12,9 +12,10 @@ import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StudioApprovalDrawer } from "@/features/live-studio/studio-approval-drawer";
+import { voiceRiskyTarget } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
 import opsCanvasPhase3ZhCN from "@/i18n/locales/lingerx/ops-canvas-phase3.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -58,7 +59,10 @@ import {
   utf8ByteLength,
   validateSendBackFeedback,
 } from "./ops-canvas-workflow-model";
-import { downloadWorkflowYamlFile } from "./ops-canvas-workflow-queries";
+import {
+  downloadWorkflowYamlFile,
+  sanitizeWorkflowDownloadFilename,
+} from "./ops-canvas-workflow-queries";
 
 let mobileMatchMedia = false;
 
@@ -1403,5 +1407,572 @@ describe("OpsCanvasView end-to-end Phase 3 integration under React.StrictMode", 
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it("P1-1: discards stale in-flight validate/diff results when YAML draft is edited or a new file is picked", async () => {
+    let resolveValidate!: (value: {
+      errors: [];
+      template: OpsCanvasWorkflowTemplate;
+      valid: boolean;
+    }) => void;
+    let resolveDiff!: (value: OpsCanvasWorkflowDiffResponse) => void;
+    let validateCount = 0;
+    let importCount = 0;
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+        makePhase3Snapshot(),
+      )
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/validate", () => {
+        validateCount += 1;
+        return new Promise((resolve) => {
+          resolveValidate = resolve;
+        });
+      })
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/diff", () => {
+        return new Promise((resolve) => {
+          resolveDiff = resolve;
+        });
+      })
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/import", () => {
+        importCount += 1;
+        return {
+          createdWireCount: 1,
+          dryRun: false,
+          idempotentReplay: false,
+          removedWireCount: 0,
+          updatedWireCount: 0,
+        };
+      });
+
+    renderPhase3Canvas({ runtime });
+
+    fireEvent.click(await screen.findByTestId("ops-canvas-workflow-btn"));
+    await screen.findByTestId("ops-canvas-workflow-drawer");
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-tab-import"));
+
+    const yamlInput = screen.getByTestId("ops-canvas-workflow-yaml-input");
+    fireEvent.change(yamlInput, { target: { value: SAMPLE_YAML } });
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+    await waitFor(() => expect(validateCount).toBe(1));
+
+    // Edit textarea while validate is still in flight
+    fireEvent.change(yamlInput, {
+      target: { value: `${SAMPLE_YAML}\n# tampered-mid-flight` },
+    });
+
+    await act(async () => {
+      resolveValidate({
+        errors: [],
+        template: SAMPLE_TEMPLATE,
+        valid: true,
+      });
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-diff-view"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-apply-btn"),
+    ).not.toBeInTheDocument();
+
+    // Start a second check, resolve validate, then pick a new file while diff is in flight
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+    await waitFor(() => expect(validateCount).toBe(2));
+
+    await act(async () => {
+      resolveValidate({
+        errors: [],
+        template: SAMPLE_TEMPLATE,
+        valid: true,
+      });
+      await Promise.resolve();
+    });
+
+    const fileInput = screen.getByTestId("ops-canvas-workflow-file-input");
+    const replacementFile = new File(
+      [`${SAMPLE_YAML}\n# replaced-by-file`],
+      "new-flow.yaml",
+      { type: "text/yaml" },
+    );
+    Object.defineProperty(replacementFile, "text", {
+      value: () => Promise.resolve(`${SAMPLE_YAML}\n# replaced-by-file`),
+    });
+    fireEvent.change(fileInput, { target: { files: [replacementFile] } });
+
+    await act(async () => {
+      resolveDiff({
+        changes: [],
+        nextSha256: "b".repeat(64),
+        previousSha256: "a".repeat(64),
+        reasons: [],
+        riskLevel: "low",
+        summary: {
+          elevatedReasonCount: 0,
+          handoffsAdded: 0,
+          handoffsModified: 0,
+          handoffsRemoved: 0,
+          stepsAdded: 0,
+          stepsModified: 0,
+          stepsRemoved: 0,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(yamlInput).toHaveValue(`${SAMPLE_YAML}\n# replaced-by-file`),
+    );
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-diff-view"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-apply-btn"),
+    ).not.toBeInTheDocument();
+    expect(importCount).toBe(0);
+  });
+
+  it("P1-2: resets elevatedConfirmed and dryRunResult when toggling replaceExisting or changing a step binding", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+        makePhase3Snapshot(),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/ops-canvas/workflow/validate",
+        () => ({
+          errors: [],
+          template: {
+            ...SAMPLE_TEMPLATE,
+            steps: [
+              {
+                agentRole: "writer",
+                assigneeHint: "agent:unbound_step_actor",
+                handIn: "note",
+                id: "draft_brief",
+                name: "Draft Weekly Brief",
+                sendBackLimit: 3,
+                youReview: true,
+              },
+            ],
+          },
+          valid: true,
+        }),
+      )
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/diff", () => ({
+        changes: [
+          {
+            afterValue: "5",
+            beforeValue: "3",
+            field: "send_back_limit",
+            kind: "step_modified",
+            message: "send_back_limit raised from 3 to 5",
+            riskImpact: "elevated",
+            stepId: "draft_brief",
+          },
+        ],
+        reasons: [
+          {
+            code: "send_back_limit_raised",
+            field: "send_back_limit",
+            message: "send_back_limit raised from 3 to 5",
+            severity: "elevated",
+            stepId: "draft_brief",
+          },
+        ],
+        riskLevel: "elevated",
+        summary: {
+          elevatedReasonCount: 1,
+          handoffsAdded: 0,
+          handoffsModified: 0,
+          handoffsRemoved: 0,
+          stepsAdded: 0,
+          stepsModified: 1,
+          stepsRemoved: 0,
+        },
+      }))
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/import", () => ({
+        createdWireCount: 1,
+        dryRun: true,
+        idempotentReplay: false,
+        removedWireCount: 0,
+        updatedWireCount: 0,
+      }));
+
+    renderPhase3Canvas({ runtime });
+
+    fireEvent.click(await screen.findByTestId("ops-canvas-workflow-btn"));
+    await screen.findByTestId("ops-canvas-workflow-drawer");
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-tab-import"));
+    fireEvent.change(screen.getByTestId("ops-canvas-workflow-yaml-input"), {
+      target: { value: SAMPLE_YAML },
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+
+    await screen.findByTestId("ops-canvas-workflow-diff-view");
+    const applyBtn = screen.getByTestId("ops-canvas-workflow-apply-btn");
+    const confirmBox = screen.getByTestId(
+      "ops-canvas-workflow-elevated-confirm",
+    );
+    expect(applyBtn).toBeDisabled();
+
+    // Run dry-run and confirm elevated risk
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-dryrun-btn"));
+    await screen.findByTestId("ops-canvas-workflow-dryrun-result");
+    fireEvent.click(confirmBox);
+    expect(confirmBox).toBeChecked();
+    expect(applyBtn).not.toBeDisabled();
+
+    // 1. Toggling replaceExisting resets elevatedConfirmed & dryRunResult and disables Apply
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-replace-existing"));
+    expect(confirmBox).not.toBeChecked();
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-dryrun-result"),
+    ).not.toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+
+    // 2. Re-run dry-run and re-confirm, then change step binding -> resets both again
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-dryrun-btn"));
+    await screen.findByTestId("ops-canvas-workflow-dryrun-result");
+    fireEvent.click(confirmBox);
+    expect(confirmBox).toBeChecked();
+    expect(applyBtn).not.toBeDisabled();
+
+    const bindingSelect = within(
+      screen.getByTestId("ops-canvas-workflow-step-bindings"),
+    ).getByRole("combobox");
+    fireEvent.click(bindingSelect);
+    const option = await screen.findByRole("option", {
+      name: /Briefing Draft Room/i,
+    });
+    fireEvent.click(option);
+
+    expect(confirmBox).not.toBeChecked();
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-dryrun-result"),
+    ).not.toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+  });
+
+  it("P1-3 & P1-4: guarantees runtime voiceRiskyTarget EN/ZH parity across Phase 3 controls", async () => {
+    const snapshot = makePhase3Snapshot();
+    const inspectControls = async (lang: "en" | "zh-CN") => {
+      await setLanguage(lang);
+      const popover = render(
+        <OpsCanvasHandoffConfigPopover
+          draft={{
+            canAlsoQueueAfter: false,
+            fromNodeId: "room:room-draft",
+            source: { id: "room-draft", kind: "room" },
+            target: { id: "room-share", kind: "room" },
+            toNodeId: "room:room-share",
+          }}
+          nodes={snapshot.nodes}
+          onCancel={vi.fn()}
+          onClearServerError={vi.fn()}
+          onSubmit={vi.fn()}
+          onSwitchToQueueAfter={vi.fn()}
+          readOnly={false}
+          serverError={null}
+          simple
+          sourceTitle="Briefing Draft Room"
+          submitting={false}
+          targetTitle="Team Sync Room"
+          wires={[]}
+        />,
+      );
+      const youReviewBox = popover.getByTestId("ops-canvas-handoff-you-review");
+      const requireApprovalBox = popover.getByTestId(
+        "ops-canvas-handoff-require-approval",
+      );
+      const submitBtn = popover.getByTestId("ops-canvas-handoff-config-submit");
+      const popoverResults = {
+        requireApproval: voiceRiskyTarget(
+          requireApprovalBox,
+          requireApprovalBox.closest("label")?.textContent ?? "",
+        ),
+        submit: voiceRiskyTarget(submitBtn, submitBtn.textContent ?? ""),
+        youReview: voiceRiskyTarget(
+          youReviewBox,
+          youReviewBox.closest("label")?.textContent ?? "",
+        ),
+      };
+      popover.unmount();
+
+      const inspector = render(
+        <OpsCanvasHandoffInspector
+          nodes={snapshot.nodes}
+          onClearServerError={vi.fn()}
+          onClose={vi.fn()}
+          onOpenApproval={vi.fn()}
+          onRequestCutWire={vi.fn()}
+          onSaveChanges={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          readOnly={false}
+          saving={false}
+          serverError={null}
+          simple
+          sourceTitle="Briefing Draft Room"
+          targetNodeId="room:room-share"
+          targetTitle="Team Sync Room"
+          toggling={false}
+          wire={makeWire()}
+          wires={[makeWire()]}
+        />,
+      );
+      const inspYouReview = inspector.getByTestId(
+        "ops-canvas-handoff-inspector-you-review",
+      );
+      const inspCheckboxes = inspector.getAllByRole("checkbox");
+      const inspRequireApproval = inspCheckboxes.find(
+        (el) => el !== inspYouReview,
+      )!;
+      const inspSave = inspector.getByTestId(
+        "ops-canvas-handoff-inspector-save",
+      );
+      const inspectorResults = {
+        requireApproval: voiceRiskyTarget(
+          inspRequireApproval,
+          inspRequireApproval.closest("label")?.textContent ?? "",
+        ),
+        save: voiceRiskyTarget(inspSave, inspSave.textContent ?? ""),
+        youReview: voiceRiskyTarget(
+          inspYouReview,
+          inspYouReview.closest("label")?.textContent ?? "",
+        ),
+      };
+      inspector.unmount();
+
+      return { inspectorResults, popoverResults };
+    };
+
+    try {
+      const en = await inspectControls("en");
+      const zh = await inspectControls("zh-CN");
+      expect(en).toEqual(zh);
+      expect(en.popoverResults.youReview).toBe(false);
+      expect(en.popoverResults.requireApproval).toBe(false);
+      expect(en.popoverResults.submit).toBe(true);
+      expect(en.inspectorResults.youReview).toBe(false);
+      expect(en.inspectorResults.requireApproval).toBe(false);
+      expect(en.inspectorResults.save).toBe(true);
+    } finally {
+      await setLanguage("en");
+    }
+  });
+
+  it("P2-1, P2-2, P2-3: renders 100% localized Chinese simple-mode validation, diff, and bindings without raw English leaks", async () => {
+    const zh = opsCanvasPhase3ZhCN.opsCanvasPhase3Lingerx;
+    let validateMode: "invalid" | "elevated" | "low" = "invalid";
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+        makePhase3Snapshot(),
+      )
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/validate", () => {
+        if (validateMode === "invalid") {
+          return {
+            errors: [
+              {
+                code: "forbidden_vocabulary",
+                field: "steps[0].prompt",
+                message: "Raw English validation error should never appear",
+              },
+              {
+                code: "unknown_future_code",
+                field: "handoffs[0].max_hops",
+                message: "Another raw English backend sentence",
+              },
+            ],
+            valid: false,
+          };
+        }
+        return {
+          errors: [],
+          template: {
+            ...SAMPLE_TEMPLATE,
+            steps: [
+              {
+                agentRole: "writer",
+                assigneeHint: "agent:unbound_step_actor",
+                handIn: "note",
+                id: "draft_brief",
+                name: "Draft Weekly Brief",
+                sendBackLimit: 5,
+                youReview: true,
+              },
+            ],
+          },
+          valid: true,
+        };
+      })
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/diff", () => {
+        if (validateMode === "low") {
+          return {
+            changes: [
+              {
+                afterValue: "true",
+                beforeValue: "false",
+                field: "steps[0].prompt",
+                kind: "step_modified",
+                message: "Modified step prompt in raw English",
+                riskImpact: "low",
+                stepId: "draft_brief",
+              },
+            ],
+            reasons: [],
+            riskLevel: "low",
+            summary: {
+              elevatedReasonCount: 0,
+              handoffsAdded: 0,
+              handoffsModified: 0,
+              handoffsRemoved: 0,
+              stepsAdded: 0,
+              stepsModified: 1,
+              stepsRemoved: 0,
+            },
+          };
+        }
+        return {
+          changes: [
+            {
+              afterValue: "5",
+              beforeValue: "3",
+              field: "send_back_limit",
+              kind: "step_modified",
+              message: "send_back_limit raised from 3 to 5",
+              riskImpact: "elevated",
+              stepId: "draft_brief",
+            },
+          ],
+          reasons: [
+            {
+              code: "send_back_limit_raised",
+              field: "send_back_limit",
+              message: "send_back_limit raised from 3 to 5",
+              severity: "elevated",
+              stepId: "draft_brief",
+            },
+            {
+              code: "unknown_future_reason",
+              message: "Raw future backend risk message",
+              severity: "elevated",
+            },
+          ],
+          riskLevel: "elevated",
+          summary: {
+            elevatedReasonCount: 2,
+            handoffsAdded: 0,
+            handoffsModified: 0,
+            handoffsRemoved: 0,
+            stepsAdded: 0,
+            stepsModified: 1,
+            stepsRemoved: 0,
+          },
+        };
+      });
+
+    await setLanguage("zh-CN");
+    try {
+      renderPhase3Canvas({ runtime, simple: true });
+      fireEvent.click(await screen.findByTestId("ops-canvas-workflow-btn"));
+      await screen.findByTestId("ops-canvas-workflow-drawer");
+      fireEvent.click(screen.getByTestId("ops-canvas-workflow-tab-import"));
+
+      const yamlInput = screen.getByTestId("ops-canvas-workflow-yaml-input");
+
+      // 1. Validation error box: zero raw message & zero raw steps[0].prompt
+      fireEvent.change(yamlInput, { target: { value: "invalid: true" } });
+      fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+      const errorsBox = await screen.findByTestId(
+        "ops-canvas-workflow-validation-errors",
+      );
+      expect(errorsBox).toHaveTextContent(zh.valIssueForbiddenVocabulary);
+      expect(errorsBox).toHaveTextContent(zh.valIssueGeneric);
+      expect(errorsBox).toHaveTextContent(zh.fieldCategoryPrompt);
+      expect(errorsBox.textContent).not.toContain("Raw English validation");
+      expect(errorsBox.textContent).not.toContain("Another raw English");
+      expect(errorsBox.textContent).not.toContain("steps[0].prompt");
+      expect(errorsBox.textContent).not.toContain("handoffs[0].max_hops");
+
+      // 2. Low-risk diff: localized low pill, zero raw "low" / "step_modified" / English prose
+      validateMode = "low";
+      fireEvent.change(yamlInput, { target: { value: SAMPLE_YAML } });
+      fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+      const lowDiff = await screen.findByTestId(
+        "ops-canvas-workflow-diff-view",
+      );
+      expect(lowDiff).toHaveTextContent(zh.diffRiskBadgeLow);
+      expect(lowDiff.textContent).not.toMatch(/\blow\b/i);
+      expect(lowDiff.textContent).not.toContain("step_modified");
+      expect(lowDiff.textContent).not.toContain("Modified step prompt");
+
+      // 3. Elevated-risk diff + bindings: localized elevated pill, zero raw English & zero (agent)/(room)/(task)
+      validateMode = "elevated";
+      fireEvent.change(yamlInput, {
+        target: { value: `${SAMPLE_YAML}\n# elevated` },
+      });
+      fireEvent.click(screen.getByTestId("ops-canvas-workflow-validate-btn"));
+      const elevatedDiff = await screen.findByTestId(
+        "ops-canvas-workflow-diff-view",
+      );
+      expect(elevatedDiff).toHaveTextContent(zh.diffRiskBadgeElevated);
+      expect(elevatedDiff).toHaveTextContent(zh.diffReasonGenericDesc);
+      expect(elevatedDiff.textContent).not.toMatch(/\belevated\b/i);
+      expect(elevatedDiff.textContent).not.toContain(
+        "send_back_limit raised from 3 to 5",
+      );
+      expect(elevatedDiff.textContent).not.toContain(
+        "Raw future backend risk message",
+      );
+      expect(elevatedDiff.textContent).not.toContain("step_modified");
+
+      const bindingSelect = within(
+        screen.getByTestId("ops-canvas-workflow-step-bindings"),
+      ).getByRole("combobox");
+      fireEvent.click(bindingSelect);
+      const listbox = await screen.findByRole("listbox");
+      expect(listbox.textContent).not.toContain("(agent)");
+      expect(listbox.textContent).not.toContain("(room)");
+      expect(listbox.textContent).not.toContain("(task)");
+    } finally {
+      await setLanguage("en");
+    }
+  });
+
+  it("P3-1: sanitizes workflow download filenames against traversal, bad chars, leading dots, and duplicate suffixes", () => {
+    expect(
+      sanitizeWorkflowDownloadFilename("weekly-briefing.linger-workflow.yaml"),
+    ).toBe("weekly-briefing.linger-workflow.yaml");
+    expect(sanitizeWorkflowDownloadFilename("../../etc/passwd")).toBe(
+      "passwd.linger-workflow.yaml",
+    );
+    expect(
+      sanitizeWorkflowDownloadFilename("folder\\sub\\my flow!@#.yaml.yaml"),
+    ).toBe("my-flow.yaml");
+    expect(sanitizeWorkflowDownloadFilename(".hidden.yaml")).toBe(
+      "hidden.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("team-flow.yml")).toBe(
+      "team-flow.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("team-flow")).toBe(
+      "team-flow.linger-workflow.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("")).toBe(
+      "linger-ops-canvas.linger-workflow.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("...")).toBe(
+      "linger-ops-canvas.linger-workflow.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("../../../.yaml")).toBe(
+      "linger-ops-canvas.linger-workflow.yaml",
+    );
+    expect(sanitizeWorkflowDownloadFilename("..")).toBe(
+      "linger-ops-canvas.linger-workflow.yaml",
+    );
   });
 });
