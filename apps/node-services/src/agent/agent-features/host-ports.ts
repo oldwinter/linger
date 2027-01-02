@@ -1,18 +1,9 @@
 import type { ContextRuntimeBackendActivation } from "../executor/activation.js";
-import type { ExecutionContextRef } from "../executor/context-ref.js";
+import type { TrackBackground } from "./background-track.js";
 import type { BoundFeatureContext } from "./contracts.js";
 import type { InboxSourceHost } from "./inbox-source/feature.js";
 
-/**
- * The host's generic drain that converges feature background work on exit.
- * The ref keys lifecycle bookkeeping only; instance validity is carried by
- * the BoundFeatureContext the callbacks already received.
- */
-export type TrackBackground = (
-  operation: Promise<unknown>,
-  ref: ExecutionContextRef,
-  event: string,
-) => void;
+export type { TrackBackground };
 
 /** Options for one {@link FeatureTimers.set} registration. */
 export interface FeatureTimerOptions {

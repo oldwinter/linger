@@ -12,7 +12,7 @@ import {
   isUnsupportedRoutePersistError,
   resolveExpectedSessionRevision,
 } from "./context-state-store.js";
-import type { TrackBackground } from "./host-ports.js";
+import type { TrackBackground } from "./background-track.js";
 
 export interface PromptDeliveryPersistSnapshot {
   readonly state: ContextPromptDeliveryState | undefined;

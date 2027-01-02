@@ -172,7 +172,7 @@ import {
   type DesktopReleaseChannel,
   type UpdatePackage,
 } from "./update-manifest.js";
-import { isSuppressibleShellUpdateFailure } from "./update-state.js";
+import { isSuppressibleShellUpdateFailure } from "./update-failure-policy.js";
 import {
   WINDOWS_APPLY_RESULT_FILE,
   consumeWindowsApplyFailureReceipt,

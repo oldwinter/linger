@@ -1,6 +1,6 @@
 import type { ExecutionContextRef } from "../executor/context-ref.js";
 import type { AgentLogger } from "../observability/agent-log.js";
-import type { TrackBackground } from "./host-ports.js";
+import type { TrackBackground } from "./background-track.js";
 
 export interface ContextStateStoreOptions<TState> {
   readonly ref: Readonly<ExecutionContextRef>;

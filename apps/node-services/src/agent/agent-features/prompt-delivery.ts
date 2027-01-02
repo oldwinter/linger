@@ -4,12 +4,10 @@ import type {
 } from "../executor/context-ref.js";
 import type { RunEvent } from "../executor/provider.js";
 import type { AgentLogger } from "../observability/agent-log.js";
-import type {
-  ContextResourcesSnapshot,
-  InstructionTier,
-} from "../prompt/index.js";
+import type { ContextResourcesSnapshot } from "../prompt/context-resources.js";
+import type { InstructionTier } from "../prompt/instruction-tier.js";
 import type { BoundFeatureContext, ContextBoundSource } from "./contracts.js";
-import type { TrackBackground } from "./host-ports.js";
+import type { TrackBackground } from "./background-track.js";
 import {
   createPromptDeliveryOfferLedger,
   type PromptDeliveryChannel,
