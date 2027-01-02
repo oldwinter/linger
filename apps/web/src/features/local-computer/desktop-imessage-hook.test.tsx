@@ -461,7 +461,7 @@ describe("useDesktopIMessage bridge and snapshot resilience", () => {
       rejectAct(new Error("retry failed"));
       await actPromise;
     });
-    expect(latest?.error).toBe("failed");
+    expect(latest?.error).toBeUndefined();
 
     let setOk = false;
     await act(async () => {
@@ -473,6 +473,7 @@ describe("useDesktopIMessage bridge and snapshot resilience", () => {
     });
     expect(setOk).toBe(true);
     expect(latest?.status?.handles).toEqual([]);
+    expect(latest?.error).toBeUndefined();
 
     view.unmount();
   });
@@ -659,5 +660,531 @@ describe("useDesktopIMessage bridge and snapshot resilience", () => {
     expect(latest?.status?.pairing?.code).toBe("4321");
 
     view.unmount();
+  });
+
+  it("suppresses stale errors from an older overlapping set() after a newer set() succeeds", async () => {
+    const scenarios: ReadonlyArray<{
+      readonly name: string;
+      readonly settleStale: (
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ) => void;
+    }> = [
+      {
+        name: "error payload",
+        settleStale: (resolve) =>
+          resolve({ ok: false, code: "invalid_handle" }),
+      },
+      {
+        name: "malformed status",
+        settleStale: (resolve) => resolve({ ok: true, status: {} }),
+      },
+      {
+        name: "rejected promise",
+        settleStale: (_resolve, reject) => reject(new Error("stale set boom")),
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const deferreds: Array<{
+        resolve: (value: unknown) => void;
+        reject: (reason?: unknown) => void;
+      }> = [];
+      const api = {
+        getStatus: vi.fn(async () => CONNECTED_STATUS),
+        onStatus: vi.fn(() => () => {}),
+        set: vi.fn(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              deferreds.push({ resolve, reject });
+            }),
+        ),
+        act: vi.fn(async () => CONNECTED_STATUS),
+      };
+      (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+      let latest: DesktopIMessage | undefined;
+      const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+      await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+      let p1!: Promise<boolean>;
+      let p2!: Promise<boolean>;
+      act(() => {
+        p1 = latest!.set({ handles: ["+15550001"] });
+        p2 = latest!.set({ handles: ["+15550001", "+15550002"] });
+      });
+      expect(deferreds).toHaveLength(2);
+
+      let p2Ok = false;
+      await act(async () => {
+        deferreds[1]!.resolve({
+          ok: true,
+          status: {
+            ...CONNECTED_STATUS,
+            handles: ["+15550001", "+15550002"],
+          },
+        });
+        p2Ok = await p2;
+      });
+      expect(p2Ok).toBe(true);
+      expect(latest?.status?.handles).toEqual(["+15550001", "+15550002"]);
+      expect(latest?.error).toBeUndefined();
+
+      let p1Ok = true;
+      await act(async () => {
+        scenario.settleStale(deferreds[0]!.resolve, deferreds[0]!.reject);
+        p1Ok = await p1;
+      });
+      expect(p1Ok, scenario.name).toBe(false);
+      expect(latest?.status?.handles, scenario.name).toEqual([
+        "+15550001",
+        "+15550002",
+      ]);
+      expect(latest?.error, scenario.name).toBeUndefined();
+      expect(latest?.pending, scenario.name).toBe(false);
+
+      view.unmount();
+    }
+  });
+
+  it("keeps a newer set() error intact when an older overlapping set() succeeds later", async () => {
+    const resolvers: Array<(value: unknown) => void> = [];
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn(() => () => {}),
+      set: vi.fn(
+        () =>
+          new Promise<unknown>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      ),
+      act: vi.fn(async () => CONNECTED_STATUS),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+    let p1!: Promise<boolean>;
+    let p2!: Promise<boolean>;
+    act(() => {
+      p1 = latest!.set({ handles: ["+15550001"] });
+      p2 = latest!.set({ handles: ["bad-handle"] });
+    });
+
+    let p2Ok = true;
+    await act(async () => {
+      resolvers[1]!({ ok: false, code: "invalid_handle" });
+      p2Ok = await p2;
+    });
+    expect(p2Ok).toBe(false);
+    expect(latest?.error).toBe("invalid_handle");
+
+    let p1Ok = false;
+    await act(async () => {
+      resolvers[0]!({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: ["+15550001"] },
+      });
+      p1Ok = await p1;
+    });
+    expect(p1Ok).toBe(true);
+    expect(latest?.status?.handles).toEqual(["+15550001"]);
+    expect(latest?.error).toBe("invalid_handle");
+
+    view.unmount();
+  });
+
+  it("suppresses stale errors when auto start_pairing races with user toggling iMessage off", async () => {
+    const failureModes: ReadonlyArray<{
+      readonly name: string;
+      readonly settleAct: (
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ) => void;
+    }> = [
+      {
+        name: "rejected act",
+        settleAct: (_resolve, reject) =>
+          reject(new Error("pairing cancelled on disable")),
+      },
+      {
+        name: "ok:false act",
+        settleAct: (resolve) => resolve({ ok: false, code: "failed" }),
+      },
+      {
+        name: "malformed act",
+        settleAct: (resolve) => resolve({}),
+      },
+    ];
+
+    const disabledStatus: DesktopIMessageStatus = {
+      ...CONNECTED_STATUS,
+      enabled: false,
+      bridge: "stopped",
+      ready: false,
+    };
+
+    for (const mode of failureModes) {
+      // Variant A: act("start_pairing") fails while set({ enabled: false }) is in-flight, then set succeeds.
+      {
+        let resolveSet!: (value: unknown) => void;
+        let resolveAct!: (value: unknown) => void;
+        let rejectAct!: (reason?: unknown) => void;
+        const api = {
+          getStatus: vi.fn(async () => CONNECTED_STATUS),
+          onStatus: vi.fn(() => () => {}),
+          set: vi.fn(
+            () =>
+              new Promise<unknown>((resolve) => {
+                resolveSet = resolve;
+              }),
+          ),
+          act: vi.fn(
+            () =>
+              new Promise<unknown>((resolve, reject) => {
+                resolveAct = resolve;
+                rejectAct = reject;
+              }),
+          ),
+        };
+        (window as { lingerDesktop?: unknown }).lingerDesktop = {
+          imessage: api,
+        };
+
+        let latest: DesktopIMessage | undefined;
+        const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+        await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+        let actPromise!: Promise<void>;
+        let setPromise!: Promise<boolean>;
+        act(() => {
+          actPromise = latest!.act("start_pairing");
+          setPromise = latest!.set({ enabled: false });
+        });
+
+        await act(async () => {
+          mode.settleAct(resolveAct, rejectAct);
+          await actPromise;
+        });
+        expect(
+          latest?.error,
+          `Variant A (${mode.name}) mid-flight`,
+        ).toBeUndefined();
+
+        let setOk = false;
+        await act(async () => {
+          resolveSet({ ok: true, status: disabledStatus });
+          setOk = await setPromise;
+        });
+        expect(setOk, `Variant A (${mode.name})`).toBe(true);
+        expect(latest?.status?.enabled, `Variant A (${mode.name})`).toBe(false);
+        expect(latest?.error, `Variant A (${mode.name})`).toBeUndefined();
+
+        view.unmount();
+      }
+
+      // Variant B: set({ enabled: false }) succeeds first, then in-flight act("start_pairing") fails.
+      {
+        let resolveSet!: (value: unknown) => void;
+        let resolveAct!: (value: unknown) => void;
+        let rejectAct!: (reason?: unknown) => void;
+        const api = {
+          getStatus: vi.fn(async () => CONNECTED_STATUS),
+          onStatus: vi.fn(() => () => {}),
+          set: vi.fn(
+            () =>
+              new Promise<unknown>((resolve) => {
+                resolveSet = resolve;
+              }),
+          ),
+          act: vi.fn(
+            () =>
+              new Promise<unknown>((resolve, reject) => {
+                resolveAct = resolve;
+                rejectAct = reject;
+              }),
+          ),
+        };
+        (window as { lingerDesktop?: unknown }).lingerDesktop = {
+          imessage: api,
+        };
+
+        let latest: DesktopIMessage | undefined;
+        const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+        await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+        let actPromise!: Promise<void>;
+        let setPromise!: Promise<boolean>;
+        act(() => {
+          actPromise = latest!.act("start_pairing");
+          setPromise = latest!.set({ enabled: false });
+        });
+
+        let setOk = false;
+        await act(async () => {
+          resolveSet({ ok: true, status: disabledStatus });
+          setOk = await setPromise;
+        });
+        expect(setOk, `Variant B (${mode.name})`).toBe(true);
+        expect(latest?.status?.enabled, `Variant B (${mode.name})`).toBe(false);
+        expect(latest?.error, `Variant B (${mode.name})`).toBeUndefined();
+
+        await act(async () => {
+          mode.settleAct(resolveAct, rejectAct);
+          await actPromise;
+        });
+        expect(
+          latest?.status?.enabled,
+          `Variant B (${mode.name}) after act`,
+        ).toBe(false);
+        expect(
+          latest?.error,
+          `Variant B (${mode.name}) after act`,
+        ).toBeUndefined();
+
+        view.unmount();
+      }
+    }
+
+    // Variant C: act("start_pairing") fails before set({ enabled: false }) starts, then set clears error cleanly.
+    {
+      const api = {
+        getStatus: vi.fn(async () => CONNECTED_STATUS),
+        onStatus: vi.fn(() => () => {}),
+        set: vi.fn(async () => ({ ok: true, status: disabledStatus })),
+        act: vi.fn(async () => {
+          throw new Error("pairing failed");
+        }),
+      };
+      (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+      let latest: DesktopIMessage | undefined;
+      const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+      await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+      await act(async () => {
+        await latest!.act("start_pairing");
+      });
+      expect(latest?.error).toBe("failed");
+
+      let setOk = false;
+      await act(async () => {
+        setOk = await latest!.set({ enabled: false });
+      });
+      expect(setOk).toBe(true);
+      expect(latest?.status?.enabled).toBe(false);
+      expect(latest?.error).toBeUndefined();
+
+      view.unmount();
+    }
+  });
+
+  it("ignores an act() started during an in-flight set() when it settles after set() finishes", async () => {
+    const disabledStatus: DesktopIMessageStatus = {
+      ...CONNECTED_STATUS,
+      enabled: false,
+      bridge: "stopped",
+      ready: false,
+    };
+
+    const outcomes: ReadonlyArray<{
+      readonly name: string;
+      readonly settleAct: (
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ) => void;
+    }> = [
+      {
+        name: "stale success snapshot",
+        settleAct: (resolve) =>
+          resolve({
+            ...CONNECTED_STATUS,
+            enabled: true,
+            pairing: { code: "8888", expiresAt: "2027-01-02T00:00:00Z" },
+          }),
+      },
+      {
+        name: "rejected failure",
+        settleAct: (_resolve, reject) =>
+          reject(new Error("late pairing failure")),
+      },
+      {
+        name: "ok:false failure",
+        settleAct: (resolve) => resolve({ ok: false, code: "failed" }),
+      },
+    ];
+
+    for (const outcome of outcomes) {
+      let resolveSet!: (value: unknown) => void;
+      let resolveAct!: (value: unknown) => void;
+      let rejectAct!: (reason?: unknown) => void;
+      const api = {
+        getStatus: vi.fn(async () => CONNECTED_STATUS),
+        onStatus: vi.fn(() => () => {}),
+        set: vi.fn(
+          () =>
+            new Promise<unknown>((resolve) => {
+              resolveSet = resolve;
+            }),
+        ),
+        act: vi.fn(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              resolveAct = resolve;
+              rejectAct = reject;
+            }),
+        ),
+      };
+      (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+      let latest: DesktopIMessage | undefined;
+      const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+      await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+      let setPromise!: Promise<boolean>;
+      let actPromise!: Promise<void>;
+      act(() => {
+        setPromise = latest!.set({ enabled: false });
+        actPromise = latest!.act("start_pairing");
+      });
+
+      let setOk = false;
+      await act(async () => {
+        resolveSet({ ok: true, status: disabledStatus });
+        setOk = await setPromise;
+      });
+      expect(setOk, outcome.name).toBe(true);
+      expect(latest?.status?.enabled, outcome.name).toBe(false);
+      expect(latest?.error, outcome.name).toBeUndefined();
+
+      await act(async () => {
+        outcome.settleAct(resolveAct, rejectAct);
+        await actPromise;
+      });
+      expect(latest?.status?.enabled, outcome.name).toBe(false);
+      expect(latest?.status?.pairing, outcome.name).toBeUndefined();
+      expect(latest?.error, outcome.name).toBeUndefined();
+
+      view.unmount();
+    }
+
+    // Sync throw in act() during an in-flight set() also must not surface a stale error.
+    {
+      let resolveSet!: (value: unknown) => void;
+      const api = {
+        getStatus: vi.fn(async () => CONNECTED_STATUS),
+        onStatus: vi.fn(() => () => {}),
+        set: vi.fn(
+          () =>
+            new Promise<unknown>((resolve) => {
+              resolveSet = resolve;
+            }),
+        ),
+        act: vi.fn(() => {
+          throw new Error("sync boom during set");
+        }),
+      };
+      (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+      let latest: DesktopIMessage | undefined;
+      const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+      await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+      let setPromise!: Promise<boolean>;
+      await act(async () => {
+        setPromise = latest!.set({ enabled: false });
+        await latest!.act("start_pairing");
+      });
+      expect(latest?.error).toBeUndefined();
+
+      let setOk = false;
+      await act(async () => {
+        resolveSet({ ok: true, status: disabledStatus });
+        setOk = await setPromise;
+      });
+      expect(setOk).toBe(true);
+      expect(latest?.status?.enabled).toBe(false);
+      expect(latest?.error).toBeUndefined();
+
+      view.unmount();
+    }
+  });
+
+  it("suppresses stale errors from an older overlapping act() after a newer act() succeeds", async () => {
+    const failureModes: ReadonlyArray<{
+      readonly name: string;
+      readonly settleAct1: (
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ) => void;
+    }> = [
+      {
+        name: "rejected act1",
+        settleAct1: (_resolve, reject) =>
+          reject(new Error("stale pairing failed")),
+      },
+      {
+        name: "ok:false act1",
+        settleAct1: (resolve) => resolve({ ok: false, code: "failed" }),
+      },
+      {
+        name: "malformed act1",
+        settleAct1: (resolve) => resolve({}),
+      },
+    ];
+
+    for (const mode of failureModes) {
+      const deferreds: Array<{
+        resolve: (value: unknown) => void;
+        reject: (reason?: unknown) => void;
+      }> = [];
+      const api = {
+        getStatus: vi.fn(async () => CONNECTED_STATUS),
+        onStatus: vi.fn(() => () => {}),
+        set: vi.fn(async () => ({ ok: true, status: CONNECTED_STATUS })),
+        act: vi.fn(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              deferreds.push({ resolve, reject });
+            }),
+        ),
+      };
+      (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+      let latest: DesktopIMessage | undefined;
+      const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+      await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+      let act1!: Promise<void>;
+      let act2!: Promise<void>;
+      act(() => {
+        act1 = latest!.act("start_pairing");
+        act2 = latest!.act("open_messages");
+      });
+      expect(deferreds).toHaveLength(2);
+
+      // Newer act2 succeeds first.
+      await act(async () => {
+        deferreds[1]!.resolve({
+          ...CONNECTED_STATUS,
+          pairing: { code: "5555", expiresAt: "2027-01-02T00:00:00Z" },
+        });
+        await act2;
+      });
+      expect(latest?.status?.pairing?.code).toBe("5555");
+      expect(latest?.error).toBeUndefined();
+
+      // Older act1 fails late -> must not overwrite error or status.
+      await act(async () => {
+        mode.settleAct1(deferreds[0]!.resolve, deferreds[0]!.reject);
+        await act1;
+      });
+      expect(latest?.status?.pairing?.code, mode.name).toBe("5555");
+      expect(latest?.error, mode.name).toBeUndefined();
+
+      view.unmount();
+    }
   });
 });
