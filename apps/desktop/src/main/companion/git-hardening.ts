@@ -40,10 +40,13 @@ import {
   REPO_LOCAL_CONFIG_SCOPES,
   UNSAFE_DRIVER_SUBSECTION_RE,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+  VALIDATED_GIT_EXTENSION_VALUE_KEYS,
   gitDevNullPath,
   hardenedGitEnv,
   hardenedGitPrefixArgs,
+  isAllowedGitExtensionKey,
   staticHardenedGitConfigPairs,
+  validateScopedGitExtensionValues,
   type DynamicGitConfigResult,
   type GitConfigPair,
 } from "./git-hardening-policy.js";
@@ -174,6 +177,7 @@ interface ScopedProbeParseOutcome {
   readonly result: DynamicGitConfigResult;
   readonly hasRepoLocalIncludePath: boolean;
   readonly hasRepoLocalCoreWorktree: boolean;
+  readonly hasRepoLocalValidatedExtension: boolean;
 }
 
 function parseScopedDangerousGitConfigInternal(
@@ -183,15 +187,10 @@ function parseScopedDangerousGitConfigInternal(
     result: { ok: false, reason },
     hasRepoLocalIncludePath: false,
     hasRepoLocalCoreWorktree: false,
+    hasRepoLocalValidatedExtension: false,
   });
   const decoded = decodeProbeEntries(rawStdout);
-  if (!decoded.ok) {
-    return {
-      result: decoded,
-      hasRepoLocalIncludePath: false,
-      hasRepoLocalCoreWorktree: false,
-    };
-  }
+  if (!decoded.ok) return { ...fail(""), result: decoded };
   if (decoded.entries.length % 2 !== 0) {
     return fail("Git config safety probe returned malformed scoped output.");
   }
@@ -200,6 +199,7 @@ function parseScopedDangerousGitConfigInternal(
   let neutralizeAttributesFile = false;
   let hasRepoLocalIncludePath = false;
   let hasRepoLocalCoreWorktree = false;
+  let hasRepoLocalValidatedExtension = false;
   for (let i = 0; i < decoded.entries.length; i += 2) {
     const scope = decoded.entries[i]!.toLowerCase();
     const key = decoded.entries[i + 1]!;
@@ -210,12 +210,18 @@ function parseScopedDangerousGitConfigInternal(
     }
     const lowerKey = key.toLowerCase();
     if (REPO_LOCAL_CONFIG_SCOPES.has(scope)) {
-      if (lowerKey.startsWith("includeif.")) {
+      if (
+        lowerKey.startsWith("includeif.") ||
+        !isAllowedGitExtensionKey(lowerKey)
+      ) {
         return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
       }
       if (lowerKey === "core.attributesfile") neutralizeAttributesFile = true;
       else if (lowerKey === "include.path") hasRepoLocalIncludePath = true;
       else if (lowerKey === "core.worktree") hasRepoLocalCoreWorktree = true;
+      else if (VALIDATED_GIT_EXTENSION_VALUE_KEYS.has(lowerKey)) {
+        hasRepoLocalValidatedExtension = true;
+      }
     }
     keys.push(key);
   }
@@ -224,6 +230,7 @@ function parseScopedDangerousGitConfigInternal(
     result: collectDangerousDriverOverrides(keys, { neutralizeAttributesFile }),
     hasRepoLocalIncludePath,
     hasRepoLocalCoreWorktree,
+    hasRepoLocalValidatedExtension,
   };
 }
 
@@ -624,6 +631,20 @@ async function runDynamicGitConfigProbe(
     ]);
     const parsed = parseScopedDangerousGitConfigInternal(stdout);
     if (!parsed.result.ok) return parsed.result;
+    if (parsed.hasRepoLocalValidatedExtension) {
+      const extOut = await execGitConfigProbe(cwd, platform, env, timeout, [
+        "-z",
+        "--get-regexp",
+        "^extensions\\.(refstorage|objectformat|partialclone)$",
+      ]).then(
+        (res) => decodeProbeEntries(res.stdout),
+        () => undefined,
+      );
+      const checked = extOut?.ok
+        ? validateScopedGitExtensionValues(extOut.entries)
+        : { ok: false as const, reason: UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE };
+      if (!checked.ok) return checked;
+    }
     if (parsed.hasRepoLocalIncludePath) {
       const checked = await validateRepoLocalIncludePaths(
         cwd,

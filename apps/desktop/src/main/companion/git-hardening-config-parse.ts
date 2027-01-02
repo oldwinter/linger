@@ -1,4 +1,9 @@
-import { UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE } from "./git-hardening-policy.js";
+import {
+  ALLOWED_GIT_EXTENSION_KEYS,
+  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+  VALIDATED_GIT_EXTENSION_VALUE_KEYS,
+  isAllowedGitExtensionValue,
+} from "./git-hardening-policy.js";
 
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
@@ -14,6 +19,7 @@ interface ParsedGitConfigEntry {
   readonly key: string;
   readonly hasValue: boolean;
   readonly value: string;
+  readonly hasTrailingWhitespace: boolean;
 }
 
 type LexGitConfigResult =
@@ -21,6 +27,7 @@ type LexGitConfigResult =
       readonly ok: true;
       readonly entries: readonly ParsedGitConfigEntry[];
       readonly hasIncludeIfSection: boolean;
+      readonly hasExtensionsSubsection: boolean;
     }
   | ConfigParseFailure;
 
@@ -75,6 +82,7 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
   let currentSection = "";
   let currentHasSubsection = false;
   let hasIncludeIfSection = false;
+  let hasExtensionsSubsection = false;
   let i = 0;
 
   const skipHorizWs = (): void => {
@@ -152,6 +160,7 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
       currentSection = baseName;
       currentHasSubsection = hasSub;
       if (baseName === "includeif") hasIncludeIfSection = true;
+      if (baseName === "extensions" && hasSub) hasExtensionsSubsection = true;
       continue;
     }
 
@@ -171,6 +180,7 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
         key,
         hasValue: false,
         value: "",
+        hasTrailingWhitespace: false,
       });
       if (i < len) i += 1;
       continue;
@@ -180,6 +190,7 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
     i += 1;
 
     let inQuotes = false;
+    let hasTrailingWhitespace = false;
     const chars: string[] = [];
     const pendingWs: string[] = [];
 
@@ -187,10 +198,12 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
       const vc = text[i]!;
       if (vc === "\n") {
         if (inQuotes) return reject();
+        if (pendingWs.length > 0) hasTrailingWhitespace = true;
         i += 1;
         break;
       }
       if (!inQuotes && (vc === "#" || vc === ";")) {
+        pendingWs.length = 0;
         skipCommentToEol();
         if (i < len && text[i] === "\n") i += 1;
         break;
@@ -227,16 +240,106 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
     }
 
     if (inQuotes) return reject();
+    if (pendingWs.length > 0) hasTrailingWhitespace = true;
     entries.push({
       section: currentSection,
       hasSubsection: currentHasSubsection,
       key,
       hasValue: true,
       value: chars.join(""),
+      hasTrailingWhitespace,
     });
   }
 
-  return { ok: true, entries, hasIncludeIfSection };
+  return { ok: true, entries, hasIncludeIfSection, hasExtensionsSubsection };
+}
+
+function validateLexedExtensions(
+  lexed: Extract<LexGitConfigResult, { readonly ok: true }>,
+): { readonly ok: true } | ConfigParseFailure {
+  if (lexed.hasExtensionsSubsection) {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
+  for (const entry of lexed.entries) {
+    if (entry.section !== "extensions") continue;
+    if (entry.hasSubsection || !ALLOWED_GIT_EXTENSION_KEYS.has(entry.key)) {
+      return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+    }
+    const fullKey = `extensions.${entry.key}`;
+    if (VALIDATED_GIT_EXTENSION_VALUE_KEYS.has(fullKey)) {
+      if (
+        !entry.hasValue ||
+        entry.hasTrailingWhitespace ||
+        !isAllowedGitExtensionValue(fullKey, entry.value)
+      ) {
+        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+      }
+      continue;
+    }
+    if (
+      entry.hasValue &&
+      (CONTROL_CHAR_RE.test(entry.value) || entry.value.includes("\uFFFD"))
+    ) {
+      return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Pure-FS validator enforcing a strict positive allowlist for all `[extensions]`
+ * keys and canonical values (`extensions.refStorage`, `extensions.objectFormat`,
+ * `extensions.partialClone`) before spawning Git.
+ */
+export function validateRepoLocalExtensionsFromConfigText(
+  rawConfig: string,
+): { readonly ok: true } | ConfigParseFailure {
+  const lexed = lexGitConfig(rawConfig);
+  if (!lexed.ok || lexed.hasIncludeIfSection) {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
+  return validateLexedExtensions(lexed);
+}
+
+/**
+ * Single-pass pure-FS validator for repo-local Git config files: rejects
+ * `[includeIf ...]`, malformed syntax, non-allowlisted `[extensions]` keys or
+ * non-canonical extension values, and extracts `[include] path` and
+ * `[core] worktree` entries without spawning Git.
+ */
+export function parseAndValidateRepoLocalConfigText(rawConfig: string):
+  | {
+      readonly ok: true;
+      readonly includePaths: readonly string[];
+      readonly coreWorktreeValues: readonly string[];
+    }
+  | ConfigParseFailure {
+  const lexed = lexGitConfig(rawConfig);
+  if (!lexed.ok || lexed.hasIncludeIfSection) {
+    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
+  const extCheck = validateLexedExtensions(lexed);
+  if (!extCheck.ok) return extCheck;
+
+  const includePaths: string[] = [];
+  const coreWorktreeValues: string[] = [];
+  for (const entry of lexed.entries) {
+    if (entry.hasSubsection) continue;
+    const isIncludePath = entry.section === "include" && entry.key === "path";
+    const isCoreWorktree = entry.section === "core" && entry.key === "worktree";
+    if (!isIncludePath && !isCoreWorktree) continue;
+    if (
+      !entry.hasValue ||
+      !entry.value ||
+      CONTROL_CHAR_RE.test(entry.value) ||
+      entry.value.includes("\uFFFD")
+    ) {
+      return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+    }
+    if (isIncludePath) includePaths.push(entry.value);
+    else coreWorktreeValues.push(entry.value);
+  }
+  return { ok: true, includePaths, coreWorktreeValues };
 }
 
 /**

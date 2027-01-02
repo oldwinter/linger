@@ -253,6 +253,7 @@ interface WorkspaceGitExecContext {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly platform?: NodeJS.Platform;
   readonly probeSession?: GitHardeningSession;
+  readonly trustedWorktreesBase?: string;
 }
 
 async function runGit(
@@ -266,6 +267,7 @@ async function runGit(
     env: ctx?.env,
     platform: ctx?.platform,
     probeSession: ctx?.probeSession,
+    trustedWorktreesBase: ctx?.trustedWorktreesBase,
   });
 }
 
@@ -281,6 +283,7 @@ async function runGitDiffBounded(
     env: ctx?.env,
     platform: ctx?.platform,
     probeSession: ctx?.probeSession,
+    trustedWorktreesBase: ctx?.trustedWorktreesBase,
   });
 }
 
@@ -1380,6 +1383,7 @@ export async function inspectWorkspaceGit(
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly platform?: NodeJS.Platform;
     readonly probeSession?: GitHardeningSession;
+    readonly trustedWorktreesBase?: string;
   } = {},
 ): Promise<WorkspaceInspectResult<WorkspaceGitResponse>> {
   if (isSensitiveWorkspaceDirPath(ws.rootReal)) {
@@ -1457,6 +1461,7 @@ export async function inspectWorkspaceGit(
     env: options.env,
     platform: options.platform,
     probeSession: options.probeSession ?? createGitHardeningSession(),
+    trustedWorktreesBase: options.trustedWorktreesBase,
   };
 
   const header = await readGitHeaderSummary(ws.rootReal, gitCtx);

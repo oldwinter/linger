@@ -14,8 +14,7 @@ import {
 } from "../local-models-storage.js";
 import {
   CONTROL_CHAR_RE,
-  parseCoreWorktreeValuesFromConfigText,
-  parseRepoLocalIncludesFromConfigText,
+  parseAndValidateRepoLocalConfigText,
 } from "./git-hardening-config-parse.js";
 import {
   MAX_INTERNAL_POINTER_BYTES,
@@ -609,17 +608,15 @@ export async function validateRepoLocalConfigFiles(
     }
 
     const configText = readRes.bytes.toString("utf8");
-    const parsed = parseRepoLocalIncludesFromConfigText(configText);
+    const parsed = parseAndValidateRepoLocalConfigText(configText);
     if (!parsed.ok) return reject();
 
-    const parsedWorktrees = parseCoreWorktreeValuesFromConfigText(configText);
-    if (!parsedWorktrees.ok) return reject();
-    if (parsedWorktrees.values.length > 0) {
+    if (parsed.coreWorktreeValues.length > 0) {
       const originDir = normalizePlatformPath(
         pathApiFor(platform).dirname(item.fileReal),
         platform,
       );
-      for (const rawWorktree of parsedWorktrees.values) {
+      for (const rawWorktree of parsed.coreWorktreeValues) {
         if (++checkedWorktrees > MAX_DYNAMIC_GIT_DRIVERS) {
           return failInternal(
             `Refusing to run Git: repository exceeds ${MAX_DYNAMIC_GIT_DRIVERS} local core.worktree entries.`,
