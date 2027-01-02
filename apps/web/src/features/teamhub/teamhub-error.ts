@@ -109,52 +109,48 @@ export async function readTeamHubError(response: Response) {
     raw = undefined;
   }
 
-  const body =
-    raw && typeof raw === "object" ? (raw as TeamHubErrorResponse) : undefined;
+  const root = isPlainRecord(raw) ? raw : undefined;
+  const bodyError = root && isPlainRecord(root.error) ? root.error : undefined;
   const blockedPayload =
-    response.status === 422 &&
-    raw &&
-    typeof raw === "object" &&
-    "blocked" in raw &&
-    (raw as { blocked?: unknown }).blocked === true
-      ? (raw as {
+    response.status === 422 && root && root.blocked === true
+      ? (root as {
           blocked: true;
           code?: string;
           message?: string;
         })
       : undefined;
 
-  const rawCode = body?.error?.code;
+  const rawCode = bodyError?.code;
   const code =
     (typeof rawCode === "string" && rawCode.trim() ? rawCode : undefined) ??
     (typeof blockedPayload?.code === "string" && blockedPayload.code.trim()
       ? blockedPayload.code
       : undefined) ??
     `HTTP_${response.status}`;
-  const rawServerMessage = body?.error?.message;
+  const rawServerMessage = bodyError?.message;
   const serverMessage =
     typeof rawServerMessage === "string"
       ? rawServerMessage
       : typeof blockedPayload?.message === "string"
         ? blockedPayload.message
         : undefined;
+  const normalizedErrorDetails =
+    bodyError?.details !== undefined
+      ? normalizeTeamHubErrorDetails(bodyError.details)
+      : undefined;
   const details =
-    body?.error?.details !== undefined
-      ? normalizeTeamHubErrorDetails(body.error.details)
-      : (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]);
-  const rawDriftedKeys = (body?.error as { drifted_keys?: unknown } | undefined)
-    ?.drifted_keys;
+    (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]) ??
+    normalizedErrorDetails;
+  const rawDriftedKeys = bodyError?.drifted_keys;
   const driftedKeys = Array.isArray(rawDriftedKeys)
     ? rawDriftedKeys.filter((item): item is string => typeof item === "string")
     : undefined;
   const requestId =
-    typeof body?.error?.request_id === "string"
-      ? body.error.request_id
+    typeof bodyError?.request_id === "string"
+      ? bodyError.request_id
       : undefined;
   const retryable =
-    typeof body?.error?.retryable === "boolean"
-      ? body.error.retryable
-      : undefined;
+    typeof bodyError?.retryable === "boolean" ? bodyError.retryable : undefined;
   return new TeamHubError({
     code,
     details,

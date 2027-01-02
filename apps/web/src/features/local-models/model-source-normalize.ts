@@ -431,13 +431,26 @@ export function normalizeByokModelList(raw: ByokModelList): ByokModelList {
   }
   const detectedBackend = normalizeDetectedBackend(raw.detected_backend);
   const models: ByokModel[] = [];
-  const seenIds = new Set<string>();
+  const indexById = new Map<string, number>();
   if (Array.isArray(raw.models)) {
     for (const entry of raw.models) {
       const normalized = normalizeByokModel(entry);
-      if (normalized && !seenIds.has(normalized.id)) {
-        seenIds.add(normalized.id);
+      if (!normalized) continue;
+      const existingIndex = indexById.get(normalized.id);
+      if (existingIndex === undefined) {
+        indexById.set(normalized.id, models.length);
         models.push(normalized);
+      } else {
+        const existing = models[existingIndex]!;
+        const existingName = existing.name;
+        const nextName = normalized.name;
+        if (
+          nextName !== undefined &&
+          (existingName === undefined ||
+            (existingName === existing.id && nextName !== normalized.id))
+        ) {
+          models[existingIndex] = { ...existing, name: nextName };
+        }
       }
     }
   }

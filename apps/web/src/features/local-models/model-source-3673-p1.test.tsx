@@ -10,11 +10,14 @@ import { Component, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { exportAgentPackage } from "@/features/agents/package/agent-package-api";
+import { createTeamHubApi } from "@/features/teamhub/teamhub-api";
 import {
   readTeamHubError,
   TeamHubError,
 } from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { requestWikiGardenExport } from "@/features/wiki/wiki-garden-export-dialog";
 import { resetLanguageForTest, translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -157,6 +160,118 @@ describe("Chaos QA #3673 P1-2: POST /model-source error.details normalization, c
     expect(
       (blocked422.details as unknown as { blocked?: boolean })?.blocked,
     ).toBe(true);
+
+    // HTTP 422 blockedPayload must also survive when body.error.details is null,
+    // non-array, empty, or error is non-object.
+    for (const payload of [
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        error: { details: null },
+        findings: [{ file: "SOUL.md", rule: "openai_api_key" }],
+        message: "Blocked with null error.details",
+      },
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        error: { details: { bad: 1 } },
+        findings: [{ file: "SOUL.md", rule: "openai_api_key" }],
+        message: "Blocked with object error.details",
+      },
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        error: { details: [null] },
+        findings: [{ file: "SOUL.md", rule: "openai_api_key" }],
+        message: "Blocked with empty normalized error.details",
+      },
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        error: "non-object-error",
+        findings: [{ file: "SOUL.md", rule: "openai_api_key" }],
+        message: "Blocked with non-object error field",
+      },
+    ]) {
+      const err = await readTeamHubError(
+        Response.json(payload, { status: 422 }),
+      );
+      expect(err.status).toBe(422);
+      expect(err.code).toBe("SECRET_DETECTED");
+      const preserved = err.details as unknown as {
+        blocked?: boolean;
+        findings?: unknown[];
+      };
+      expect(preserved?.blocked).toBe(true);
+      expect(preserved?.findings).toHaveLength(1);
+    }
+
+    // Non-422 JSON array bodies must never be treated as plain error records.
+    const arrayBodyErr = await readTeamHubError(
+      Response.json([1, 2, 3], { status: 502 }),
+    );
+    expect(arrayBodyErr.code).toBe("HTTP_502");
+    expect(arrayBodyErr.details).toBeUndefined();
+  });
+
+  it("preserves HTTP 422 secret-scan blockedPayload end-to-end through createTeamHubApi for exportAgentPackage and requestWikiGardenExport", async () => {
+    const sampleFinding = {
+      column: 12,
+      file: "SOUL.md",
+      line: 7,
+      masked_location: "SOUL.md:7:12 [redacted 38 chars]",
+      rule: "openai_api_key",
+      severity: "critical",
+    };
+
+    const makeApi = (payload: Record<string, unknown>) =>
+      createTeamHubApi({
+        baseUrl: new URL("https://teamhub.example.invalid"),
+        fetchRequest: vi.fn(async () =>
+          Response.json(payload, { status: 422 }),
+        ),
+        onAuthenticationRequired: vi.fn(),
+      });
+
+    for (const payload of [
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        findings: [sampleFinding],
+        message: "Export blocked: secrets detected.",
+        stripped: [],
+      },
+      {
+        blocked: true,
+        code: "SECRET_DETECTED",
+        error: { details: null },
+        findings: [sampleFinding],
+        message: "Export blocked: secrets detected.",
+        stripped: [],
+      },
+    ]) {
+      const api = makeApi(payload);
+      const pkgOutcome = await exportAgentPackage(
+        { api },
+        TENANT_ID,
+        "agent-1",
+        { include_memory: false },
+      );
+      expect(pkgOutcome.blocked).toBe(true);
+      if (pkgOutcome.blocked) {
+        expect(pkgOutcome.response.code).toBe("SECRET_DETECTED");
+        expect(pkgOutcome.response.findings).toHaveLength(1);
+      }
+
+      const gardenOutcome = await requestWikiGardenExport({ api }, TENANT_ID, {
+        paths: ["topics/notes.md"],
+      } as never);
+      expect(gardenOutcome.blocked).toBe(true);
+      if (gardenOutcome.blocked) {
+        expect(gardenOutcome.response.code).toBe("SECRET_DETECTED");
+        expect(gardenOutcome.response.findings).toHaveLength(1);
+      }
+    }
   });
 
   it("guards malformed details and scrubs socket/errno leaks inside modelSourceFailureCopy", () => {
@@ -386,18 +501,27 @@ describe("Chaos QA #3673 P1-2: POST /model-source error.details normalization, c
     );
   });
 
-  it("deduplicates duplicate model ids in normalizeByokModelList and guards non-string engine in LocalAiTopologyPanel", async () => {
+  it("deduplicates duplicate model ids in normalizeByokModelList, backfills missing or id-fallback names while preserving first-seen order, and guards non-string engine in LocalAiTopologyPanel", async () => {
     const normalized = normalizeByokModelList({
       models: [
         { id: "gpt-4o-mini", name: "GPT-4o mini" },
         { id: "gpt-4o-mini", name: "Duplicate entry" },
-        { id: "claude-sonnet", name: "Claude Sonnet" },
+        { id: "claude-sonnet" },
+        { id: "qwen3-4b", name: "qwen3-4b" },
+        { id: "claude-sonnet", name: "Claude Sonnet 4.5" },
+        { id: "qwen3-4b", name: "Qwen3 4B Instruct" },
       ],
       url: "https://api.example.invalid/v1/models",
     });
     expect(normalized.models.map((entry) => entry.id)).toEqual([
       "gpt-4o-mini",
       "claude-sonnet",
+      "qwen3-4b",
+    ]);
+    expect(normalized.models.map((entry) => entry.name)).toEqual([
+      "GPT-4o mini",
+      "Claude Sonnet 4.5",
+      "Qwen3 4B Instruct",
     ]);
 
     const runtime = createTestTeamHubRuntime();

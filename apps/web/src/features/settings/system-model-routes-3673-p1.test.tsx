@@ -173,6 +173,25 @@ describe("Chaos QA #3673 P1-3: POST /system-model-routes/preset strict response 
       },
     ],
     [
+      "routes as array",
+      {
+        preset: "follow_another_me",
+        routes: [],
+        updated_workloads: ["wiki"],
+      },
+    ],
+    [
+      "routes.another_me as array",
+      {
+        preset: "follow_another_me",
+        routes: {
+          another_me: [],
+          items: [{ mode: "follow_another_me", workload_kind: "wiki" }],
+        },
+        updated_workloads: ["wiki"],
+      },
+    ],
+    [
       "missing updated_workloads",
       {
         preset: "follow_another_me",
@@ -195,6 +214,32 @@ describe("Chaos QA #3673 P1-3: POST /system-model-routes/preset strict response 
         updated_workloads: ["wiki"],
       },
     ],
+    [
+      "unrequested workload echoed in updated_workloads",
+      {
+        preset: "follow_another_me",
+        routes: {
+          items: [{ mode: "follow_another_me", workload_kind: "voice" }],
+        },
+        updated_workloads: ["voice"],
+      },
+    ],
+    [
+      "updated_workloads entry contradicting preset mode in routes.items",
+      {
+        preset: "follow_another_me",
+        routes: makeInitialRoutes(),
+        updated_workloads: ["wiki"],
+      },
+    ],
+    [
+      "updated_workloads entry missing from routes.items",
+      {
+        preset: "follow_another_me",
+        routes: { items: [] },
+        updated_workloads: ["wiki"],
+      },
+    ],
   ])(
     "rejects malformed POST /system-model-routes/preset payload (%s) with INVALID_SYSTEM_MODEL_ROUTE_RESPONSE",
     async (_, payload) => {
@@ -210,7 +255,32 @@ describe("Chaos QA #3673 P1-3: POST /system-model-routes/preset strict response 
     },
   );
 
-  it("accepts all legitimate Go TeamHub preset responses including empty updated_workloads auto-select no-op and omitted another_me", () => {
+  it("rejects token_saving responses whose updated_workloads contradict requested workloads or custom mode", () => {
+    const initialRoutes = makeInitialRoutes();
+    expect(() =>
+      confirmSystemModelRoutePreset(
+        {
+          preset: "token_saving",
+          routes: initialRoutes,
+          updated_workloads: ["triage"],
+        },
+        applyInput,
+      ),
+    ).toThrowError(TeamHubError);
+
+    expect(() =>
+      confirmSystemModelRoutePreset(
+        {
+          preset: "token_saving",
+          routes: initialRoutes,
+          updated_workloads: ["wiki"],
+        },
+        applyInput,
+      ),
+    ).toThrowError(TeamHubError);
+  });
+
+  it("is strictly idempotent across legitimate Go TeamHub preset responses including empty updated_workloads no-op, tiered apply, and reset", () => {
     const initialRoutes = makeInitialRoutes();
 
     // Legitimate Go response when token_saving auto-select finds no online Pi runtime.
@@ -219,23 +289,88 @@ describe("Chaos QA #3673 P1-3: POST /system-model-routes/preset strict response 
       routes: { items: initialRoutes.items },
       updated_workloads: [],
     };
+    const noopFirst = confirmSystemModelRoutePreset(autoSelectNoop, {
+      preset: "token_saving",
+    });
+    expect(noopFirst).toEqual(autoSelectNoop);
     expect(
-      confirmSystemModelRoutePreset(autoSelectNoop, { preset: "token_saving" }),
-    ).toEqual(autoSelectNoop);
+      confirmSystemModelRoutePreset(noopFirst, { preset: "token_saving" }),
+    ).toEqual(noopFirst);
 
-    // Legitimate Go response for reset to follow_another_me with another_me omitted.
+    // Legitimate Go response for token_saving smart tiered apply (including blank updated_at and empty another_me normalization).
+    const tieredRoutes: TeamHubSystemModelRouteList = {
+      another_me: {} as TeamHubSystemModelRouteList["another_me"],
+      items: initialRoutes.items.map((item) =>
+        applyInput.workloads!.includes(item.workload_kind)
+          ? {
+              configured: {
+                computer_id: ` ${COMP_ID} `,
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                runtime_temperature: 0.4,
+              },
+              effective: {
+                computer_id: COMP_ID,
+                computer_name: "Mac mini QA",
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                source: "custom",
+              },
+              mode: "custom",
+              updated_at: "",
+              workload_kind: item.workload_kind,
+            }
+          : {
+              mode: "follow_another_me",
+              workload_kind: item.workload_kind,
+            },
+      ),
+    };
+    const tieredResponse: TeamHubApplySystemModelRoutePresetResponse = {
+      preset: "token_saving",
+      routes: tieredRoutes,
+      updated_workloads: [" triage ", "approval", "agent_memory"] as never,
+    };
+    const tieredFirst = confirmSystemModelRoutePreset(
+      tieredResponse,
+      applyInput,
+    );
+    expect(tieredFirst.updated_workloads).toEqual([
+      "triage",
+      "approval",
+      "agent_memory",
+    ]);
+    expect(confirmSystemModelRoutePreset(tieredFirst, applyInput)).toEqual(
+      tieredFirst,
+    );
+
+    // Legitimate Go response for reset to follow_another_me with another_me omitted and custom voice preserved.
     const resetResponse: TeamHubApplySystemModelRoutePresetResponse = {
       preset: "follow_another_me",
       routes: {
-        items: initialRoutes.items.map((item) => ({
-          mode: "follow_another_me",
-          workload_kind: item.workload_kind,
-        })),
+        items: initialRoutes.items.map((item) =>
+          item.workload_kind === "voice"
+            ? {
+                configured: {
+                  computer_id: COMP_ID,
+                  local_runtime_type: "pi",
+                  runtime_model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                },
+                mode: "custom",
+                workload_kind: "voice",
+              }
+            : {
+                mode: "follow_another_me",
+                workload_kind: item.workload_kind,
+              },
+        ),
       },
       updated_workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
     };
-    expect(confirmSystemModelRoutePreset(resetResponse, resetInput)).toEqual(
-      resetResponse,
+    const resetFirst = confirmSystemModelRoutePreset(resetResponse, resetInput);
+    expect(resetFirst).toEqual(resetResponse);
+    expect(confirmSystemModelRoutePreset(resetFirst, resetInput)).toEqual(
+      resetFirst,
     );
   });
 

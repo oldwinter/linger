@@ -713,22 +713,23 @@ var (
 	computerMessageSecretAssignPattern = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|authorization)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;\"'<>)\]}]+)`)
 	computerMessageWinHomeSingleQuoted = regexp.MustCompile(`(?i)'(?:\\\\\?\\)?[A-Z]:(?:\\|/)Users(?:\\|/)[^']*'`)
 	computerMessageWinHomeDoubleQuoted = regexp.MustCompile(`(?i)"(?:\\\\\?\\)?[A-Z]:(?:\\|/)Users(?:\\|/)[^"]*"`)
-	computerMessageWinHomePathPattern  = regexp.MustCompile(`(?i)(^|[\s"'(\[=,:])(?:\\\\\?\\)?[A-Z]:(?:\\|/)Users(?:\\|/)[^\s"'<>)\]}]+`)
+	computerMessageWinHomePathPattern  = regexp.MustCompile(`(?i)(^|[\s"'(\[=,:])(?:\\\\\?\\)?[A-Z]:(?:\\|/)Users(?:\\|/)[^\s"'<>)\]},;:]+(?: +[^\s"'<>)\]},;:/\\]+(?:\\|/)[^\s"'<>)\]},;:]+)*`)
 	computerMessageUnixHomeSingleQuote = regexp.MustCompile(`'/(?:home|Users|root)/[^']*'`)
 	computerMessageUnixHomeDoubleQuote = regexp.MustCompile(`"/(?:home|Users|root)/[^"]*"`)
-	computerMessageUnixHomePathPattern = regexp.MustCompile(`(^|[\s"'(\[=,:])/(?:home|Users|root)/[^\s"'<>)\]}]+`)
+	computerMessageUnixHomePathPattern = regexp.MustCompile(`(^|[\s"'(\[=,:])/(?:home|Users|root)/[^\s"'<>)\]},;:]+(?: +[^\s"'<>)\]},;:/]+/[^\s"'<>)\]},;:]+)*`)
 	computerMessageHomeRelSingleQuoted = regexp.MustCompile(`'~[/\\][^']*'`)
 	computerMessageHomeRelDoubleQuoted = regexp.MustCompile(`"~[/\\][^"]*"`)
-	computerMessageHomeRelPathPattern  = regexp.MustCompile(`(^|[\s"'(\[=,:])~[/\\][^\s"'<>)\]}]+`)
+	computerMessageHomeRelPathPattern  = regexp.MustCompile(`(^|[\s"'(\[=,:])~[/\\][^\s"'<>)\]},;:]+(?: +[^\s"'<>)\]},;:/\\]+[/\\][^\s"'<>)\]},;:]+)*`)
 	computerMessageDialSocketPattern   = regexp.MustCompile(`(?i)\b(?:dial|connect|listen)\s+(?:unix|unixpacket|unixgram|tcp[46]?|udp[46]?|ip[46]?)\s+[^\s,;\"'<>)\]}]+`)
 	computerMessageSockPathPattern     = regexp.MustCompile(`(?i)(^|[\s"'(\[=,:])(?:[A-Za-z]:)?[^\s"'<>)\]}]*\.sock\b`)
-	computerMessageWinPipePattern      = regexp.MustCompile(`(?i)\\\\[.?]\\pipe\\[^\s"'<>)\]}]+`)
+	computerMessageWinPipePattern      = regexp.MustCompile(`(?i)\\\\?[.?]\\pipe\\[^\s"'<>)\]}]+`)
 	computerMessageTempPathSingleQuote = regexp.MustCompile(`'/(?:tmp|var|private|run)/[^']*'`)
 	computerMessageTempPathDoubleQuote = regexp.MustCompile(`"/(?:tmp|var|private|run)/[^"]*"`)
-	computerMessageTempPathPattern     = regexp.MustCompile(`(^|[\s"'(\[=,:])/(?:tmp|var|private|run)/[^\s"'<>)\]}]+`)
+	computerMessageTempPathPattern     = regexp.MustCompile(`(^|[\s"'(\[=,:])/(?:tmp|var|private|run)/[^\s"'<>)\]},;:]+(?: +[^\s"'<>)\]},;:/]+/[^\s"'<>)\]},;:]+)*`)
 	computerMessageSyscallTailPattern  = regexp.MustCompile(`(?i)\b(?:connect|dial|listen|bind|accept|read|write|open):\s+(?:E[A-Z0-9_]+|no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|operation timed out|i/o timeout|not a socket)\b`)
 	computerMessageErrnoTokenPattern   = regexp.MustCompile(`\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOENT|ENOTSOCK|EPIPE|ETIMEDOUT|EACCES|EPERM|EADDRINUSE|EHOSTUNREACH|ENETUNREACH|EISDIR|ENOTDIR)\b`)
-	voiceErrorUnsafePathOrStackPattern = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=,:])(?:(?:/(?:home|Users|root|tmp|var|private|run)/|~[/\\]|[A-Za-z]:\\)[^\s"'<>)\]}]+)|\b(?:unix|unixpacket|unixgram|ipc)://|goroutine\s+\d+|\.go:\d+\b`)
+	computerMessageStackTracePattern   = regexp.MustCompile(`(?i)\bgoroutine\s+\d+\b|\b[A-Za-z0-9_.-]+\.go:\d+\b|\bstack\s+at\s+\S+|\bat\s+(?:async\s+)?[A-Za-z0-9_$.]+\s+\([^)\r\n]+:\d+:\d+\)`)
+	voiceErrorUnsafePathOrStackPattern = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=,:])(?:(?:/(?:home|Users|root|tmp|var|private|run|etc|opt|proc|dev|Library|Volumes)/|~[/\\]|[A-Za-z]:\\)[^\s"'<>)\]}]+)|\b(?:unix|unixpacket|unixgram|ipc)://`)
 )
 
 // scrubComputerMessage removes secrets, URL query strings/userinfo, sockets,
@@ -773,16 +774,18 @@ func hasRawSocketOrSyscallDetail(message string) bool {
 // while preserving benign human-readable errors.
 func sanitizeVoiceModelErrorMessage(message string) string {
 	trimmed := strings.TrimSpace(message)
-	if trimmed == "" || hasRawSocketOrSyscallDetail(trimmed) || voiceErrorUnsafePathOrStackPattern.MatchString(trimmed) {
+	if trimmed == "" || hasRawSocketOrSyscallDetail(trimmed) ||
+		computerMessageStackTracePattern.MatchString(trimmed) ||
+		voiceErrorUnsafePathOrStackPattern.MatchString(trimmed) {
 		return ""
 	}
 	return scrubComputerMessage(trimmed)
 }
 
 // safeComputerMessage scrubs secrets/paths, rejects raw socket/errno transport
-// diagnostics, and drops overlong text.
+// diagnostics and stack traces, and drops overlong text.
 func safeComputerMessage(message string) string {
-	if hasRawSocketOrSyscallDetail(message) {
+	if hasRawSocketOrSyscallDetail(message) || computerMessageStackTracePattern.MatchString(message) {
 		return ""
 	}
 	cleaned := scrubComputerMessage(message)

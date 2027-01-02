@@ -302,8 +302,8 @@ function normalizeAnotherMeSummary(
   };
 }
 
-function isRouteObject(value: unknown): boolean {
-  if (!isRecord(value)) return false;
+function isRouteObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
@@ -440,7 +440,7 @@ export function normalizeSystemModelRouteList(
 
 function validPresetRouteItem(item: unknown): boolean {
   if (!isRouteObject(item)) return false;
-  const route = item as TeamHubSystemModelRouteItem;
+  const route = item as unknown as TeamHubSystemModelRouteItem;
   if (
     !Object.hasOwn(route, "workload_kind") ||
     !optionalTrimmedString(route.workload_kind) ||
@@ -464,6 +464,9 @@ function validPresetRouteItem(item: unknown): boolean {
       (route.effective.source !== "another_me" &&
         route.effective.source !== "custom" &&
         route.effective.source !== "another_me_fallback") ||
+      (route.mode === "follow_another_me" &&
+        route.effective.source !== "another_me") ||
+      (route.mode === "custom" && route.effective.source === "another_me") ||
       (route.effective.computer_name !== undefined &&
         typeof route.effective.computer_name !== "string") ||
       (route.effective.fallback_reason !== undefined &&
@@ -475,8 +478,43 @@ function validPresetRouteItem(item: unknown): boolean {
   return true;
 }
 
+function confirmsPresetWorkloads(
+  response: TeamHubApplySystemModelRoutePresetResponse,
+  input: TeamHubApplySystemModelRoutePresetRequest,
+): boolean {
+  const expectedMode: TeamHubSystemModelRouteItem["mode"] =
+    input.preset === "follow_another_me" ? "follow_another_me" : "custom";
+  const requestedWorkloads =
+    Array.isArray(input.workloads) && input.workloads.length > 0
+      ? new Set(
+          input.workloads
+            .map((kind) => optionalTrimmedString(kind))
+            .filter((kind): kind is string => kind !== undefined),
+        )
+      : undefined;
+  const routeByKind = new Map<string, TeamHubSystemModelRouteItem>();
+  for (const item of response.routes.items) {
+    const kind = optionalTrimmedString(item.workload_kind);
+    if (!kind || routeByKind.has(kind)) return false;
+    routeByKind.set(kind, item);
+  }
+  for (const rawKind of response.updated_workloads) {
+    const kind = optionalTrimmedString(rawKind);
+    if (!kind) return false;
+    if (requestedWorkloads && !requestedWorkloads.has(kind)) {
+      return false;
+    }
+    const item = routeByKind.get(kind);
+    if (!item || item.mode !== expectedMode) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Validate before the tolerant normalizer can fabricate missing fields on a
-// malformed 200 OK body (such as `{}` or `null`).
+// malformed 200 OK body (such as `{}` or `null`). Guaranteed idempotent:
+// confirming an already-confirmed response succeeds with identical output.
 export function confirmSystemModelRoutePreset(
   response: TeamHubApplySystemModelRoutePresetResponse,
   input: TeamHubApplySystemModelRoutePresetRequest,
@@ -496,7 +534,8 @@ export function confirmSystemModelRoutePreset(
     !Array.isArray(response.routes.items) ||
     !response.routes.items.every(validPresetRouteItem) ||
     (response.routes.another_me !== undefined &&
-      !isRouteObject(response.routes.another_me))
+      !isRouteObject(response.routes.another_me)) ||
+    !confirmsPresetWorkloads(response, input)
   ) {
     throw new TeamHubError({
       code: "INVALID_SYSTEM_MODEL_ROUTE_RESPONSE",
@@ -512,10 +551,9 @@ export function normalizeSystemModelRoutePresetResponse(
 ): TeamHubApplySystemModelRoutePresetResponse {
   if (!isRecord(raw)) return raw;
   const updatedWorkloads = Array.isArray(raw.updated_workloads)
-    ? raw.updated_workloads.filter(
-        (kind): kind is TeamHubSystemWorkloadKind =>
-          typeof kind === "string" && kind.trim().length > 0,
-      )
+    ? raw.updated_workloads
+        .map((kind) => optionalTrimmedString(kind))
+        .filter((kind): kind is TeamHubSystemWorkloadKind => kind !== undefined)
     : [];
   return {
     ...raw,

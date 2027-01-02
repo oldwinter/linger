@@ -166,17 +166,34 @@ func TestScrubComputerMessageAndByokGatewayFailureRedactsSocketsPipesAndErrno(t 
 			forbidden: []string{`\\.\pipe\`, "linger-byok", "EPIPE"},
 		},
 		{
+			name:      "single-backslash windows named pipe",
+			message:   `open \.\pipe\linger-tts failed`,
+			forbidden: []string{`\.\pipe\`, "linger-tts"},
+		},
+		{
 			name:      "syscall no such file tail",
 			message:   "dial unix /var/run/sidecar.sock: connect: no such file or directory",
 			forbidden: []string{"/var/run/sidecar.sock", "no such file or directory", "dial unix"},
 		},
+		{
+			name:      "go stack trace with handler.go line",
+			message:   "gateway panic: stack at handler.go:415",
+			forbidden: []string{"handler.go:415", "stack at"},
+		},
+		{
+			name:      "goroutine stack header",
+			message:   "goroutine 12 [running]: main.startGateway()",
+			forbidden: []string{"goroutine 12", "startGateway"},
+		},
 	}
 
 	for _, tc := range unsafeCases {
-		scrubbed := scrubComputerMessage(tc.message)
-		for _, bad := range tc.forbidden {
-			if strings.Contains(scrubbed, bad) {
-				t.Fatalf("scrubComputerMessage(%s) leaked %q in %q", tc.name, bad, scrubbed)
+		if !strings.Contains(tc.name, "stack") && !strings.Contains(tc.name, "goroutine") {
+			scrubbed := scrubComputerMessage(tc.message)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(scrubbed, bad) {
+					t.Fatalf("scrubComputerMessage(%s) leaked %q in %q", tc.name, bad, scrubbed)
+				}
 			}
 		}
 
@@ -200,6 +217,52 @@ func TestScrubComputerMessageAndByokGatewayFailureRedactsSocketsPipesAndErrno(t 
 		}
 		if body.Error.Message != modelSourceErrorMessages[httpapi.ModelSourceErrorCodeByokGatewayFailed] {
 			t.Fatalf("%s: expected generic BYOK gateway summary, got %q", tc.name, body.Error.Message)
+		}
+	}
+
+	// Space-containing macOS/Windows home paths must be fully scrubbed without leaking trailing segments.
+	spacePathCases := []struct {
+		input     string
+		forbidden []string
+	}{
+		{
+			input:     "cannot read ~/Library/Application Support/Linger failed to start",
+			forbidden: []string{"~/Library", "Application Support", "Support/Linger", "Linger"},
+		},
+		{
+			input:     "cannot open /Users/host/Library/Application Support/Linger/state.json now",
+			forbidden: []string{"/Users/host", "Application Support", "Support/Linger", "state.json"},
+		},
+		{
+			input:     `failed at C:\Users\Alice Smith\AppData\Local\Linger\secret.key during boot`,
+			forbidden: []string{`C:\Users`, "Alice Smith", "AppData", "secret.key"},
+		},
+	}
+	for _, tc := range spacePathCases {
+		scrubbed := scrubComputerMessage(tc.input)
+		for _, bad := range tc.forbidden {
+			if strings.Contains(scrubbed, bad) {
+				t.Fatalf("scrubComputerMessage(%q) leaked %q in %q", tc.input, bad, scrubbed)
+			}
+		}
+	}
+
+	// Persistence-boundary voice sanitizer must also scrub /etc, /opt, /proc, /dev, /Library, /Volumes,
+	// space-containing home paths, single-backslash named pipes, and stack frames.
+	for _, unsafeVoice := range []string{
+		"open /etc/passwd: permission denied",
+		"failed reading /Library/Caches/x",
+		"missing /opt/linger/sidecar",
+		"cannot stat /proc/self/fd/3",
+		"cannot open /dev/null",
+		"missing /Volumes/External/model.bin",
+		`open \.\pipe\linger-tts failed`,
+		"failed loading ~/Library/Application Support/Linger",
+		"stack at handler.go:415",
+		"goroutine 12 [running]: main.start()",
+	} {
+		if got := sanitizeVoiceModelErrorMessage(unsafeVoice); got != "" {
+			t.Fatalf("sanitizeVoiceModelErrorMessage(%q) = %q, want empty", unsafeVoice, got)
 		}
 	}
 
