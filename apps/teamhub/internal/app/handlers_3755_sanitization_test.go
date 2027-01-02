@@ -593,3 +593,237 @@ func TestChaosQA3755R2CorruptedC1BareRootsAnonymousFrameAndEngineUpdateDetail(t 
 		t.Fatalf("non-owner read path leaked EngineUpdate.Error Detail/Path: %+v", eu)
 	}
 }
+
+func TestChaosQA3755R3DualPassScrubEngineUpdateAndAnonymousFrame(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	seen := now.Add(-10 * time.Second)
+
+	// R2 P1: Glued ANSI/U+FFFD prefix + co-occurring redaction must never short-circuit and leak.
+	gluedCoOccurringCases := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "ufffd glued etc passwd with co-occurring tmp path",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and /tmp/x",
+			forbidden: []string{"/etc/passwd", "passwd", "/tmp/x", "\ufffd"},
+		},
+		{
+			name:      "ufffd glued etc passwd with co-occurring api_key",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and api_key=sk-12345678901234567890",
+			forbidden: []string{"/etc/passwd", "passwd", "sk-12345678901234567890", "\ufffd"},
+		},
+		{
+			name:      "ufffd glued etc passwd with co-occurring url query token",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and https://api.example.invalid/v1?token=secret",
+			forbidden: []string{"/etc/passwd", "passwd", "token=secret", "\ufffd"},
+		},
+		{
+			name:      "esc csi glued etc passwd with co-occurring tmp path",
+			input:     "err\x1b[31m/etc/passwd\x1b[0m and /tmp/x",
+			forbidden: []string{"/etc/passwd", "passwd", "/tmp/x", "\x1b"},
+		},
+		{
+			name:      "c1 u+009b glued etc passwd with co-occurring tmp path",
+			input:     "err\u009b31m/etc/passwd\u009bm and /tmp/x",
+			forbidden: []string{"/etc/passwd", "passwd", "/tmp/x", "\u009b"},
+		},
+		{
+			name:      "combined glued-prefix and mid-path ansi multi-segment",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and /Users/\x1b[31mqa_host/secret",
+			forbidden: []string{"/etc/passwd", "passwd", "/Users", "qa_host", "secret", "\ufffd", "\x1b"},
+		},
+	}
+	for _, tc := range gluedCoOccurringCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scrubbed := scrubComputerMessage(tc.input)
+			safe := safeComputerMessage(tc.input)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(scrubbed, bad) {
+					t.Fatalf("scrubComputerMessage(%q) leaked %q in %q", tc.input, bad, scrubbed)
+				}
+				if strings.Contains(safe, bad) {
+					t.Fatalf("safeComputerMessage(%q) leaked %q in %q", tc.input, bad, safe)
+				}
+			}
+		})
+	}
+
+	// Mid-path ANSI split and conflicting glued-prefix + single-segment mid-path ANSI must never leak either segment.
+	failClosedCases := []struct {
+		name           string
+		input          string
+		forbidden      []string
+		wantExactScrub string
+	}{
+		{
+			name:           "mid-path esc ansi split",
+			input:          "/Users/\x1b[31mqa_host/secret",
+			forbidden:      []string{"/Users", "qa_host", "secret", "\x1b"},
+			wantExactScrub: "[REDACTED PATH]",
+		},
+		{
+			name:           "mid-path ufffd ansi split",
+			input:          "/Users/\ufffd31mqa_host/secret",
+			forbidden:      []string{"/Users", "qa_host", "secret", "\ufffd"},
+			wantExactScrub: "[REDACTED PATH]",
+		},
+		{
+			name:           "combined glued-prefix and single-segment mid-path ansi",
+			input:          "err\ufffd31m/etc/passwd\ufffdm and /Users/\x1b[31msecret",
+			forbidden:      []string{"/etc/passwd", "passwd", "/Users", "secret", "\ufffd", "\x1b"},
+			wantExactScrub: "[REDACTED]",
+		},
+		{
+			name:           "adversarial duplicate token glued-prefix plus mid-path split",
+			input:          "x\ufffd31m/Users/secret\ufffdm /Users/\x1b[31msecret",
+			forbidden:      []string{"/Users", "secret", "\ufffd", "\x1b"},
+			wantExactScrub: "[REDACTED]",
+		},
+	}
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scrubbed := scrubComputerMessage(tc.input)
+			if scrubbed != tc.wantExactScrub {
+				t.Fatalf("scrubComputerMessage(%q) = %q, want %q", tc.input, scrubbed, tc.wantExactScrub)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(scrubbed, bad) {
+					t.Fatalf("scrubComputerMessage(%q) leaked %q in %q", tc.input, bad, scrubbed)
+				}
+			}
+			if safe := safeComputerMessage(tc.input); safe != "" {
+				t.Fatalf("safeComputerMessage(%q) = %q, want empty", tc.input, safe)
+			}
+		})
+	}
+
+	// R2 P3: scrubComputerMessage must scrub anonymous and file-line stack frames.
+	for _, frame := range []string{
+		"at <anonymous> (eval)",
+		"at <anonymous> ()",
+		"at async <anonymous> (vm)",
+	} {
+		if got := scrubComputerMessage(frame); got != "[REDACTED]" {
+			t.Fatalf("scrubComputerMessage(%q) = %q, want [REDACTED]", frame, got)
+		}
+		if got := safeComputerMessage(frame); got != "" {
+			t.Fatalf("safeComputerMessage(%q) = %q, want empty", frame, got)
+		}
+	}
+	if got := scrubComputerMessage("worker crashed at /srv/gateway/index.js:42:13"); strings.Contains(got, "/srv/gateway") || strings.Contains(got, ":42:13") {
+		t.Fatalf("scrubComputerMessage leaked stack frame in %q", got)
+	}
+	if got := scrubComputerMessage("err\ufffd31mat <anonymous> (eval)\ufffdm and /tmp/x"); strings.Contains(got, "<anonymous>") || strings.Contains(got, "eval") || strings.Contains(got, "/tmp/x") {
+		t.Fatalf("scrubComputerMessage leaked glued anonymous frame in %q", got)
+	}
+
+	// EngineUpdate write and read paths must not leak glued ANSI paths or anonymous frames.
+	engineInputs := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "glued ufffd plus co-occurring tmp path",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and /tmp/x",
+			forbidden: []string{"/etc/passwd", "passwd", "/tmp/x", "\ufffd"},
+		},
+		{
+			name:      "combined glued plus mid-path ansi",
+			input:     "err\ufffd31m/etc/passwd\ufffdm and /Users/\x1b[31mqa_host/secret",
+			forbidden: []string{"/etc/passwd", "passwd", "/Users", "qa_host", "secret"},
+		},
+		{
+			name:      "anonymous stack frame",
+			input:     "at <anonymous> (eval)",
+			forbidden: []string{"<anonymous>", "eval"},
+		},
+	}
+	for _, tc := range engineInputs {
+		t.Run("engine_update "+tc.name, func(t *testing.T) {
+			var snap teamhubinternal.LocalModelsSnapshot
+			if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snap); err != nil {
+				t.Fatal(err)
+			}
+			notesCopy := tc.input
+			detailCopy := tc.input
+			snap.Models[0].EngineUpdate = &teamhubinternal.LocalModelEngineUpdate{
+				Available:    true,
+				Upgradeable:  true,
+				ReleaseNotes: &notesCopy,
+				Error: &teamhubinternal.LocalModelError{
+					Code:   teamhubinternal.HEALTHCHECKFAILED,
+					Detail: &detailCopy,
+				},
+			}
+			sanitizeLocalModelsSnapshot(&snap)
+			eu := snap.Models[0].EngineUpdate
+			if eu == nil || eu.Error == nil {
+				t.Fatalf("unexpected nil engine_update: %+v", eu)
+			}
+			for _, bad := range tc.forbidden {
+				if eu.ReleaseNotes != nil && strings.Contains(*eu.ReleaseNotes, bad) {
+					t.Fatalf("write ReleaseNotes leaked %q in %q", bad, *eu.ReleaseNotes)
+				}
+				if eu.Error.Detail != nil && strings.Contains(*eu.Error.Detail, bad) {
+					t.Fatalf("write Error.Detail leaked %q in %q", bad, *eu.Error.Detail)
+				}
+			}
+
+			// Legacy stored JSON read path for both owner and non-owner.
+			var rawSnap map[string]any
+			if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &rawSnap); err != nil {
+				t.Fatal(err)
+			}
+			rawSnap["models"].([]any)[0].(map[string]any)["engine_update"] = map[string]any{
+				"available":     true,
+				"upgradeable":   true,
+				"release_notes": tc.input,
+				"error":         map[string]any{"code": "HEALTH_CHECK_FAILED", "detail": tc.input},
+			}
+			encoded, err := json.Marshal(rawSnap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := agentruntimestate.LocalModelsRecord{
+				ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+				Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+				Snapshot: encoded,
+			}
+			for _, viewer := range []string{"owner_1", "member_2"} {
+				view, err := localModelsView(rec, viewer, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				viewEU := view.Models[0].Model.EngineUpdate
+				if viewEU == nil || viewEU.Error == nil {
+					t.Fatalf("viewer %s: unexpected nil engine_update: %+v", viewer, viewEU)
+				}
+				for _, bad := range tc.forbidden {
+					if viewEU.ReleaseNotes != nil && strings.Contains(*viewEU.ReleaseNotes, bad) {
+						t.Fatalf("viewer %s read ReleaseNotes leaked %q in %q", viewer, bad, *viewEU.ReleaseNotes)
+					}
+					if viewEU.Error.Detail != nil && strings.Contains(*viewEU.Error.Detail, bad) {
+						t.Fatalf("viewer %s read Error.Detail leaked %q in %q", viewer, bad, *viewEU.Error.Detail)
+					}
+				}
+			}
+		})
+	}
+
+	// Benign ANSI-colored messages and benign /bin/ps remain intact.
+	if got := scrubComputerMessage("warning: \x1b[31mport 18100 in use\x1b[0m"); got != "warning: port 18100 in use" {
+		t.Fatalf("scrubComputerMessage altered benign ANSI message: %q", got)
+	}
+	if got := safeComputerMessage("warning: \x1b[31mport 18100 in use\x1b[0m"); got != "warning: port 18100 in use" {
+		t.Fatalf("safeComputerMessage altered benign ANSI message: %q", got)
+	}
+	benignPs := "cannot record Bifrost process identity ([Errno 1] Operation not permitted: '\x1b[31m/bin/ps\x1b[0m'); stopped it"
+	wantPs := "cannot record Bifrost process identity ([Errno 1] Operation not permitted: '/bin/ps'); stopped it"
+	if got := safeComputerMessage(benignPs); got != wantPs {
+		t.Fatalf("safeComputerMessage altered benign /bin/ps with ANSI: got=%q want=%q", got, wantPs)
+	}
+}

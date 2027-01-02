@@ -261,6 +261,11 @@ func localModelsView(record agentruntimestate.LocalModelsRecord, viewerID string
 				}
 			}
 		}
+		if model.EngineUpdate != nil && model.EngineUpdate.ReleaseNotes != nil {
+			copied := *model.EngineUpdate
+			copied.ReleaseNotes = scrubOptionalEngineReleaseNotes(copied.ReleaseNotes)
+			model.EngineUpdate = &copied
+		}
 		// Host filesystem paths and raw error details belong to the owner's machine.
 		if !view.ViewerIsOwner {
 			if model.Error != nil {
@@ -880,9 +885,7 @@ func sanitizeLocalModelEngineUpdate(raw *teamhubinternal.LocalModelEngineUpdate)
 		out.DiskDeltaBytes = &v
 	}
 	if raw.ReleaseNotes != nil {
-		if scrubbed := clipLocalModelString(scrubComputerMessage(*raw.ReleaseNotes), 500); scrubbed != "" {
-			out.ReleaseNotes = &scrubbed
-		}
+		out.ReleaseNotes = scrubOptionalEngineReleaseNotes(raw.ReleaseNotes)
 	}
 	if raw.UpgradeState != nil && raw.UpgradeState.Valid() {
 		state := *raw.UpgradeState
@@ -914,6 +917,11 @@ func sanitizeLocalModelEngineUpdate(raw *teamhubinternal.LocalModelEngineUpdate)
 			errCopy.Cause = nil
 			errCopy.Path = nil
 		}
+		// Keep scrubbed human context on write (preserving redacted-detail
+		// compatibility for engine upgrade errors) while dual-pass
+		// safeComputerMessage drops sockets, syscalls, stack frames, and
+		// conflicting ANSI escapes; localModelsView enforces stricter owner
+		// diagnostic filtering and strips Detail/Path for non-owners.
 		if errCopy.Detail != nil {
 			if scrubbed := clipLocalModelString(safeComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
 				errCopy.Detail = &scrubbed
@@ -924,6 +932,17 @@ func sanitizeLocalModelEngineUpdate(raw *teamhubinternal.LocalModelEngineUpdate)
 		out.Error = &errCopy
 	}
 	return out
+}
+
+func scrubOptionalEngineReleaseNotes(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	scrubbed := clipLocalModelString(scrubComputerMessage(*raw), 500)
+	if scrubbed == "" || redactedOnlyMessagePattern.MatchString(scrubbed) {
+		return nil
+	}
+	return &scrubbed
 }
 
 func clipLocalModelString(text string, limit int) string {

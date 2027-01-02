@@ -3,6 +3,8 @@ package app
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -36,21 +38,124 @@ var (
 	redactedOnlyMessagePattern         = regexp.MustCompile(`^(?:\[REDACTED(?:\s+[A-Z]+)?\]|[\s"'()\[\]{}:;,.-])+$`)
 )
 
+type scrubMaskRule struct {
+	re        *regexp.Regexp
+	keepGroup int
+}
+
+var scrubMaskRules = []scrubMaskRule{
+	{computerMessageURLQueryPattern, 1},
+	{computerMessageURLUserinfoPattern, 1},
+	{computerMessageBearerPattern, 1},
+	{computerMessageSecretAssignPattern, 2},
+	{computerMessageTokenPattern, 0},
+	{computerMessageStackTracePattern, 0},
+	{computerMessageDialSocketPattern, 0},
+	{computerMessageWinPipePattern, 0},
+	{computerMessageSockPathPattern, 1},
+	{computerMessageFileURLPattern, 0},
+	{computerMessageUNCPathPattern, 1},
+	{computerMessageWinPathSingleQuoted, 0},
+	{computerMessageWinPathDoubleQuoted, 0},
+	{computerMessageWinPathPattern, 1},
+	{computerMessageUnixPathSingleQuote, 0},
+	{computerMessageUnixPathDoubleQuote, 0},
+	{computerMessageUnixPathPattern, 1},
+	{computerMessageHomeRelSingleQuoted, 0},
+	{computerMessageHomeRelDoubleQuoted, 0},
+	{computerMessageHomeRelPathPattern, 1},
+	{computerMessageSyscallTailPattern, 0},
+	{computerMessageErrnoTokenPattern, 0},
+}
+
+// splitANSIGaps strips ANSI CSI/OSC/ESC, C1 CSI/OSC, and U+FFFD-corrupted C1
+// sequences into both concatenated (cleaned) and space-separated (spaced) forms
+// while tracking a 1-to-1 byte map from spaced back to cleaned.
+func splitANSIGaps(message string) (string, string, []int) {
+	if !strings.ContainsAny(message, "\x1b\u009b\u009d\ufffd") && utf8.ValidString(message) {
+		return message, message, nil
+	}
+	valid := strings.ToValidUTF8(message, "\ufffd")
+	isGap := make([]bool, len(valid))
+	for _, m := range ansiEscapePattern.FindAllStringIndex(valid, -1) {
+		for i := m[0]; i < m[1]; i++ {
+			isGap[i] = true
+		}
+	}
+	for _, m := range corruptedC1ResetPattern.FindAllStringSubmatchIndex(valid, -1) {
+		if !isGap[m[0]] {
+			for i := m[0]; i < m[2]; i++ {
+				isGap[i] = true
+			}
+		}
+	}
+	const repl = "\ufffd"
+	for off := 0; off < len(valid); {
+		idx := strings.Index(valid[off:], repl)
+		if idx < 0 {
+			break
+		}
+		start := off + idx
+		for i := start; i < start+len(repl); i++ {
+			isGap[i] = true
+		}
+		off = start + len(repl)
+	}
+	var cleanBuf, spaceBuf strings.Builder
+	cleanBuf.Grow(len(valid))
+	spaceBuf.Grow(len(valid))
+	spacedToClean := make([]int, 0, len(valid))
+	cleanIdx := 0
+	for i := 0; i < len(valid); i++ {
+		if !isGap[i] {
+			cleanBuf.WriteByte(valid[i])
+			spaceBuf.WriteByte(valid[i])
+			spacedToClean = append(spacedToClean, cleanIdx)
+			cleanIdx++
+		} else if i == 0 || !isGap[i-1] {
+			spaceBuf.WriteByte(' ')
+			spacedToClean = append(spacedToClean, -1)
+		}
+	}
+	return cleanBuf.String(), spaceBuf.String(), spacedToClean
+}
+
 // stripANSIEscapes removes ANSI CSI/OSC/ESC sequences, C1 CSI/OSC, and U+FFFD
 // corrupted C1 CSI/SGR sequences (from raw 0x9B bytes decoded as UTF-8) so
 // terminal styling cannot break regex anchors or reach browser UI text.
 func stripANSIEscapes(message string) string {
-	valid := strings.ToValidUTF8(message, "\ufffd")
-	cleaned := ansiEscapePattern.ReplaceAllString(valid, "")
-	cleaned = corruptedC1ResetPattern.ReplaceAllString(cleaned, "$1")
-	return strings.ReplaceAll(cleaned, "\ufffd", "")
+	cleaned, _, _ := splitANSIGaps(message)
+	return cleaned
 }
 
 func stripANSIEscapesToSpace(message string) string {
-	valid := strings.ToValidUTF8(message, "\ufffd")
-	spaced := ansiEscapePattern.ReplaceAllString(valid, " ")
-	spaced = corruptedC1ResetPattern.ReplaceAllString(spaced, " $1")
-	return strings.ReplaceAll(spaced, "\ufffd", " ")
+	_, spaced, _ := splitANSIGaps(message)
+	return spaced
+}
+
+func markRedactedBytes(text string) []bool {
+	mask := make([]bool, len(text))
+	for _, rule := range scrubMaskRules {
+		if rule.keepGroup == 0 {
+			for _, m := range rule.re.FindAllStringIndex(text, -1) {
+				for i := m[0]; i < m[1]; i++ {
+					mask[i] = true
+				}
+			}
+			continue
+		}
+		endSlot := rule.keepGroup*2 + 1
+		for _, m := range rule.re.FindAllStringSubmatchIndex(text, -1) {
+			start := m[0]
+			if endSlot < len(m) && m[endSlot] >= start {
+				start = m[endSlot]
+			}
+			for i := start; i < m[1]; i++ {
+				mask[i] = true
+			}
+		}
+	}
+	return mask
 }
 
 func scrubNormalizedComputerMessage(cleaned string) string {
@@ -59,6 +164,7 @@ func scrubNormalizedComputerMessage(cleaned string) string {
 	scrubbed = computerMessageBearerPattern.ReplaceAllString(scrubbed, "${1} [REDACTED]")
 	scrubbed = computerMessageSecretAssignPattern.ReplaceAllString(scrubbed, "${1}${2}[REDACTED]")
 	scrubbed = computerMessageTokenPattern.ReplaceAllString(scrubbed, "[REDACTED]")
+	scrubbed = computerMessageStackTracePattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	scrubbed = computerMessageDialSocketPattern.ReplaceAllString(scrubbed, "[REDACTED SOCKET]")
 	scrubbed = computerMessageWinPipePattern.ReplaceAllString(scrubbed, "[REDACTED PIPE]")
 	scrubbed = computerMessageSockPathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED SOCKET]")
@@ -79,19 +185,53 @@ func scrubNormalizedComputerMessage(cleaned string) string {
 }
 
 // scrubComputerMessage removes ANSI escapes, corrupted C1 sequences, secrets,
-// URL query strings and userinfo, sockets, named pipes, syscall/errno tails,
-// file:// URLs, UNC paths, Windows drive paths, and Unix host/temp paths while
-// preserving benign system binary paths such as /bin/ps.
+// URL query strings and userinfo, stack frames, sockets, named pipes,
+// syscall/errno tails, file:// URLs, UNC paths, Windows drive paths, and Unix
+// host/temp paths while preserving benign system binary paths such as /bin/ps.
+// When ANSI/U+FFFD sequences are present, both concatenated and space-separated
+// passes are checked by exact byte coverage; if neither pass covers all
+// redacted non-space bytes found by the other, it fails closed to "[REDACTED]".
 func scrubComputerMessage(message string) string {
-	cleaned := stripANSIEscapes(message)
-	scrubbed := scrubNormalizedComputerMessage(cleaned)
-	spaced := stripANSIEscapesToSpace(message)
-	if spaced != cleaned && scrubbed == strings.Join(strings.Fields(cleaned), " ") {
-		if spacedScrubbed := scrubNormalizedComputerMessage(spaced); spacedScrubbed != strings.Join(strings.Fields(spaced), " ") {
-			return spacedScrubbed
+	cleaned, spaced, spacedToClean := splitANSIGaps(message)
+	scrubbedCleaned := scrubNormalizedComputerMessage(cleaned)
+	if spaced == cleaned {
+		return scrubbedCleaned
+	}
+	scrubbedSpaced := scrubNormalizedComputerMessage(spaced)
+	cleanMask := markRedactedBytes(cleaned)
+	rawSpacedMask := markRedactedBytes(spaced)
+	spacedMask := make([]bool, len(cleaned))
+	for sIdx, redacted := range rawSpacedMask {
+		if !redacted {
+			continue
+		}
+		if cIdx := spacedToClean[sIdx]; cIdx >= 0 {
+			spacedMask[cIdx] = true
 		}
 	}
-	return scrubbed
+	cleanCoversAll := true
+	spacedCoversAll := true
+	for i, r := range cleaned {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		end := i + utf8.RuneLen(r)
+		for b := i; b < end; b++ {
+			if spacedMask[b] && !cleanMask[b] {
+				cleanCoversAll = false
+			}
+			if cleanMask[b] && !spacedMask[b] {
+				spacedCoversAll = false
+			}
+		}
+	}
+	if cleanCoversAll {
+		return scrubbedCleaned
+	}
+	if spacedCoversAll {
+		return scrubbedSpaced
+	}
+	return "[REDACTED]"
 }
 
 func matchesRawSocketOrSyscall(cleaned string) bool {
