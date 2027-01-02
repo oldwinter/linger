@@ -160,6 +160,12 @@ func (p *RedeemCodeProvider) RedeemCode(ctx context.Context, req RedeemRequest) 
 
 	var result *RedeemResult
 	err := p.db.WithTx(ctx, func(tx *storage.Tx) error {
+		// Lock users before redeem_codes and subscriptions to preserve the global
+		// companion-cloud lock DAG (users -> redeem_codes -> subscriptions).
+		if _, err := lockUsersOrderedTx(ctx, tx, []string{userID}); err != nil {
+			return err
+		}
+
 		var (
 			plan         string
 			durationDays int

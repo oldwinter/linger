@@ -82,6 +82,7 @@ export function DesktopPowerAwakeSettings({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
+    if (saving) return;
     let nextIndex: number | undefined;
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       nextIndex = (index + 1) % MODE_OPTIONS.length;
@@ -112,7 +113,8 @@ export function DesktopPowerAwakeSettings({
         : state.effectiveState === "paused_low_battery"
           ? state.keepOnlineActive
             ? t(m.statusLivePausedKeepOnline)
-            : state.battery.percent !== null
+            : typeof state.battery?.percent === "number" &&
+                Number.isFinite(state.battery.percent)
               ? t(m.statusLivePausedLowBatteryPercent, {
                   percent: String(state.battery.percent),
                 })

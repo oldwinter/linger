@@ -307,9 +307,27 @@ func (a *App) networkActivity(c *gin.Context) {
 		seen[e.ID] = struct{}{}
 		events = append(events, e)
 	}
+	// Early tunnel refusals have no authenticated owner yet. Local display
+	// alone is insufficient on a multi-account host.
+	var checkedHost, isHost bool
 	appendBlocked := func(source []networkactivity.Event) {
 		for _, e := range source {
-			if e.Reason != networkactivity.ReasonBlockedByAirgap || !visible(e.Room) {
+			if e.Kind == "intranet_tunnel" {
+				if e.State != "blocked" {
+					continue
+				}
+				if !checkedHost {
+					host, err := a.resolveDeploymentHostOwnerAccountID(c.Request.Context())
+					isHost = err == nil && host != "" && host == owner
+					checkedHost = true
+				}
+				if !isHost {
+					continue
+				}
+			} else if e.Reason != networkactivity.ReasonBlockedByAirgap {
+				continue
+			}
+			if !visible(e.Room) {
 				continue
 			}
 			if _, dup := seen[e.ID]; dup {

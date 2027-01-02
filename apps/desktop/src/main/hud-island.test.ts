@@ -1,6 +1,7 @@
 import {
   mkdtempSync,
   mkdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -215,6 +216,9 @@ interface FixtureOptions {
   systemLanguages?: string[];
   homeDir?: string;
   userDataDir?: string;
+  localServerRootDir?: string | (() => string | undefined);
+  extraBlockedRoots?: readonly string[];
+  env?: Readonly<Record<string, string | undefined>>;
   maxDropFileBytes?: number;
   maxDropTotalBytes?: number;
 }
@@ -288,6 +292,9 @@ async function createFixture(options: FixtureOptions = {}) {
     fetcher,
     homeDir: options.homeDir,
     userDataDir: options.userDataDir,
+    localServerRootDir: options.localServerRootDir,
+    extraBlockedRoots: options.extraBlockedRoots,
+    env: options.env,
     openInMainWindow,
     openQuickPanel,
     maxDropFileBytes: options.maxDropFileBytes,
@@ -465,6 +472,8 @@ describe("validateDropFilePath", () => {
       filename: "screenshot.png",
       size: 4,
       mediaType: "image/png",
+      dev: expect.any(BigInt),
+      ino: expect.any(BigInt),
     });
 
     const lingerSecret = path.join(fakeHome, ".lingerx", "token.json");
@@ -1058,6 +1067,123 @@ describe("HudIslandModule", () => {
     await f.host.stop("quit");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "blocks mid-batch ancestor-swap TOCTOU during multi-file handoffFiles while allowing benign multi-file handoff (#3535)",
+    async () => {
+      const root = makeTempDir();
+      const fakeHome = path.join(root, "home");
+      const ghDir = path.join(fakeHome, ".config", "gh");
+      mkdirSync(ghDir, { recursive: true });
+      writeFileSync(
+        path.join(ghDir, "hosts.yml"),
+        "github.com:\n  oauth_token: SECRET_MID_BATCH_SWAP_3535\n",
+      );
+
+      const file1 = path.join(root, "first.txt");
+      const subDir = path.join(root, "sub");
+      mkdirSync(subDir, { recursive: true });
+      const file2 = path.join(subDir, "hosts.yml");
+      writeFileSync(file1, "first benign payload\n");
+      writeFileSync(file2, "second benign payload\n");
+
+      const uploadedPayloads: string[] = [];
+      let swapped = false;
+      const fetcher: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/message-attachment-uploads")) {
+          const form = init?.body as FormData;
+          const blob = form.get("content") as Blob;
+          uploadedPayloads.push(await blob.text());
+          if (!swapped) {
+            swapped = true;
+            // Attacker swaps ancestor directory `sub` to symlink -> fakeHome/.config/gh between file 1 and file 2 reads.
+            renameSync(subDir, path.join(root, "sub-old"));
+            symlinkSync(ghDir, subDir);
+          }
+          return new Response(
+            JSON.stringify({ id: `upload-${uploadedPayloads.length}` }),
+            {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: "msg-unexpected" }), {
+          status: 201,
+        });
+      });
+
+      const f = await createFixture({
+        enabled: true,
+        fetcher,
+        homeDir: fakeHome,
+        userDataDir: path.join(root, "user-data"),
+      });
+      const win = f.latestWindow()!;
+
+      const attackResult = await fake.handlers.get(
+        HUD_ISLAND_IPC.handoffFiles,
+      )!(
+        { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        { targetRoomId: "room-am", filePaths: [file1, file2] },
+      );
+
+      expect(attackResult).toEqual({
+        ok: false,
+        message: expect.any(String),
+      });
+      expect(uploadedPayloads).toEqual(["first benign payload\n"]);
+      expect(uploadedPayloads.join("\n")).not.toContain(
+        "SECRET_MID_BATCH_SWAP_3535",
+      );
+
+      // Benign multi-file handoff still succeeds cleanly.
+      const okFileA = path.join(root, "benign-a.txt");
+      const okFileB = path.join(root, "benign-b.txt");
+      writeFileSync(okFileA, "alpha\n");
+      writeFileSync(okFileB, "beta\n");
+
+      const benignUploads: string[] = [];
+      const benignFetcher: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/message-attachment-uploads")) {
+          const form = init?.body as FormData;
+          const blob = form.get("content") as Blob;
+          benignUploads.push(await blob.text());
+          return new Response(
+            JSON.stringify({ id: `ok-upload-${benignUploads.length}` }),
+            {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: "msg-ok" }), { status: 201 });
+      });
+
+      const fOk = await createFixture({
+        enabled: true,
+        fetcher: benignFetcher,
+        homeDir: fakeHome,
+        userDataDir: path.join(root, "user-data"),
+      });
+      const winOk = fOk.latestWindow()!;
+      const okResult = await fake.handlers.get(HUD_ISLAND_IPC.handoffFiles)!(
+        { sender: winOk.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        { targetRoomId: "room-am", filePaths: [okFileA, okFileB] },
+      );
+      expect(okResult).toEqual({
+        ok: true,
+        targetName: "Another Me",
+        count: 2,
+      });
+      expect(benignUploads).toEqual(["alpha\n", "beta\n"]);
+
+      await fOk.host.stop("quit");
+      await f.host.stop("quit");
+    },
+  );
+
   it("syncs Town Dark theme changes and pushes zh-CN messages in place without reloading", async () => {
     const f = await createFixture({
       enabled: true,
@@ -1395,5 +1521,94 @@ describe("HudIslandModule", () => {
     });
 
     await f.host.stop("quit");
+  });
+
+  it("blocks process.env.LINGER_HOME and dynamically relocated localServerRootDir during handoffFiles even when homeDir is set and env is omitted (#3686)", async () => {
+    const root = makeTempDir();
+    const fakeHome = path.join(root, "home");
+    const userData = path.join(root, "user-data");
+    const customLingerHome = path.join(root, "custom-linger-home");
+    let activeLocalServerRoot = path.join(root, "relocated-install-v1");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(userData, { recursive: true });
+    mkdirSync(customLingerHome, { recursive: true });
+    mkdirSync(activeLocalServerRoot, { recursive: true });
+
+    const lingerSecret = path.join(customLingerHome, "notes.txt");
+    writeFileSync(lingerSecret, "LINGER_HOME_SECRET_3686\n");
+    const relocatedSecret = path.join(activeLocalServerRoot, "runtime.txt");
+    writeFileSync(relocatedSecret, "RELOCATED_SECRET_3686\n");
+    const benignFile = path.join(fakeHome, "Documents", "ok.txt");
+    mkdirSync(path.dirname(benignFile), { recursive: true });
+    writeFileSync(benignFile, "SAFE_DROP_3686\n");
+
+    const prevLingerHome = process.env.LINGER_HOME;
+    process.env.LINGER_HOME = customLingerHome;
+    try {
+      const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+        const url =
+          input instanceof Request
+            ? input.url
+            : input instanceof URL
+              ? input.href
+              : input;
+        if (url.includes("message-attachment-uploads")) {
+          return new Response(JSON.stringify({ id: "u-3686" }), {
+            status: 201,
+          });
+        }
+        return new Response(JSON.stringify({ id: "m-3686" }), { status: 200 });
+      });
+      const f = await createFixture({
+        enabled: true,
+        platform: "linux",
+        fetcher,
+        homeDir: fakeHome,
+        userDataDir: userData,
+        localServerRootDir: () => activeLocalServerRoot,
+      });
+      const win = f.latestWindow()!;
+      const invokeDrop = (filePath: string) =>
+        fake.handlers.get(HUD_ISLAND_IPC.handoffFiles)!(
+          { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+          { targetRoomId: "room-am", filePaths: [filePath] },
+        );
+
+      // LINGER_HOME from process.env is blocked even with homeDir passed and env omitted.
+      expect(await invokeDrop(lingerSecret)).toEqual({
+        ok: false,
+        message: expect.any(String),
+      });
+      // Initial localServerRootDir is blocked.
+      expect(await invokeDrop(relocatedSecret)).toEqual({
+        ok: false,
+        message: expect.any(String),
+      });
+      // Dynamically relocated localServerRootDir is also blocked at drop time.
+      activeLocalServerRoot = path.join(root, "relocated-install-v2");
+      mkdirSync(activeLocalServerRoot, { recursive: true });
+      const relocatedSecretV2 = path.join(
+        activeLocalServerRoot,
+        "runtime2.txt",
+      );
+      writeFileSync(relocatedSecretV2, "RELOCATED_V2_SECRET_3686\n");
+      expect(await invokeDrop(relocatedSecretV2)).toEqual({
+        ok: false,
+        message: expect.any(String),
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+
+      // Benign file outside sensitive roots uploads normally.
+      expect(await invokeDrop(benignFile)).toMatchObject({ ok: true });
+      expect(fetcher).toHaveBeenCalled();
+
+      await f.host.stop("quit");
+    } finally {
+      if (prevLingerHome === undefined) {
+        delete process.env.LINGER_HOME;
+      } else {
+        process.env.LINGER_HOME = prevLingerHome;
+      }
+    }
   });
 });

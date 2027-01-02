@@ -34,10 +34,12 @@ import {
   SettingsStatusBadge,
 } from "@/features/settings/settings-ui";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   extractNormalizedMcpEndpoint,
@@ -466,9 +468,17 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
 
   const mutationError =
     validationError ??
-    createSharedMutation.error?.message ??
-    (pendingDelete ? null : deleteSharedMutation.error?.message) ??
-    null;
+    (createSharedMutation.error
+      ? formatSafeUiError(
+          createSharedMutation.error,
+          t(teamHubErrorMessages.internal),
+        )
+      : !pendingDelete && deleteSharedMutation.error
+        ? formatSafeUiError(
+            deleteSharedMutation.error,
+            t(teamHubErrorMessages.internal),
+          )
+        : null);
 
   const showUrlQueryTip = transport !== "stdio" && urlHasQueryParams(url);
   const showArgsSecretWarning =
@@ -896,9 +906,7 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
                   role="alert"
                 >
                   <p className="text-sm text-app-danger">
-                    {sharedQuery.error instanceof Error
-                      ? sharedQuery.error.message
-                      : t(tm.mcpLoadFailed)}
+                    {formatSafeUiError(sharedQuery.error, t(tm.mcpLoadFailed))}
                   </p>
                   <Button
                     onClick={() => void sharedQuery.refetch()}
@@ -1021,9 +1029,10 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
                 role="alert"
               >
                 <p className="text-sm text-app-danger">
-                  {agentsQuery.error instanceof Error
-                    ? agentsQuery.error.message
-                    : t(tm.mcpAgentsLoadFailed)}
+                  {formatSafeUiError(
+                    agentsQuery.error,
+                    t(tm.mcpAgentsLoadFailed),
+                  )}
                 </p>
                 <Button
                   onClick={() => void agentsQuery.refetch()}
@@ -1096,8 +1105,11 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
               ? permissionsError
                 ? t(tm.mcpPermissionsErrorNotice)
                 : t(tm.mcpReadOnlyAdminNotice)
-              : deleteSharedMutation.error instanceof Error
-                ? deleteSharedMutation.error.message
+              : deleteSharedMutation.error
+                ? formatSafeUiError(
+                    deleteSharedMutation.error,
+                    t(teamHubErrorMessages.internal),
+                  )
                 : null
           }
           onCancel={() => {

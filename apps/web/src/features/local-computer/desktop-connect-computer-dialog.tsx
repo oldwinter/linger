@@ -22,10 +22,12 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 import { commonMessages } from "@/i18n/common.messages";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   type DesktopTailscaleMeshBridge,
   type DesktopTailscaleMeshCommand,
@@ -35,6 +37,8 @@ import {
   meshAllowsLan,
   normalizeDesktopTailscaleMeshState,
   resolveMeshEndpoints,
+  resolveTailscaleMeshError,
+  resolveTailscaleMeshHubError,
 } from "./desktop-tailscale-mesh";
 import { ServerConnection } from "./server-connection";
 import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
@@ -70,7 +74,7 @@ export function DesktopConnectComputerDialog({
   const allowLanId = useId();
   const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
-  const [loadError, setLoadError] = useState(false);
+  const [loadError, setLoadError] = useState<Message<string> | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [tab, setTab] = useState<"add" | "join">("add");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -78,7 +82,9 @@ export function DesktopConnectComputerDialog({
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<Message<string> | null>(
+    null,
+  );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [selectedHubUrl, setSelectedHubUrl] = useState<string>("");
   const [joinTarget, setJoinTarget] = useState("");
@@ -101,36 +107,37 @@ export function DesktopConnectComputerDialog({
 
   useEffect(() => {
     let active = true;
-    setLoadError(false);
-    void bridge
-      .getState()
+    setLoadError(null);
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
         if (!active) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
         if (!normalized) {
-          setLoadError(true);
+          setLoadError(m.loadFailed);
           return;
         }
-        setLoadError(false);
+        setLoadError(null);
         setState(normalized);
         if (!tabInitializedRef.current) {
           tabInitializedRef.current = true;
           setTab(normalized.mode === "remote_spoke" ? "join" : "add");
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!active) return;
-        setLoadError(true);
+        setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (normalized) {
-        setLoadError(false);
-        setState(normalized);
-      }
-    });
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (normalized) {
+          setLoadError(null);
+          setState(normalized);
+        }
+      }),
+    );
     return () => {
       active = false;
       off();
@@ -185,7 +192,7 @@ export function DesktopConnectComputerDialog({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);
@@ -193,11 +200,7 @@ export function DesktopConnectComputerDialog({
       return Boolean(next);
     } catch (error) {
       if (mountedRef.current) {
-        setErrorMessage(
-          error instanceof Error && error.message
-            ? error.message
-            : t(m.actionFailed),
-        );
+        setErrorMessage(resolveTailscaleMeshError(error, "action"));
       }
       return false;
     } finally {
@@ -226,7 +229,7 @@ export function DesktopConnectComputerDialog({
     if (runInFlightRef.current) return;
     const trimmed = joinTarget.trim();
     if (!trimmed) {
-      setErrorMessage(t(m.joinTargetRequired));
+      setErrorMessage(m.joinTargetRequired);
       return;
     }
     setJoining(true);
@@ -359,16 +362,18 @@ export function DesktopConnectComputerDialog({
         </div>
 
         {state?.hubError ? (
-          <FormFeedback tone="danger">{state.hubError}</FormFeedback>
+          <FormFeedback tone="danger">
+            {t(resolveTailscaleMeshHubError(state.hubError))}
+          </FormFeedback>
         ) : null}
         {errorMessage ? (
-          <FormFeedback tone="danger">{errorMessage}</FormFeedback>
+          <FormFeedback tone="danger">{t(errorMessage)}</FormFeedback>
         ) : null}
 
         {!state ? (
           loadError ? (
             <div className="space-y-3 py-4">
-              <FormFeedback tone="danger">{t(m.loadFailed)}</FormFeedback>
+              <FormFeedback tone="danger">{t(loadError)}</FormFeedback>
               <Button
                 onClick={() => setReloadNonce((n) => n + 1)}
                 size="compact"

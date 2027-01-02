@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.AdvancedAction
+import dev.oldwinter.lingerx.core.AttachmentDownloadSession
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
 import dev.oldwinter.lingerx.core.ContextGaugeMapper
@@ -133,7 +134,9 @@ import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
 import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
-import dev.oldwinter.lingerx.ui.components.MessageAttachments
+import dev.oldwinter.lingerx.ui.components.AttachmentCards
+import dev.oldwinter.lingerx.ui.components.AttachmentSourceLabel
+import dev.oldwinter.lingerx.ui.components.attachmentSource
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
 import dev.oldwinter.lingerx.ui.components.MobileEmptyChatStarters
 import dev.oldwinter.lingerx.ui.components.ModeMenuRow
@@ -161,6 +164,7 @@ import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.components.isRoomDetailSettledForStreamHaptics
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
 import dev.oldwinter.lingerx.ui.components.rememberRoomContextTelemetry
+import dev.oldwinter.lingerx.ui.theme.ChatTimelineRhythm
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -245,6 +249,7 @@ fun RoomChatScreen(
     onOpenRunWatch: (runId: String) -> Unit = {},
     returnKeySends: Boolean = false,
     chatActions: ChatActionsController? = null,
+    downloadSession: AttachmentDownloadSession? = null,
     onDraftRoutine: ((String) -> Unit)? = null,
     onTearOff: ((String, String, dev.oldwinter.lingerx.core.CommuteSettings) -> Unit)? = null,
     rooms: List<RoomListItemDto> = emptyList(),
@@ -548,6 +553,14 @@ fun RoomChatScreen(
         )
     }
 
+    val switchComputer = {
+        onRefreshTargetComputers()
+        showTargetComputerSheet = true
+    }
+    val attachmentCards = AttachmentCards(
+        downloadSession, targetComputers, targetComputersLoaded, if (readOnly) null else switchComputer,
+        ::shareAttachment, chatActionsState.sharingAttachmentIds,
+    )
     val targetComputerProblem = remember(
         selectedTargetComputerId,
         targetComputers,
@@ -727,13 +740,33 @@ fun RoomChatScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .imeNestedScroll(),
-                            contentPadding = PaddingValues(horizontal = streamHorizontalPadding, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(horizontal = streamHorizontalPadding, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
                             itemsIndexed(
                                 items = detail.messages,
                                 key = { _, msg -> msg.id },
                             ) { index, msg ->
+                                val prev = detail.messages.getOrNull(index - 1)
+                                val next = detail.messages.getOrNull(index + 1)
+                                val showTimeDivider = shouldShowTimeDivider(
+                                    index = index,
+                                    prev = prev,
+                                    current = msg,
+                                    justNowLabel = justNowLabel,
+                                )
+                                val sameAuthor = !showTimeDivider &&
+                                    prev != null &&
+                                    prev.author.id == msg.author.id &&
+                                    prev.card == null &&
+                                    msg.card == null
+                                val topSpacing = ChatTimelineRhythm.topSpacing(
+                                    isFirst = index == 0,
+                                    groupedWithPrevious = sameAuthor,
+                                )
+                                if (topSpacing > 0.dp) {
+                                    Spacer(Modifier.height(topSpacing))
+                                }
                                 if (focusRequest > 0 && msg.id == focusMessageId && msg.roomId == detail.roomId) {
                                     Text(stringResource(R.string.graphite_located),
                                         Modifier.fillMaxWidth().padding(bottom = 8.dp)
@@ -759,19 +792,6 @@ fun RoomChatScreen(
                                         Spacer(Modifier.height(5.dp))
                                     }
                                 }
-                                val prev = detail.messages.getOrNull(index - 1)
-                                val next = detail.messages.getOrNull(index + 1)
-                                val showTimeDivider = shouldShowTimeDivider(
-                                    index = index,
-                                    prev = prev,
-                                    current = msg,
-                                    justNowLabel = justNowLabel,
-                                )
-                                val sameAuthor = !showTimeDivider &&
-                                    prev != null &&
-                                    prev.author.id == msg.author.id &&
-                                    prev.card == null &&
-                                    msg.card == null
 
                                 val isOwn = currentActorId.isNotBlank() && msg.author.id == currentActorId
                                 val receipt = remember(msg.card, currentActorId) { msg.card?.receipt(currentActorId) }
@@ -779,7 +799,7 @@ fun RoomChatScreen(
                                 if (showTimeDivider && receipt != null) {
                                     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
                                         Text(formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
-                                            style = TownTheme.typography.badge.tabular(), color = colors.inkSubtle)
+                                            style = TownTheme.typography.badge.tabular(), color = colors.inkMuted)
                                     }
                                 }
                                 when {
@@ -861,8 +881,7 @@ fun RoomChatScreen(
                                                     )
                                                 },
                                                 onOpenThread = onOpenThread,
-                                                onShareAttachment = { att -> shareAttachment(att) },
-                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                attachmentCards = attachmentCards,
                                                 onOpenMailCanvas = { mailController.open(it) },
                                                 onOpenHtmlPreview = { htmlPreviewTarget = it },
                                             )
@@ -898,8 +917,7 @@ fun RoomChatScreen(
                                                     )
                                                 },
                                                 onOpenThread = onOpenThread,
-                                                onShareAttachment = { att -> shareAttachment(att) },
-                                                sharingAttachmentIds = chatActionsState.sharingAttachmentIds,
+                                                attachmentCards = attachmentCards,
                                                 onOpenMailCanvas = { mailController.open(it) },
                                                 onOpenHtmlPreview = { htmlPreviewTarget = it },
                                             )
@@ -912,8 +930,8 @@ fun RoomChatScreen(
 
                     androidx.compose.animation.AnimatedVisibility(
                         visible = !isNearBottom && detail.messages.isNotEmpty(),
-                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.90f, animationSpec = tween(150)),
-                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.90f, animationSpec = tween(120)),
+                        enter = if (reduceMotion.value) fadeIn(tween(80)) else fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = tween(150)),
+                        exit = if (reduceMotion.value) fadeOut(tween(80)) else fadeOut(tween(120)) + scaleOut(targetScale = 0.92f, animationSpec = tween(120)),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 10.dp),
@@ -921,6 +939,7 @@ fun RoomChatScreen(
                         val pillShape = TownTheme.shapes.pill
                         Box(
                             modifier = Modifier
+                                .widthIn(min = TownTheme.spacing.touchTarget)
                                 .heightIn(min = TownTheme.spacing.touchTarget)
                                 .clip(pillShape)
                                 .clickable(
@@ -939,17 +958,21 @@ fun RoomChatScreen(
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .height(34.dp)
+                                    .height(36.dp)
                                     .shadow(
-                                        elevation = if (colors.isDark) 6.dp else 3.dp,
+                                        elevation = if (colors.isDark) 0.dp else 3.dp,
                                         shape = pillShape,
                                         ambientColor = colors.ink.copy(alpha = 0.08f),
                                         spotColor = colors.ink.copy(alpha = 0.08f),
                                     )
                                     .clip(pillShape)
-                                    .background(colors.surface)
-                                    .border(0.75.dp, colors.borderHairline, pillShape)
-                                    .padding(horizontal = if (unseenBelowCount > 0) 12.dp else 10.dp),
+                                    .background(colors.surfaceElevated)
+                                    .border(
+                                        width = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline,
+                                        color = colors.borderStrong,
+                                        shape = pillShape,
+                                    )
+                                    .padding(horizontal = if (unseenBelowCount > 0) 13.dp else 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -1019,7 +1042,15 @@ fun RoomChatScreen(
 
                 if (readOnly) return@Column
 
-                // Pending photo/file upload chips directly above the floating composer
+                TownHairline(color = colors.dividerInset)
+                Spacer(Modifier.height(6.dp))
+
+                if (roomUploads.isNotEmpty()) {
+                    AttachmentSourceLabel(
+                        attachmentSource(selectedTargetComputerId, targetComputers, targetComputerProblem),
+                        colors.inkMuted, switchComputer, Modifier.padding(horizontal = 12.dp),
+                    )
+                }
                 ComposerUploadChipRow(
                     uploads = roomUploads,
                     onCancelOrRemove = { localId -> chatActions?.cancelOrRemoveUpload(detail.roomId, localId) },
@@ -1072,10 +1103,7 @@ fun RoomChatScreen(
                 if (targetComputerProblem != null && !targetComputerNoticeDismissed) {
                     TargetComputerNoticeBanner(
                         problem = targetComputerProblem,
-                        onSwitchComputer = {
-                            onRefreshTargetComputers()
-                            showTargetComputerSheet = true
-                        },
+                        onSwitchComputer = switchComputer,
                         onKeepDraft = onDismissTargetComputerNotice,
                         onRetryComputer = onRetryTargetComputer,
                     )
@@ -1085,10 +1113,7 @@ fun RoomChatScreen(
                         selectedComputerId = selectedTargetComputerId,
                         computers = targetComputers,
                         problem = targetComputerProblem,
-                        onClick = {
-                            onRefreshTargetComputers()
-                            showTargetComputerSheet = true
-                        },
+                        onClick = switchComputer,
                     )
                 }
                 retractedNotice?.let { activeNotice ->
@@ -1823,8 +1848,7 @@ private fun OwnMessageBubble(
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onOpenThread: (String) -> Unit,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -1847,11 +1871,13 @@ private fun OwnMessageBubble(
                     computers = targetComputers,
                 )
             }
+            val bubbleShape = TownTheme.shapes.bubbleOwn
             Box(
                 modifier = Modifier
                     .widthIn(max = bubbleMaxWidth)
-                    .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
+                    .clip(bubbleShape)
                     .background(bubbleBg)
+                    .border(TownTheme.spacing.hairline, colors.bubbleOwnBorder, bubbleShape)
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1859,7 +1885,7 @@ private fun OwnMessageBubble(
                         onLongClickLabel = longPressHint,
                         onLongClick = onLongPress,
                     )
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
                 MessageBody(
                     message = message,
@@ -1870,8 +1896,7 @@ private fun OwnMessageBubble(
                     ),
                     mentions = mentions,
                     attachmentTile = bubbleInk.copy(alpha = 0.12f),
-                    onShareAttachment = onShareAttachment,
-                    sharingAttachmentIds = sharingAttachmentIds,
+                    attachmentCards = attachmentCards,
                     onOpenMailCanvas = onOpenMailCanvas,
                     onOpenHtmlPreview = onOpenHtmlPreview,
                 )
@@ -1894,7 +1919,7 @@ private fun OwnMessageBubble(
                         fontWeight = FontWeight.Normal,
                         fontSize = 10.5.sp,
                     ),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     modifier = Modifier.padding(end = 2.dp),
                 )
             }
@@ -1917,8 +1942,7 @@ private fun PeerMessageRow(
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onOpenThread: (String) -> Unit,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -1949,7 +1973,7 @@ private fun PeerMessageRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (assistant) TownAgentAvatar(actorAvatars[message.author.id], message.author.id, null, 23.dp, 12.dp)
+                    if (assistant) TownAgentAvatar(actorAvatars[message.author.id], message.author.id, null, 22.dp, 11.dp)
                     Text(
                         modifier = Modifier.weight(1f, fill = false),
                         maxLines = 1,
@@ -1965,7 +1989,7 @@ private fun PeerMessageRow(
                                 fontWeight = FontWeight.Normal,
                                 fontSize = 11.sp,
                             ),
-                            color = colors.inkSubtle,
+                            color = colors.inkMuted,
                         )
                     }
                 }
@@ -1973,8 +1997,16 @@ private fun PeerMessageRow(
 
             Box(
                 modifier = Modifier
-                    .then(if (assistant) Modifier.fillMaxWidth() else Modifier.widthIn(max = bubbleMaxWidth)
-                        .clip(TownTheme.shapes.bubble).background(colors.bubblePeer))
+                    .then(
+                        if (assistant) {
+                            Modifier.fillMaxWidth()
+                        } else {
+                            Modifier
+                                .widthIn(max = bubbleMaxWidth)
+                                .clip(TownTheme.shapes.bubbleOwn)
+                                .background(colors.bubblePeer)
+                        },
+                    )
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1982,15 +2014,17 @@ private fun PeerMessageRow(
                         onLongClickLabel = longPressHint,
                         onLongClick = onLongPress,
                     )
-                    .padding(horizontal = if (assistant) 0.dp else 12.dp, vertical = 6.dp),
+                    .padding(
+                        horizontal = if (assistant) 0.dp else 13.dp,
+                        vertical = if (assistant) 2.dp else 9.dp,
+                    ),
             ) {
                 MessageBody(
                     message = message,
                     markdownStyle = TownMarkdownDefaults.peer(),
                     mentions = remember(message.segments) { messageMentions(message) },
                     attachmentTile = colors.muted,
-                    onShareAttachment = onShareAttachment,
-                    sharingAttachmentIds = sharingAttachmentIds,
+                    attachmentCards = attachmentCards,
                     onOpenMailCanvas = onOpenMailCanvas,
                     onOpenHtmlPreview = onOpenHtmlPreview,
                 )
@@ -2020,8 +2054,7 @@ private fun MessageBody(
     markdownStyle: TownMarkdownStyle,
     mentions: List<String>,
     attachmentTile: Color,
-    onShareAttachment: (MessageAttachmentDto) -> Unit,
-    sharingAttachmentIds: Set<String>,
+    attachmentCards: AttachmentCards,
     onOpenMailCanvas: (String) -> Unit,
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
@@ -2043,13 +2076,12 @@ private fun MessageBody(
             onOpenHtmlPreview = onOpenHtmlPreview,
         )
         if (regularAttachments.isNotEmpty()) {
-            MessageAttachments(
+            attachmentCards.Content(
                 attachments = regularAttachments,
+                target = message.targetComputerId,
                 ink = markdownStyle.ink,
                 muted = markdownStyle.muted,
                 tileBackground = attachmentTile,
-                onShareAttachment = onShareAttachment,
-                sharingAttachmentIds = sharingAttachmentIds,
             )
         }
     }
@@ -2123,7 +2155,7 @@ fun InlineApprovalMessageRow(
                         fontWeight = FontWeight.Normal,
                         fontSize = 11.sp,
                     ),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                 )
             }
 
@@ -2308,7 +2340,7 @@ private fun DirectReplyRecoveryBanner(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button) {
@@ -2325,7 +2357,7 @@ private fun DirectReplyRecoveryBanner(
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button, onClick = onDiscard)
@@ -2358,7 +2390,7 @@ private fun DirectReplyRecoveryBanner(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button, onClick = onDiscard)
@@ -2373,7 +2405,7 @@ private fun DirectReplyRecoveryBanner(
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .background(colors.bubbleOwn)
                             .clickable(role = Role.Button, onClick = onConfirmSend)

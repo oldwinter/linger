@@ -661,6 +661,8 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 	if inv.subcommand != "log" {
 		return false, nil, "", false
 	}
+	sawFollow := false
+	sawNoFollow := false
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
@@ -680,13 +682,21 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 			skipNext = true
 			continue
 		}
-		name, _, hasEq := strings.Cut(arg, "=")
+		name, _, _ := strings.Cut(arg, "=")
 		followFlag := "--follow"
-		if !hasEq && len(name) >= 5 && strings.HasPrefix(followFlag, name) {
-			hasFollow = true
+		noFollowFlag := "--no-follow"
+		if len(name) >= 5 && strings.HasPrefix(followFlag, name) {
+			sawFollow = true
+		} else if len(name) >= 7 && strings.HasPrefix(noFollowFlag, name) {
+			sawNoFollow = true
 		}
 	}
-	if !hasFollow {
+	// Reject mixing --follow and --no-follow fail-closed so option precedence
+	// can never desync rename-lineage auditing from protected exclude pathspecs.
+	if sawFollow && sawNoFollow {
+		return true, nil, "", false
+	}
+	if !sawFollow {
 		return false, nil, "", false
 	}
 	if inv.hasDoubleDash {
@@ -702,14 +712,13 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
 		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
 	}
-	trimmed := strings.TrimSpace(pathspec)
-	if trimmed == "" || trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
-		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
-		!validateGitPathOperandLexical(trimmed) {
+	if pathspec == "" || pathspec != strings.TrimSpace(pathspec) || pathspec == "." || pathspec == "./" ||
+		strings.HasSuffix(pathspec, "/") || strings.HasSuffix(pathspec, `\`) ||
+		strings.ContainsAny(pathspec, `*?[]\`) || strings.ContainsRune(pathspec, ':') ||
+		!validateGitPathOperandLexical(pathspec) {
 		return true, nil, "", false
 	}
-	return true, leadRevs, trimmed, true
+	return true, leadRevs, pathspec, true
 }
 
 func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspec string, valid bool) {
@@ -729,14 +738,13 @@ func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspe
 		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
 		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
 	}
-	trimmed := strings.TrimSpace(pathspec)
-	if trimmed == "" || trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
-		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
-		!validateGitPathOperandLexical(trimmed) {
+	if pathspec == "" || pathspec != strings.TrimSpace(pathspec) || pathspec == "." || pathspec == "./" ||
+		strings.HasSuffix(pathspec, "/") || strings.HasSuffix(pathspec, `\`) ||
+		strings.ContainsAny(pathspec, `*?[]\`) || strings.ContainsRune(pathspec, ':') ||
+		!validateGitPathOperandLexical(pathspec) {
 		return nil, "", false
 	}
-	return leadRevs, trimmed, true
+	return leadRevs, pathspec, true
 }
 
 func isBannedGitShowOrBlameLongFlag(subcommand, flagName string) bool {

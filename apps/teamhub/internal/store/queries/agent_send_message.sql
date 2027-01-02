@@ -9,12 +9,22 @@ SELECT thread_room.id AS room_id,
        actor.handle AS agent_handle,
        actor.created_at AS agent_created_at
 FROM rooms thread_room
+JOIN rooms parent_room
+  ON parent_room.id=thread_room.parent_room_id
+ AND parent_room.tenant_id=thread_room.tenant_id
+ AND parent_room.parent_room_id IS NULL
+ AND parent_room.deleted_at IS NULL
+ AND parent_room.deletion_started_at IS NULL
 JOIN room_members membership
-  ON membership.room_id=thread_room.parent_room_id
+  ON membership.room_id=parent_room.id
  AND membership.tenant_id=thread_room.tenant_id
 JOIN actors actor
   ON actor.id=membership.actor_id
  AND actor.tenant_id=thread_room.tenant_id
+JOIN agent_registrations registration
+  ON registration.actor_id=actor.id
+ AND registration.tenant_id=actor.tenant_id
+ AND registration.status='active'
 WHERE thread_room.id=sqlc.arg(thread_id)::text
   AND thread_room.tenant_id=sqlc.arg(tenant_id)::text
   AND thread_room.parent_room_id IS NOT NULL
@@ -22,6 +32,34 @@ WHERE thread_room.id=sqlc.arg(thread_id)::text
   AND thread_room.deleted_at IS NULL
   AND membership.actor_id=sqlc.arg(agent_actor_id)::text
   AND actor.kind='agent'
+  AND room_actor_participating(parent_room.id, membership.actor_id)
+  AND (
+      parent_room.side_chat_kind <> 'btw'
+      OR registration.agent_type <> 'anotherme'
+      OR parent_room.owner_human_actor_id = registration.represented_human_actor_id
+  )
+  AND (
+      registration.agent_type <> 'anotherme'
+      OR (
+          registration.represented_human_actor_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members owner_member
+              WHERE owner_member.room_id=parent_room.id
+                AND owner_member.tenant_id=thread_room.tenant_id
+                AND owner_member.actor_id=registration.represented_human_actor_id
+          )
+          AND room_actor_participating(parent_room.id, registration.represented_human_actor_id)
+      )
+  )
+  AND (
+      registration.visibility_scope <> 'sponsor'
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) IS NULL
+      OR room_actor_participating(
+          parent_room.id,
+          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
+      )
+  )
   AND (
       EXISTS (
           SELECT 1

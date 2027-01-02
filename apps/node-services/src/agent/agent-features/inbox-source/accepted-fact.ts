@@ -58,12 +58,16 @@ export function inboxInputFact(
     targeted: notification.targeted === true,
     dispatch,
     messages: (notification.messages as readonly unknown[]).map((entry) =>
-      factMessage(entry, sequence),
+      factMessage(entry, sequence, message),
     ),
   };
 }
 
-function factMessage(entry: unknown, sequence: bigint): CanonicalInboxMessage {
+function factMessage(
+  entry: unknown,
+  sequence: bigint,
+  message: Message,
+): CanonicalInboxMessage {
   if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id)
     throw new Error("Queued Inbox message has no id");
   const queued = entry as unknown as QueuedInboxMessage;
@@ -75,6 +79,21 @@ function factMessage(entry: unknown, sequence: bigint): CanonicalInboxMessage {
   const displayName = queued.author?.trim();
   return {
     sequence,
+    ...(queued.authorType === "user" &&
+    !message.trustedNotification &&
+    !message.runtimeResponses &&
+    !message.runtimeDirectives &&
+    (!message.visibilityKind || message.visibilityKind === "foreground") &&
+    !entry.externalTrigger &&
+    !entry.externalNonOwner &&
+    !entry.runtime_directives &&
+    !entry.runtimeDirectives &&
+    !entry.trustedNotification &&
+    !entry.routineId &&
+    !entry.automationId &&
+    (!entry.kind || entry.kind === "conversation")
+      ? {}
+      : { nonConversational: true as const }),
     messageId: queued.id,
     disposition: "notify",
     mentioned: queued.mentioned === true,

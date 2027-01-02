@@ -8,7 +8,7 @@ import (
 
 func isPosixExecTool3603(exe string) bool {
 	base := normalizeWindowsLauncherBase(exe)
-	return base == "rsync" || base == "zip"
+	return base == "rsync" || base == "zip" || isPosixVimToolBase(base) || isPosixTmuxToolBase(base)
 }
 
 func analyzePosixExecToolWithFallback(exe string, args []string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
@@ -18,17 +18,23 @@ func analyzePosixExecToolWithFallback(exe string, args []string, depth int, allo
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
+	base := normalizeWindowsLauncherBase(exe)
+	if isPosixTmuxToolBase(base) {
+		return analyzePosixTmuxArgs(args, depth, allowTailFallback), true
+	}
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
 		segs := splitPosixShellSegments(args[0])
 		if len(segs) == 1 && len(segs[0].argv) > 1 {
 			args = segs[0].argv
 		}
 	}
-	switch normalizeWindowsLauncherBase(exe) {
-	case "rsync":
+	switch {
+	case base == "rsync":
 		return analyzePosixRsyncArgs(args, depth, allowTailFallback), true
-	case "zip":
+	case base == "zip":
 		return analyzePosixZipArgs(args, depth, allowTailFallback), true
+	case isPosixVimToolBase(base):
+		return analyzePosixVimArgs(base, args, depth, allowTailFallback), true
 	default:
 		return nil, false
 	}
@@ -205,6 +211,9 @@ func analyzePosixZipArgs(args []string, depth int, allowTailFallback bool) []*pe
 
 func hasPosixFindExecToolPlaceholder(head string, args []string) bool {
 	base := normalizeWindowsLauncherBase(head)
+	if isPosixVimToolBase(base) || isPosixTmuxToolBase(base) {
+		return hasPosixFindExecTool3618Placeholder(base, args)
+	}
 	for i := 0; i < len(args); i++ {
 		t := strings.TrimSpace(args[i])
 		if t == "--" {

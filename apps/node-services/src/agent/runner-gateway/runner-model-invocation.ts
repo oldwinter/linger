@@ -83,6 +83,7 @@ export interface RunnerModelInvokeRequest {
    * `model` and aborting with `not_sent` if the bound model vanishes while
    * queued). */
   readonly requireBoundLocalModel?: boolean;
+  readonly requireLoadedPi?: boolean;
   readonly callLease?: ModelLease;
   readonly queue: ModelWork & {
     /** A one-shot call's priority is its kind's and never changes. */
@@ -330,11 +331,25 @@ export class RunnerModelInvocation {
           "Temporary chat requires explicit streaming model selection",
         );
       }
-      const wakeLocalModel = shouldWakeLocalModel(
-        request.queue.kind,
-        connection.localModelsSnapshot,
-        request.model,
-      );
+      // A model can be unloaded while this request waits for a queue slot.
+      if (
+        request.requireLoadedPi &&
+        (!connection.localModelsSnapshot?.available ||
+          !connection.localModelsSnapshot.models.some(
+            (m) => m.state === "loaded" && m.pi_model === request.model,
+          ))
+      ) {
+        throw new RunnerModelInvokeUnavailableError(
+          "The requested model is no longer loaded",
+        );
+      }
+      const wakeLocalModel =
+        !request.requireLoadedPi &&
+        shouldWakeLocalModel(
+          request.queue.kind,
+          connection.localModelsSnapshot,
+          request.model,
+        );
       const queueWaitMs =
         request.callLease?.queuedMs ??
         (borrowed ? 0 : (lease as ModelLease).queuedMs);

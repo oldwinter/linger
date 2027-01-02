@@ -574,6 +574,18 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 			}
 		}
 
+		// Missing threads return the same ErrCommentForbidden for suspended owners (no existence oracle).
+		for name, callCtx := range map[string]context.Context{"principal": suspendedCtx, "direct": ctx} {
+			if _, err := f.comments.ReplyForAgent(callCtx, document.AgentReplyInput{
+				AgentManagementID: f.agentMgmtSuspendedOwner,
+				ThreadID:          "document_thread_missing_" + f.suffix,
+				IdempotencyKey:    "suspended-member-missing-" + name + "-" + f.suffix,
+				Segments:          f.unknownRefSegments,
+			}); !errors.Is(err, document.ErrCommentForbidden) {
+				t.Fatalf("ReplyForAgent(suspended enterprise member missing thread, %s) err=%v want ErrCommentForbidden", name, err)
+			}
+		}
+
 		if after := f.takeSnapshot(t, ctx); after != before {
 			t.Fatalf("rejected ReplyForAgent calls mutated state: before=%+v after=%+v", before, after)
 		}
@@ -583,14 +595,61 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 			CredentialID: f.credRoomOnlyID, TenantID: f.tenantA,
 			AgentActorID: f.actorAgentRoomOnly, AgentID: f.agentMgmtRoomOnly,
 		})
+		replayKey := "active-enterprise-member-reply-" + f.suffix
+		replaySegs := []document.Segment{{Type: "text", Content: "active enterprise member reply"}}
 		okReply, err := f.comments.ReplyForAgent(activeEnterpriseCtx, document.AgentReplyInput{
 			AgentManagementID: f.agentMgmtRoomOnly,
 			ThreadID:          f.activeThreadID,
-			IdempotencyKey:    "active-enterprise-member-reply-" + f.suffix,
-			Segments:          []document.Segment{{Type: "text", Content: "active enterprise member reply"}},
+			IdempotencyKey:    replayKey,
+			Segments:          replaySegs,
 		})
 		if err != nil || okReply.Status != http.StatusCreated || okReply.Comment.ID == "" {
 			t.Fatalf("ReplyForAgent(active enterprise member) = (%+v, %v), want 201", okReply, err)
+		}
+
+		// Replaying an idempotent Agent reply after owner Enterprise suspension must return ErrCommentForbidden.
+		if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberCharlieID); err != nil {
+			t.Fatalf("suspend Charlie for replay check: %v", err)
+		}
+		for name, callCtx := range map[string]context.Context{"principal": activeEnterpriseCtx, "direct": ctx} {
+			if _, err := f.comments.ReplyForAgent(callCtx, document.AgentReplyInput{
+				AgentManagementID: f.agentMgmtRoomOnly,
+				ThreadID:          f.activeThreadID,
+				IdempotencyKey:    replayKey,
+				Segments:          replaySegs,
+			}); !errors.Is(err, document.ErrCommentForbidden) {
+				t.Fatalf("ReplyForAgent(suspended replay, %s) err=%v want ErrCommentForbidden", name, err)
+			}
+		}
+		if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberCharlieID); err != nil {
+			t.Fatalf("restore Charlie after replay check: %v", err)
+		}
+
+		// Direct ReplyForAgent also returns ErrCommentForbidden when the local computer owner
+		// is suspended via account_id with enterprise_memberships.actor_id IS NULL.
+		if _, err := f.pool.Exec(ctx,
+			`INSERT INTO local_computers(computer_id,display_name,status,owner_tenant_id,owner_actor_id,last_seen_at)
+			 VALUES('comp_ro','RoomOnly Computer','online',$1,$2,now())`,
+			f.tenantA, f.actorSuspended,
+		); err != nil {
+			t.Fatalf("seed suspended computer owner: %v", err)
+		}
+		if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET actor_id=NULL WHERE id=$1`, f.memberSuspendedID); err != nil {
+			t.Fatalf("clear suspended membership actor_id: %v", err)
+		}
+		if _, err := f.comments.ReplyForAgent(ctx, document.AgentReplyInput{
+			AgentManagementID: f.agentMgmtRoomOnly,
+			ThreadID:          f.activeThreadID,
+			IdempotencyKey:    "suspended-computer-owner-account-id-" + f.suffix,
+			Segments:          []document.Segment{{Type: "text", Content: "computer owner suspended"}},
+		}); !errors.Is(err, document.ErrCommentForbidden) {
+			t.Fatalf("ReplyForAgent(suspended computer owner via account_id) err=%v want ErrCommentForbidden", err)
+		}
+		if _, err := f.pool.Exec(ctx, `DELETE FROM local_computers WHERE computer_id='comp_ro'`); err != nil {
+			t.Fatalf("cleanup suspended computer owner: %v", err)
+		}
+		if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET actor_id=$1 WHERE id=$2`, f.actorSuspended, f.memberSuspendedID); err != nil {
+			t.Fatalf("restore suspended membership actor_id: %v", err)
 		}
 	})
 

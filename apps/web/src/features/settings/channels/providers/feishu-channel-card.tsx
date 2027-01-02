@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useT } from "@/i18n/use-translation";
 import { Select, SelectItem } from "@/components/ui/select";
 
+import { normalizeTrimmedString } from "../channel-payload-guards";
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import { feishuBindingErrorHint, feishuErrorMessage } from "../channel-status";
 import {
@@ -82,7 +83,7 @@ export function FeishuChannelCard({
     testingConnection: t(fm.testingConnection),
     formatTestSuccess: (res) =>
       t(fm.testSuccess, {
-        label: res.display_label || t(fm.name),
+        label: normalizeTrimmedString(res?.display_label) || t(fm.name),
         region: region === "lark" ? "larksuite.com" : "feishu.cn",
       }),
     saveAndGenerateCode: t(fm.saveAndGenerateCode),

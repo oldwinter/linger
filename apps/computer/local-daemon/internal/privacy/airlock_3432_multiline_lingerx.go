@@ -453,35 +453,53 @@ func scanClosedDelimDataURILarge3502(
 		}
 		j++
 	}
-	for j < n {
-		c := s[j]
-		if c > ' ' && c != closeDelim && (!trackBracket || c != prev) {
-			j++
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
-			return j, commaIdx, seenComma, strictWrap
-		}
-		if trackBracket {
+	if trackBracket {
+		for j < n {
+			c := s[j]
+			if c > ' ' && c != closeDelim && c != prev {
+				j++
+				continue
+			}
 			if c == prev {
 				nestedDepth++
 				j++
 				continue
 			}
-			if c == closeDelim && nestedDepth > 0 {
-				nestedDepth--
-				j++
-				continue
+			if c == closeDelim {
+				if nestedDepth > 0 {
+					nestedDepth--
+					j++
+					continue
+				}
+				if prev == '[' || prev == '{' {
+					strictWrap = prev
+				}
+				return j, commaIdx, seenComma, strictWrap
 			}
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+				return j, commaIdx, seenComma, strictWrap
+			}
+			j++
+		}
+		return n, commaIdx, seenComma, strictWrap
+	}
+	for j < n {
+		c := s[j]
+		if c > ' ' && c != closeDelim {
+			j++
+			continue
 		}
 		if c == closeDelim {
 			if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, true) {
 				j++
 				continue
 			}
-			if prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^' {
+			if prev == '`' || prev == '|' || prev == '^' {
 				strictWrap = prev
 			}
+			return j, commaIdx, seenComma, strictWrap
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
 			return j, commaIdx, seenComma, strictWrap
 		}
 		j++
@@ -649,6 +667,7 @@ func maybeFlushMixedWindow3502(
 	s0, s1, s2, s3 uint64,
 	halfBase, count, totalBytes int,
 	nonBenignLo, nonBenignHi uint64,
+	highSuspicion bool,
 	upperLo, upperHi uint64,
 	nonSpaceSepLo, nonSpaceSepHi uint64,
 	multiMixedLo, multiMixedHi uint64,
@@ -667,7 +686,7 @@ func maybeFlushMixedWindow3502(
 		return false, false
 	}
 	hasNonBenign := (nonBenignLo | nonBenignHi) != 0
-	if !hasNonBenign && !hasEq && *state != nil && (*state).benignProbes >= maxMixedDelimBenignProbes3502 {
+	if !hasNonBenign && !highSuspicion && !hasEq && *state != nil && (*state).benignProbes >= maxMixedDelimBenignProbes3502 {
 		return false, false
 	}
 	if halfBase == 0 && count <= 4 {
@@ -701,7 +720,7 @@ func maybeFlushMixedWindow3502(
 		firstNS = 64 + bits.TrailingZeros64(nonSpaceSepHi)
 	}
 	hit = flushMixedAlnumWindow3502(
-		raw, spans, nonBenignLo, nonBenignHi, hasUpper, hasEq,
+		raw, spans, nonBenignLo, nonBenignHi, highSuspicion, hasUpper, hasEq,
 		(sepMask&mixedB64SepKindMask3502) != 0, (sepMask&mixedPunctSepKindMask3502) != 0,
 		firstNS, depth, trusted, slots, st,
 	)
@@ -737,6 +756,8 @@ func shouldEarlyAbortNonBenignBinary3502(
 		return false
 	}
 	nonBenign := 0
+	wordOrIdentCount := 0
+	allSingleCaseOrBenign := true
 	hasPadOrStd := false
 	for _, rt := range parts {
 		if strings.IndexByte(rt, '=') >= 0 {
@@ -745,22 +766,38 @@ func shouldEarlyAbortNonBenignBinary3502(
 		if !hasPadOrStd && hasBase64PadOrStdSym3502(rt) {
 			hasPadOrStd = true
 		}
-		if isSpaceSplitBenignWordOrIdent3366(rt) ||
-			isSingleCaseWordDigitToken3378(rt) ||
-			isSimpleStructuredIdentToken3378(rt) ||
-			isBenignStructuredCSVToken3502(rt) {
+		if isSpaceSplitBenignWordOrIdent3366(rt) {
+			wordOrIdentCount++
 			continue
 		}
 		if spaceSplit {
 			if isBenignStructuredAlphaWord3386(rt) {
+				wordOrIdentCount++
 				continue
 			}
 		} else if isBenignStructuredAlphaWord3378(rt) {
+			wordOrIdentCount++
+			continue
+		}
+		if isSingleCaseWordDigitToken3378(rt) {
+			continue
+		}
+		allSingleCaseOrBenign = false
+		if isSimpleStructuredIdentToken3378(rt) || isBenignStructuredCSVToken3502(rt) {
 			continue
 		}
 		nonBenign++
 	}
-	if nonBenign*4 < len(parts)*3 {
+	// For >=128-token unbroken runs in >32 KiB payloads, >=8 non-benign tokens
+	// (e.g. pascal_semis_500k mixing PascalCase words with non-benign chunks)
+	// already guarantee allWordOrSnake=false on the full run; also allow
+	// 0-non-benign runs whose decoded prefix fails benign-word trust checks
+	// (e.g. unexempted binary/narrow stacks) to early-abort at 128 tokens.
+	if len(parts) < 128 {
+		if nonBenign*4 < len(parts)*3 && (allSingleCaseOrBenign || wordOrIdentCount > 0) {
+			return false
+		}
+	} else if nonBenign > 0 && nonBenign < 8 && (allSingleCaseOrBenign || wordOrIdentCount > 0) {
 		return false
 	}
 	var srcStack [1536]byte
@@ -806,5 +843,5 @@ func shouldEarlyAbortNonBenignBinary3502(
 	if _, ok := decodeUTF32TextIfLikely(dec[:written&^3]); ok {
 		return false
 	}
-	return shouldTrustSpaceSplitBinary3366(parts, 0, dec, hasPadOrStd, false, false)
+	return shouldTrustSpaceSplitBinary3366(parts, 0, dec, hasPadOrStd, nonBenign == 0 && allSingleCaseOrBenign, false)
 }

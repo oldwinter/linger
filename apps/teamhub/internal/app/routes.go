@@ -68,11 +68,11 @@ func (a *App) routeGroups() []routeGroup {
 			paramError: func(c *gin.Context, _ reflect.Type, _ error) {
 				a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent API request parameters are invalid")
 			},
-			middleware: []gin.HandlerFunc{a.agentAPITarget}, routes: a.agentAPIRoutes(),
+			middleware: []gin.HandlerFunc{a.enforceEnterpriseAgentAPI, a.agentAPITarget}, routes: a.agentAPIRoutes(),
 		},
 		{
 			contract: "teamhub-agent-api", paramError: a.writeContractParamError,
-			middleware: []gin.HandlerFunc{a.agentAPITarget}, routes: a.agentFileRoutes(),
+			middleware: []gin.HandlerFunc{a.enforceEnterpriseAgentAPI, a.agentAPITarget}, routes: a.agentFileRoutes(),
 		},
 	}
 }
@@ -81,6 +81,7 @@ func (a *App) routeGroups() []routeGroup {
 // credential middleware and the operation's own handlers.
 func (a *App) registerContractRoutes(engine *gin.Engine) {
 	engine.Use(a.rejectURLNULMiddleware())
+	a.registerIntranetTunnelControl(engine)
 	for _, group := range a.routeGroups() {
 		mountRouteGroup(engine, group)
 	}

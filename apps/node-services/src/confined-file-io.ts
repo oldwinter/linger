@@ -38,6 +38,7 @@ export {
   ensureConfinedParentDirSync,
   hardenConfinedDirMode,
   hardenConfinedDirModeSync,
+  hasAsciiControlChars,
   hasTraversalSegment,
   isCanonicalPathStrictlyInsideRoot,
   pinParentDir,
@@ -56,10 +57,13 @@ export {
 
 export {
   appendConfinedFile,
+  pinConfinedChildDir,
+  removeConfinedDirTree,
   renameConfinedSiblingFile,
   writeConfinedFileAtomic,
   writeConfinedFileAtomicSync,
   type AppendConfinedFileOptions,
+  type RemoveConfinedDirTreeOptions,
   type WriteConfinedFileAtomicOptions,
   type WriteConfinedFileAtomicSyncOptions,
 } from "./confined-file-write.js";
@@ -96,6 +100,12 @@ export interface ReadConfinedFileSyncOptions {
 
 export interface ConfinedReadResult {
   readonly content: string;
+  readonly stat: BigIntStats;
+  readonly pinnedParent: PinnedParentDir;
+}
+
+export interface ConfinedReadBufferResult {
+  readonly content: Buffer;
   readonly stat: BigIntStats;
   readonly pinnedParent: PinnedParentDir;
 }
@@ -158,16 +168,16 @@ export function statConfinedRegularFileSync(
 }
 
 /**
- * Opens and reads a confined single-link regular file asynchronously using
- * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying parent pinning, optional
- * `confinedRoot` containment, BigInt `(dev, ino, nlink)` parity before and
- * after open, Linux `/proc/self/fd` dentry confinement, and a bounded byte cap
- * (`maxBytes + 1`).
+ * Opens and reads a confined single-link regular file asynchronously as a raw
+ * `Buffer` using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying parent
+ * pinning, optional `confinedRoot` containment, BigInt `(dev, ino, nlink)`
+ * parity before and after open, Linux `/proc/self/fd` dentry confinement, and
+ * a bounded byte cap (`maxBytes + 1`).
  */
-export async function readConfinedRegularFile(
+export async function readConfinedRegularFileBuffer(
   filePath: string,
   options: ReadConfinedFileOptions,
-): Promise<ConfinedReadResult> {
+): Promise<ConfinedReadBufferResult> {
   const label = options.label ?? "Target";
   const allowEmpty = options.allowEmpty ?? true;
   assertValidMaxBytes(options.maxBytes, label);
@@ -290,13 +300,29 @@ export async function readConfinedRegularFile(
       throw new Error(`${label} must not be empty`);
     }
     return {
-      content: Buffer.concat(chunks, totalRead).toString("utf8"),
+      content: Buffer.concat(chunks, totalRead),
       stat: fdStat,
       pinnedParent,
     };
   } finally {
     await handle.close().catch(() => undefined);
   }
+}
+
+/**
+ * Opens and reads a confined single-link regular file asynchronously as UTF-8
+ * using `readConfinedRegularFileBuffer`.
+ */
+export async function readConfinedRegularFile(
+  filePath: string,
+  options: ReadConfinedFileOptions,
+): Promise<ConfinedReadResult> {
+  const result = await readConfinedRegularFileBuffer(filePath, options);
+  return {
+    content: result.content.toString("utf8"),
+    stat: result.stat,
+    pinnedParent: result.pinnedParent,
+  };
 }
 
 /**

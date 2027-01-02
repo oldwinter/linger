@@ -1675,6 +1675,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       sessionCookie: webSessionCookie,
       userDataDir: userData,
       homeDir: app.getPath("home"),
+      localServerRootDir: () => localServer.home?.trim() || home,
+      extraBlockedRoots: [home],
     }),
     new WatchPipModule({
       preload: path.join(here, "../preload/watch-pip-lingerx.cjs"),
@@ -1714,6 +1716,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,
+      tunnelControlToken: () =>
+        resolveTeamHubLocalControlToken(
+          localServer.home?.trim() || home,
+          process.env,
+        ),
       syncManualVirtualNetHosts: (hosts, syncRequest) =>
         syncManualVirtualNetHostsToTeamHub({
           serverUrl: config.get().serverUrl,

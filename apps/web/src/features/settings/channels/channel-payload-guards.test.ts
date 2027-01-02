@@ -2,13 +2,27 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildPairedChannelTargets,
+  isValidChannelConfigureResponse,
   normalizeCapabilities,
   normalizeChannelBindings,
   normalizeChannelPlugins,
   normalizeSupportedProviders,
+  normalizeTrimmedString,
 } from "./channel-payload-guards";
 
 describe("channel-payload-guards", () => {
+  it("normalizes arbitrary wire values to trimmed strings safely", () => {
+    expect(normalizeTrimmedString("  bot_user  ")).toBe("bot_user");
+    expect(normalizeTrimmedString("   ")).toBe("");
+    expect(normalizeTrimmedString("")).toBe("");
+    expect(normalizeTrimmedString(null)).toBe("");
+    expect(normalizeTrimmedString(undefined)).toBe("");
+    expect(normalizeTrimmedString(42)).toBe("");
+    expect(normalizeTrimmedString({ bad: 1 })).toBe("");
+    expect(normalizeTrimmedString({ toString: null })).toBe("");
+    expect(normalizeTrimmedString(Object.create(null))).toBe("");
+  });
+
   it("normalizes capabilities only from arrays of non-empty strings", () => {
     expect(normalizeCapabilities(["text", "", null, 42, "image"])).toEqual([
       "text",
@@ -152,5 +166,32 @@ describe("channel-payload-guards", () => {
     expect(Array.from(targets.keys())).toEqual([
       "plugin.approved_marketplace.chat",
     ]);
+  });
+
+  it("requires valid binding.id on /config responses when no existing binding is present", () => {
+    expect(
+      isValidChannelConfigureResponse({ pairing_code: "ABC123" }, false),
+    ).toBe(false);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "   " }, pairing_code: "ABC123" },
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "imc_1" }, pairing_code: null },
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isValidChannelConfigureResponse({ pairing_code: "ABC123" }, true),
+    ).toBe(true);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "" }, pairing_code: "ABC123" },
+        true,
+      ),
+    ).toBe(false);
   });
 });

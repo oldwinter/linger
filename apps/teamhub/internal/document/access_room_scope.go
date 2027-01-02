@@ -6,9 +6,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// LockRoomScopeBoundDocuments takes advisory Document locks in deterministic
-// order for every active Document bound to any root Room in roomIDs or any of
-// their child Threads before Room event writes take delivery Account locks.
+// LockRoomScopeBoundDocuments takes FOR KEY SHARE Document row locks and
+// advisory Document locks in deterministic order for every active Document
+// bound to any root Room in roomIDs or any of their child Threads. Callers
+// must acquire delivery Room locks first.
 func LockRoomScopeBoundDocuments(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -19,16 +20,23 @@ func LockRoomScopeBoundDocuments(
 	if len(uniqueRooms) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT binding.document_id
-		FROM document_context_bindings binding
-		JOIN rooms room
-		  ON room.id = binding.room_id
-		 AND room.tenant_id = binding.tenant_id
-		WHERE binding.tenant_id = $1
-		  AND binding.binding_kind = 'room'
-		  AND binding.status = 'active'
-		  AND (room.id = ANY($2::text[]) OR room.parent_room_id = ANY($2::text[]))
-		ORDER BY binding.document_id`, tenantID, uniqueRooms)
+	rows, err := tx.Query(ctx, `SELECT document.id
+		FROM documents document
+		WHERE document.tenant_id = $1
+		  AND document.status = 'active'
+		  AND document.id IN (
+		      SELECT binding.document_id
+		      FROM rooms room
+		      JOIN document_context_bindings binding
+		        ON binding.room_id = room.id
+		       AND binding.tenant_id = room.tenant_id
+		       AND binding.binding_kind = 'room'
+		       AND binding.status = 'active'
+		      WHERE room.tenant_id = $1
+		        AND (room.id = ANY($2::text[]) OR room.parent_room_id = ANY($2::text[]))
+		  )
+		ORDER BY document.id
+		FOR KEY SHARE OF document`, tenantID, uniqueRooms)
 	if err != nil {
 		return err
 	}

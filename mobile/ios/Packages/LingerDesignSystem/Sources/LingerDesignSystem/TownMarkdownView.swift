@@ -63,7 +63,7 @@ public struct TownMarkdownStyle: Equatable, Sendable {
             ink: ink,
             muted: ink.opacity(0.78),
             link: ink,
-            inlineCodeBg: ink.opacity(useCustom && lightSurface ? 0.10 : 0.14),
+            inlineCodeBg: ink.opacity(lightSurface ? 0.08 : 0.14),
             inlineCodeInk: ink,
             quoteBar: ink.opacity(0.36),
             surface: surface,

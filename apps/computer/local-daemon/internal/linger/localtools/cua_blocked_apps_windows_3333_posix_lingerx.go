@@ -33,7 +33,7 @@ func analyzePosixHereStringsForCommandWithForce(argv []string, hereStrings []str
 			out = append(out, analyzePosixPerlCode(trimmed, depth+1, allowTailFallback)...)
 		case "awk", "gawk", "mawk", "nawk":
 			out = append(out, analyzePosixAwkProgram(trimmed, depth+1, allowTailFallback)...)
-		case "sed":
+		case "sed", "gsed":
 			out = append(out, analyzePosixSedScript(trimmed, depth+1, allowTailFallback)...)
 		case "python", "python2", "python3", "py", "pythonw":
 			out = append(out, analyzePosixPythonCode(trimmed)...)
@@ -56,6 +56,10 @@ func analyzePosixHereStringsForCommandWithForce(argv []string, hereStrings []str
 		case "ed":
 			out = append(out, analyzePosixEdScript(trimmed, depth+1, allowTailFallback)...)
 		default:
+			if isPosixVimToolBase(base) {
+				out = append(out, analyzePosixVimExScript(trimmed, depth+1, allowTailFallback)...)
+				continue
+			}
 			if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 				out = append(out, analyzePosixPythonCode(trimmed)...)
 				continue
@@ -211,7 +215,7 @@ func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
 		return posixScriptInterpAwk
 	case "perl":
 		return posixScriptInterpPerl
-	case "sed":
+	case "sed", "gsed":
 		return posixScriptInterpSed
 	case "python", "python2", "python3", "py", "pythonw":
 		return posixScriptInterpPython

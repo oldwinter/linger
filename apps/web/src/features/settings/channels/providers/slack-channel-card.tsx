@@ -7,6 +7,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
+import { normalizeTrimmedString } from "../channel-payload-guards";
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import { slackBindingErrorHint, slackErrorMessage } from "../channel-status";
 import {
@@ -93,7 +94,9 @@ export function SlackChannelCard({
     testConnection: t(sm.testConnection),
     testingConnection: t(sm.testingConnection),
     formatTestSuccess: (res) =>
-      t(sm.testSuccess, { label: res.display_label || t(sm.name) }),
+      t(sm.testSuccess, {
+        label: normalizeTrimmedString(res?.display_label) || t(sm.name),
+      }),
     saveAndGenerateCode: t(sm.saveAndGenerateCode),
     savingConfig: t(sm.savingConfig),
     cancelUpdateToken: t(sm.cancelUpdateToken),

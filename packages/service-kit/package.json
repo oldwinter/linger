@@ -47,6 +47,16 @@
       "linger-production": "./dist/command-redaction.js",
       "default": "./src/command-redaction.ts"
     },
+    "./crystal-lingerx": {
+      "types": "./src/crystal-lingerx.ts",
+      "linger-production": "./dist/crystal-lingerx.js",
+      "default": "./src/crystal-lingerx.ts"
+    },
+    "./crystal-store": {
+      "types": "./src/node/crystal-lingerx/store.ts",
+      "linger-production": "./dist/node/crystal-lingerx/store.js",
+      "default": "./src/node/crystal-lingerx/store.ts"
+    },
     "./document-preview-url": {
       "types": "./src/document-preview-url.ts",
       "linger-production": "./dist/document-preview-url.js",
@@ -66,6 +76,11 @@
       "types": "./src/featured-models.ts",
       "linger-production": "./dist/featured-models.js",
       "default": "./src/featured-models.ts"
+    },
+    "./intranet-tunnel": {
+      "types": "./src/intranet-tunnel.ts",
+      "linger-production": "./dist/intranet-tunnel.js",
+      "default": "./src/intranet-tunnel.ts"
     },
     "./live-voice-prompt": {
       "types": "./src/live-voice-prompt.ts",

@@ -246,6 +246,96 @@ function useAssistantWorkingFolder({
 }
 
 /**
+ * Returns Everyday working folder menu items for the Room header identity
+ * dropdown and keeps the `CHOOSE_WORKING_FOLDER_EVENT` listener active without
+ * occupying top-bar width with a standalone header pill.
+ */
+export function useEverydayWorkingFolderMenuAction({
+  agentManagementId,
+  displayName,
+  enabled,
+  tenantId,
+}: {
+  readonly agentManagementId: string | undefined;
+  readonly displayName: string;
+  readonly enabled: boolean;
+  readonly tenantId: string;
+}): {
+  readonly available: boolean;
+  readonly friendlyPath: string;
+  readonly items: ActionMenuItem[];
+} {
+  const t = useT();
+  const folder = useAssistantWorkingFolder({
+    agentId: enabled ? agentManagementId : undefined,
+    displayName,
+    tenantId,
+  });
+  const changeFolderRef = useRef(folder.changeFolder);
+  useEffect(() => {
+    changeFolderRef.current = folder.changeFolder;
+  }, [folder.changeFolder]);
+
+  useEffect(() => {
+    if (!enabled || !folder.available || typeof window === "undefined") return;
+    const onChoose = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      void changeFolderRef.current();
+    };
+    window.addEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    return () => {
+      window.removeEventListener(CHOOSE_WORKING_FOLDER_EVENT, onChoose);
+    };
+  }, [enabled, folder.available]);
+
+  if (!enabled || !folder.available || !folder.friendlyPath) {
+    return { available: false, friendlyPath: "", items: [] };
+  }
+
+  const items: ActionMenuItem[] = [
+    {
+      disabled: folder.busy,
+      icon: <Icon icon={FolderOpenIcon} size={14} />,
+      id: "working-folder-open",
+      label: t(m.workingFolderOpen),
+      onSelect: () => {
+        void folder.openFolder();
+      },
+    },
+    {
+      disabled: folder.busy,
+      icon: <Icon icon={Folder01Icon} size={14} />,
+      id: "working-folder-change",
+      label: t(m.workingFolderChange),
+      onSelect: () => {
+        void folder.changeFolder();
+      },
+    },
+    ...(folder.isCustom
+      ? [
+          {
+            disabled: folder.busy,
+            icon: <Icon icon={RefreshIcon} size={14} />,
+            id: "working-folder-reset",
+            label: t(m.workingFolderReset),
+            onSelect: () => {
+              void folder.resetFolder();
+            },
+            separatorBefore: true,
+          },
+        ]
+      : []),
+  ];
+
+  return {
+    available: true,
+    friendlyPath: compactFolderLabel(folder.friendlyPath),
+    items,
+  };
+}
+
+/**
  * First-level working folder pill for Everyday 1:1 assistant chat headers.
  * Hidden below `sm` (640px) so 390px mobile headers always keep the assistant
  * name readable; mobile users access the same working folder control in the

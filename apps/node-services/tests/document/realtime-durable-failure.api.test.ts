@@ -52,7 +52,7 @@ describe("Document Runtime permanent durable save failure", () => {
       try {
         const first = await harness.open("terminal_first");
         const second = await harness.open("terminal_second");
-        await harness.fail(first);
+        await harness.fail(first, expect);
         for (const client of [first, second]) {
           await expect
             .poll(() => client.events.find((event) => event.type === "close"))
@@ -119,7 +119,7 @@ describe("Document Runtime permanent durable save failure", () => {
       const harness = await failedSaveHarness();
       try {
         const first = await harness.open("reopen_first");
-        await harness.fail(first);
+        await harness.fail(first, expect);
         first.provider.destroy();
         await expect.poll(harness.unloaded).toBe(true);
         harness.advanceHead();
@@ -144,7 +144,9 @@ describe("Document Runtime permanent durable save failure", () => {
     },
   );
 
-  it("writes private replayable failure evidence and content-free release and gauge logs", async () => {
+  it("writes private replayable failure evidence and content-free release and gauge logs", async ({
+    expect,
+  }) => {
     const log = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     const harness = await failedSaveHarness();
     try {
@@ -153,7 +155,7 @@ describe("Document Runtime permanent durable save failure", () => {
       client.document.on("update", (update, origin) => {
         if (origin === null) updates.push(update);
       });
-      await harness.fail(client);
+      await harness.fail(client, expect);
       await expect
         .poll(async () => (await readdir(harness.directory)).length)
         .toBe(1);
@@ -230,7 +232,9 @@ describe("Document Runtime permanent durable save failure", () => {
     }
   });
 
-  it("releases and reopens even when the evidence destination is unwritable", async () => {
+  it("releases and reopens even when the evidence destination is unwritable", async ({
+    expect,
+  }) => {
     const error = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     const harness = await failedSaveHarness();
     try {
@@ -238,7 +242,7 @@ describe("Document Runtime permanent durable save failure", () => {
       await rmdir(harness.directory);
       await writeFile(harness.directory, "unavailable", { mode: 0o600 });
       const client = await harness.open("unwritable");
-      await harness.fail(client);
+      await harness.fail(client, expect);
       await expect
         .poll(() =>
           loggedRecords(error).some(
@@ -285,7 +289,7 @@ describe("Document Runtime permanent durable save failure", () => {
           await file.close();
           await utimes(join(harness.directory, name), age, age);
         }
-        await harness.fail(await harness.open("bounded_evidence"));
+        await harness.fail(await harness.open("bounded_evidence"), expect);
         await expect
           .poll(async () =>
             (await readdir(harness.directory)).includes("old.json"),
@@ -349,7 +353,7 @@ describe("Document Runtime permanent durable save failure", () => {
       const harness = await failedSaveHarness();
       try {
         const first = await harness.open("replay_first");
-        await harness.fail(first);
+        await harness.fail(first, expect);
         await expect
           .poll(async () => (await readdir(harness.directory)).length)
           .toBe(1);

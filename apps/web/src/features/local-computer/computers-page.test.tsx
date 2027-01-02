@@ -427,6 +427,39 @@ describe("ComputersPage", () => {
     }
   });
 
+  it("ignores enrollments broadcast outside this test worker", async () => {
+    const runtime = await authenticatedFixture();
+    const queryClient = await renderPage(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect a Local Computer" }),
+    );
+    const channel = "linger.local-computer-enrollment.v1";
+    const sender = new BroadcastChannel(channel);
+    const observer = new BroadcastChannel(channel);
+    try {
+      await act(async () => {
+        const delivered = new Promise<void>((resolve) => {
+          observer.onmessage = () => resolve();
+        });
+        sender.postMessage({
+          computerId: "another-worker",
+          tenantId: "tenant-northstar",
+        });
+        await delivered;
+      });
+      act(() => {
+        queryClient.setQueryData(
+          localComputersQueryKey("tenant-northstar"),
+          replacementComputerInventory(),
+        );
+      });
+      expect(await screen.findByText("Computer connected")).toBeVisible();
+    } finally {
+      sender.close();
+      observer.close();
+    }
+  });
+
   it("waits for the exact server when another user's Computer connects first", async () => {
     const runtime = await authenticatedFixture();
     const queryClient = await renderPage(runtime);

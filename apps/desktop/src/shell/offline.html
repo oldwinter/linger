@@ -1593,7 +1593,17 @@
       const $ = (id) => document.getElementById(id);
       const params = new URLSearchParams(location.search);
       const server = params.get("server") ?? "";
-      const error = params.get("error") ?? "";
+      const requestedError = params.get("error") ?? "";
+      const SAFE_ERROR_CODES = {
+        "invalid-server": "invalidServer",
+      };
+      const error =
+        Object.prototype.hasOwnProperty.call(
+          SAFE_ERROR_CODES,
+          requestedError,
+        ) || /^-?ERR_[A-Z0-9_]+$/.test(requestedError)
+          ? requestedError
+          : "";
       const SLOW_LOGS_DELAY_MS = 15000;
       const RETRY_MARKER_KEY = "linger.offline.retryAt";
       const RETRY_MARKER_TTL_MS = 120_000;
@@ -1757,6 +1767,15 @@
         if (restoreFocus) $("reset").focus();
       };
 
+      const safeQueryMessage = (value, fallbackKey) => {
+        const code = typeof value === "string" ? value.trim() : "";
+        const safeKey =
+          code && Object.prototype.hasOwnProperty.call(SAFE_ERROR_CODES, code)
+            ? SAFE_ERROR_CODES[code]
+            : "";
+        return safeKey ? t(safeKey) : t(fallbackKey);
+      };
+
       const setUpdateProgress = (payload) => {
         const { title, detail, percent, tone } =
           payload && typeof payload === "object" ? payload : {};
@@ -1767,7 +1786,8 @@
         document.body.dataset.mode = "updating";
         document.body.dataset.tone =
           tone === "rollback" ? "rollback" : "normal";
-        if (typeof title === "string" && title) $("title").textContent = title;
+        if (typeof title === "string" && title)
+          $("title").textContent = safeQueryMessage(title, "updatingTitle");
         const pct =
           typeof percent === "number" && Number.isFinite(percent)
             ? Math.max(0, Math.min(100, Math.round(percent)))
@@ -1777,10 +1797,11 @@
           $("progress-track").setAttribute("aria-valuenow", String(pct));
         }
         if (typeof detail === "string") {
+          const safeDetail = safeQueryMessage(detail, "updating");
           $("progress-status").textContent =
             pct !== undefined && tone !== "rollback"
-              ? `${detail} · ${pct}%`
-              : detail;
+              ? `${safeDetail} · ${pct}%`
+              : safeDetail;
         }
       };
       window.__lingerSetUpdateProgress = setUpdateProgress;
@@ -1789,8 +1810,14 @@
         const rawPercent = params.get("percent");
         const parsedPercent =
           rawPercent !== null && rawPercent !== "" ? Number(rawPercent) : NaN;
-        const initialTitle = params.get("title") || t("updatingTitle");
-        const initialDetail = params.get("detail") || t("updating");
+        const initialTitle = safeQueryMessage(
+          params.get("title"),
+          "updatingTitle",
+        );
+        const initialDetail = safeQueryMessage(
+          params.get("detail"),
+          "updating",
+        );
         const initialTone =
           params.get("tone") === "rollback" ? "rollback" : "normal";
         if (Number.isFinite(parsedPercent)) {
@@ -1838,7 +1865,9 @@
         $("title").textContent = t("failedTitle");
         $("reason").textContent = t("failedDescription");
         const failedDetail = params.get("failed") ?? "";
-        $("err-pre").textContent = failedDetail;
+        $("err-pre").textContent = failedDetail
+          ? safeQueryMessage(failedDetail, "failedDescription")
+          : "";
         $("err-block").hidden = failedDetail.trim().length === 0;
         if (consumeRecentRetry()) {
           setDisclosureOpen(true);
@@ -1877,13 +1906,17 @@
           $("slow-escape").hidden = false;
         }, SLOW_LOGS_DELAY_MS);
       }
-      // An address that is not one comes as a code, worded here; any other
-      // text that is not a network error code shows as it is.
-      if (error && !error.startsWith("ERR_")) {
-        $("hint").textContent =
-          error === "invalid-server" ? t("invalidServer") : error;
+      // Only the explicit invalid-server code changes the page into editing mode.
+      if (
+        error &&
+        Object.prototype.hasOwnProperty.call(SAFE_ERROR_CODES, error)
+      ) {
+        $("hint").textContent = t(SAFE_ERROR_CODES[error]);
         $("hint").classList.add("invalid");
         if (server) document.body.classList.add("editing");
+      } else if (requestedError && !error) {
+        $("hint").textContent = t("failedDescription");
+        $("hint").classList.add("invalid");
       }
 
       const triggerRetry = () => {

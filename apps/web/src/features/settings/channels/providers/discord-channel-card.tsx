@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import { useT } from "@/i18n/use-translation";
 
+import { normalizeTrimmedString } from "../channel-payload-guards";
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import {
   discordBindingErrorHint,
@@ -72,20 +73,23 @@ export function DiscordChannelCard({
     hideTokenLabel: t(dm.hideToken),
     testConnection: t(dm.testConnection),
     testingConnection: t(dm.testingConnection),
-    formatTestSuccess: (res) =>
-      res.bot_username
-        ? t(dm.testSuccess, { username: res.bot_username })
-        : t(dm.testSuccessNoUsername, {
-            label: res.display_label || t(dm.name),
-          }),
+    formatTestSuccess: (res) => {
+      const username = normalizeTrimmedString(res?.bot_username);
+      if (username) return t(dm.testSuccess, { username });
+      return t(dm.testSuccessNoUsername, {
+        label: normalizeTrimmedString(res?.display_label) || t(dm.name),
+      });
+    },
     saveAndGenerateCode: t(dm.saveAndGenerateCode),
     savingConfig: t(dm.savingConfig),
     cancelUpdateToken: t(dm.cancelUpdateToken),
     pairingCodeHeading: t(dm.pairingCodeHeading),
-    formatPairingInstructions: (username) =>
-      username
-        ? t(dm.pairingCodeInstructions, { username })
-        : t(dm.pairingCodeInstructionsGeneric),
+    formatPairingInstructions: (username) => {
+      const cleanUsername = normalizeTrimmedString(username);
+      return cleanUsername
+        ? t(dm.pairingCodeInstructions, { username: cleanUsername })
+        : t(dm.pairingCodeInstructionsGeneric);
+    },
     copyCode: t(dm.copyCode),
     copied: t(dm.copied),
     formatExpiresIn: (min, sec) => t(dm.expiresIn, { min, sec }),

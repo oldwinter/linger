@@ -80,6 +80,8 @@ public struct MessageAttachmentDTO: Codable, Sendable, Equatable, Hashable, Iden
     public let filename: String
     public let mediaType: String
     public let sizeBytes: Int64
+    public let sha256: String
+    public let available: Bool?
     /// Optional local preview file path for synthetic offline demo mode or freshly uploaded local images.
     public let localPreviewPath: String?
 
@@ -89,6 +91,7 @@ public struct MessageAttachmentDTO: Codable, Sendable, Equatable, Hashable, Iden
         case filename
         case mediaType = "media_type"
         case sizeBytes = "size_bytes"
+        case sha256, available
         case localPreviewPath = "local_preview_path"
     }
 
@@ -119,6 +122,8 @@ public struct MessageAttachmentDTO: Codable, Sendable, Equatable, Hashable, Iden
         filename: String = "",
         mediaType: String = "application/octet-stream",
         sizeBytes: Int64 = 0,
+        sha256: String = "",
+        available: Bool? = nil,
         localPreviewPath: String? = nil
     ) {
         self.documentId = documentId
@@ -126,6 +131,8 @@ public struct MessageAttachmentDTO: Codable, Sendable, Equatable, Hashable, Iden
         self.filename = filename
         self.mediaType = mediaType
         self.sizeBytes = sizeBytes
+        self.sha256 = sha256
+        self.available = available
         self.localPreviewPath = localPreviewPath
     }
 
@@ -136,6 +143,8 @@ public struct MessageAttachmentDTO: Codable, Sendable, Equatable, Hashable, Iden
         self.filename = (try? c.decode(String.self, forKey: .filename)) ?? ""
         self.mediaType = (try? c.decode(String.self, forKey: .mediaType)) ?? "application/octet-stream"
         self.sizeBytes = (try? c.decode(Int64.self, forKey: .sizeBytes)) ?? 0
+        self.sha256 = (try? c.decode(String.self, forKey: .sha256)) ?? ""
+        self.available = try? c.decodeIfPresent(Bool.self, forKey: .available)
         self.localPreviewPath = try? c.decodeIfPresent(String.self, forKey: .localPreviewPath)
     }
 }

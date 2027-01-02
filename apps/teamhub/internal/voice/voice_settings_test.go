@@ -461,3 +461,32 @@ func TestSpokenAndOutputLanguageDecouplingAndDispatchPropagation(t *testing.T) {
 		t.Fatalf("unexpected local dispatch config: %+v", localRes.Dispatch)
 	}
 }
+
+func TestAudioRetentionPolicyDefaultsAndSixTiers(t *testing.T) {
+	t.Parallel()
+
+	defaults := defaultVoiceSettings()
+	if defaults.AudioRetentionPolicy != AudioRetentionForever {
+		t.Fatalf("default AudioRetentionPolicy = %q, want %q", defaults.AudioRetentionPolicy, AudioRetentionForever)
+	}
+
+	valid := []string{
+		AudioRetentionDontSave,
+		AudioRetention1D,
+		AudioRetention3D,
+		AudioRetention7D,
+		AudioRetention30D,
+		AudioRetentionForever,
+	}
+	for _, tier := range valid {
+		normalized, err := NormalizeAudioRetentionPolicy(" " + tier + " ")
+		if err != nil || normalized != tier {
+			t.Fatalf("NormalizeAudioRetentionPolicy(%q) = (%q, %v), want (%q, nil)", tier, normalized, err, tier)
+		}
+	}
+	for _, invalid := range []string{"", "0d", "14d", "90d", "delete", "FOREVER"} {
+		if _, err := NormalizeAudioRetentionPolicy(invalid); !errors.Is(err, ErrInvalidVoiceSettings) {
+			t.Fatalf("NormalizeAudioRetentionPolicy(%q) err = %v, want ErrInvalidVoiceSettings", invalid, err)
+		}
+	}
+}

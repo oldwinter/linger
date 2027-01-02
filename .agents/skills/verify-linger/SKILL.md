@@ -1,6 +1,6 @@
 ---
 name: verify-linger
-description: Verify Linger user journeys with existing automatic tests, natural-language scenarios, and retained evidence across Web, Desktop client, Local Installer, Local Computer, and Local Models/BYOK (Linux, macOS, Windows). Use after behavior changes, to reproduce a workflow, or for core product acceptance.
+description: "Run full Linger product acceptance journeys (Web, Desktop, Installer, Local Computer, Local Models/BYOK across OSes) with retained evidence."
 ---
 
 # Verify Linger

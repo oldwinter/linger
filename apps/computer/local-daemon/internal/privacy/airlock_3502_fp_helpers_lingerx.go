@@ -38,8 +38,26 @@ func isBenignAllWordOrIdentControlExemption3502(sub []string, decoded []byte) bo
 			}
 		}
 	}
+	// Allow non-empty CamelCase / UPPER_SNAKE / mixed-word chains (e.g.
+	// "ExpiresAt: sess.lastAccessed.Add(v.ttl)," or UPPER_SNAKE import lists)
+	// that are already proven allWordOrIdent && !hasPadOrStdSym && !narrow,
+	// while still blocking uniform/repetitive short A..G binary disguises.
 	if upperCount == 0 {
-		return false
+		distinct := false
+		hasLen5 := false
+		allShortLowLead := true
+		for i, tok := range sub {
+			if i > 0 && tok != sub[0] {
+				distinct = true
+			}
+			if len(tok) >= 5 {
+				hasLen5 = true
+			}
+			if len(tok) > 4 || tok[0] < 'A' || tok[0] > 'G' {
+				allShortLowLead = false
+			}
+		}
+		return (distinct || (len(sub[0]) >= 6 && sub[0][0] >= 'a' && sub[0][0] <= 'z')) && hasLen5 && !allShortLowLead
 	}
 	if upperCount == len(sub) && allUpperSameLen && firstUpperLen <= 8 {
 		return false
@@ -108,7 +126,7 @@ func isBenignStandaloneSlashRun3502(sub []string) bool {
 // base64 reference image + prompt"), avoiding false opaque_binary_base64 blocks
 // while still decoding for secrets and binary magic.
 func isBenignStandalonePlusProseRun3502(run []string) bool {
-	if len(run) < 3 {
+	if len(run) < 2 {
 		return false
 	}
 	standalonePlus := 0
@@ -123,11 +141,13 @@ func isBenignStandalonePlusProseRun3502(run []string) bool {
 		}
 		if isSpaceSplitBenignWordOrIdent3366(tok) ||
 			isBenignStructuredAlphaWord3386(tok) ||
-			isSimpleStructuredIdentToken3378(tok) {
+			isSimpleStructuredIdentToken3378(tok) ||
+			isBenignTwoWordTechPascal3464(tok) ||
+			isBenignAcronymLowerPascal3502(tok) {
 			benignCount++
 		}
 	}
-	return standalonePlus > 0 && benignCount*2 >= len(run)
+	return standalonePlus > 0 && benignCount > 0 && benignCount*2 >= len(run)
 }
 
 // isBenignAcronymLowerPascal3502 structurally matches short acronym-prefixed
@@ -257,7 +277,7 @@ func isBenignDottedCodeIdent3502(token string) bool {
 			isBenignTwoWordTechPascal3464(s) ||
 			isBenignAcronymLowerPascal3502(s)
 	}
-	return isIdent(lhs) && isIdent(rhs)
+	return (isIdent(lhs) || isBenignNumeronym3595(lhs)) && isIdent(rhs)
 }
 
 // isBenignStructuredCSVToken3502 matches structured developer/CSV cell tokens
@@ -358,21 +378,71 @@ func looksLikeBenignSlashToken3502(tok string) bool {
 	}
 	trimmed := tok[lo:hi]
 	if strings.IndexByte(trimmed, '/') < 0 {
-		return false
+		// FP-9 & FP-10: recognize single-segment Unix roots ("/home", "/users",
+		// "/tmp", "/opt") and trailing-slash directory names ("knowledge/",
+		// "timeline/", "session_summaries/") with a single slash on one edge
+		// only, strictly pure lowercase/snake_case without monotone repeats.
+		singleEdgeSlash := (lo == 1 && hi == n) || (lo == 0 && hi == n-1)
+		if !singleEdgeSlash || len(trimmed) < 3 || len(trimmed) > 32 {
+			return false
+		}
+		c0 := trimmed[0]
+		if c0 < 'a' || c0 > 'z' {
+			return false
+		}
+		allSame := true
+		hasVowel := isASCIIVowelOrY3290(c0)
+		hasUnder := false
+		for i := 1; i < len(trimmed); i++ {
+			c := trimmed[i]
+			if c != c0 {
+				allSame = false
+			}
+			if c >= 'a' && c <= 'z' {
+				if isASCIIVowelOrY3290(c) {
+					hasVowel = true
+				}
+				continue
+			}
+			if c == '_' {
+				hasUnder = true
+				continue
+			}
+			if c >= '0' && c <= '9' && hasUnder {
+				continue
+			}
+			return false
+		}
+		if allSame || (len(trimmed) >= 4 && !hasVowel) {
+			return false
+		}
+		if hasUnder {
+			return isSafeSnakeCaseCodeIdentifier3305(trimmed) || isBenignLowerKVValueFast3595(trimmed)
+		}
+		return true
 	}
 	parts := 0
+	strongWordParts := 0
+	shortTagParts := 0
 	segStart := 0
 	for i := 0; i <= len(trimmed); i++ {
 		if i < len(trimmed) && trimmed[i] != '/' {
 			continue
 		}
+		seg := trimmed[segStart:i]
 		parts++
-		if !isBenignPathSegmentFast3502(trimmed[segStart:i]) {
+		if isBenignPathSegmentFast3502(seg) {
+			if len(seg) >= 5 && (isOrdinaryProseWord(seg) || isTitleCasePlusAcronym3338(seg) || isCamelCaseCodeIdentifier(seg)) {
+				strongWordParts++
+			}
+		} else if len(seg) == 2 && seg[0] >= 'A' && seg[0] <= 'Z' && seg[1] >= '0' && seg[1] <= '9' {
+			shortTagParts++
+		} else {
 			return false
 		}
 		segStart = i + 1
 	}
-	return parts >= 2
+	return parts >= 2 && (shortTagParts == 0 || strongWordParts >= 1)
 }
 
 // isBenignPathSegmentFast3502 fast-paths simple lowercase/digit path segments
@@ -665,7 +735,7 @@ func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) 
 		if !hasPlusEq && (start == 0 || input[start] == '/') && isFastLowerSlashPath3502(raw) {
 			continue
 		}
-		if isBenignSlashPath(input, start, end, raw) {
+		if isBenignSlashPath(input, start, end, raw) || isBenignSRISpanInInput3595(input, start, end) {
 			continue
 		}
 		if hasHighEntropyShapeSampled(candidate, minEntropy) {
@@ -823,7 +893,7 @@ func probeDelimRunMixedB64Seps3502(
 func isMixedChunkBenignToken3502(tok string) bool {
 	n := len(tok)
 	if n <= 1 {
-		return true
+		return false
 	}
 	if n <= 64 {
 		c0 := tok[0]

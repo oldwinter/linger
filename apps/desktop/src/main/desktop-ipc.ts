@@ -51,6 +51,8 @@ import {
   registerDeveloperModeIpc,
   type DesktopDeveloperModeHost,
 } from "./desktop-ipc-developer-mode.js";
+import { registerIntranetTunnelIpc } from "./desktop-ipc-intranet-tunnel-lingerx.js";
+import { registerRelayChainIpc } from "./desktop-ipc-relay-chain-lingerx.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
 import {
   type DockVisibilityLingerxModule,
@@ -574,6 +576,7 @@ export class DesktopIpcModule implements Module {
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
   readonly #shellVersion: string | undefined;
+  readonly #tunnelControlToken: (() => string | undefined) | undefined;
   readonly #isLocalMode: (() => Promise<boolean> | boolean) | undefined;
   // Whether the IMessage module runs (macOS only).
   readonly #imessage: boolean;
@@ -616,6 +619,7 @@ export class DesktopIpcModule implements Module {
     badge?: DesktopBadgeHost;
     defaultDisplayName: string;
     shellVersion?: string;
+    tunnelControlToken?: () => string | undefined;
     isLocalMode?: () => Promise<boolean> | boolean;
     permissions?: DesktopPermissionHost;
     tray?: DesktopTrayHost;
@@ -652,6 +656,7 @@ export class DesktopIpcModule implements Module {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
     this.#shellVersion = options.shellVersion;
+    this.#tunnelControlToken = options.tunnelControlToken;
     this.#isLocalMode = options.isLocalMode;
     this.#imessage = options.imessage ?? false;
     this.dependsOn = [
@@ -911,6 +916,23 @@ export class DesktopIpcModule implements Module {
       localServer?.ownsWindow(ctx.config.get().serverUrl) ??
       Promise.resolve(false);
     handle(IPC.localServerOwned, owns);
+    registerIntranetTunnelIpc(handle, {
+      owns,
+      serverUrl: () => ctx.config.get().serverUrl,
+      token: () => this.#tunnelControlToken?.(),
+    });
+    registerRelayChainIpc(handle, {
+      owns,
+      serverUrl: () => ctx.config.get().serverUrl,
+      token: () => this.#tunnelControlToken?.(),
+      storageDir: () =>
+        this.#aboutHost?.localHomeDir?.() ??
+        localServer?.home ??
+        (typeof app?.getPath === "function"
+          ? app.getPath("userData")
+          : undefined),
+      getSafeStorage: () => safeStorage,
+    });
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),
     );

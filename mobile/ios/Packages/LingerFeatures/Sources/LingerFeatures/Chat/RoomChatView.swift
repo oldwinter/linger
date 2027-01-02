@@ -333,7 +333,7 @@ public struct RoomChatView: View {
                 )
             }
         }
-        .background(colors.hubDetail.ignoresSafeArea())
+        .background(colors.canvasChat.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .accessibilityHidden(drawerOpen)
         .overlay {
@@ -747,44 +747,67 @@ public struct RoomChatView: View {
         let fallback = TownL10n.string(isThreadView ? "chat_actions_thread_title" : "rooms_title", language: language)
         let roomName = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = roomName.isEmpty ? fallback : roomName
-        return HStack(spacing: 0) {
-            if showBackButton {
-                HubBackButton(onBack: onBackOverride,
-                              labelKey: store.activeTab == .live ? "ios_live_return_live_a11y" : "chat_back_a11y",
-                              drawerOpen: drawerOpen)
-            }
-            Button {
-                guard let workspace, workspace === store.currentWorkspace else { return }
-                inspectorWorkspace = workspace
-            } label: {
-                VStack(spacing: 2) {
-                    Text(bot?.name ?? title).font(.callout.weight(.semibold))
-                        .lineLimit(1).truncationMode(.middle)
-                    let status = store.hubStatus(roomId)
-                    Text(bot == nil || room?.isDirect == true ? status : [title, status].joined(separator: " · "))
-                        .font(.caption).foregroundStyle(colors.hubHint).lineLimit(1).truncationMode(.middle)
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                if showBackButton {
+                    HubBackButton(onBack: onBackOverride,
+                                  labelKey: store.activeTab == .live ? "ios_live_return_live_a11y" : "chat_back_a11y",
+                                  drawerOpen: drawerOpen)
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.leading, hasTabs ? 36 : 0)
-                .contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            chatMenu(workspace: workspace)
-            if hasTabs {
-                Button { setDrawer(true) } label: {
-                    Text(tabs.count.formatted()).font(.footnote.weight(.medium))
-                        .frame(minWidth: 22, minHeight: 22)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.5))
-                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                Button {
+                    guard let workspace, workspace === store.currentWorkspace else { return }
+                    inspectorWorkspace = workspace
+                } label: {
+                    VStack(spacing: 2) {
+                        Text(bot?.name ?? title)
+                            .font(TownTypography.subScreenTitle)
+                            .foregroundStyle(colors.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        let status = store.hubStatus(roomId)
+                        Text(bot == nil || room?.isDirect == true ? status : [title, status].joined(separator: " · "))
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: TownSpacing.touchTarget)
+                    .padding(.leading, hasTabs ? 32 : 0)
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                chatMenu(workspace: workspace)
+                if hasTabs {
+                    Button { setDrawer(true) } label: {
+                        Text(tabs.count.formatted())
+                            .font(TownTypography.badge.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(colors.ink)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .padding(.horizontal, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(colors.muted)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .stroke(colors.borderStrong, lineWidth: 0.75)
+                                    )
+                            )
+                            .frame(minWidth: TownSpacing.touchTarget, minHeight: TownSpacing.touchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityFocused($countFocused)
+                    .accessibilityIdentifier("chat.sessions")
+                    .accessibilityLabel(store.hubText("sessions"))
+                    .accessibilityValue(tabs.count.formatted())
                 }
-                .buttonStyle(.plain)
-                .accessibilityFocused($countFocused)
-                .accessibilityIdentifier("chat.sessions")
-                .accessibilityLabel(store.hubText("sessions"))
-                .accessibilityValue(tabs.count.formatted())
             }
+            .foregroundStyle(colors.ink)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(colors.canvasChat)
+            TownHairline(color: colors.dividerInset)
         }
-        .foregroundStyle(colors.ink).padding(.horizontal, 5).padding(.vertical, 3)
-        .background(colors.hubDetail)
     }
 
     private func chatMenu(workspace: WorkspaceLease?) -> some View {
@@ -958,40 +981,44 @@ public struct RoomChatView: View {
         let capturedRunId = activeRun?.runId
         let capturedRequestId = stopPhase == .retryRequired ? matchedStop?.requestId : nil
         let capturedVisitEpoch = store.runStopVisitEpoch
-        return HStack(spacing: 8) {
-            ProgressView()
-                .scaleEffect(0.75)
-                .tint(colors.info)
-            Text(TownL10n.format("ios_chat_streaming_status", language: language, activeName))
-                .font(TownTypography.badge.weight(.medium))
-                .foregroundStyle(colors.inkSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Button {
-                guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
-                Task {
-                    await store.stopGenerating(
-                        roomId: roomId,
-                        targetRunId: capturedRunId,
-                        expectedRequestId: capturedRequestId,
-                        visitEpoch: capturedVisitEpoch,
-                        workspace: workspace
-                    )
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(colors.warn)
+                    .frame(width: 7, height: 7)
+                Text(TownL10n.format("ios_chat_streaming_status", language: language, activeName))
+                    .font(TownTypography.meta.weight(.medium))
+                    .foregroundStyle(colors.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    guard stopPhase != .stopping, let workspace, workspace === store.currentWorkspace else { return }
+                    Task {
+                        await store.stopGenerating(
+                            roomId: roomId,
+                            targetRunId: capturedRunId,
+                            expectedRequestId: capturedRequestId,
+                            visitEpoch: capturedVisitEpoch,
+                            workspace: workspace
+                        )
+                    }
+                } label: {
+                    Text(stopLabel)
+                        .font(TownTypography.badge.weight(.semibold))
+                        .foregroundStyle(stopPhase == .retryRequired ? colors.onFill : colors.danger)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(stopPhase == .retryRequired ? colors.danger : colors.dangerSoft))
+                        .frame(minHeight: TownSpacing.touchTarget)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Text(stopLabel)
-                    .font(TownTypography.badge.weight(.semibold))
-                    .foregroundStyle(stopPhase == .retryRequired ? colors.onPrimary : colors.danger)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(stopPhase == .retryRequired ? colors.danger : colors.dangerSoft))
+                .buttonStyle(.plain)
+                .disabled(stopPhase == .stopping)
             }
-            .buttonStyle(.plain)
-            .disabled(stopPhase == .stopping)
+            .padding(.horizontal, 16)
+            .background(colors.surface)
+            TownHairline(color: colors.dividerInset)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 7)
-        .background(colors.attentionSurface)
     }
 
     private func readOnlyNoticeBanner(text: String, actionTitle: String, onAction: @escaping () -> Void) -> some View {
@@ -1052,7 +1079,7 @@ public struct RoomChatView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             if detail.hasMore {
                                 loadEarlierControl(firstMessageId: messages.first?.id, workspace: workspace, proxy: proxy)
                             }
@@ -1149,6 +1176,7 @@ public struct RoomChatView: View {
                                         runSummary(run)
                                     }
                                 }
+                                .padding(.top, TownChatRhythm.topSpacing(isFirst: index == 0, groupedWithPrevious: sameAuthorAsPrev))
                                 .padding(.vertical, isHighlighted ? 4 : 0)
                                 .background(
                                     RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
@@ -1172,7 +1200,7 @@ public struct RoomChatView: View {
                                 }
                         }
                         .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                        .padding(.top, 16)
                         .padding(.bottom, 16)
                     }
                     .scrollDismissesKeyboard(.interactively)
@@ -1182,7 +1210,7 @@ public struct RoomChatView: View {
                 if scrollState.showsJumpToLatest {
                     Button {
                         let target = scrollState.jumpToLatest()
-                        withAnimation(.easeOut(duration: 0.24)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
                             proxy.scrollTo(target, anchor: .bottom)
                         }
                     } label: {
@@ -1200,14 +1228,17 @@ public struct RoomChatView: View {
                         .background(
                             Capsule()
                                 .fill(colors.surfaceElevated)
-                                .overlay(Capsule().stroke(colors.borderHairline, lineWidth: 0.75))
-                                .shadow(color: Color.black.opacity(colors.isDark ? 0.35 : 0.12), radius: 8, x: 0, y: 3)
+                                .overlay(Capsule().stroke(colors.borderStrong, lineWidth: colors.isDark ? 0.75 : 0.5))
+                                .shadow(color: Color.black.opacity(colors.isDark ? 0.0 : 0.10), radius: 6, x: 0, y: 2)
                         )
+                        .frame(minWidth: TownSpacing.touchTarget, minHeight: TownSpacing.touchTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .padding(.bottom, 12)
+                    .sensoryFeedback(.selection, trigger: scrollState.isAtBottom)
+                    .padding(.bottom, 8)
                     .accessibilityLabel(TownL10n.string("chat_actions_scroll_to_bottom_a11y", language: language))
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
             .onAppear {
@@ -1359,15 +1390,15 @@ public struct RoomChatView: View {
         return VStack(alignment: .leading, spacing: 5) {
             if !groupedWithPrevious {
                 HStack(spacing: 6) {
-                    HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 21)
+                    HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 22)
                     Text(speaker?.name ?? message.author.displayName)
                         .font(TownTypography.meta.weight(.medium))
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
                         Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                            .font(.system(size: 11))
+                            .font(TownTypography.badge)
                             .monospacedDigit()
-                            .foregroundStyle(colors.inkSubtle)
+                            .foregroundStyle(colors.inkMuted)
                     }
                 }
             }
@@ -1403,7 +1434,7 @@ public struct RoomChatView: View {
                     }
                 )
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
             .contextMenu {
                 messageContextMenuItems(for: message, isOwn: false, workspace: workspace)
             }
@@ -1426,9 +1457,8 @@ public struct RoomChatView: View {
         workspace: WorkspaceLease?,
         proxy: ScrollViewProxy
     ) -> some View {
-        let bubbleBg = colors.hubPanel
-        let bubbleInk = colors.ink
-        let isLightSurf = !colors.isDark
+        let bubbleBg = colors.bubbleOwn
+        let bubbleInk = colors.bubbleOwnInk
 
         return HStack {
             Spacer(minLength: 44)
@@ -1446,12 +1476,7 @@ public struct RoomChatView: View {
                     if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         TownMarkdownView(
                             markdown: message.displayText,
-                            style: .own(
-                                colors: colors,
-                                bubbleBg: bubbleBg,
-                                bubbleInk: bubbleInk,
-                                isLightSurface: isLightSurf
-                            ),
+                            style: .own(colors: colors),
                             mentions: message.mentionTokens,
                             onCopyCode: { _ in
                                 store.showToast(TownL10n.string("common_copied", language: language))
@@ -1460,11 +1485,15 @@ public struct RoomChatView: View {
                     }
                     attachments(for: message, ink: bubbleInk, muted: bubbleInk.opacity(0.78), background: bubbleInk.opacity(0.12))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
                 .background(
-                    RoundedRectangle(cornerRadius: TownRadius.bubble, style: .continuous)
+                    RoundedRectangle(cornerRadius: TownRadius.bubbleOwn, style: .continuous)
                         .fill(bubbleBg)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TownRadius.bubbleOwn, style: .continuous)
+                                .stroke(colors.bubbleOwnBorder, lineWidth: 0.5)
+                        )
                 )
                 .contextMenu {
                     messageContextMenuItems(for: message, isOwn: true, workspace: workspace)
@@ -1495,9 +1524,9 @@ public struct RoomChatView: View {
 
                 if showTimestamp && !message.createdAt.isEmpty {
                     Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                        .font(.system(size: 10.5))
+                        .font(TownTypography.badge)
                         .monospacedDigit()
-                        .foregroundStyle(colors.inkSubtle)
+                        .foregroundStyle(colors.inkMuted)
                         .padding(.trailing, 2)
                 }
             }
@@ -1517,9 +1546,9 @@ public struct RoomChatView: View {
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
                         Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                            .font(.system(size: 11))
+                            .font(TownTypography.badge)
                             .monospacedDigit()
-                            .foregroundStyle(colors.inkSubtle)
+                            .foregroundStyle(colors.inkMuted)
                     }
                 }
 
@@ -1811,6 +1840,12 @@ public struct RoomChatView: View {
         if !message.attachments.isEmpty, let workspace = store.attachmentOwner(roomId: roomId, message: message) {
             MessageAttachmentsView(
                 store: store, workspace: workspace, attachments: message.attachments,
+                target: message.targetComputerId,
+                onSwitch: {
+                    guard workspace === store.attachmentWorkspace else { return }
+                    Task { await store.refreshTargetComputers(workspace: workspace) }
+                    showTargetComputerPicker = true
+                },
                 ink: ink, muted: muted, tileBackground: background,
                 onOpenLightbox: { lightboxItem = $0 },
                 onShareAttachment: { attachment in

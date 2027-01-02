@@ -49,6 +49,32 @@ export class Backdrop {
     return this.blur;
   }
 
+  /**
+   * Precompile the blur quad shader and the scene's offscreen render-target
+   * material variants during an idle slice using synchronous `compile()`
+   * (triggering `KHR_parallel_shader_compile` without Three.js's uncancellable
+   * `compileAsync` polling timer) so entering the first closeup never stalls.
+   */
+  warmup(renderer: T.WebGLRenderer, scene: T.Scene, camera: T.Camera) {
+    if (typeof renderer.compile !== "function") return;
+    const blur = this.ensureBlur();
+    const canSwapTarget =
+      typeof renderer.getRenderTarget === "function" &&
+      typeof renderer.setRenderTarget === "function";
+    const prevTarget = canSwapTarget ? renderer.getRenderTarget() : null;
+    const tempTarget = canSwapTarget ? new T.WebGLRenderTarget(1, 1) : null;
+    try {
+      if (tempTarget) renderer.setRenderTarget(tempTarget);
+      renderer.compile(blur, camera);
+      renderer.compile(scene, camera);
+    } catch {
+      // Ignore transient context loss or mock renderer limitations.
+    } finally {
+      if (canSwapTarget) renderer.setRenderTarget(prevTarget);
+      tempTarget?.dispose();
+    }
+  }
+
   render(
     renderer: T.WebGLRenderer,
     scene: T.Scene,

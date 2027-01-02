@@ -126,10 +126,21 @@ func (d *HybridDetector) LocalClassifier() LocalClassifier {
 // (when configured) the optional local classifier. Local classifier errors never
 // fail detection; instead DetectResult.ClassifierDegraded is set to true.
 func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
+	return d.detectWithMask3668(ctx, text, nil)
+}
+
+func (d *HybridDetector) detectWithMask3668(ctx context.Context, text string, mask *bytePresenceMask3668) DetectResult {
 	if text == "" {
 		return DetectResult{}
 	}
-	excluded := placeholderRanges(text)
+	if mask == nil && len(text) >= byteMaskMinBytes3668 {
+		computed := computeBytePresenceMask3668(text)
+		mask = &computed
+	}
+	var excluded []byteRange
+	if mask == nil || mask.hasByte('{') {
+		excluded = placeholderRanges(text)
+	}
 
 	d.mu.RLock()
 	glossary := append([]GlossaryEntry(nil), d.glossary...)
@@ -141,15 +152,29 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	d.mu.RUnlock()
 
 	var raw []Finding
-	raw = append(raw, detectPEMPrivateKeys(text)...)
-	raw = append(raw, detectTokenAndAssignmentSecrets(text, enableHighEntropy, minLen, minEntropy)...)
-	if enableHighEntropy {
+	if mask == nil || (mask.hasByte('-') && mask.hasByte('B')) {
+		raw = append(raw, detectPEMPrivateKeys(text)...)
+	}
+	raw = append(raw, detectTokenAndAssignmentSecretsWithMask3668(text, enableHighEntropy, minLen, minEntropy, mask)...)
+	if enableHighEntropy && (mask == nil || mask.hasByte('/')) {
 		raw = append(raw, detectSlashBase64HighEntropy(text, minLen, minEntropy)...)
 	}
-	raw = append(raw, detectInternalIPs(text)...)
-	raw = append(raw, detectEmails(text)...)
-	if hasASCIIDigitSIMD3432(text) {
-		raw = append(raw, detectSSNs(text)...)
+	var hasDigit bool
+	if mask != nil {
+		hasDigit = mask.hasDigit()
+	} else {
+		hasDigit = hasASCIIDigitSIMD3432(text)
+	}
+	if hasDigit && (mask == nil || mask.hasByte('.')) {
+		raw = append(raw, detectInternalIPs(text)...)
+	}
+	if mask == nil || mask.hasByte('@') {
+		raw = append(raw, detectEmails(text)...)
+	}
+	if hasDigit {
+		if mask == nil || mask.hasByte('-') {
+			raw = append(raw, detectSSNs(text)...)
+		}
 		hasCC, hasCN, hasPhone := scanDigitPIICandidates3502(text)
 		if hasCC {
 			raw = append(raw, detectCreditCards(text)...)
@@ -165,7 +190,9 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
 	}
-	raw = append(raw, d.detectZeroWidthStripped(text, glossary, regexMatcher, enableHighEntropy, minLen, minEntropy)...)
+	if mask == nil || !mask.isAllCleanASCIIAndWS() {
+		raw = append(raw, d.detectZeroWidthStripped(text, glossary, regexMatcher, enableHighEntropy, minLen, minEntropy)...)
+	}
 
 	result := DetectResult{}
 	if classifier != nil {

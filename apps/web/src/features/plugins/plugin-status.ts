@@ -1,4 +1,5 @@
 import { computersMessages } from "@/features/local-computer/computers.messages";
+import { normalizeConnectorAuthorization } from "@/features/local-computer/local-plugin";
 import type {
   TeamHubLocalComputerPlugin,
   TeamHubPluginConnector,
@@ -23,7 +24,10 @@ export function connectorState(
   )
     return "disabled";
   if (!online) return "offline";
-  const { authorization, status, tool_count } = connector;
+  const authorization = normalizeConnectorAuthorization(
+    connector.authorization,
+  );
+  const { status, tool_count } = connector;
   if (connector.authorization_attempt === "pending") return "pending";
   if (
     connector.authorization_attempt === "failed" &&
@@ -37,7 +41,10 @@ export function connectorState(
   if (authorization && authorization !== "ready") return authorization;
   if (status === "not_installed") return "missing";
   if (status === "authentication_required")
-    return plugin.allowed_env.some((field) => field.secret && field.required)
+    return Array.isArray(plugin.allowed_env) &&
+      plugin.allowed_env.some(
+        (field) => field && field.secret && field.required,
+      )
       ? "setup"
       : "signIn";
   if (!tool_count) return "unavailable";
@@ -67,6 +74,12 @@ export const connectorLabels = {
   connected: m.statusConnected,
   available: m.statusAvailable,
 } satisfies Record<ConnectorState, unknown>;
+
+export function connectorLabel(state: ConnectorState) {
+  return typeof state === "string" && Object.hasOwn(connectorLabels, state)
+    ? connectorLabels[state]
+    : connectorLabels.unavailable;
+}
 
 export function canDisconnect(connector: TeamHubPluginConnector) {
   return connector.transport === "http" && connector.has_saved_grant === true;

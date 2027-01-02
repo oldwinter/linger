@@ -1298,6 +1298,23 @@ export class RunnerGateway
     return this.#herdrCore.onComputerDisconnected(listener);
   }
 
+  /** Restrict local model discovery to connected Computers of this exact owner. */
+  onlineOwnerPiComputers(tenantId: string, ownerActorId: string): string[] {
+    const ids: string[] = [];
+    for (const connection of this.#connections.allConnections()) {
+      if (
+        connection.tenantOwners.get(tenantId) === ownerActorId &&
+        this.#connections.isLocalRuntimeExecutionReady(
+          connection.runnerId,
+          "pi",
+        ) &&
+        this.supportsModelInvokeModel(connection.runnerId)
+      )
+        ids.push(connection.runnerId);
+    }
+    return ids;
+  }
+
   /** Latest local model library snapshot reported by a connected Computer. */
   localModelsSnapshot(computerId: string): LocalModelsSnapshot | undefined {
     const connection = this.#connections.getConnection(computerId);

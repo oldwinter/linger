@@ -20,6 +20,14 @@ import {
   verifyConfinedLinkedWorktreeAdmin,
 } from "./git-hardening-includes.js";
 import {
+  parseStrictGitDirPointerString,
+  parseStrictSingleLinePointerBytes,
+} from "./git-hardening-metadata.js";
+import {
+  resolvePointerPathNoLexicalCollapseAsync,
+  runWithTrustedWorktreesBase,
+} from "./git-hardening-pointer-resolve.js";
+import {
   DANGEROUS_CONFIG_PROBE_REGEX,
   GIT_CONFIG_PROBE_MAX_BUFFER,
   GIT_CONFIG_PROBE_TIMEOUT_MS,
@@ -40,14 +48,16 @@ import {
   type GitConfigPair,
 } from "./git-hardening-policy.js";
 import {
-  validateRepoDotGitBoundary,
+  validateRepoDotGitBoundary as validateRepoDotGitBoundaryRaw,
   validateRepoLocalCoreWorktree,
-  verifyConfinedGitTopLevel,
-  verifyConfinedWorktreeMainRoot,
+  verifyConfinedGitTopLevel as verifyConfinedGitTopLevelRaw,
+  verifyConfinedWorktreeMainRoot as verifyConfinedWorktreeMainRootRaw,
+  type DotGitBoundaryValidationResult,
 } from "./git-hardening-worktree.js";
 import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
+  readConfinedRegularFileAsync,
 } from "./workspace-path-guard.js";
 
 export {
@@ -63,13 +73,53 @@ export {
   hardenedGitPrefixArgs,
   isRegisteredLinkedWorktreeSync,
   staticHardenedGitConfigPairs,
-  validateRepoDotGitBoundary,
-  verifyConfinedGitTopLevel,
   verifyConfinedLinkedWorktreeAdmin,
-  verifyConfinedWorktreeMainRoot,
+  type DotGitBoundaryValidationResult,
   type DynamicGitConfigResult,
   type GitConfigPair,
 };
+
+export interface RepoDotGitBoundaryOptions {
+  readonly trustedWorktreesBase?: string;
+}
+
+export function validateRepoDotGitBoundary(
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: RepoDotGitBoundaryOptions,
+): Promise<DotGitBoundaryValidationResult> {
+  return runWithTrustedWorktreesBase(options?.trustedWorktreesBase, () =>
+    validateRepoDotGitBoundaryRaw(cwd, platform),
+  );
+}
+
+export function verifyConfinedGitTopLevel(
+  candidateReal: string,
+  topReal: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: RepoDotGitBoundaryOptions,
+): Promise<string | undefined> {
+  return runWithTrustedWorktreesBase(options?.trustedWorktreesBase, () =>
+    verifyConfinedGitTopLevelRaw(candidateReal, topReal, platform),
+  );
+}
+
+export function verifyConfinedWorktreeMainRoot(
+  candidateReal: string,
+  topReal: string,
+  mainCandidateReal?: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: RepoDotGitBoundaryOptions,
+): Promise<string | undefined> {
+  return runWithTrustedWorktreesBase(options?.trustedWorktreesBase, () =>
+    verifyConfinedWorktreeMainRootRaw(
+      candidateReal,
+      topReal,
+      mainCandidateReal,
+      platform,
+    ),
+  );
+}
 
 const execFileAsync = promisify(execFile);
 const MAX_GITDIR_FILE_BYTES = 4096;
@@ -107,6 +157,7 @@ export interface GitConfigProbeOptions {
   readonly exactEnv?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
   readonly probeSession?: GitHardeningSession;
+  readonly trustedWorktreesBase?: string;
 }
 
 /** Parses NUL-delimited `--name-only -z` config keys into neutralizing `-c` overrides. */
@@ -416,14 +467,30 @@ export async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
     ) {
       return false;
     }
-    const raw = (await fsp.readFile(dotGit, "utf8")).trim();
-    if (!raw.startsWith("gitdir:")) return false;
-    const target = raw.slice("gitdir:".length).trim();
-    if (!target) return true;
-    const resolved = path.isAbsolute(target)
-      ? target
-      : path.resolve(cwd, target);
-    return !(await statKind(resolved, "dir"));
+    const readRes = await readConfinedRegularFileAsync(
+      dotGit,
+      MAX_GITDIR_FILE_BYTES,
+    );
+    if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
+      return false;
+    }
+    const line = parseStrictSingleLinePointerBytes(readRes.bytes);
+    if (line === undefined || !line.startsWith("gitdir:")) return false;
+    const target = parseStrictGitDirPointerString(line);
+    if (target === undefined) return false;
+    const cwdReal = normalizePlatformPath(
+      await fsp.realpath(cwd),
+      process.platform,
+    );
+    const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+      cwdReal,
+      target,
+      process.platform,
+    );
+    if (!resolved.ok) {
+      return resolved.kind === "not_found" && !resolved.traversedNonRootSymlink;
+    }
+    return !(await statKind(resolved.resolvedReal, "dir"));
   } catch {
     return false;
   }
@@ -534,6 +601,7 @@ async function runDynamicGitConfigProbe(
   env: NodeJS.ProcessEnv,
   timeout: number,
   session?: GitHardeningSession,
+  trustedWorktreesBase?: string,
 ): Promise<DynamicGitConfigResult> {
   if (await hasBrokenGitDirFile(cwd)) {
     return {
@@ -542,7 +610,9 @@ async function runDynamicGitConfigProbe(
       invalidGitDir: true,
     };
   }
-  const boundary = await validateRepoDotGitBoundary(cwd, platform);
+  const boundary = await validateRepoDotGitBoundary(cwd, platform, {
+    trustedWorktreesBase,
+  });
   if (!boundary.ok) return boundary;
   if (session) session.probeSpawns += 1;
   try {
@@ -607,21 +677,25 @@ export async function probeDynamicGitConfigOverrides(
   const env = options?.exactEnv ?? hardenedGitEnv(options?.env);
   const timeout = options?.timeoutMs ?? GIT_CONFIG_PROBE_TIMEOUT_MS;
   const session = options?.probeSession;
+  const trustedBase = options?.trustedWorktreesBase;
+  const runProbe = () =>
+    runDynamicGitConfigProbe(cwd, platform, env, timeout, session, trustedBase);
+  if (!session) return runProbe();
 
-  if (!session) return runDynamicGitConfigProbe(cwd, platform, env, timeout);
-
-  const key = probeSessionCacheKey(cwd, platform, env, timeout);
-  const cached = session.asyncProbes.get(key);
+  const baseKey = probeSessionCacheKey(cwd, platform, env, timeout);
+  const exactKey = trustedBase ? `${baseKey}\0${trustedBase}` : baseKey;
+  const cached = session.asyncProbes.get(exactKey);
   if (cached) return cached;
 
-  const pending = runDynamicGitConfigProbe(
-    cwd,
-    platform,
-    env,
-    timeout,
-    session,
-  );
-  session.asyncProbes.set(key, pending);
+  // A prior probe with no trustedWorktreesBase is strictly more restrictive:
+  // if it already succeeded, reuse its overrides without a second git spawn.
+  const stricterCached = trustedBase
+    ? session.asyncProbes.get(baseKey)
+    : undefined;
+  const pending = stricterCached
+    ? stricterCached.then((res) => (res.ok ? res : runProbe()))
+    : runProbe();
+  session.asyncProbes.set(exactKey, pending);
   return pending;
 }
 
@@ -659,6 +733,7 @@ export async function buildHardenedGitSubprocessEnv(
   }
 
   const env = hardenedGitEnv(options?.env);
+  env.GIT_PAGER = "cat";
   const allPairs: readonly GitConfigPair[] = [
     ...staticHardenedGitConfigPairs(platform),
     ...dynamic.pairs,
@@ -715,6 +790,7 @@ export interface HardenedGitBaseOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly probeSession?: GitHardeningSession;
+  readonly trustedWorktreesBase?: string;
 }
 
 export async function runHardenedGitWithStderr(
@@ -729,6 +805,7 @@ export async function runHardenedGitWithStderr(
     platform: options.platform,
     env: options.env,
     probeSession: options.probeSession,
+    trustedWorktreesBase: options.trustedWorktreesBase,
   };
   const prefix = await resolveHardenedGitPrefixArgs(cwd, probeOpts);
   if (!prefix.ok) {
@@ -820,6 +897,7 @@ export async function runHardenedGitBounded(
     platform: options.platform,
     env: options.env,
     probeSession: options.probeSession,
+    trustedWorktreesBase: options.trustedWorktreesBase,
   });
   if (!prefix.ok) {
     return prefix.invalidGitDir

@@ -11,7 +11,12 @@ import { normalizeSecretFindings } from "@/lib/garden-payload-guards";
 
 import {
   CompanionPayloadError,
+  normalizeCompanionEntitlement,
+  normalizeCompanionGardenList,
+  normalizeCompanionStatus,
+  normalizeCompanionSyncResponse,
   normalizeConflictList,
+  normalizePublishCompanionGardenResponse,
   normalizeRecoveryPhrase,
   normalizeRelay,
   normalizeRollback,
@@ -256,12 +261,14 @@ export function companionStatusQueryOptions(
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/companion/status", {
-          params: { path: { tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeCompanionStatus(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/companion/status", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: companionStatusQueryKey(tenantId),
     retry: false,
@@ -315,13 +322,15 @@ export function companionGardensQueryOptions(
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/companion/gardens", {
           params: { path: { tenantId } },
           signal,
         }),
-      ),
+      );
+      return { ...data, items: normalizeCompanionGardenList(data?.items) };
+    },
     queryKey: companionGardensQueryKey(tenantId),
     retry: false,
     staleTime: 10_000,
@@ -447,9 +456,12 @@ export async function triggerCompanionSync(
       if (blocked) return { blocked: true, response: blocked };
     }
     if (!result.data) {
-      throw new Error("Companion sync returned no payload.");
+      throw new CompanionPayloadError();
     }
-    return { blocked: false, sync: result.data };
+    return {
+      blocked: false,
+      sync: normalizeCompanionSyncResponse(result.data),
+    };
   } catch (error) {
     if (captured) return { blocked: true, response: captured };
     if (error instanceof TeamHubError && error.status === 422) {
@@ -539,9 +551,12 @@ export async function publishCompanionGarden(
       if (blocked) return { blocked: true, response: blocked };
     }
     if (!result.data) {
-      throw new Error("Companion Public Garden publish returned no payload.");
+      throw new CompanionPayloadError();
     }
-    return { blocked: false, garden: result.data };
+    return {
+      blocked: false,
+      garden: normalizePublishCompanionGardenResponse(result.data),
+    };
   } catch (error) {
     if (captured) return { blocked: true, response: captured };
     if (error instanceof TeamHubError && error.status === 422) {
@@ -611,27 +626,31 @@ export async function refreshCompanionRelayStatus(
   return normalizeRelay(data) ?? data;
 }
 
-export function refreshCompanionEntitlement(
+export async function refreshCompanionEntitlement(
   client: TeamHubClient,
   tenantId: string,
 ) {
-  return teamHubData(
-    client.api.GET("/v0/tenants/{tenantId}/companion/entitlement", {
-      params: { path: { tenantId }, query: { refresh: true } },
-    }),
+  return normalizeCompanionEntitlement(
+    await teamHubData(
+      client.api.GET("/v0/tenants/{tenantId}/companion/entitlement", {
+        params: { path: { tenantId }, query: { refresh: true } },
+      }),
+    ),
   );
 }
 
-export function redeemCompanionEntitlement(
+export async function redeemCompanionEntitlement(
   client: TeamHubClient,
   tenantId: string,
   body: RedeemCompanionEntitlementRequest,
 ) {
-  return teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/companion/entitlement/redeem", {
-      body,
-      params: { path: { tenantId } },
-    }),
+  return normalizeCompanionEntitlement(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/companion/entitlement/redeem", {
+        body,
+        params: { path: { tenantId } },
+      }),
+    ),
   );
 }
 

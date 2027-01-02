@@ -38,6 +38,36 @@ func (q *Queries) ApprovePairedPhone(ctx context.Context, arg ApprovePairedPhone
 	return id, err
 }
 
+const clampPhoneSessionExpiry = `-- name: ClampPhoneSessionExpiry :exec
+UPDATE auth_sessions
+SET expires_at = CASE
+      WHEN now() + $1::interval > created_at
+        THEN LEAST(expires_at, created_at + $1::interval, now() + $1::interval)
+      ELSE LEAST(expires_at, created_at + $1::interval)
+    END
+WHERE id = $2
+  AND $1::interval > interval '0'
+  AND revoked_at IS NULL
+  AND expires_at > CASE
+      WHEN now() + $1::interval > created_at
+        THEN LEAST(created_at + $1::interval, now() + $1::interval)
+      ELSE created_at + $1::interval
+    END
+`
+
+type ClampPhoneSessionExpiryParams struct {
+	MaxLifetime pgtype.Interval `json:"max_lifetime"`
+	ID          string          `json:"id"`
+}
+
+// Lowers a paired-phone device Session's expires_at to its policy maximum
+// lifetime from created_at (bounded by now() + max_lifetime when created_at is
+// mildly ahead of now(), while always preserving expires_at > created_at).
+func (q *Queries) ClampPhoneSessionExpiry(ctx context.Context, arg ClampPhoneSessionExpiryParams) error {
+	_, err := q.db.Exec(ctx, clampPhoneSessionExpiry, arg.MaxLifetime, arg.ID)
+	return err
+}
+
 const clearPairedPhonePushGrant = `-- name: ClearPairedPhonePushGrant :exec
 UPDATE paired_phones SET push_grant = NULL, push_service_url = NULL
 WHERE id = $1 AND push_grant = $2
@@ -669,8 +699,8 @@ func (q *Queries) GetMobilePushMessage(ctx context.Context, eventID string) (Get
 
 const getPairedPhoneByKey = `-- name: GetPairedPhoneByKey :one
 SELECT p.id, p.account_id, p.session_id, p.removed_at, p.approved_at, p.confirmation_code, p.created_at,
-       s.token_hash AS session_token_hash, s.expires_at AS session_expires_at,
-       s.revoked_at AS session_revoked_at
+       s.token_hash AS session_token_hash, s.created_at AS session_created_at,
+       s.expires_at AS session_expires_at, s.revoked_at AS session_revoked_at
 FROM paired_phones p
 LEFT JOIN auth_sessions s ON s.id = p.session_id
 WHERE p.public_key = $1
@@ -686,6 +716,7 @@ type GetPairedPhoneByKeyRow struct {
 	ConfirmationCode string             `json:"confirmation_code"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	SessionTokenHash []byte             `json:"session_token_hash"`
+	SessionCreatedAt pgtype.Timestamptz `json:"session_created_at"`
 	SessionExpiresAt pgtype.Timestamptz `json:"session_expires_at"`
 	SessionRevokedAt pgtype.Timestamptz `json:"session_revoked_at"`
 }
@@ -702,6 +733,7 @@ func (q *Queries) GetPairedPhoneByKey(ctx context.Context, publicKey []byte) (Ge
 		&i.ConfirmationCode,
 		&i.CreatedAt,
 		&i.SessionTokenHash,
+		&i.SessionCreatedAt,
 		&i.SessionExpiresAt,
 		&i.SessionRevokedAt,
 	)

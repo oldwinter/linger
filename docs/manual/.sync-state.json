@@ -2,8 +2,8 @@
   "schema_version": 1,
   "repo": "oldwinter/linger",
   "base_branch": "main",
-  "last_synced_commit": "f2821e7401ed2e3d0ac8916bb9bdbe2e7904c919",
-  "last_synced_at": "2026-12-31T02:26:00+08:00",
+  "last_synced_commit": "3d3307405d4e4682be9408b6f8847b6a2954e6be",
+  "last_synced_at": "2027-01-02T03:52:20+08:00",
   "chapters": [
     {
       "file": "docs/manual/README.md",
@@ -44,7 +44,8 @@
         "one-line-desktop-installers-and-homepage",
         "staged-and-quit-time-shell-updates",
         "windows-staged-updater-signature-parity",
-        "standalone-gateway-bundled-runtime"
+        "standalone-gateway-bundled-runtime",
+        "cinematic-homepage-and-android-gguf-readiness-gate"
       ],
       "watch_paths": [
         "apps/homepage/",
@@ -126,9 +127,14 @@
         "another-me-top-right-arrival-card-and-position-setting",
         "paired-computer-target-disambiguation-and-offline-drafts",
         "active-run-voice-steer-and-approved-no-op-receipt",
-        "ops-canvas-viewport-trackpad-and-scoped-sse-sync"
+        "ops-canvas-viewport-trackpad-and-scoped-sse-sync",
+        "3d-tower-81-music-minis-and-canvas-turntable-sync",
+        "global-offline-dictation-settings-and-os-call-5s-countdown",
+        "pdf-vertical-scroll-and-isolated-preview-policy"
       ],
       "watch_paths": [
+        "apps/web/src/features/voice-settings/dictation-call-capture-lingerx/",
+        "apps/web/src/features/rooms/files/pdf-preview-adapter.tsx",
         "apps/web/src/features/rooms/arrival-notification-position.ts",
         "apps/web/src/features/rooms/another-me-arrived-banner.tsx",
         "apps/web/src/features/rooms/chat/target-computer/",
@@ -274,7 +280,10 @@
         "local-plugins-management",
         "mcp-tools-list-baseline-digest-drift-guard-and-tier-c-approval",
         "library-search-storage-summary-and-trash-ui-cli-parity",
-        "room-attachment-strong-etag-and-range-206"
+        "room-attachment-strong-etag-and-range-206",
+        "work-items-software-factory-view",
+        "github-plugin-marketplaces-and-official-trust",
+        "meetings-templates-series-preferences-parity-and-simplified-chinese"
       ],
       "watch_paths": [
         "apps/computer/local-daemon/internal/linger/mcpproxy/",
@@ -389,7 +398,10 @@
         "readonly-model-dir-reuse-and-vlm-text-only-recovery",
         "compaction-429-privacy-safe-fallback",
         "outbound-breaker-alerts-and-local-retry-after",
-        "context-aware-computer-mcp-exposure-and-local-tool-call-repair"
+        "context-aware-computer-mcp-exposure-and-local-tool-call-repair",
+        "mflux-python311-pillow13-security-floor",
+        "metal-24gb-working-set-download-and-byok-hardening",
+        "hoisted-outbound-breaker-alert-and-strict-airlock-hardening"
       ],
       "watch_paths": [
         "docs/omlx-wave2-contract.md",
@@ -501,7 +513,10 @@
         "mobile-personal-vocabulary-wiki-import-and-voice-languages",
         "mobile-retracted-message-zero-leak-and-target-computer-parity",
         "mobile-edge-ai-loopback-sse-streaming-and-cancel-ux",
-        "evolution-atlas-v0165-v0166"
+        "evolution-atlas-v0170-and-17-release-films",
+        "companion-intranet-web-tunnel",
+        "mobile-resumable-attachment-downloads-and-source-transparency",
+        "cua-ui-advisor-and-enterprise-session-ttl"
       ],
       "watch_paths": [
         "mobile/internal/edgemodel/",
@@ -599,7 +614,9 @@
         "teamhub-cli-mcp-serve-dry-run-events-gallery-meetings",
         "windows-staged-updater-authenticode-and-compaction-troubleshooting",
         "teamhub-cli-library-search-storage-and-trash-parity",
-        "mcp-baseline-drift-and-outbound-breaker-troubleshooting"
+        "mcp-baseline-drift-and-outbound-breaker-troubleshooting",
+        "teamhub-cli-meetings-templates-series-preferences-parity",
+        "mflux-security-floor-and-intranet-tunnel-troubleshooting"
       ],
       "watch_paths": [
         "apps/teamhub-cli/src/mcp/",

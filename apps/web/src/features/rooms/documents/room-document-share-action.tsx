@@ -4,7 +4,7 @@ import {
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { documentDetailPath } from "../files/document-detail-routes";
 
@@ -50,22 +51,52 @@ export function RoomDocumentShareAction({
     ).toString(),
   });
   const [sent, setSent] = useState<{ roomId: string; roomName: string }>();
+  const sendInFlightRef = useRef(false);
   const send = useMutation({
     mutationFn: async (room: TeamHubRoomListItem) => {
-      const { message } = await roomMessageSender(client).createMessage({
+      const response = await roomMessageSender(client).createMessage({
         attachments: [],
         body: share.text,
         idempotencyKey: roomDocumentShareIdempotencyKey(share.version, room.id),
         mentions: [],
         roomId: room.id,
       });
-      return message.id;
+      if (
+        !response ||
+        typeof response !== "object" ||
+        !response.message ||
+        typeof response.message !== "object" ||
+        typeof response.message.id !== "string"
+      ) {
+        throw new Error(t(docM.documentCouldNotBeSent));
+      }
+      return response.message.id;
+    },
+    onSettled: () => {
+      sendInFlightRef.current = false;
     },
     onSuccess: (_messageId, room) =>
       setSent({ roomId: room.id, roomName: room.name }),
   });
-  const sendableRooms = (rooms.data?.items ?? []).filter(
-    (room) => room.kind !== "thread",
+
+  function handleSelectRoom(room: TeamHubRoomListItem) {
+    if (sendInFlightRef.current || send.isPending) return;
+    sendInFlightRef.current = true;
+    try {
+      send.mutate(room);
+    } catch (error) {
+      sendInFlightRef.current = false;
+      throw error;
+    }
+  }
+
+  const sendableRooms = (
+    Array.isArray(rooms.data?.items) ? rooms.data.items : []
+  ).filter(
+    (room): room is TeamHubRoomListItem =>
+      Boolean(
+        room && typeof room === "object" && typeof room.id === "string",
+      ) && room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
     ? [{ disabled: true, label: t(meetingsMessages.loadingRooms) }]
@@ -81,8 +112,8 @@ export function RoomDocumentShareAction({
               />
             ),
             keepOpen: true,
-            label: room.name,
-            onSelect: () => send.mutate(room),
+            label: typeof room.name === "string" ? room.name : room.id,
+            onSelect: () => handleSelectRoom(room),
           }))
         : [{ disabled: true, label: t(meetingsMessages.noRoomsAvailable) }];
 
@@ -95,7 +126,7 @@ export function RoomDocumentShareAction({
       ) : null}
       {send.isError ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          {send.error.message || t(docM.documentCouldNotBeSent)}
+          {formatSafeUiError(send.error, t(docM.documentCouldNotBeSent))}
         </span>
       ) : null}
       {/* A landed Message remounts the menu closed; a refusal leaves it open

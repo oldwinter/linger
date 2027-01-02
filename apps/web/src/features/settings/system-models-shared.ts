@@ -32,7 +32,7 @@ export function isLocalPiTarget(
 ): boolean {
   if (runtimeType !== "pi") return false;
   if (modelLink === "subscription") return false;
-  const trimmed = modelId?.trim() ?? "";
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
   if (!trimmed || trimmed === RUNTIME_DEFAULT_SENTINEL) return true;
   return isLocalModelTarget(runtimeType, trimmed, modelLink);
 }
@@ -237,8 +237,11 @@ export function resolveRuntimeSelectOptions(
   t: Translate,
 ): readonly RuntimeSelectOption[] {
   const computerRuntimes = Array.isArray(computer?.runtimes)
-    ? computer.runtimes.filter((runtime) =>
-        supportsSystemModelInvoke(runtime.type),
+    ? computer.runtimes.filter(
+        (runtime) =>
+          Boolean(runtime) &&
+          typeof runtime === "object" &&
+          supportsSystemModelInvoke(runtime.type),
       )
     : [];
   const baseOptions: RuntimeSelectOption[] =

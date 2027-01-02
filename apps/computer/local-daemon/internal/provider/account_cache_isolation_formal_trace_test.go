@@ -100,7 +100,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 		name string
 		run  func(*accountCacheTraceHarness)
 	}{
-		// 1-9: LKG cross-account, cross-exec, TTL, disk purge, restart reload, & non-atomic ApplyFallback window (P1-4)
+		// 1-8: LKG cross-account, cross-exec, TTL, disk purge, restart reload, & atomic ApplyFallback locking (P1-4)
 		{
 			name: "01_lkg_same_account_lookup_and_apply_current",
 			run: func(h *accountCacheTraceHarness) {
@@ -149,15 +149,18 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "06_lkg_post_lookup_invalidate_and_save_honest_window",
+			name: "06_lkg_atomic_apply_fallback_excludes_mutations_allows_rejected_save",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
 				h.LkgLookupBegin("a1", "e1")
-				h.LkgInvalidate(true)
+				h.LkgSaveRejected("error")
 				h.LkgApplyFallbackComplete()
+				h.LkgInvalidate(true)
 				h.LkgSaveReady("a1", "e1")
 				h.LkgLookupBegin("a1", "e1")
+				h.LkgApplyFallbackComplete()
 				h.LkgSaveReady("a2", "e2")
+				h.LkgLookupBegin("a2", "e2")
 				h.LkgApplyFallbackComplete()
 				h.Quiescent()
 			},
@@ -530,8 +533,8 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.LkgLookupBegin("a1", "e1")
 				h.OpStart("login_a2")
 				h.ClearExceptAccount("a2")
-				h.LkgInvalidate(false)
 				h.LkgApplyFallbackComplete()
+				h.LkgInvalidate(false)
 				h.CompleteRefreshQuota("both", false, true, true)
 				h.OpFinishAdoptAndRecord("c1", "h1", "e2", false, "a1", formalLongTTL)
 				h.LkgSaveReady("a2", "e2")
@@ -644,7 +647,11 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				hasObs = hasObs && obs.accountKeyHash != ""
 				h.tracker.mu.Unlock()
 
-				lkgEntry, hasLkgMem := h.lkg.Snapshot("antigravity")
+				var lkgEntry RuntimeCatalogLKGEntry
+				hasLkgMem := false
+				if h.pendingLkg == nil {
+					lkgEntry, hasLkgMem = h.lkg.Snapshot("antigravity")
+				}
 				lkgMemUnexpired := hasLkgMem && (lkgEntry.ExpiresAt.IsZero() || !now.After(lkgEntry.ExpiresAt))
 
 				switch rng.Intn(25) {
@@ -765,17 +772,20 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				case 21:
 					if rng.Intn(3) == 0 {
 						h.LkgSaveRejected(rejectKinds[rng.Intn(len(rejectKinds))])
-					} else {
+						opBudget++
+					} else if h.pendingLkg == nil {
 						h.LkgSaveReady(accounts[rng.Intn(2)], execs[rng.Intn(2)])
+						opBudget++
 					}
-					opBudget++
 				case 22:
-					if lkgMemUnexpired && len(liveKeys) == 0 {
-						h.LkgExpire()
-						opBudget++
-					} else if hasLkgMem {
-						h.LkgInvalidate(rng.Intn(2) == 1)
-						opBudget++
+					if h.pendingLkg == nil {
+						if lkgMemUnexpired && len(liveKeys) == 0 {
+							h.LkgExpire()
+							opBudget++
+						} else if hasLkgMem {
+							h.LkgInvalidate(rng.Intn(2) == 1)
+							opBudget++
+						}
 					}
 				case 23:
 					if h.pendingLkg == nil {

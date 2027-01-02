@@ -79,6 +79,10 @@ type AttachClient struct {
 	cb        AttachCallbacks
 	paintRows int // owned by the WebSocket read loop
 
+	// beforeCommitHook is a nil-by-default test hook invoked right before
+	// acquiring the final commit lock in Connect.
+	beforeCommitHook func(AttachMode)
+
 	mu                    sync.Mutex
 	sizeControl           bool
 	mode                  AttachMode
@@ -144,12 +148,22 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 	if a.client == nil || a.address == "" {
 		return ErrNotConnected
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	a.mu.Lock()
 	opts := a.opts
 	if a.closed {
 		a.mu.Unlock()
 		return errors.New("herdr: attach client already closed")
+	}
+	if a.done != nil {
+		a.mu.Unlock()
+		return errors.New("herdr: attach client already connecting or connected")
 	}
 	a.mu.Unlock()
 
@@ -166,9 +180,28 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 		cancel()
 		return errors.New("herdr: attach client already closed")
 	}
+	if a.done != nil {
+		a.mu.Unlock()
+		cancel()
+		return errors.New("herdr: attach client already connecting or connected")
+	}
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		cancel()
+		return err
+	}
 	a.cancel = cancel
 	a.done = done
 	a.mu.Unlock()
+
+	releaseConnectLocked := func() {
+		if a.done == done {
+			a.cancel = nil
+			if !a.closed {
+				a.done = nil
+			}
+		}
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(runCtx, 10*time.Second)
 	stopParent := context.AfterFunc(ctx, dialCancel)
@@ -177,13 +210,27 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 	dialCancel()
 
 	if dialErr == nil {
+		if hook := a.beforeCommitHook; hook != nil {
+			hook(AttachModeWebSocket)
+		}
 		a.mu.Lock()
 		if a.closed {
+			releaseConnectLocked()
 			a.mu.Unlock()
 			_ = ws.Close()
 			cancel()
 			close(done)
 			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			a.mu.Unlock()
+			_ = ws.Close()
+			a.mu.Lock()
+			releaseConnectLocked()
+			a.mu.Unlock()
+			cancel()
+			close(done)
+			return ctxErr
 		}
 		a.ws = ws
 		a.mode = AttachModeWebSocket
@@ -194,45 +241,48 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 		return nil
 	}
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		cancel()
-		close(done)
-		return nil
-	}
-	a.mu.Unlock()
-
 	// Only hard-fail on explicit auth or plain-HTTP policy rejections; fall back to read polling otherwise.
+	var authErr error
 	var upErr *wsUpgradeError
-	if errors.As(dialErr, &upErr) && upErr.StatusCode == 401 {
-		a.mu.Lock()
-		a.cancel = nil
-		a.mu.Unlock()
-		cancel()
-		close(done)
-		return &ClientError{StatusCode: 401, Sentinel: ErrUnauthorized, Message: upErr.Error(), Cause: dialErr}
-	}
-	if errors.Is(dialErr, ErrUnauthorized) {
-		a.mu.Lock()
-		a.cancel = nil
-		a.mu.Unlock()
-		cancel()
-		close(done)
-		return dialErr
+	hasUpErr := errors.As(dialErr, &upErr)
+	if hasUpErr && upErr.StatusCode == 401 {
+		authErr = &ClientError{StatusCode: 401, Sentinel: ErrUnauthorized, Message: upErr.Error(), Cause: dialErr}
+	} else if errors.Is(dialErr, ErrUnauthorized) {
+		authErr = dialErr
 	}
 
 	canUpgradeWS := true
-	if errors.As(dialErr, &upErr) && (upErr.StatusCode == 404 || upErr.StatusCode == 405 || upErr.StatusCode == 426 || upErr.StatusCode == 501) {
+	if hasUpErr && (upErr.StatusCode == 404 || upErr.StatusCode == 405 || upErr.StatusCode == 426 || upErr.StatusCode == 501) {
 		canUpgradeWS = false
+	}
+
+	if authErr == nil {
+		if hook := a.beforeCommitHook; hook != nil {
+			hook(AttachModePolling)
+		}
 	}
 
 	a.mu.Lock()
 	if a.closed {
+		releaseConnectLocked()
 		a.mu.Unlock()
 		cancel()
 		close(done)
 		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		releaseConnectLocked()
+		a.mu.Unlock()
+		cancel()
+		close(done)
+		return ctxErr
+	}
+	if authErr != nil {
+		releaseConnectLocked()
+		a.mu.Unlock()
+		cancel()
+		close(done)
+		return authErr
 	}
 	a.mode = AttachModePolling
 	a.mu.Unlock()

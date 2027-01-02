@@ -21,6 +21,7 @@ import { externalConnectionsQueryOptions as connectedAppsQuery } from "@/feature
 import { agentMcpServersQueryKey } from "@/features/apps/agent-mcp-servers-section";
 import {
   createPrivacyRouterClient,
+  normalizeSessionAuditSummary,
   type PrivacyRouterClient,
 } from "@/features/privacy-router/api";
 import { usePrivacyRouterOverview } from "@/features/privacy-router/queries";
@@ -192,7 +193,9 @@ export function AgentRuntimeContextCard({
     [connectionsQuery.data?.connections],
   );
 
-  const sessionAudit = privacyOverviewQuery.data?.session_audit;
+  const sessionAudit = privacyOverviewQuery.data?.session_audit
+    ? normalizeSessionAuditSummary(privacyOverviewQuery.data.session_audit)
+    : undefined;
   const airlockActive = Boolean(
     sessionAudit &&
     sessionAudit.total_requests > 0 &&

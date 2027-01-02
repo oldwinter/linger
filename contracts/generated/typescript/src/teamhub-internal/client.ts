@@ -166,6 +166,24 @@ export function fetchTeamHubSession(options: {
   return getTeamHubResource(url, options);
 }
 
+export function fetchTeamHubEffectiveMeetingTranscript(options: {
+  baseUrl: string;
+  captureSessionId: string;
+  fetch?: TeamHubAgentCallbackFetch;
+  ownerActorId: string;
+  serviceToken: string;
+  signal?: AbortSignal;
+  tenantId: string;
+}): Promise<Response> {
+  const url = createTeamHubUrl(options.baseUrl);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  url.pathname =
+    `${basePath}/v0/memory/fetch_session/tenants/${segment(options.tenantId)}` +
+    `/captures/${segment(options.captureSessionId)}/transcript`;
+  url.searchParams.set("owner_actor_id", options.ownerActorId);
+  return getTeamHubResource(url, options);
+}
+
 export function postTeamHubMemoryWikiRefresh(options: {
   actorId: string;
   baseUrl: string;

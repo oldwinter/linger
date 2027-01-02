@@ -778,4 +778,181 @@ describe("ModelQueue with HostAdmissionController", () => {
     expect(controller.effectiveTier("comp-legacy", now)).toBe("normal");
     expect(refreshComputer).toHaveBeenCalledWith("comp-legacy");
   });
+
+  it("gates Windows pagefile occupancy when physical RAM headroom is healthy while preserving non-Windows swap escalation", () => {
+    let now = 30_000;
+    const controller = new HostAdmissionController(() => now);
+    const TOTAL_32G = 32 * GIB;
+    const defaultStaggerPolicy = {
+      staggerEnabled: true,
+      swapWarningBytes: HOST_SWAP_WARNING_BYTES,
+      swapWarningExitBytes: HOST_SWAP_NORMAL_EXIT_BYTES,
+      swapCriticalBytes: HOST_SWAP_CRITICAL_BYTES,
+      swapCriticalExitBytes: 6 * GIB,
+      ramWarningAvailPct: 15,
+      ramWarningExitAvailPct: 20,
+      ramCriticalAvailPct: 8,
+      ramCriticalExitAvailPct: 12,
+    } as const;
+
+    // 1. Windows 32 GiB workstation with 35%-45% free physical RAM and 12 GiB
+    // historical pagefile TotalInUse stays "normal".
+    for (const availPct of [35, 45]) {
+      controller.observeHeartbeat(
+        "comp-win-healthy",
+        {
+          platform: "win32",
+          swapUsedBytes: 12 * GIB,
+          ramTotalBytes: TOTAL_32G,
+          ramAvailableBytes: Math.round((TOTAL_32G * availPct) / 100),
+          policy: defaultStaggerPolicy,
+        },
+        now,
+      );
+      expect(controller.effectiveTier("comp-win-healthy", now)).toBe("normal");
+      now += 2_000;
+    }
+
+    // Also accepts Go-style "windows" platform string without explicit policy.
+    controller.observeHeartbeat(
+      "comp-win-default",
+      {
+        platform: "windows",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.4),
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-win-default", now)).toBe("normal");
+
+    // 2. Windows host with tight physical RAM (< 20%) + high pagefile escalates
+    // cleanly to warning (5 GiB) and critical (12 GiB).
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-win-tight",
+      {
+        platform: "win32",
+        swapUsedBytes: 5 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.18),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-win-tight", now)).toBe("warning");
+
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-win-tight",
+      {
+        platform: "win32",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.14),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-win-tight", now)).toBe("critical");
+
+    // 3. Hysteresis recovery on Windows when physical RAM recovers while sticky
+    // 12 GiB pagefile stays allocated: 22% stays in the [20%, 25%) deadband,
+    // then 35% (>= 25% exit gate) cleanly de-escalates critical -> warning -> normal.
+    now += 2_000;
+    const deadband = controller.observeHeartbeat(
+      "comp-win-tight",
+      {
+        platform: "win32",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.22),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(deadband.tier).toBe("critical");
+    expect(deadband.relaxed).toBe(false);
+
+    now += 2_000;
+    const stepDown = controller.observeHeartbeat(
+      "comp-win-tight",
+      {
+        platform: "win32",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.35),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(stepDown).toEqual({
+      previousTier: "critical",
+      tier: "warning",
+      relaxed: true,
+    });
+
+    now += 2_000;
+    const recovered = controller.observeHeartbeat(
+      "comp-win-tight",
+      {
+        platform: "win32",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.35),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(recovered).toEqual({
+      previousTier: "warning",
+      tier: "normal",
+      relaxed: true,
+    });
+
+    // 4. Windows host with critically low RAM (< 8%) and 0 pagefile escalates to critical.
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-win-low-ram",
+      {
+        platform: "win32",
+        swapUsedBytes: 0,
+        ramTotalBytes: TOTAL_32G,
+        ramAvailableBytes: Math.round(TOTAL_32G * 0.06),
+        policy: defaultStaggerPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-win-low-ram", now)).toBe("critical");
+
+    // 5. observeHostHeartbeat forwards platform so non-Windows hosts keep swap-only
+    // escalation at 40% free RAM while Windows stays normal on the identical payload.
+    const refreshComputer = vi.fn();
+    const owners = {
+      hostAdmission: () => controller,
+      queue: () => ({ refreshComputer }),
+    };
+    const sharedEnvelope = {
+      host_swap_used_bytes: 12 * GIB,
+      host_ram_total_bytes: TOTAL_32G,
+      host_ram_available_bytes: Math.round(TOTAL_32G * 0.4),
+      host_memory_pressure_policy: {
+        stagger_enabled: true,
+        swap_warning_bytes: HOST_SWAP_WARNING_BYTES,
+        swap_warning_exit_bytes: HOST_SWAP_NORMAL_EXIT_BYTES,
+        swap_critical_bytes: HOST_SWAP_CRITICAL_BYTES,
+        swap_critical_exit_bytes: 6 * GIB,
+        ram_warning_avail_pct: 15,
+        ram_warning_exit_avail_pct: 20,
+        ram_critical_avail_pct: 8,
+        ram_critical_exit_avail_pct: 12,
+      },
+    };
+    observeHostHeartbeat(owners, "comp-hb-win", sharedEnvelope, "win32");
+    observeHostHeartbeat(owners, "comp-hb-mac", sharedEnvelope, "darwin");
+    observeHostHeartbeat(owners, "comp-hb-lin", sharedEnvelope, "linux");
+    expect(controller.effectiveTier("comp-hb-win", now)).toBe("normal");
+    expect(controller.effectiveTier("comp-hb-mac", now)).toBe("critical");
+    expect(controller.effectiveTier("comp-hb-lin", now)).toBe("critical");
+  });
 });

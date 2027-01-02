@@ -81,7 +81,7 @@ func isLowerCamelPlusAcronym3386(tok string) bool {
 // isBenignStructuredAlphaWord3386 extends isBenignStructuredAlphaWord3378 with
 // lowercase+acronym and short lowercase-prefix+TitleCase identifiers.
 func isBenignStructuredAlphaWord3386(tok string) bool {
-	return isShortTwoWordCamelCase3378(tok) || isTitleCasePlusAcronym3338(tok) || isLowerCamelPlusAcronym3386(tok)
+	return isShortTwoWordCamelCase3378(tok) || isTitleCasePlusAcronym3338(tok) || isLowerCamelPlusAcronym3386(tok) || isBenignTwoWordTechCamel3595(tok)
 }
 
 // shouldPrecheckWordOrIdentRun3386 reports whether an allWordOrIdent sequence
@@ -193,8 +193,8 @@ func buildTrimmedSubSliceSpans3386(
 			addSpan(s, len(full))
 		}
 		backMax := 0
-		for k := 1; k <= 3 && s-k >= 0; k++ {
-			if len(full[s-k]) > 3 {
+		for k := 1; k <= 4 && s-k >= 0; k++ {
+			if len(full[s-k]) > 4 {
 				break
 			}
 			backMax = k
@@ -205,8 +205,8 @@ func buildTrimmedSubSliceSpans3386(
 		}
 		fwdMax := 0
 		if trimEnd < len(full) {
-			for k := 1; k <= 3 && trimEnd+k <= len(full); k++ {
-				if len(full[trimEnd+k-1]) > 3 {
+			for k := 1; k <= 4 && trimEnd+k <= len(full); k++ {
+				if len(full[trimEnd+k-1]) > 4 {
 					break
 				}
 				fwdMax = k
@@ -293,7 +293,8 @@ func isBenignPathSegmentToken3386(seg string) bool {
 	}
 	if isBenignAllUpperPathSeg3445(seg) ||
 		isBenignStructuredAlphaWord3386(seg) || isSingleCaseWordDigitToken3378(seg) ||
-		isSimpleStructuredIdentToken3378(seg) || isBenignAcronymLowerPascal3502(seg) {
+		isSimpleStructuredIdentToken3378(seg) || isBenignAcronymLowerPascal3502(seg) ||
+		isTitleDigitAcronymPathSeg3595(seg) {
 		return true
 	}
 	// Allow structured filenames/slugs whose '.', '-', '_' separated sub-parts
@@ -839,6 +840,18 @@ func shouldTrustNarrowMultilineBinary3386(lines []string, decoded []byte) bool {
 	}
 	if nulCount >= 4 && nulCount*5 >= len(decoded) {
 		return true
+	}
+	if !hasDigitOrSym && nulCount == 0 {
+		allLowerCamel := true
+		for _, ln := range lines {
+			if len(ln) == 0 || ln[0] < 'a' || ln[0] > 'z' || !isCamelCaseCodeIdentifier(ln) {
+				allLowerCamel = false
+				break
+			}
+		}
+		if allLowerCamel {
+			return false
+		}
 	}
 	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
 	if hasDigitOrSym {

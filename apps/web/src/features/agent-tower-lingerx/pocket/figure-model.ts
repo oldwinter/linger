@@ -14,6 +14,7 @@ export const SOLOIST_FIGURES: ReadonlySet<string> = new Set([
 ]);
 
 export const DEFAULT_FIGURE_CACHE_CAPACITY = 28;
+export const DEFAULT_FIGURE_BYTE_CACHE_CAPACITY = 24;
 export const MAX_CONCURRENT_FIGURE_LOADS = 4;
 
 const DESK_ROTATION_Y = 0.09;
@@ -47,6 +48,7 @@ export interface FigureInstance {
 export interface FigureLoadOptions {
   priority?: number;
   signal?: AbortSignal;
+  useByteCache?: boolean;
 }
 
 export interface FigureCacheStats {
@@ -70,10 +72,12 @@ type MeshoptDecoderType = Awaited<
 >["MeshoptDecoder"];
 
 let sharedManager: T.LoadingManager | undefined;
+let sharedFileLoader: T.FileLoader | undefined;
 let rawLoader: GLTFLoader | undefined;
 let meshoptLoader: GLTFLoader | undefined;
 let attachedMeshoptDecoder: MeshoptDecoderType | undefined;
 const allowedAssetUrls = new Set<string>();
+const figureByteCache = new Map<string, Promise<ArrayBuffer>>();
 
 function ensureSharedManager(): T.LoadingManager {
   if (sharedManager) return sharedManager;
@@ -87,6 +91,73 @@ function ensureSharedManager(): T.LoadingManager {
     return url;
   });
   return sharedManager;
+}
+
+function getSharedFileLoader(): T.FileLoader {
+  sharedFileLoader ??= new T.FileLoader(ensureSharedManager()).setResponseType(
+    "arraybuffer",
+  );
+  return sharedFileLoader;
+}
+
+function evictFigureByteCache(keepId: string) {
+  while (figureByteCache.size > DEFAULT_FIGURE_BYTE_CACHE_CAPACITY) {
+    let oldestKey: string | undefined;
+    for (const key of figureByteCache.keys()) {
+      if (key !== keepId) {
+        oldestKey = key;
+        break;
+      }
+    }
+    if (!oldestKey) break;
+    figureByteCache.delete(oldestKey);
+  }
+}
+
+export function fetchFigureBytes(id: string): Promise<ArrayBuffer> {
+  const asset = figureUrl(id);
+  if (!asset) return Promise.reject(Error("Unknown figure"));
+  const existing = figureByteCache.get(id);
+  if (existing) {
+    figureByteCache.delete(id);
+    figureByteCache.set(id, existing);
+    return existing;
+  }
+  allowedAssetUrls.add(asset);
+  const task = getSharedFileLoader()
+    .loadAsync(asset)
+    .then((data) => {
+      if (data instanceof ArrayBuffer) return data;
+      throw Error("Expected binary figure buffer");
+    })
+    .catch((error) => {
+      if (figureByteCache.get(id) === task) figureByteCache.delete(id);
+      throw error;
+    });
+  figureByteCache.set(id, task);
+  evictFigureByteCache(id);
+  return task;
+}
+
+/**
+ * Pure-JS preloader warming both the optional MeshoptDecoder chunk (for non-
+ * soloists) and the raw GLB ArrayBuffer bytes without allocating GPU objects.
+ */
+export async function preloadFigureAndDecoder(id: string): Promise<void> {
+  if (!figureUrl(id)) return;
+  const tasks: Promise<unknown>[] = [fetchFigureBytes(id).catch(() => {})];
+  if (!SOLOIST_FIGURES.has(id)) {
+    tasks.push(getMeshoptLoader().catch(() => {}));
+  }
+  await Promise.all(tasks);
+}
+
+export function clearFigureByteCache(): void {
+  figureByteCache.clear();
+}
+
+export function getFigureByteCacheSize(): number {
+  return figureByteCache.size;
 }
 
 function getRawLoader(): GLTFLoader {
@@ -111,13 +182,22 @@ async function getMeshoptLoader(): Promise<GLTFLoader> {
   return meshoptLoader;
 }
 
-async function fetchFigureScene(id: string): Promise<T.Group> {
+async function fetchFigureScene(
+  id: string,
+  useByteCache = false,
+): Promise<T.Group> {
   const asset = figureUrl(id);
   if (!asset) throw Error("Unknown figure");
   allowedAssetUrls.add(asset);
   const loader = SOLOIST_FIGURES.has(id)
     ? getRawLoader()
     : await getMeshoptLoader();
+  if (useByteCache || figureByteCache.has(id)) {
+    const bytes = await fetchFigureBytes(id);
+    // Pass a fresh copy so worker/parser transfer never detaches cached bytes.
+    const gltf: GLTF = await loader.parseAsync(bytes.slice(0), asset);
+    return gltf.scene;
+  }
   const gltf: GLTF = await loader.loadAsync(asset);
   return gltf.scene;
 }
@@ -250,6 +330,7 @@ interface QueuedLoad {
   priority: number;
   seq: number;
   started: boolean;
+  useByteCache: boolean;
   waiters: Set<Waiter>;
 }
 
@@ -355,11 +436,13 @@ export class FigureCache {
           priority,
           seq: this.seq++,
           started: false,
+          useByteCache: Boolean(options.useByteCache),
           waiters: new Set(),
         };
         this.pending.set(id, job);
-      } else if (priority > job.priority) {
-        job.priority = priority;
+      } else {
+        if (priority > job.priority) job.priority = priority;
+        if (options.useByteCache) job.useByteCache = true;
       }
 
       const waiter: Waiter = {
@@ -449,7 +532,7 @@ export class FigureCache {
 
   private async runJob(job: QueuedLoad) {
     try {
-      const scene = await fetchFigureScene(job.id);
+      const scene = await fetchFigureScene(job.id, job.useByteCache);
       if (this.disposed) {
         disposeTree(scene, false);
         this.failWaiters(job, createAbortError());

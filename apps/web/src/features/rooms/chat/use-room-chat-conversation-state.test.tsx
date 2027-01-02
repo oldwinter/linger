@@ -4,6 +4,7 @@ import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { skillManifestsQueryOptions } from "@/features/skills/skills-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubMessage,
@@ -118,6 +119,43 @@ describe("useRoomComposerOptions", () => {
         structured: true,
       },
     ]);
+  });
+
+  it("normalizes [null, { bad: 1 }, []] skill-manifests at skillManifestsQueryOptions and guards useRoomComposerOptions (#3688 P1-7)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+      items: [
+        null,
+        { bad: 1 },
+        [],
+        {
+          description: "Healthy skill",
+          manifest_version: "1.0.0",
+          name: "healthy",
+          skill_id: "skill-healthy",
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = testQueryClient();
+    const fetched = await queryClient.fetchQuery(
+      skillManifestsQueryOptions(runtime.client, runtime.seed.tenant.id),
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0]?.skill_id).toBe("skill-healthy");
+
+    const { result } = renderHook(() =>
+      useRoomComposerOptions(
+        [],
+        [],
+        [],
+        [null, { bad: 1 }, []] as never,
+        [],
+        "tenant-1",
+      ),
+    );
+    expect(result.current.skillOptions).toEqual([]);
   });
 });
 

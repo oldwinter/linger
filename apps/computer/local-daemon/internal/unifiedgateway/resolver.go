@@ -246,7 +246,7 @@ func (s *Service) resolveExposedModel(
 		}
 	}
 
-	models, _ := s.listModelsForID(ctx, reqID)
+	models, _ := s.listModelsForResolution(ctx, reqID)
 	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
 		return ModelInfo{}, &resolutionError{
@@ -303,7 +303,7 @@ func (s *Service) resolveCanonicalExposedModel(
 			MetricTarget: "unknown",
 		}
 	}
-	refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
+	refreshedModels, _ := s.listModelsForResolution(ctx, canonicalID)
 	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 	if amb {
 		return ModelInfo{}, &resolutionError{
@@ -723,6 +723,9 @@ func normalizeComparableEmbeddingsURL(raw string) string {
 // verifies capability and exposure both before and after acquiring its
 // per-model concurrency slot, and returns a release guard.
 func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, requiredCapability string) (*preparedModel, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	reqID := strings.TrimSpace(requestedModelID)
 	if reqID == "" {
 		return nil, &resolutionError{
@@ -743,7 +746,10 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 
-	models, probeErr := s.listModelsForID(ctx, reqID)
+	models, probeErr := s.listModelsForResolution(ctx, reqID)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
 		return nil, &resolutionError{
@@ -802,7 +808,13 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}()
 
-	refreshedModels, refreshErr := s.listModelsForID(ctx, canonicalID)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	refreshedModels, refreshErr := s.listModelsForResolution(ctx, canonicalID)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 	if amb {
 		return nil, &resolutionError{

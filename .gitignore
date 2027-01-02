@@ -18,7 +18,10 @@ test-results/
 .llm-wiki/
 .llm-wiki-external-sync/
 .worktrees/
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/rules/
+!.claude/rules/**
 .vscode/
 .pnpm-store/
 .cache/

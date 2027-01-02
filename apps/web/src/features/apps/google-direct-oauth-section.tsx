@@ -16,6 +16,7 @@ import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { googleDirectOAuthMessages as m } from "./google-direct-oauth.messages";
 
@@ -288,9 +289,7 @@ export function GoogleDirectOAuthSection({
       ),
     onError: (err) => {
       setFeedbackNotice(null);
-      setValidationError(
-        err instanceof Error ? err.message : t(m.actionFailed),
-      );
+      setValidationError(formatSafeUiError(err, t(m.actionFailed)));
     },
     onSuccess: (updated) => {
       queryClient.setQueryData(googleDirectOAuthQueryKey(tenantId), updated);
@@ -311,7 +310,7 @@ export function GoogleDirectOAuthSection({
         }),
       ),
     onError: (err) => {
-      const message = err instanceof Error ? err.message : t(m.actionFailed);
+      const message = formatSafeUiError(err, t(m.actionFailed));
       setFeedbackNotice(null);
       setValidationError(message);
       setDisconnectError(message);
@@ -439,7 +438,7 @@ export function GoogleDirectOAuthSection({
       ) : configQuery.error ? (
         <div className="mt-3 flex items-center gap-3" role="alert">
           <p className="text-xs text-app-danger">
-            {configQuery.error.message || t(m.loadFailed)}
+            {formatSafeUiError(configQuery.error, t(m.loadFailed))}
           </p>
           <Button
             onClick={() => void configQuery.refetch()}
@@ -741,9 +740,9 @@ function TokenHealthRow({
           })}
         </span>
       ) : null}
-      {config.last_error ? (
+      {typeof config.last_error === "string" && config.last_error.trim() ? (
         <span className="text-app-danger [overflow-wrap:anywhere]" role="alert">
-          {config.last_error}
+          {formatSafeUiError({ message: config.last_error }, t(m.statusError))}
         </span>
       ) : null}
     </div>

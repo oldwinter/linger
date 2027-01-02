@@ -16,6 +16,7 @@ import { hasControlCharacters } from "@/lib/garden-payload-guards";
 
 import {
   isPlainRecord,
+  normalizeLivePanelActionExecuteResponse,
   normalizeSharedPanel,
   normalizeShare,
   normalizeShareList,
@@ -88,7 +89,7 @@ export type CreateLivePanelShareOutcome =
 export function isLivePanel(
   widget: PinnedWidget,
 ): widget is PinnedWidget & { panel_spec: LivePanelSpec } {
-  return widget.panel_kind === "live_panel" && Boolean(widget.panel_spec);
+  return widget.panel_kind === "live_panel" && isPlainRecord(widget.panel_spec);
 }
 
 export function livePanelRoutinesQueryOptions(
@@ -133,8 +134,14 @@ export async function replyLivePanelBlock(
       body,
     }),
   );
-  const widget = normalizeWidget(raw?.widget);
-  return widget ? { ...raw, widget } : raw;
+  if (!isPlainRecord(raw)) {
+    throw new Error("Live Panel reply returned no payload.");
+  }
+  const widget = normalizeWidget(raw.widget);
+  return {
+    ...raw,
+    widget: widget as PinnedWidget,
+  };
 }
 
 export async function refreshLivePanel(
@@ -152,8 +159,14 @@ export async function refreshLivePanel(
       },
     ),
   );
-  const widget = normalizeWidget(raw?.widget);
-  return widget ? { ...raw, widget } : raw;
+  if (!isPlainRecord(raw)) {
+    throw new Error("Live Panel refresh returned no payload.");
+  }
+  const widget = normalizeWidget(raw.widget);
+  return {
+    ...raw,
+    widget: widget as PinnedWidget,
+  };
 }
 
 export async function executeLivePanelAction(
@@ -172,8 +185,7 @@ export async function executeLivePanelAction(
       },
     ),
   );
-  const widget = normalizeWidget(raw?.widget);
-  return widget ? { ...raw, widget } : raw;
+  return normalizeLivePanelActionExecuteResponse(raw, actionId);
 }
 
 export async function listLivePanelShares(

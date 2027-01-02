@@ -1162,12 +1162,20 @@
       }
 
       function resolvePortInUseMessage(portCandidate) {
-        const port =
-          portCandidate ||
-          (currentState && currentState.config
-            ? String(currentState.config.port)
-            : "");
-        return t("errPortInUse", { port: port || "48210" });
+        return t("errPortInUse", { port: String(portCandidate) });
+      }
+
+      function validTcpPort(value) {
+        if (typeof value === "number")
+          return Number.isInteger(value) && value >= 1 && value <= 65535
+            ? value
+            : null;
+        if (typeof value !== "string" || !/^[1-9]\d{0,4}$/.test(value))
+          return null;
+        const port = Number(value);
+        return Number.isInteger(port) && port >= 1 && port <= 65535
+          ? port
+          : null;
       }
 
       function formatGatewayError(rawError) {
@@ -1177,12 +1185,10 @@
           const code =
             typeof rawError.code === "string" ? rawError.code.trim() : "";
           if (code === "EADDRINUSE") {
-            const port =
-              typeof rawError.port === "number" ||
-              typeof rawError.port === "string"
-                ? String(rawError.port)
-                : "";
-            return resolvePortInUseMessage(port);
+            const port = validTcpPort(rawError.port);
+            return port === null
+              ? genericErrorMessage()
+              : resolvePortInUseMessage(port);
           }
           if (
             code &&
@@ -1207,8 +1213,13 @@
         const text = rawText.trim();
         if (!text) return genericErrorMessage();
         if (/\bEADDRINUSE\b/.test(text)) {
-          const portMatch = /:(\d{2,5})\b/.exec(text);
-          return resolvePortInUseMessage(portMatch ? portMatch[1] : "");
+          if (/[\\/]|\bat\s|\n|unix|socket/i.test(text))
+            return genericErrorMessage();
+          const portMatch = /:(\d{1,5})\b/.exec(text);
+          const port = validTcpPort(portMatch?.[1] ?? "");
+          return port === null
+            ? genericErrorMessage()
+            : resolvePortInUseMessage(port);
         }
         const clean = text
           .replace(
@@ -1246,6 +1257,7 @@
       }
 
       function formatPin(pin) {
+        if (typeof pin !== "string") return "";
         return pin.length === 6 ? `${pin.slice(0, 3)} ${pin.slice(3)}` : pin;
       }
 
@@ -1264,25 +1276,35 @@
       function computeReachableUrls(state) {
         if (!state) return [];
         if (Array.isArray(state.reachableUrls)) {
-          return state.reachableUrls;
+          return state.reachableUrls.filter(
+            (url) => typeof url === "string" && url.length > 0,
+          );
         }
         const port = state.listenPort || (state.config && state.config.port);
         if (!port) return [];
         const scheme = state.config && state.config.tls ? "https" : "http";
         const hosts = [];
-        if (state.config && state.config.customHost) {
+        if (
+          state.config &&
+          typeof state.config.customHost === "string" &&
+          state.config.customHost
+        ) {
           hosts.push(state.config.customHost);
         }
         if (state.addresses && Array.isArray(state.addresses.lan)) {
-          hosts.push(...state.addresses.lan);
+          for (const entry of state.addresses.lan) {
+            if (typeof entry === "string" && entry) hosts.push(entry);
+          }
         }
         if (state.addresses && Array.isArray(state.addresses.tailscale)) {
-          hosts.push(...state.addresses.tailscale);
+          for (const entry of state.addresses.tailscale) {
+            if (typeof entry === "string" && entry) hosts.push(entry);
+          }
         }
         const seen = new Set();
         const urls = [];
         for (const host of hosts) {
-          if (!host || seen.has(host)) continue;
+          if (typeof host !== "string" || !host || seen.has(host)) continue;
           seen.add(host);
           const formatted =
             host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -1308,9 +1330,11 @@
       function computeSettingsDirty() {
         if (!currentState) return false;
         const saved = currentState.config;
+        const savedCustomHost =
+          typeof saved.customHost === "string" ? saved.customHost.trim() : "";
         return (
           inputPort.value.trim() !== String(saved.port) ||
-          inputCustomHost.value.trim() !== (saved.customHost || "").trim() ||
+          inputCustomHost.value.trim() !== savedCustomHost ||
           inputTls.checked !== Boolean(saved.tls) ||
           inputMdns.checked !== Boolean(saved.advertiseMdns)
         );
@@ -1617,7 +1641,12 @@
             ? t("closingPairing")
             : t("closePairing");
 
-        copyPinBtn.disabled = !livePairing || copyPinInFlight;
+        const hasPin = Boolean(livePairing && currentState?.pairing?.pin);
+        if (pinDisplay.parentElement) {
+          pinDisplay.parentElement.classList.toggle("hidden", !hasPin);
+        }
+        copyPinBtn.classList.toggle("hidden", !hasPin);
+        copyPinBtn.disabled = !hasPin || copyPinInFlight;
         copyUriBtn.disabled = !livePairing || copyUriInFlight || busy;
         syncCopyButtonLabels();
 
@@ -1877,14 +1906,74 @@
       }
 
       function render(state) {
+        if (
+          !state ||
+          typeof state !== "object" ||
+          Array.isArray(state) ||
+          !state.config ||
+          typeof state.config !== "object" ||
+          Array.isArray(state.config) ||
+          !Array.isArray(state.devices)
+        ) {
+          showBanner();
+          syncControls();
+          return;
+        }
+        const safeAddresses =
+          state.addresses &&
+          typeof state.addresses === "object" &&
+          !Array.isArray(state.addresses)
+            ? {
+                ...state.addresses,
+                lan: Array.isArray(state.addresses.lan)
+                  ? state.addresses.lan.filter(
+                      (entry) => typeof entry === "string" && entry.length > 0,
+                    )
+                  : [],
+                tailscale: Array.isArray(state.addresses.tailscale)
+                  ? state.addresses.tailscale.filter(
+                      (entry) => typeof entry === "string" && entry.length > 0,
+                    )
+                  : [],
+              }
+            : { lan: [], tailscale: [] };
+        const safePairing =
+          state.pairing &&
+          typeof state.pairing === "object" &&
+          !Array.isArray(state.pairing)
+            ? {
+                ...state.pairing,
+                pin:
+                  typeof state.pairing.pin === "string"
+                    ? state.pairing.pin
+                    : "",
+              }
+            : null;
+        const safeState = {
+          ...state,
+          config: {
+            ...state.config,
+            customHost:
+              typeof state.config.customHost === "string"
+                ? state.config.customHost
+                : null,
+          },
+          addresses: safeAddresses,
+          pairing: safePairing,
+          devices: state.devices.filter(
+            (device) =>
+              device && typeof device === "object" && !Array.isArray(device),
+          ),
+        };
         const hadPriorState = currentState !== null;
         const addedDevice =
           hadPriorState &&
-          state.devices.some(
+          safeState.devices.some(
             (device) => !lastKnownDeviceIds.has(device.deviceId),
           );
-        lastKnownDeviceIds = new Set(state.devices.map((d) => d.deviceId));
-        currentState = state;
+        lastKnownDeviceIds = new Set(safeState.devices.map((d) => d.deviceId));
+        currentState = safeState;
+        state = safeState;
 
         const enabled = Boolean(state.config.enabled);
         toggleEnabled.checked = enabled;

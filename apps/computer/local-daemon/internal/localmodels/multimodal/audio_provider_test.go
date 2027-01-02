@@ -55,6 +55,7 @@ func TestAudioProviderSnapshotMergeAndPlatformNotes(t *testing.T) {
 	stateDir := t.TempDir()
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: stateDir,
+		PythonPath:     resolveArbiterTestPython3(t),
 		HostGOOS:       "windows",
 		HostGOARCH:     "amd64",
 	})
@@ -887,6 +888,7 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: t.TempDir(),
+		PythonPath:     resolveArbiterTestPython3(t),
 		HostGOOS:       "darwin",
 		HostGOARCH:     "arm64",
 		HTTPClient:     srv.Client(),
@@ -1104,6 +1106,7 @@ func TestP2_PlatformConsistencyDefaultsAndAirgapLedger(t *testing.T) {
 
 	macProv, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: t.TempDir(),
+		PythonPath:     resolveArbiterTestPython3(t),
 		HostGOOS:       "darwin",
 		HostGOARCH:     "arm64",
 		HTTPClient:     srv.Client(),

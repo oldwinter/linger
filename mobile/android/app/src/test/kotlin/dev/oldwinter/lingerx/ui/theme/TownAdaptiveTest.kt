@@ -5,10 +5,13 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.FoldableShellKind
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.RunStopPhase
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.resolveFoldableShellKind
 import dev.oldwinter.lingerx.resolveNavigationRailTab
+import dev.oldwinter.lingerx.ui.components.ComposerPrimaryActionMode
 import dev.oldwinter.lingerx.ui.components.bottomTabLabel
+import dev.oldwinter.lingerx.ui.components.resolveComposerPrimaryAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -153,6 +156,28 @@ class TownAdaptiveTest {
     }
 
     @Test
+    fun matteGraphiteDarkLadderAndOwnBubbles_matchCrossPlatformTownSpec() {
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasFlush)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasChat)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvas)
+        assertEquals(Color(0xFF0D0E11), TownDarkColors.sidebar)
+        assertEquals(Color(0xFF121316), TownDarkColors.surface)
+        assertEquals(Color(0xFF191B20), TownDarkColors.surfaceElevated)
+        assertEquals(Color(0xFF1F2229), TownDarkColors.selectedRow)
+        assertEquals(Color(0xFF272A32), TownDarkColors.bubbleOwn)
+        assertEquals(Color(0xFFF5F5F7), TownDarkColors.bubbleOwnInk)
+
+        assertEquals(Color(0xFFEFEEE8), TownLightColors.bubbleOwn)
+        assertEquals(Color(0xFF1A1A16), TownLightColors.bubbleOwnInk)
+        assertTrue(
+            BotBubbleTheme.contrastRatio(TownLightColors.bubbleOwnInk, TownLightColors.bubbleOwn) >= 7.0,
+        )
+        assertTrue(
+            BotBubbleTheme.contrastRatio(TownDarkColors.bubbleOwnInk, TownDarkColors.bubbleOwn) >= 7.0,
+        )
+    }
+
+    @Test
     fun bottomTabLabelsMeetNormalTextContrastOnBothCanvases() {
         for (colors in listOf(TownLightColors, TownDarkColors)) {
             for (selected in listOf(false, true)) {
@@ -238,6 +263,133 @@ class TownAdaptiveTest {
     @Test fun helpersKeepMoreSelectedOnTheRail() {
         for (route in listOf(AppRoute.Helpers, AppRoute.HelperDetail("helper"), AppRoute.ArchivedHelpers)) {
             assertEquals(RootTab.MORE, resolveNavigationRailTab(route, RootTab.ROOMS))
+        }
+    }
+
+    @Test
+    fun slice1OrcaTokens_meetContrastAndLightDarkOledParity() {
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.canvasChat)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasChat)
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.composerSurface)
+        assertEquals(Color(0xFF191B20), TownDarkColors.composerSurface)
+        assertEquals(Color(0xFF1A1A16), TownLightColors.composerSendBg)
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.composerSendInk)
+        assertEquals(Color(0xFFFF6363), TownDarkColors.composerSendBg)
+        assertEquals(Color(0xFF07080A), TownDarkColors.composerSendInk)
+
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        assertEquals(Color(0xFF121216), oled.composerSurface)
+        assertEquals(Color(0xFF262933), oled.composerBorder)
+
+        for (palette in listOf(TownLightColors, TownDarkColors, oled)) {
+            assertTrue(
+                "Composer send contrast >= 4.5 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.composerSendInk, palette.composerSendBg) >= 4.5,
+            )
+            assertTrue(
+                "needsYouInk contrast >= 4.5 on canvasFlush (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.needsYouInk, palette.canvasFlush) >= 4.5,
+            )
+            assertTrue(
+                "Composer input text contrast >= 7.0 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.ink, palette.composerSurface) >= 7.0,
+            )
+        }
+
+        val spacing = TownSpacing()
+        assertTrue(spacing.touchTarget >= 48.dp)
+        assertEquals(40.dp, spacing.rowIconWell)
+        assertEquals(68.dp, spacing.rowDividerWellInset)
+    }
+
+    @Test
+    fun chatTimelineRhythm_separatesTurnsMoreWidelyThanGroupedMessages() {
+        assertEquals(0.dp, ChatTimelineRhythm.topSpacing(isFirst = true, groupedWithPrevious = false))
+        assertEquals(4.dp, ChatTimelineRhythm.topSpacing(isFirst = false, groupedWithPrevious = true))
+        assertEquals(16.dp, ChatTimelineRhythm.topSpacing(isFirst = false, groupedWithPrevious = false))
+        assertTrue(ChatTimelineRhythm.turnGap > ChatTimelineRhythm.groupedGap)
+    }
+
+    @Test
+    fun timestampInk_meetsWcagAAAcrossLightDarkAndOled() {
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        val cases = listOf(
+            "Light" to (TownLightColors.inkMuted to listOf(
+                TownLightColors.canvasFlush, // #FDFDFC
+                Color(0xFFF8F8F6),
+                TownLightColors.canvasChat, // #FFFFFF
+                TownLightColors.rowPressed,
+            )),
+            "Dark" to (TownDarkColors.inkMuted to listOf(
+                TownDarkColors.canvasFlush, // #07080A
+                TownDarkColors.sidebar, // #0D0E11
+                TownDarkColors.surface, // #121316
+                TownDarkColors.rowPressed,
+            )),
+            "OLED" to (oled.inkMuted to listOf(
+                oled.canvasFlush, // #000000
+                oled.surface, // #0A0A0D
+                oled.rowPressed,
+            )),
+        )
+        for ((label, pair) in cases) {
+            val (ink, surfaces) = pair
+            for (surface in surfaces) {
+                val ratio = BotBubbleTheme.contrastRatio(ink, surface)
+                assertTrue("$label timestamp ink $ink on $surface has contrast $ratio (< 4.5)", ratio >= 4.5)
+            }
+        }
+        assertTrue(TownLightColors.rowPressed != TownLightColors.canvasFlush)
+        assertTrue(TownDarkColors.rowPressed != TownDarkColors.canvasFlush)
+        assertTrue(oled.rowPressed != oled.canvasFlush)
+    }
+
+    @Test
+    fun composerPrimaryAction_resolvesExclusiveVoiceSendAndStopStates() {
+        val stopModes = setOf(
+            ComposerPrimaryActionMode.STOP_IDLE,
+            ComposerPrimaryActionMode.STOPPING,
+            ComposerPrimaryActionMode.STOP_RETRY,
+        )
+        val sendOrVoiceModes = setOf(
+            ComposerPrimaryActionMode.SEND,
+            ComposerPrimaryActionMode.VOICE,
+        )
+
+        // Without stop control, trailing slot switches strictly between VOICE and SEND.
+        assertEquals(
+            ComposerPrimaryActionMode.VOICE,
+            resolveComposerPrimaryAction(canSend = false, hasStopControl = false, stopPhase = null),
+        )
+        assertEquals(
+            ComposerPrimaryActionMode.SEND,
+            resolveComposerPrimaryAction(canSend = true, hasStopControl = false, stopPhase = null),
+        )
+
+        // With active stop control (bare onStop or active RunStopPhase), Stop exclusively replaces Send/Voice.
+        for (canSend in listOf(false, true)) {
+            val bareStop = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = null)
+            assertEquals(ComposerPrimaryActionMode.STOP_IDLE, bareStop)
+            assertTrue(bareStop in stopModes)
+            assertFalse(bareStop in sendOrVoiceModes)
+
+            val idleStop = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.IDLE)
+            assertEquals(ComposerPrimaryActionMode.STOP_IDLE, idleStop)
+            assertTrue(idleStop in stopModes)
+
+            val stopping = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.STOPPING)
+            assertEquals(ComposerPrimaryActionMode.STOPPING, stopping)
+            assertTrue(stopping in stopModes)
+
+            val retry = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.RETRY_REQUIRED)
+            assertEquals(ComposerPrimaryActionMode.STOP_RETRY, retry)
+            assertTrue(retry in stopModes)
+
+            // Once STOPPED, trailing slot cleanly returns exclusively to SEND or VOICE.
+            val afterStopped = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.STOPPED)
+            assertEquals(if (canSend) ComposerPrimaryActionMode.SEND else ComposerPrimaryActionMode.VOICE, afterStopped)
+            assertTrue(afterStopped in sendOrVoiceModes)
+            assertFalse(afterStopped in stopModes)
         }
     }
 }

@@ -69,6 +69,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
     private val workspaceJobs = viewModelScope.captureWorkspaceOnLaunch()
+    internal val attachmentDownloads = AttachmentDownloads(viewModelScope, uiState, AttachmentNotifications(application)::update)
     val modes = InterfaceModeStore(application)
     val experimentalFeatures = ExperimentalFeaturesStore(application)
     val powerObserver = DevicePowerObserver(application.applicationContext)
@@ -657,6 +658,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         refresh = { scopes -> refreshScopes(scopes) },
         showMessage = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
+        dispatch = { type, payload ->
+            CoreBridge.dispatch(type, payload).also {
+                if (type == "cache.clear" && it.ok) viewModelScope.launch { attachmentDownloads.reset() }
+            }
+        },
         onHostSwitched = ::afterNativeDisconnect,
         hostGeneration = { lockGeneration.get() },
         biometricPromptGeneration = { biometricPromptGeneration.get() },
@@ -1489,6 +1495,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     refreshScopes(scopes)
                 }
             }
+
+            "attachment.progress" -> attachmentDownloads.event(event.data)
 
             "terminals.output" -> {
                 val data = event.data ?: return
@@ -6494,6 +6502,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        attachmentDownloads.reset()
         _lockedVoiceContinuation.value = null
         biometricPromptTracker.reset()
         onBiometricTerminalDrained = null

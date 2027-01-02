@@ -120,11 +120,10 @@ func hasProtectedPrecheckSegment(slashed string, checkRootDir bool) bool {
 }
 
 func isSafeRelativePrecheckPath(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "-" || isUnsafeGitPathOperand(trimmed) {
+	if raw == "" || raw != strings.TrimSpace(raw) || raw == "-" || isUnsafeGitPathOperand(raw) {
 		return false
 	}
-	return !isProtectedPrecheckPath(trimmed)
+	return !isProtectedPrecheckPath(raw)
 }
 
 func validateReadOnlyLSArgs(args []string) bool {
@@ -300,11 +299,13 @@ func parseReadOnlyTestArgs(args []string) ([]string, bool) {
 // empty, git, jq file operands, ls, stat, and file-probing test/[ expressions
 // fail closed so ServerFallback cannot read or probe host server files.
 func validateServerFallbackClauses(clauses []precheckClause, confinedWorkDir string) (string, error) {
-	trimmedRoot := strings.TrimSpace(confinedWorkDir)
 	var resolvedRoot string
-	if trimmedRoot != "" {
+	if confinedWorkDir != "" {
+		if strings.TrimSpace(confinedWorkDir) == "" {
+			return "", errors.New("confined precheck root directory is unavailable")
+		}
 		var err error
-		resolvedRoot, err = resolveConfinedPrecheckRoot(trimmedRoot)
+		resolvedRoot, err = resolveConfinedPrecheckRoot(confinedWorkDir)
 		if err != nil {
 			return "", err
 		}
@@ -413,21 +414,20 @@ func resolveConfinedPrecheckRoot(root string) (string, error) {
 }
 
 func confineServerPrecheckPath(resolvedRoot, rawPath string) (string, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "-" {
+	if rawPath == "" || rawPath != strings.TrimSpace(rawPath) || rawPath == "-" {
 		return "", errors.New("invalid path")
 	}
-	if strings.ContainsRune(trimmed, '\x00') {
+	if strings.ContainsRune(rawPath, '\x00') {
 		return "", errors.New("null byte in path")
 	}
-	if strings.HasPrefix(trimmed, "~") || isUnsafeGitPathOperand(trimmed) {
+	if strings.HasPrefix(rawPath, "~") || isUnsafeGitPathOperand(rawPath) {
 		return "", errors.New("path escapes confined workspace")
 	}
-	if isProtectedPrecheckPath(trimmed) {
+	if isProtectedPrecheckPath(rawPath) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
-	candidate := filepath.Clean(filepath.Join(resolvedRoot, trimmed))
+	candidate := filepath.Clean(filepath.Join(resolvedRoot, rawPath))
 	rel, err := filepath.Rel(resolvedRoot, candidate)
 	if err != nil || !isWithinPrecheckRel(rel) {
 		return "", errors.New("path escapes confined workspace")
@@ -438,14 +438,14 @@ func confineServerPrecheckPath(resolvedRoot, rawPath string) (string, error) {
 
 	realPath, err := evalPrecheckSymlinksWithMissingTail(candidate)
 	if err != nil {
-		return "", errors.New("path cannot be resolved safely inside confined workspace")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	realRel, err := filepath.Rel(resolvedRoot, realPath)
 	if err != nil || !isWithinPrecheckRel(realRel) {
-		return "", errors.New("symlink target escapes confined workspace")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	if realRel != "." && isProtectedPrecheckPath(realRel) {
-		return "", errors.New("symlink target points to a protected workspace path")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	if err := rejectHardLinkPrecheckFile(realPath); err != nil {
 		return "", err
@@ -469,6 +469,9 @@ func rejectHardLinkPrecheckFile(target string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(target, info) {
 		return errors.New("symlink target cannot be verified safely")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("special file access is forbidden in confined workspace")
 	}
 	links, err := precheckFileLinkCount(target, info)
 	if errors.Is(err, os.ErrNotExist) {
@@ -494,6 +497,9 @@ func isWithinPrecheckRel(rel string) bool {
 }
 
 func evalPrecheckSymlinksWithMissingTail(target string) (string, error) {
+	if slices.Contains(strings.Split(strings.ReplaceAll(target, `\`, "/"), "/"), "..") {
+		return "", errConfinedWorkspacePathUnsafe
+	}
 	cleaned := filepath.Clean(target)
 	var missing []string
 	cur := cleaned

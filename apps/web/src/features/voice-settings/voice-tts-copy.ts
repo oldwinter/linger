@@ -11,9 +11,13 @@ import type { Message } from "@/i18n/messages";
 import {
   normalizeLocalTtsModels,
   normalizeLocalTtsVoices,
+  sanitizeVoiceErrorMessage,
 } from "./voice-inventory-normalize";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
-import { fallbackReasonCopy } from "./voice-speech-copy";
+import {
+  fallbackReasonCopy,
+  knownFallbackReasonCopy,
+} from "./voice-speech-copy";
 
 type KnownTtsErrorCode =
   | TeamHubLocalTtsErrorCode
@@ -61,6 +65,21 @@ export function ttsFallbackReasonCopy(
   return fallbackReasonCopy(reason, t);
 }
 
+/**
+ * Maps a structured TTS runtime fallback_reason to safe localized error copy,
+ * falling back to `statusLoadFailed` for unrecognized or missing reasons.
+ * Raw daemon `fallback_detail` strings are never surfaced in the UI.
+ */
+export function ttsRuntimeErrorCopy(
+  reason: TeamHubLocalTtsFallbackReason | undefined,
+  t: Translate,
+): string {
+  if (reason === "yielded_to_stt") {
+    return t(m.ttsFallbackYieldedToStt);
+  }
+  return knownFallbackReasonCopy(reason, t) ?? t(m.statusLoadFailed);
+}
+
 export function ttsActionErrorCopy(
   code: string | undefined,
   t: Translate,
@@ -69,6 +88,39 @@ export function ttsActionErrorCopy(
     return t(ttsActionErrorMessages[code as KnownTtsErrorCode]);
   }
   return t(m.ttsErrorActionFailed);
+}
+
+const ttsModelErrorCodeMessages: Readonly<Record<string, Message<string>>> = {
+  DISK_INSUFFICIENT: m.errorDiskInsufficient,
+  ENGINE_START_FAILED: m.ttsUnavailableToolFailed,
+  INVALID_STATE: m.errorInvalidState,
+  JOB_RUNNING: m.ttsErrorJobRunning,
+  LOAD_FAILED: m.ttsUnavailableToolFailed,
+  MEMORY_INSUFFICIENT: m.errorMemoryInsufficient,
+  MODEL_LOAD_FAILED: m.ttsUnavailableToolFailed,
+  MODEL_UNKNOWN: m.ttsErrorModelUnknown,
+  PLATFORM_UNSUPPORTED: m.ttsErrorPlatformUnsupported,
+  RUNTIME_ERROR: m.ttsUnavailableToolFailed,
+  TOOL_FAILED: m.ttsUnavailableToolFailed,
+  VOICE_UNKNOWN: m.ttsErrorVoiceUnknown,
+};
+
+/**
+ * Formats a local TTS model error for display, sanitizing raw daemon strings
+ * and falling back to safe localized copy mapped by `error.code`.
+ */
+export function ttsModelErrorCopy(
+  error: TeamHubLocalTtsModel["error"] | undefined,
+  t: Translate,
+): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const safeMessage = sanitizeVoiceErrorMessage(error.message);
+  if (safeMessage) return safeMessage;
+  const code = typeof error.code === "string" ? error.code.trim() : "";
+  if (code && Object.hasOwn(ttsModelErrorCodeMessages, code)) {
+    return t(ttsModelErrorCodeMessages[code]!);
+  }
+  return ttsActionErrorCopy(code || undefined, t);
 }
 
 const JAPANESE_VOICE_DISPLAY_NAMES: Readonly<Record<string, string>> = {

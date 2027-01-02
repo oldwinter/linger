@@ -207,7 +207,7 @@ func TestONNXAdapterOCRLazyStartReloadAndIdleReclaim(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		IdleTTL:         250 * time.Millisecond,
 	})
@@ -271,7 +271,7 @@ func TestONNXAdapterAirgapAndMissingWeightsRefusal(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 	})
 	if err != nil {
@@ -407,7 +407,7 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 	})
 	if err != nil {
@@ -638,7 +638,7 @@ func TestONNXAdapterRetrievalProxyAuthAndInference(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 	})
 	if err != nil {
@@ -780,7 +780,7 @@ func TestONNXAdapterCloseDuringStartupReapsLiveWorker(t *testing.T) {
 			StateDirectory:      stateDir,
 			BaseDirectory:       baseDir,
 			ToolsDirectory:      toolsDir,
-			PythonPath:          "python3",
+			PythonPath:          resolveArbiterTestPython3(t),
 			ModuleDirectory:     modDir,
 			StartupTimeout:      20 * time.Second,
 			GracefulStopTimeout: gracefulStop,
@@ -842,7 +842,7 @@ func TestONNXAdapterCloseIdempotentConcurrent(t *testing.T) {
 		StateDirectory:      stateDir,
 		BaseDirectory:       baseDir,
 		ToolsDirectory:      toolsDir,
-		PythonPath:          "python3",
+		PythonPath:          resolveArbiterTestPython3(t),
 		ModuleDirectory:     modDir,
 		StartupTimeout:      20 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
@@ -917,7 +917,7 @@ func TestONNXAdapterClosedRefusesRequestsWithoutSpawning(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 	})
 	if err != nil {
@@ -975,7 +975,7 @@ func TestONNXAdapterCloseWithCanceledContextStillTerminatesWorker(t *testing.T) 
 		StateDirectory:      stateDir,
 		BaseDirectory:       baseDir,
 		ToolsDirectory:      toolsDir,
-		PythonPath:          "python3",
+		PythonPath:          resolveArbiterTestPython3(t),
 		ModuleDirectory:     modDir,
 		StartupTimeout:      25 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,

@@ -12,6 +12,11 @@ import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isNodeError, sleep } from "@linger/service-kit";
 import {
+  pinParentDirSync,
+  verifyLinuxFdConfinementSync,
+  verifyParentConfinementSync,
+} from "../confined-path-pin.js";
+import {
   activeDirectoryLockScope,
   assertNoAlternateDataStream,
   assertSingleLinkRegularFile,
@@ -735,8 +740,9 @@ export async function readSafeRegularFileBytes(
 }
 
 /**
- * Synchronously validates a path (no ADS, non-symlink, single-link regular file)
- * without following links. Returns undefined when missing or unsafe.
+ * Synchronously validates a path (no ADS, symlink-free ancestors, non-symlink,
+ * single-link regular file) without following links. Returns undefined when
+ * missing or unsafe.
  */
 export function lstatSafeSingleLinkFileSync(
   filePath: string,
@@ -749,6 +755,8 @@ export function lstatSafeSingleLinkFileSync(
     return undefined;
   }
   try {
+    const parentDir = path.dirname(resolved);
+    const pinnedParent = pinParentDirSync(parentDir, "Memory file");
     const stat = lstatSync(resolved, { bigint: true });
     if (
       stat.isSymbolicLink() ||
@@ -764,6 +772,7 @@ export function lstatSafeSingleLinkFileSync(
     } catch (error) {
       if (!isNonLinkReadlinkError(error)) return undefined;
     }
+    verifyParentConfinementSync(parentDir, pinnedParent, "Memory file");
     return stat;
   } catch {
     return undefined;
@@ -771,18 +780,51 @@ export function lstatSafeSingleLinkFileSync(
 }
 
 /**
- * Synchronously opens and reads a bounded single-link regular file, verifying
- * `isFile()`, `nlink === 1n`, and file identity on the opened descriptor via
- * bigint `fstatSync` before reading bytes.
+ * Synchronously opens and reads a bounded single-link regular file with
+ * ancestor symlink checks, `O_NOFOLLOW | O_NONBLOCK`, bigint `fstatSync`
+ * (`isFile() && nlink === 1n`), Linux `/proc/self/fd` dentry identity
+ * verification, and post-open `lstatSync` identity parity before reading bytes.
  */
 export function readSafeRegularFileSync(
   filePath: string,
   options: { readonly maxBytes: number; readonly allowEmpty?: boolean },
 ): { readonly bytes: Buffer; readonly stat: BigIntStats } | undefined {
   const maxBytes = normalizeMaxBytes(options.maxBytes);
-  const linkStat = lstatSafeSingleLinkFileSync(filePath);
-  if (!linkStat) return undefined;
+  if (filePath.trim() === "" || hasUnsafeAlternateDataStream(filePath)) {
+    return undefined;
+  }
   const resolved = path.resolve(filePath);
+  if (hasUnsafeAlternateDataStream(resolved)) {
+    return undefined;
+  }
+  const parentDir = path.dirname(resolved);
+  let pinnedParent;
+  let linkStat: BigIntStats;
+  try {
+    pinnedParent = pinParentDirSync(parentDir, "Memory file");
+    linkStat = lstatSync(resolved, { bigint: true });
+    if (
+      linkStat.isSymbolicLink() ||
+      !linkStat.isFile() ||
+      typeof linkStat.nlink !== "bigint" ||
+      linkStat.nlink !== 1n
+    ) {
+      return undefined;
+    }
+    try {
+      readlinkSync(resolved);
+      return undefined;
+    } catch (error) {
+      if (!isNonLinkReadlinkError(error)) return undefined;
+    }
+    verifyParentConfinementSync(parentDir, pinnedParent, "Memory file");
+  } catch {
+    return undefined;
+  }
+  const expectedCanonicalPath = path.join(
+    pinnedParent.canonicalPath,
+    path.basename(resolved),
+  );
   let fd: number;
   try {
     fd = openSync(
@@ -810,6 +852,22 @@ export function readSafeRegularFileSync(
     ) {
       return undefined;
     }
+    verifyLinuxFdConfinementSync(fd, expectedCanonicalPath, {
+      mode: "read",
+      label: "Memory file",
+    });
+    verifyParentConfinementSync(parentDir, pinnedParent, "Memory file");
+    const postStat = lstatSync(resolved, { bigint: true });
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isFile() ||
+      typeof postStat.nlink !== "bigint" ||
+      postStat.nlink !== 1n ||
+      !sameFileIdentity(postStat, openStat)
+    ) {
+      return undefined;
+    }
+    verifyParentConfinementSync(parentDir, pinnedParent, "Memory file");
     const cap = maxBytes + 1;
     const chunkSize = Math.max(1, Math.min(cap, READ_CHUNK_SIZE));
     const chunks: Buffer[] = [];

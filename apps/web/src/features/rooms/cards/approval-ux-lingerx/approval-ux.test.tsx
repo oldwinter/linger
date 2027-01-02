@@ -37,6 +37,7 @@ beforeAll(async () => {
     import("../decision-runtime-permission-view"),
     import("../decision-connector-write-view"),
     import("../decision-cli-action-view"),
+    import("./approval-keyboard-shortcuts"),
   ]);
 });
 

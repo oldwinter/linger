@@ -1,4 +1,4 @@
-import type { BigIntStats, Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 
 import {
@@ -23,6 +23,14 @@ import {
 import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
 import { validateGitDirInternals } from "./git-hardening-internals.js";
 import {
+  checkNonBlockingRegularOrAbsent,
+  validateWorkspaceGitControlFiles,
+} from "./git-hardening-metadata.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+} from "./git-hardening-pointer-resolve.js";
+import {
   KNOWN_GIT_CONFIG_SCOPES,
   MAX_DYNAMIC_GIT_DRIVERS,
   REPO_LOCAL_CONFIG_SCOPES,
@@ -32,7 +40,6 @@ import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
-  isValidPreOpenRegularFileIdentity,
 } from "./workspace-path-guard.js";
 
 export {
@@ -178,7 +185,6 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
     platform,
     resolveOriginFile,
   } = options;
-  const pathApi = platformPathApi(platform);
   const unverified = {
     ok: false as const,
     reason:
@@ -199,19 +205,47 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
     !standaloneGitDir &&
     DOT_GIT_RELATIVE_ORIGIN_RE.test(originRaw);
 
+  const baseDirs: string[] = [];
   if (isAbsOrigin) {
-    pushCandidate(originRaw);
+    baseDirs.push(gitDirReal);
   } else if (isDotGitRelative && repoRootReal) {
     // Git emits `.git/...` origins relative to the repository worktree root
     // even when invoked from a nested subdirectory.
-    pushCandidate(pathApi.resolve(repoRootReal, originRaw));
+    baseDirs.push(repoRootReal);
   } else {
-    pushCandidate(pathApi.resolve(gitDirReal, originRaw));
-    pushCandidate(pathApi.resolve(commonDirReal, originRaw));
+    pushUniquePath(baseDirs, gitDirReal, platform);
+    pushUniquePath(baseDirs, commonDirReal, platform);
     if (!standaloneGitDir) {
-      if (repoRootReal) pushCandidate(pathApi.resolve(repoRootReal, originRaw));
-      pushCandidate(pathApi.resolve(cwdReal, originRaw));
+      pushUniquePath(baseDirs, repoRootReal, platform);
+      pushUniquePath(baseDirs, cwdReal, platform);
     }
+  }
+
+  for (const baseDir of baseDirs) {
+    const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+      baseDir,
+      originRaw,
+      platform,
+    );
+    if (!resolved.ok) {
+      if (
+        resolved.kind === "symlink_dotdot" ||
+        resolved.kind === "missing_dotdot" ||
+        resolved.kind === "invalid" ||
+        resolved.kind === "error"
+      ) {
+        return { ok: false, reason: resolved.reason };
+      }
+      continue;
+    }
+    if (resolved.leafWasSymlink) {
+      return {
+        ok: false,
+        reason:
+          "Refusing to run Git: local core.worktree config origin must be a regular non-symlink, non-hardlinked file.",
+      };
+    }
+    pushCandidate(resolved.resolvedReal);
   }
 
   for (const candidate of candidates) {
@@ -544,18 +578,41 @@ export async function validateRepoLocalCoreWorktree(
       });
 
     // Per git-config(1), relative core.worktree resolves against GIT_DIR.
-    const isAbs = pathApi.isAbsolute(rawValue);
-    const gitDirCheck = await checkCandidate(
-      isAbs ? rawValue : pathApi.resolve(relativeBaseGitDir, rawValue),
+    const isAbs = isAbsolutePlatformPath(rawValue, options.platform);
+    const resolvedGitDirTarget = await resolvePointerPathNoLexicalCollapseAsync(
+      relativeBaseGitDir,
+      rawValue,
+      options.platform,
     );
+    if (!resolvedGitDirTarget.ok) {
+      return fail(
+        isDotDotCollapseRejection(resolvedGitDirTarget)
+          ? resolvedGitDirTarget.reason
+          : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
+      );
+    }
+    const gitDirCheck = await checkCandidate(resolvedGitDirTarget.resolvedReal);
     if (!gitDirCheck.ok) return gitDirCheck;
 
     if (
       !isAbs &&
       !sameCanonicalPath(originDirReal, relativeBaseGitDir, options.platform)
     ) {
+      const resolvedOriginTarget =
+        await resolvePointerPathNoLexicalCollapseAsync(
+          originDirReal,
+          rawValue,
+          options.platform,
+        );
+      if (!resolvedOriginTarget.ok) {
+        return fail(
+          isDotDotCollapseRejection(resolvedOriginTarget)
+            ? resolvedOriginTarget.reason
+            : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
+        );
+      }
       const originTargetCheck = await checkCandidate(
-        pathApi.resolve(originDirReal, rawValue),
+        resolvedOriginTarget.resolvedReal,
       );
       if (!originTargetCheck.ok) return originTargetCheck;
     }
@@ -566,44 +623,11 @@ export async function validateRepoLocalCoreWorktree(
     : fail("Refusing to run Git: local core.worktree missing on validation.");
 }
 
-async function checkNonBlockingRegularOrAbsent(
-  filePath: string,
-  label: string,
-): Promise<CoreWorktreeValidationResult> {
-  let lst: BigIntStats;
-  try {
-    lst = await fsp.lstat(filePath, { bigint: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    return code === "ENOENT" || code === "ENOTDIR"
-      ? { ok: true }
-      : {
-          ok: false,
-          reason: `Refusing to run Git: unable to inspect ${label}.`,
-        };
-  }
-  if (
-    lst.isSymbolicLink() ||
-    lst.isFIFO() ||
-    lst.isSocket() ||
-    lst.isBlockDevice() ||
-    lst.isCharacterDevice() ||
-    !lst.isFile() ||
-    isHardlinkedRegularFile(lst) ||
-    !isValidPreOpenRegularFileIdentity(lst)
-  ) {
-    return {
-      ok: false,
-      reason: `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
-    };
-  }
-  return { ok: true };
-}
-
 /**
  * Unconditional pure-FS pre-flight check invoked before spawning `git config`
  * probes: enforces `.git` non-symlink/non-hardlink/bidirectional ownership,
- * bans `.git/` directory `commondir` files, validates internal directories,
+ * bans `.git/` directory `commondir` files, validates workspace `.gitattributes`
+ * and `.gitignore` control files (root and nested), internal directories,
  * single-link control files, `worktrees/`, `objects/info/alternates`, and
  * confined repo-local `[include]` targets.
  */
@@ -632,6 +656,16 @@ export async function validateRepoDotGitBoundary(
         ".gitattributes",
       );
       if (!attrRes.ok) return attrRes;
+      const ignoreRes = await checkNonBlockingRegularOrAbsent(
+        pathApi.join(boundary.repoRootReal, ".gitignore"),
+        ".gitignore",
+      );
+      if (!ignoreRes.ok) return ignoreRes;
+      const wsControlRes = await validateWorkspaceGitControlFiles(
+        boundary.repoRootReal,
+        platform,
+      );
+      if (!wsControlRes.ok) return wsControlRes;
     }
     const internals = await validateGitDirInternals(
       boundary.gitDirReal,

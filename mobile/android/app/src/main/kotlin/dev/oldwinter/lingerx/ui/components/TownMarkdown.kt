@@ -85,7 +85,7 @@ object TownMarkdownDefaults {
         )
     }
 
-    /** Own bubble on the dark ink or bot primary color surface. */
+    /** Own bubble on warm stone (Light), matte graphite (Dark), or calibrated bot surface. */
     @Composable
     fun own(
         bubbleBg: Color? = null,
@@ -96,13 +96,13 @@ object TownMarkdownDefaults {
         val surface = bubbleBg ?: colors.bubbleOwn
         val ink = bubbleInk ?: colors.bubbleOwnInk
         val useCustom = bubbleBg != null && bubbleInk != null
-        val lightSurface = isLightSurface ?: false
+        val lightSurface = isLightSurface ?: !colors.isDark
         return TownMarkdownStyle(
             body = TownTheme.typography.body,
             ink = ink,
             muted = ink.copy(alpha = 0.78f),
             link = ink,
-            inlineCodeBg = ink.copy(alpha = if (useCustom && lightSurface) 0.10f else 0.14f),
+            inlineCodeBg = ink.copy(alpha = if (lightSurface) 0.08f else 0.14f),
             inlineCodeInk = ink,
             quoteBar = ink.copy(alpha = 0.35f),
             surface = surface,

@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
+import { resolveVitestMaxWorkers } from "../../scripts/vitest-max-workers.mjs";
 import { partitionTeamhubCliTestFiles } from "./vitest.isolation.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -25,7 +26,7 @@ export default defineConfig({
     // Windows so two workers do not trigger a simultaneous PowerShell 5.1 CLR
     // startup storm on 4-vCPU runners.
     ...sharedProjectConfig,
-    maxWorkers: process.env.CI ? 2 : 4,
+    maxWorkers: resolveVitestMaxWorkers(2),
     projects: [
       {
         test: {

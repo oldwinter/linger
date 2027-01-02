@@ -1,16 +1,25 @@
-## What and why
+## ELI5
 
-<!-- What this pull request changes and the problem it solves. Link the issue if there is one. -->
+<!-- 1-3 plain sentences explaining what changed for a reviewer who has not read the diff. -->
 
-## How it was verified
+## Problem
 
-<!-- Tests you added or ran, and the checks from CONTRIBUTING.md. -->
+<!-- What is broken, missing, or slow today? Link the issue if there is one. -->
 
-- [ ] Focused tests for the changed behavior
-- [ ] `make check BASE=origin/<target-branch>` or the fast checks of every touched app
-- [ ] Contracts regenerated if `contracts/openapi/` changed
+## What Changed
 
-## Boundary
+<!-- Concise bullets of behavioral or structural changes. Collapse long command logs or test matrices inside <details><summary>Details</summary>...</details>. -->
 
-<!-- Docs updated (the nearest AGENTS.md or README), or why none were needed.
-     If this touches the user message to provider_ready path, say whether it adds a network round trip or file walk while the user waits. -->
+## Visual Proof
+
+<!-- Attach before/after screenshots, recordings, or links for UI/rendering changes via GitHub PR attachments or an orphan evidence branch (never commit binary media under docs/evidence/ or docs/pr-assets/). For non-UI changes, explain briefly why visual proof does not apply (never leave bare N/A or None). -->
+
+## Performance
+
+<!-- If this touches the user-message to provider_ready path, database queries, or hot loops, state the round-trip, query, or file-walk impact explicitly. Complete the sentence below. -->
+
+None, because
+
+## Risk
+
+<!-- Blast radius, mixed-version compatibility (Desktop, Daemon, CLI, Web vs TeamHub, persisted state), rollback safety, and follow-up checks. -->

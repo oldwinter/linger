@@ -262,8 +262,9 @@ func (a *App) updateMeetingWorkspacePreferences(c *gin.Context) {
 		return
 	}
 	input := meetingworkspace.UpdatePreferencesInput{
-		AutoSummarizeMeetings: req.AutoSummarizeMeetings,
-		DefaultTemplateID:     req.DefaultTemplateId,
+		AutoSummarizeMeetings:    req.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: req.AutoPrepareMeetingBriefs,
+		DefaultTemplateID:        req.DefaultTemplateId,
 	}
 	if req.DefaultLengthMode != nil {
 		v := string(*req.DefaultLengthMode)
@@ -311,12 +312,7 @@ func (a *App) listMeetingSummaryTemplates(c *gin.Context) {
 	}
 	defaults := make([]httpapi.MeetingSeriesTemplateDefault, 0, len(seriesDefaults))
 	for _, d := range seriesDefaults {
-		defaults = append(defaults, httpapi.MeetingSeriesTemplateDefault{
-			CalendarSeriesId: d.CalendarSeriesID,
-			TemplateId:       d.TemplateID,
-			LengthMode:       httpapi.MeetingSummaryLengthMode(d.LengthMode),
-			UpdatedAt:        d.UpdatedAt,
-		})
+		defaults = append(defaults, meetingSeriesTemplateDefaultModel(d))
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, httpapi.MeetingSummaryTemplateListResponse{
@@ -448,16 +444,15 @@ func (a *App) putMeetingSeriesTemplateDefault(c *gin.Context) {
 	if req.LengthMode != nil {
 		lengthMode = string(*req.LengthMode)
 	}
-	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode)
+	defaultFolderID := ""
+	if req.DefaultFolderId != nil {
+		defaultFolderID = strings.TrimSpace(*req.DefaultFolderId)
+	}
+	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode, defaultFolderID)
 	if a.writeMeetingWorkspaceError(c, "set series default template", err) {
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.MeetingSeriesTemplateDefault{
-		CalendarSeriesId: saved.CalendarSeriesID,
-		TemplateId:       saved.TemplateID,
-		LengthMode:       httpapi.MeetingSummaryLengthMode(saved.LengthMode),
-		UpdatedAt:        saved.UpdatedAt,
-	})
+	c.JSON(http.StatusOK, meetingSeriesTemplateDefaultModel(saved))
 }
 
 func (a *App) deleteMeetingSeriesTemplateDefault(c *gin.Context) {
@@ -492,6 +487,8 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 	switch {
 	case errors.Is(err, meetingworkspace.ErrNotFound), errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "MEETING_NOT_FOUND", "Meeting workspace resource was not found")
+	case errors.Is(err, meetingworkspace.ErrForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Access to this meeting workspace resource is forbidden")
 	case errors.Is(err, meetingworkspace.ErrMemoConflict):
 		a.writeError(c, http.StatusConflict, "MEETING_MEMO_CONFLICT", "Meeting memo changed on the server; refresh before saving")
 	case errors.Is(err, meetingworkspace.ErrTranscriptConflict):
@@ -500,6 +497,25 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "TEMPLATE_SLUG_CONFLICT", "A summary template with this slug already exists")
 	case errors.Is(err, meetingworkspace.ErrMeetingNotEligible):
 		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
+	case errors.Is(err, meetingworkspace.ErrMeetingArchived):
+		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
+	case errors.Is(err, meetingworkspace.ErrMeetingCaptureInProgress):
+		a.writeError(c, http.StatusConflict, "MEETING_CAPTURE_IN_PROGRESS", "Meeting capture is currently in progress")
+	case errors.Is(err, meetingworkspace.ErrAudioNotRetained):
+		a.writeError(c, http.StatusConflict, "AUDIO_NOT_RETAINED", "Meeting raw audio is no longer retained")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyConflict):
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency key was reused with different input")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyInProgress), errors.Is(err, meetingworkspace.ErrIdempotencyOwnershipLost):
+		c.Header("Retry-After", "2")
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "An identical meeting request is currently in progress; retry shortly")
+	case errors.Is(err, meetingworkspace.ErrInvalidIdempotencyKey):
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is invalid")
+	case errors.Is(err, meetingworkspace.ErrConfirmationRequired):
+		a.writeError(c, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "Explicit confirm_replace_transcript confirmation is required")
+	case errors.Is(err, meetingworkspace.ErrAirgapBlocked):
+		a.writeError(c, http.StatusForbidden, "AIRGAP_BLOCKED", "Cloud model or cloud speech is blocked in Air-Gap offline mode")
+	case errors.Is(err, meetingworkspace.ErrSTTUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "STT_PROVIDER_UNAVAILABLE", "Speech-to-text provider is currently unavailable")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):
@@ -570,7 +586,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, seg := range ws.Segments {
 		item := httpapi.MeetingTranscriptSegment{
 			Id:               seg.ID,
-			SourceSegmentIds: seg.SourceSegmentIDs,
+			SourceSegmentIds: nonNilStringSlice(seg.SourceSegmentIDs),
 			StartOffsetMs:    seg.StartOffsetMS,
 			EndOffsetMs:      seg.EndOffsetMS,
 			Text:             seg.Text,
@@ -601,6 +617,8 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 			cp := append([]string(nil), seg.MergedFromIDs...)
 			item.MergedFromIds = &cp
 		}
+		capSegIdx := seg.CaptureSegmentIndex
+		item.CaptureSegmentIndex = &capSegIdx
 		segments = append(segments, item)
 	}
 	originals := make([]httpapi.MeetingOriginalTranscriptSegment, 0, len(ws.OriginalSegments))
@@ -621,6 +639,14 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, spk := range ws.Speakers {
 		speakers = append(speakers, meetingSpeakerBindingModel(spk))
 	}
+	var captureSegmentsPtr *[]httpapi.MeetingCaptureSegment
+	if len(ws.CaptureSegments) > 0 {
+		capSegs := make([]httpapi.MeetingCaptureSegment, 0, len(ws.CaptureSegments))
+		for _, cs := range ws.CaptureSegments {
+			capSegs = append(capSegs, meetingCaptureSegmentModel(cs))
+		}
+		captureSegmentsPtr = &capSegs
+	}
 	return httpapi.MeetingTranscriptWorkspace{
 		CaptureSessionId:   ws.CaptureSessionID,
 		RevisionVersion:    ws.RevisionVersion,
@@ -629,6 +655,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 		HasEdits:           ws.HasEdits,
 		Segments:           segments,
 		OriginalSegments:   originals,
+		CaptureSegments:    captureSegmentsPtr,
 		Speakers:           speakers,
 		SelfSpeakerProfile: meetingSelfSpeakerProfileModel(ws.SelfSpeakerProfile),
 		RenderedMarkdown:   ws.RenderedMarkdown,
@@ -641,10 +668,12 @@ func meetingWorkspacePreferencesModel(prefs meetingworkspace.WorkspacePreference
 	if vars == nil {
 		vars = []string{}
 	}
+	autoPrepare := prefs.AutoPrepareMeetingBriefs
 	return httpapi.MeetingWorkspacePreferences{
-		AutoSummarizeMeetings: prefs.AutoSummarizeMeetings,
-		DefaultTemplateId:     prefs.DefaultTemplateID,
-		DefaultLengthMode:     httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
+		AutoSummarizeMeetings:    prefs.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: &autoPrepare,
+		DefaultTemplateId:        prefs.DefaultTemplateID,
+		DefaultLengthMode:        httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
 		AutoFormatPreference: httpapi.MeetingAutoFormatPreference{
 			Instructions: prefs.AutoFormatInstructions,
 			Variables:    vars,

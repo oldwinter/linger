@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 )
 
 type failingPolicyRepo struct {
@@ -242,5 +243,110 @@ func TestMemoryRepositoryProvisionSSOSessionMultiTenantStrictCap(t *testing.T) {
 	wantExpiry := fixedNow.Add(time.Hour)
 	if !res.ExpiresAt.Equal(wantExpiry) {
 		t.Fatalf("SSO session ExpiresAt=%s, want %s (strictest across multi-tenant memberships)", res.ExpiresAt, wantExpiry)
+	}
+}
+
+func TestSessionTTLHoursDurationDefensiveCapNoOverflow(t *testing.T) {
+	t.Parallel()
+	if got := sessionTTLHoursDuration(0); got != 0 {
+		t.Fatalf("sessionTTLHoursDuration(0) = %s, want 0", got)
+	}
+	if got := sessionTTLHoursDuration(-5); got != 0 {
+		t.Fatalf("sessionTTLHoursDuration(-5) = %s, want 0", got)
+	}
+	if got := sessionTTLHoursDuration(1); got != time.Hour {
+		t.Fatalf("sessionTTLHoursDuration(1) = %s, want 1h", got)
+	}
+	if got := sessionTTLHoursDuration(8760); got != 8760*time.Hour {
+		t.Fatalf("sessionTTLHoursDuration(8760) = %s, want 8760h", got)
+	}
+	// Values far above 8760h (which would overflow int64 nanoseconds if multiplied
+	// directly) must clamp defensively at 8760h.
+	if got := sessionTTLHoursDuration(1_000_000_000); got != 8760*time.Hour {
+		t.Fatalf("sessionTTLHoursDuration(1e9) = %s, want 8760h", got)
+	}
+}
+
+func TestMemoryRepositoryUpsertSecurityPolicyClampsAndNotifiesAffectedSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+
+	pub, _, licEnv := newSignedTestLicense(t, now, license.EditionEnterprise, 25, 4, license.AllModules(), now.Add(30*24*time.Hour), 7)
+	svc, repo, revoker := newTestService(t, &now, config.EnterpriseConfig{
+		Mode:               true,
+		LicensePublicKey:   formatKeyOverride("test-k1", pub),
+		AuditRetentionDays: 365,
+	})
+	org, err := svc.EnsureOrganization(ctx, "tenant_clamp")
+	if err != nil {
+		t.Fatalf("EnsureOrganization: %v", err)
+	}
+	if _, err := svc.InstallLicense(ctx, "tenant_clamp", licEnv, AuditActor{AccountID: "acct_owner", Role: RoleOwner}); err != nil {
+		t.Fatalf("InstallLicense: %v", err)
+	}
+	repo.SeedAccount("tenant_clamp", "acct_aged", "actor_aged", "aged@example.com", "Aged")
+	repo.SeedAccount("tenant_clamp", "acct_fresh", "actor_fresh", "fresh@example.com", "Fresh")
+	repo.SeedAccount("tenant_clamp", "acct_skew", "actor_skew", "skew@example.com", "Skew")
+	_, _ = repo.UpsertMembership(ctx, Member{
+		ID: "mem_aged", OrgID: org.ID, TenantID: "tenant_clamp", AccountID: "acct_aged",
+		ActorID: "actor_aged", Role: RoleMember, Status: MemberStatusActive, SeatOccupied: true,
+	})
+	_, _ = repo.UpsertMembership(ctx, Member{
+		ID: "mem_fresh", OrgID: org.ID, TenantID: "tenant_clamp", AccountID: "acct_fresh",
+		ActorID: "actor_fresh", Role: RoleMember, Status: MemberStatusActive, SeatOccupied: true,
+	})
+	_, _ = repo.UpsertMembership(ctx, Member{
+		ID: "mem_skew", OrgID: org.ID, TenantID: "tenant_clamp", AccountID: "acct_skew",
+		ActorID: "actor_skew", Role: RoleMember, Status: MemberStatusActive, SeatOccupied: true,
+	})
+
+	agedHash := make([]byte, 32)
+	agedHash[0] = 0xAA
+	freshHash := make([]byte, 32)
+	freshHash[0] = 0xBB
+	skewHash := make([]byte, 32)
+	skewHash[0] = 0xCC
+
+	repo.SeedSession(MemorySessionRecord{
+		ID: "sess_aged", AccountID: "acct_aged", HumanTenantID: "tenant_clamp",
+		TokenHash: agedHash, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(718 * time.Hour),
+	})
+	repo.SeedSession(MemorySessionRecord{
+		ID: "sess_fresh", AccountID: "acct_fresh", HumanTenantID: "tenant_clamp",
+		TokenHash: freshHash, CreatedAt: now.Add(-10 * time.Minute), ExpiresAt: now.Add(719 * time.Hour),
+	})
+	repo.SeedSession(MemorySessionRecord{
+		ID: "sess_skew", AccountID: "acct_skew", HumanTenantID: "tenant_clamp",
+		TokenHash: skewHash, CreatedAt: now.Add(5 * time.Minute), ExpiresAt: now.Add(720 * time.Hour),
+	})
+
+	_, err = svc.UpdateSecurityPolicy(ctx, "tenant_clamp", UpdateSecurityPolicyInput{
+		MaxSessionTTLHours: 1,
+		AuditRetentionDays: 365,
+	}, AuditActor{AccountID: "acct_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("UpdateSecurityPolicy: %v", err)
+	}
+
+	if _, ok := repo.GetActiveSession(agedHash); ok {
+		t.Fatal("aged session must be inactive after clamping to 1h")
+	}
+	freshRec, ok := repo.GetActiveSession(freshHash)
+	if !ok {
+		t.Fatal("fresh session must remain active after clamping to 1h")
+	}
+	if want := now.Add(50 * time.Minute); !freshRec.ExpiresAt.Equal(want) {
+		t.Fatalf("fresh ExpiresAt = %s, want %s", freshRec.ExpiresAt, want)
+	}
+	skewRec, ok := repo.GetActiveSession(skewHash)
+	if !ok {
+		t.Fatal("mild future-skew session must remain active and bounded by now+1h")
+	}
+	if want := now.Add(time.Hour); !skewRec.ExpiresAt.Equal(want) {
+		t.Fatalf("skew ExpiresAt = %s, want %s", skewRec.ExpiresAt, want)
+	}
+	if len(revoker.digests) != 3 || len(revoker.accounts) != 1 || revoker.accounts[0] != "acct_aged" {
+		t.Fatalf("unexpected revoker calls: digests=%d accounts=%v (want 3 digests, [acct_aged])", len(revoker.digests), revoker.accounts)
 	}
 }

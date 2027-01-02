@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopIMessageStatus } from "@/features/local-computer/desktop-imessage";
@@ -8,6 +9,7 @@ import {
   type TeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
 
+import { ChannelRoomHeaderBreadcrumb } from "./channel-room-header-breadcrumb";
 import {
   resolveChannelVisualStatus,
   resolveIMessageVisualStatus,
@@ -198,12 +200,85 @@ describe("useChannelRuntimeStatusMap desktop iMessage IPC guards", () => {
       "connected:connected",
     );
 
-    // Plain object missing valid fields normalizes defensively instead of crashing.
+    // Empty or unrelated plain objects are rejected and never wipe connected state.
     act(() => {
       push({ bad: true });
+      push({});
+      push({ error: "ipc_timeout" });
     });
     expect(screen.getByTestId("imessage-status")).toHaveTextContent(
-      "disconnected:disconnected_history",
+      "connected:connected",
+    );
+  });
+
+  it("handles partial bridges, non-function onStatus returns, and synchronous throws safely", () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: {} };
+    const partialView = renderStatusProbe();
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "unknown:unknown",
+    );
+    expect(() => partialView.unmount()).not.toThrow();
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      imessage: {
+        getStatus: vi.fn(() => {
+          throw new Error("sync boom");
+        }),
+        onStatus: vi.fn(() => undefined),
+      },
+    };
+    const undefinedOffView = renderStatusProbe();
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "unknown:unknown",
+    );
+    expect(() => undefinedOffView.unmount()).not.toThrow();
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      imessage: {
+        getStatus: vi.fn(() => undefined),
+        onStatus: vi.fn(() => {
+          throw new Error("subscribe boom");
+        }),
+      },
+    };
+    const throwingSubscribeView = renderStatusProbe();
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "unknown:unknown",
+    );
+    expect(() => throwingSubscribeView.unmount()).not.toThrow();
+  });
+
+  it("keeps Room header status connected when onStatus emits empty or error objects", async () => {
+    const { push } = installDesktopIMessageBridge(VALID_CONNECTED_STATUS);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = { client: { api: {} } } as unknown as TeamHubRuntime;
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ChannelRoomHeaderBreadcrumb
+              channel="imessage"
+              roomName="iMessage"
+              tenantId="ten_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const pill = await screen.findByTestId("channel-header-status-pill");
+    expect(pill).toHaveAttribute("data-channel-header-status", "connected");
+
+    act(() => {
+      push({});
+      push({ error: "ipc_timeout" });
+    });
+
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveAttribute(
+      "data-channel-header-status",
+      "connected",
     );
   });
 
@@ -221,6 +296,83 @@ describe("useChannelRuntimeStatusMap desktop iMessage IPC guards", () => {
     });
     expect(screen.getByTestId("imessage-status")).toHaveTextContent(
       "connected:connected",
+    );
+  });
+
+  it("discards stale out-of-order getStatus() after onStatus(signed_out) across hook and Room header (no split-brain)", async () => {
+    const pendingResolvers: Array<(value: unknown) => void> = [];
+    const listeners = new Set<(next: unknown) => void>();
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      imessage: {
+        getStatus: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              pendingResolvers.push(resolve);
+            }),
+        ),
+        onStatus: vi.fn((callback: (next: unknown) => void) => {
+          listeners.add(callback);
+          return () => {
+            listeners.delete(callback);
+          };
+        }),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = { client: { api: {} } } as unknown as TeamHubRuntime;
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <StatusProbe />
+            <ChannelRoomHeaderBreadcrumb
+              channel="imessage"
+              roomName="iMessage"
+              tenantId="ten_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(pendingResolvers.length).toBeGreaterThanOrEqual(2);
+
+    // Live onStatus pushes signed_out BEFORE earlier getStatus() promises resolve.
+    const signedOut: DesktopIMessageStatus = {
+      ...VALID_CONNECTED_STATUS,
+      bridge: "signed_out",
+      iMessageSignedIn: "no",
+      ready: false,
+    };
+    act(() => {
+      for (const listener of listeners) listener(signedOut);
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "danger:signed_out",
+    );
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveAttribute(
+      "data-channel-header-status",
+      "danger",
+    );
+
+    // Now every stale getStatus() resolves with old connected state -> must be discarded!
+    await act(async () => {
+      while (pendingResolvers.length > 0) {
+        pendingResolvers.shift()!(VALID_CONNECTED_STATUS);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "danger:signed_out",
+    );
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveAttribute(
+      "data-channel-header-status",
+      "danger",
     );
   });
 });

@@ -17,12 +17,13 @@
   "unlisted": {
     "agent": {
       "owner": "docs",
-      "description": "The agent role uses default logging settings, a 15-minute idle watchdog for silent waiting_background Runs (AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS, bounded 30000..86400000 ms), optional LINGER_REARVIEW_DIR override for the local zero-privacy Rearview trail ledger, and enables Agent Memory maintenance unless LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE is set to 1 or true.",
+      "description": "The agent role uses default logging settings, a 15-minute idle watchdog for silent waiting_background Runs (AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS, bounded 30000..86400000 ms), optional LINGER_CRYSTAL_DIR override for the local Crystal directory (default <home>/crystal), optional LINGER_REARVIEW_DIR override for the local zero-privacy Rearview trail ledger, and enables Agent Memory maintenance unless LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE is set to 1 or true.",
       "names": [
         "AGENT_LOG_DIRECTORY",
         "AGENT_LOG_LEVEL",
         "AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS",
         "LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE",
+        "LINGER_CRYSTAL_DIR",
         "LINGER_REARVIEW_DIR",
         "LINGER_SOUL_GROWTH_DIR"
       ]
@@ -469,6 +470,13 @@
       "owner": "runtime",
       "description": "Internal parent-to-child pipe file descriptor numbers passed exclusively to the short-lived Darwin exec start-gate helper (apps/computer/local-daemon/internal/process/start_gate_darwin.go) and stripped before syscall.Exec; never user configuration settings.",
       "names": ["LINGERX_INTERNAL_EXEC_ACK_FD", "LINGERX_INTERNAL_EXEC_GATE_FD"]
+    }
+  },
+  "tooling": {
+    "local-preflight": {
+      "owner": "out-of-env",
+      "description": "Repository tooling and Vitest worker cap for concurrent local multi-agent runs (read by scripts/preflight-changed.mjs and vitest.config.ts files; ignored when CI is set and not part of service runtime .env).",
+      "names": ["LINGER_LOCAL_MAX_WORKERS"]
     }
   }
 }

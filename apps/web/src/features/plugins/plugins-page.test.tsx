@@ -123,11 +123,226 @@ function renderPlugins(
   return { unmount, queryClient };
 }
 
+function clickTwice(button: HTMLElement) {
+  act(() => {
+    button.click();
+    button.click();
+  });
+}
+
+async function renderMarketplace(
+  marketplace: (
+    id: string,
+    command: { action: string; repo?: string },
+  ) => Promise<unknown>,
+) {
+  const fixture = createTestTeamHubRuntime();
+  const { items } =
+    await fixture.client.listTenantLocalComputers("tenant-northstar");
+  const computerId = items[0]!.computer_id;
+  const configure = vi.fn(() => ({}));
+  fixture.server
+    .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [{ ...items[0]!, status: "online", local_plugins: [] }],
+    }))
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      configure,
+    );
+  (window as { lingerDesktop?: unknown }).lingerDesktop = {
+    computer: {
+      getStatus: async () => ({
+        computerId,
+        bridge: "connected",
+        runtime: "ready",
+      }),
+      onStatus: () => () => {},
+    },
+    plugins: { marketplace, importZip: vi.fn() },
+  };
+  renderPlugins(fixture);
+  await screen.findByRole("button", { name: "Browse catalog" });
+  return configure;
+}
+
+const notes = {
+  id: "notes",
+  name: "Notes",
+  description: "Take notes.",
+  version: "1.0.0",
+  sha256: "a".repeat(64),
+  capabilities: ["skill"],
+  manifest_version: 1,
+  platforms: [],
+  requirements: [],
+  npm_packages: [],
+  connector_urls: [],
+  runs_local_code: false,
+};
+const repo = "demo/tools";
+function marketplaceList(plugin: unknown) {
+  return {
+    ok: true,
+    state: {
+      sources: [
+        null,
+        { repo: {} },
+        {
+          repo,
+          catalog: {
+            name: "Demo",
+            release: "catalog-" + "b".repeat(40),
+            plugins: [null, plugin],
+            withdrawn: [null],
+          },
+        },
+      ],
+      installed: [null, 42],
+      platform: "linux",
+    },
+  };
+}
+
 describe("PluginsPage", () => {
   afterEach(() => {
     cleanup();
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
+
+  it("sends one install and one discovery POST per confirmation, including after an error", async () => {
+    const install = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "corrupt",
+        message: "ENOENT /run/mock-host/daemon.sock",
+      })
+      .mockResolvedValue({ ok: true, published: { ...notes, repo } });
+    const configure = await renderMarketplace(async (_, cmd) =>
+      cmd.action === "install" ? install() : marketplaceList(notes),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Browse catalog" }));
+    const installButton = await screen.findByRole("button", {
+      name: "Install",
+    });
+    await waitFor(() => expect(installButton).toBeEnabled());
+    fireEvent.click(installButton);
+    const dialog = within(await screen.findByRole("dialog"));
+    const confirm = dialog.getByRole("button", { name: "Install" });
+    clickTwice(confirm);
+    expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "Download or verification failed",
+    );
+    expect(document.body).not.toHaveTextContent(/ENOENT|daemon.sock/);
+    expect(install).toHaveBeenCalledOnce();
+    expect(configure).not.toHaveBeenCalled();
+    clickTwice(confirm);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(configure).toHaveBeenCalledOnce());
+    expect(install).toHaveBeenCalledTimes(2);
+  });
+
+  it("locks same-frame marketplace refreshes and releases the lock after settlement", async () => {
+    const refresh = vi.fn(() => marketplaceList(notes));
+    await renderMarketplace(async (_, cmd) =>
+      cmd.action === "refresh" && cmd.repo ? refresh() : marketplaceList(notes),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /Marketplaces/ }));
+    await screen.findByText("Demo");
+    const button = screen.getByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(button).toBeEnabled());
+    clickTwice(button);
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    await waitFor(() => expect(button).toBeEnabled());
+    clickTwice(button);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps browsing available when marketplace state has no arrays", async () => {
+    await renderMarketplace(async () => ({ ok: true, state: {} }));
+    expect(
+      await screen.findByRole("tab", { name: /Marketplaces\s*0/ }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Browse catalog" }));
+    expect(await screen.findByText("Catalog unavailable")).toBeVisible();
+  });
+
+  it.each([
+    { fields: {}, label: "Notes" },
+    { fields: { name: {}, description: {} }, label: "notes" },
+  ])(
+    "browses and filters a catalog with malformed plugin fields %#",
+    async ({ fields, label }) => {
+      await renderMarketplace(async () =>
+        marketplaceList({
+          ...notes,
+          ...fields,
+          capabilities: null,
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Browse catalog" }));
+      expect(await screen.findByText(label)).toBeVisible();
+      fireEvent.click(screen.getByRole("tab", { name: /Skill\s*0/ }));
+      expect(screen.getByText("No matching plugins")).toBeVisible();
+    },
+  );
+
+  it.each([
+    ["unavailable", "Cannot load the catalog"],
+    ["unexpected", "Could not complete this action"],
+  ])(
+    "shows a localized alert without raw marketplace diagnostics for %s",
+    async (error, expected) => {
+      await renderMarketplace(async () => ({
+        ok: false,
+        error,
+        message:
+          "ENOENT /run/mock-host/daemon.sock Bearer mock-value\n at bridge()",
+      }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+      expect(document.body).not.toHaveTextContent(
+        /ENOENT|mock-host|daemon.sock|Bearer|bridge/,
+      );
+    },
+  );
+
+  it.each(["detail", "search"])(
+    "handles an object description in installed plugin %s",
+    async (view) => {
+      const fixture = createTestTeamHubRuntime();
+      const { items } =
+        await fixture.client.listTenantLocalComputers("tenant-northstar");
+      fixture.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              ...items[0]!,
+              status: "online",
+              local_plugins: [{ ...readyDshHarness, description: {} }],
+            },
+          ],
+        }),
+      );
+      renderPlugins(fixture);
+      const link = await screen.findByRole("link", {
+        name: readyDshHarness.name,
+      });
+      if (view === "detail") {
+        fireEvent.click(link);
+        expect(
+          await screen.findByRole("heading", { name: readyDshHarness.name }),
+        ).toBeVisible();
+      } else {
+        fireEvent.change(screen.getByRole("searchbox"), {
+          target: { value: "unmatched" },
+        });
+        expect(screen.getByText("No matching plugins")).toBeVisible();
+      }
+    },
+  );
 
   it("asks for the credential the owner used", async () => {
     const fixture = createTestTeamHubRuntime();
@@ -394,15 +609,16 @@ describe("PluginsPage", () => {
       ],
       platform: "macos",
     };
+    const configure = vi.fn(() => ({
+      computer_id: computerId,
+      viewer_is_owner: true,
+      online: true,
+      plugin: { ...installed, plugin_version: plugin.version },
+    }));
     fixture.server.on(
       "POST",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
-      () => ({
-        computer_id: computerId,
-        viewer_is_owner: true,
-        online: true,
-        plugin: { ...installed, plugin_version: plugin.version },
-      }),
+      configure,
     );
     let published = false;
     const marketplace = vi.fn(async (_id: string, cmd: { action: string }) => {
@@ -447,12 +663,13 @@ describe("PluginsPage", () => {
     expect(dialog).toHaveTextContent("https://new.example.org/mcp");
     expect(dialog).not.toHaveTextContent("https://same.example.org/mcp");
     expect(dialog).not.toHaveTextContent("already-there");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+    clickTwice(within(dialog).getByRole("button", { name: "Update" }));
     expect(
       await screen.findByText(/Installed. Refresh the plugin list/),
     ).toBeVisible();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+    expect(configure).toHaveBeenCalledOnce();
     expect(
       marketplace.mock.calls.filter(([, cmd]) => cmd.action === "install"),
     ).toHaveLength(1);
@@ -2141,7 +2358,7 @@ describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
             "dial unix /Users/victim/.lingerx/run/daemon.sock: connect: ENOENT",
           );
         }
-        return {};
+        return attempt === 2 ? {} : null;
       },
     );
 
@@ -2159,11 +2376,87 @@ describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
       /\/Users\/victim|daemon\.sock|ENOENT|dial unix/,
     );
 
-    // Second click receives malformed `200 OK {}` without throwing raw V8 TypeError.
-    await waitFor(() => expect(toggle).toBeEnabled());
-    fireEvent.click(toggle);
-    await waitFor(() => expect(attempt).toBe(2));
-    await waitFor(() => expect(toggle).toBeEnabled());
-    expect(screen.queryByRole("alert")).toBeNull();
+    for (const expected of [2, 3]) {
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+      await waitFor(() => expect(attempt).toBe(expected));
+      await waitFor(() => expect(toggle).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+  });
+
+  it("renders safely when connector.authorization is unknown, a prototype key, or non-string alongside healthy sibling plugins (#3664 P1-1)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const malformedPlugins: TeamHubLocalComputerPlugin[] = [
+      {
+        ...readyDshHarness,
+        id: "future-auth",
+        name: "Future Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-future",
+            name: "Future Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 2,
+            authorization: "future_state_v2" as never,
+          },
+        ],
+      },
+      {
+        ...readyDshHarness,
+        id: "proto-auth",
+        name: "Proto Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-proto",
+            name: "Proto Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 1,
+            authorization: "toString" as never,
+          },
+        ],
+      },
+      {
+        ...readyDshHarness,
+        id: "obj-auth",
+        name: "Object Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-obj",
+            name: "Object Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 1,
+            authorization: {} as never,
+          },
+        ],
+      },
+      readyDshHarness,
+    ];
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        { ...items[0]!, status: "online", local_plugins: malformedPlugins },
+      ],
+    }));
+
+    renderPlugins(fixture);
+    expect(await screen.findByText("Future Auth Plugin")).toBeVisible();
+    expect(screen.getByText("Proto Auth Plugin")).toBeVisible();
+    expect(screen.getByText("Object Auth Plugin")).toBeVisible();
+    expect(screen.getByText("DeepSeek Harness")).toBeVisible();
+
+    // Opening a malformed connector plugin detail view also degrades cleanly.
+    fireEvent.click(screen.getByRole("link", { name: "Proto Auth Plugin" }));
+    expect(
+      await screen.findByRole("heading", { name: "Proto Auth Plugin" }),
+    ).toBeVisible();
+    expect(screen.getByText("Proto Connector")).toBeVisible();
   });
 });

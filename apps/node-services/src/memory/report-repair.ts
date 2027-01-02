@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError, sleep } from "@linger/service-kit";
@@ -8,10 +9,18 @@ import {
   dailySourceCatalog,
   writeDailyReport,
 } from "./daily-cli.js";
+import { UnsafeDirectoryError } from "./filesystem-lock.js";
+import {
+  readSafeRegularFileBytes,
+  resolveSafeDirectoryWithinRoot,
+  UNSAFE_MEMORY_OUTPUT_MESSAGE,
+} from "./fs-safe-paths.js";
 import {
   markMemoryChanged,
   readJsonFile,
+  readSafeDirectoryEntries,
   writeAtomicJsonFile,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 import { memoryContextWindow } from "./llm.js";
 import { agentWorkspaceRoot, memoryFilePath } from "./paths.js";
@@ -30,19 +39,31 @@ import {
 } from "./sync-runners.js";
 import type { AnotherMeSubject, ExistingMemoryFile } from "./types.js";
 
+const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+
 /** A report may be removed between listing, stat and read. Only a missing
  * target is obsolete. Missing inputs must still leave the repair pending. */
-async function readReport(file: string) {
+async function readReport(
+  root: string,
+  file: string,
+): Promise<string | undefined> {
   try {
-    if ((await fs.lstat(file)).isFile()) return await fs.readFile(file, "utf8");
+    const { bytes } = await readSafeRegularFileBytes(file, {
+      rootDir: root,
+      maxBytes: MAX_REPORT_BYTES,
+    });
+    return bytes.toString("utf8");
   } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
+    if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+      return undefined;
+    }
+    throw error;
   }
 }
 
-async function readInventory(file: string) {
+async function readInventory(file: string, root: string) {
   try {
-    return await readJsonFile<Record<string, string>>(file);
+    return await readJsonFile<Record<string, string>>(file, { rootDir: root });
   } catch (error: unknown) {
     if (!isNodeError(error, "ENOENT")) throw error;
   }
@@ -56,16 +77,19 @@ async function findReports(
   const pending: Record<string, string> = {};
   for (const kind of ["daily", "weekly"] as const) {
     const dir = memoryFilePath(root, key, "timeline", kind);
-    const files = await fs
-      .readdir(dir, { withFileTypes: true })
-      .catch((error: unknown) => {
-        if (isNodeError(error, "ENOENT")) return [];
-        throw error;
-      });
-    for (const file of files) {
-      if (!file.isFile() || !/^\d{4}-\d{2}-\d{2}\.md$/u.test(file.name))
-        continue;
-      const content = await readReport(path.join(dir, file.name));
+    const listing = await readSafeDirectoryEntries(root, dir);
+    if (!listing) continue;
+    for (const file of listing.entries) {
+      if (!/^\d{4}-\d{2}-\d{2}\.md$/u.test(file.name)) continue;
+      if (file.isSymbolicLink() || !file.isFile()) {
+        throw new UnsafeDirectoryError(
+          "Report inventory contains a non-regular file",
+        );
+      }
+      const content = await readReport(
+        root,
+        path.join(listing.canonicalDir, file.name),
+      );
       if (!content) continue;
       if (!collapsedReportResources(kind, file.name.slice(0, 10), key, content))
         continue;
@@ -76,6 +100,34 @@ async function findReports(
     }
   }
   return pending;
+}
+
+async function removeVerifiedStagingDir(
+  root: string,
+  stagingPath: string,
+  expectedCanonicalStaging: string,
+  expectedStat: { readonly dev: bigint; readonly ino: bigint },
+): Promise<void> {
+  try {
+    const verifiedStaging = await resolveSafeDirectoryWithinRoot(
+      root,
+      stagingPath,
+      false,
+      UNSAFE_MEMORY_OUTPUT_MESSAGE,
+    );
+    const currentStat = await fs.lstat(verifiedStaging, { bigint: true });
+    if (
+      verifiedStaging === expectedCanonicalStaging &&
+      !currentStat.isSymbolicLink() &&
+      currentStat.isDirectory() &&
+      currentStat.dev === expectedStat.dev &&
+      currentStat.ino === expectedStat.ino
+    ) {
+      await fs.rm(verifiedStaging, { recursive: true, force: true });
+    }
+  } catch {
+    // Never remove outside verified staging dir or mask a primary repair error.
+  }
 }
 
 /** Run once at service startup for each subject. Absence means unscanned,
@@ -91,13 +143,14 @@ export async function migrateCollapsedReports(
   if (paused()) return;
   const dir = path.join(agentWorkspaceRoot(root, key), "memory-state");
   const state = path.join(dir, "single-character-reports-v2.json");
-  let pending = await readInventory(state);
+  let pending = await readInventory(state, root);
   if (!pending) {
     const previous = await readInventory(
       path.join(dir, "single-character-reports.json"),
+      root,
     );
     pending = await findReports(root, key, previous);
-    await writeAtomicJsonFile(state, pending);
+    await writeAtomicJsonFile(state, pending, root);
   }
   const names = Object.keys(pending).sort();
   if (!names.length || paused()) return;
@@ -126,14 +179,27 @@ export async function migrateCollapsedReports(
     const done = await scheduler
       .enqueue(async () => {
         if (paused()) return false;
-        const content = await readReport(file);
+        const content = await readReport(root, file);
         if (!content || contentHash(content) !== pending[name]) return true;
         const resources = collapsedReportResources(kind, date, key, content);
         if (!resources) return true;
 
         const work = path.join(root, "updates", kind, date, key);
-        await fs.mkdir(work, { recursive: true });
-        const staging = await fs.mkdtemp(path.join(work, "repair-"));
+        const safeWork = await resolveSafeDirectoryWithinRoot(
+          root,
+          work,
+          true,
+          UNSAFE_MEMORY_OUTPUT_MESSAGE,
+        );
+        const stagingPath = path.join(safeWork, `repair-${randomUUID()}`);
+        await fs.mkdir(stagingPath, { mode: 0o700 });
+        const staging = await resolveSafeDirectoryWithinRoot(
+          root,
+          stagingPath,
+          false,
+          UNSAFE_MEMORY_OUTPUT_MESSAGE,
+        );
+        const stagingStat = await fs.lstat(staging, { bigint: true });
         try {
           const result = await regenerate(
             root,
@@ -146,7 +212,7 @@ export async function migrateCollapsedReports(
             (written) => ({ written }),
             (error: unknown) => ({ error }),
           );
-          if ((await readReport(file)) !== content) return true;
+          if ((await readReport(root, file)) !== content) return true;
           if ("error" in result) throw result.error;
           if (!result.written) {
             writeMemoryLog("memory.report_repair_deferred", {
@@ -156,12 +222,24 @@ export async function migrateCollapsedReports(
             return false;
           }
           if (paused()) return false;
-          await fs.rename(report(staging), file);
+          const repaired = await readSafeRegularFileBytes(report(staging), {
+            rootDir: root,
+            maxBytes: MAX_REPORT_BYTES,
+          });
+          await writeAtomicTextFile(file, repaired.bytes.toString("utf8"), {
+            rootDir: root,
+            maxBytes: MAX_REPORT_BYTES,
+          });
           await markMemoryChanged(root, key);
           writeMemoryLog("memory.report_repaired", fields);
           return true;
         } finally {
-          await fs.rm(staging, { recursive: true, force: true });
+          await removeVerifiedStagingDir(
+            root,
+            stagingPath,
+            staging,
+            stagingStat,
+          );
         }
       }, key)
       .catch((error: unknown) => {
@@ -176,7 +254,7 @@ export async function migrateCollapsedReports(
       });
     if (done) {
       delete pending[name];
-      await writeAtomicJsonFile(state, pending);
+      await writeAtomicJsonFile(state, pending, root);
     }
   }
 }

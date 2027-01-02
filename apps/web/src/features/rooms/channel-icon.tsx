@@ -1,6 +1,6 @@
 import { Message01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useParams } from "react-router";
+import { useInRouterContext, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { sanitizeClientSvgDataUrl } from "@/features/local-computer/local-plugin-brand";
@@ -26,18 +26,27 @@ export function ChannelBrandIcon({
   size = 16,
   className = "",
 }: ChannelBrandIconProps) {
-  if (normalizeChannelProvider(channel)) {
-    return renderChannelBrandSvg({ channel, className, size });
+  const safeChannel = typeof channel === "string" ? channel.trim() : "";
+  if (normalizeChannelProvider(safeChannel)) {
+    return renderChannelBrandSvg({ channel: safeChannel, className, size });
   }
 
-  if (channel.startsWith("plugin.")) {
+  if (safeChannel.startsWith("plugin.")) {
     return (
-      <PluginChannelIcon channel={channel} size={size} className={className} />
+      <PluginChannelIcon
+        channel={safeChannel}
+        size={size}
+        className={className}
+      />
     );
   }
-  if (channel) {
+  if (safeChannel) {
     return (
-      <ServerChannelIcon channel={channel} size={size} className={className} />
+      <ServerChannelIcon
+        channel={safeChannel}
+        size={size}
+        className={className}
+      />
     );
   }
   return <GenericChannelIcon size={size} className={className} />;
@@ -56,14 +65,23 @@ function ServerChannelIcon({
     retry: false,
     select: (data) =>
       sanitizeClientSvgDataUrl(
-        data.plugins?.find((p) => p.id === channel)?.icon_svg,
+        Array.isArray(data?.plugins)
+          ? data.plugins.find((p) => p?.id === channel)?.icon_svg
+          : undefined,
       ),
   });
   return <ChannelImage icon={icon} size={size} className={className} />;
 }
 
 /** The icon that a channel plugin on one of the owner's Computers ships. */
-function PluginChannelIcon({
+function PluginChannelIcon(props: Required<ChannelBrandIconProps>) {
+  if (!useInRouterContext()) {
+    return <GenericChannelIcon size={props.size} className={props.className} />;
+  }
+  return <RoutedPluginChannelIcon {...props} />;
+}
+
+function RoutedPluginChannelIcon({
   channel,
   size,
   className,
@@ -73,14 +91,25 @@ function PluginChannelIcon({
   const pluginId = channel.split(".")[1];
   const { data: icon } = useQuery({
     ...localComputersQueryOptions(client, tenantId),
-    enabled: Boolean(tenantId),
+    enabled: Boolean(
+      tenantId &&
+      pluginId &&
+      typeof client.listTenantLocalComputers === "function",
+    ),
     staleTime: 60_000,
+    retry: false,
     select: ({ items }) =>
       sanitizeClientSvgDataUrl(
-        items
-          .flatMap((computer) => computer.local_plugins ?? [])
-          .find((plugin) => plugin.id === pluginId && plugin.icon_svg)
-          ?.icon_svg,
+        Array.isArray(items)
+          ? items
+              .flatMap((computer) =>
+                Array.isArray(computer?.local_plugins)
+                  ? computer.local_plugins
+                  : [],
+              )
+              .find((plugin) => plugin?.id === pluginId && plugin?.icon_svg)
+              ?.icon_svg
+          : undefined,
       ),
   });
   return <ChannelImage icon={icon} size={size} className={className} />;

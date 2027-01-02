@@ -15,6 +15,10 @@ SELECT
     capture.quick_notes_state,
     capture.quick_notes,
     capture.quick_notes_memo_fused,
+    capture.calendar_series_id,
+    capture.calendar_series_version,
+    capture.calendar_series_updated_at,
+    capture.hidden_at,
     capture.created_at,
     capture.updated_at,
     EXISTS (
@@ -372,6 +376,7 @@ INSERT INTO public.meeting_workspace_preferences (
     tenant_id,
     owner_actor_id,
     auto_summarize_meetings,
+    auto_prepare_meeting_briefs,
     default_template_id,
     default_length_mode,
     auto_format_instructions,
@@ -385,6 +390,7 @@ INSERT INTO public.meeting_workspace_preferences (
     sqlc.arg(tenant_id)::text,
     sqlc.arg(owner_actor_id)::text,
     sqlc.arg(auto_summarize_meetings)::boolean,
+    sqlc.arg(auto_prepare_meeting_briefs)::boolean,
     sqlc.arg(default_template_id)::text,
     sqlc.arg(default_length_mode)::text,
     sqlc.arg(auto_format_instructions)::text,
@@ -397,6 +403,7 @@ INSERT INTO public.meeting_workspace_preferences (
 )
 ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
 SET auto_summarize_meetings = EXCLUDED.auto_summarize_meetings,
+    auto_prepare_meeting_briefs = EXCLUDED.auto_prepare_meeting_briefs,
     default_template_id = EXCLUDED.default_template_id,
     default_length_mode = EXCLUDED.default_length_mode,
     auto_format_instructions = EXCLUDED.auto_format_instructions,
@@ -540,6 +547,7 @@ INSERT INTO public.meeting_series_template_defaults (
     calendar_series_id,
     template_id,
     length_mode,
+    default_folder_id,
     updated_at
 ) VALUES (
     sqlc.arg(tenant_id)::text,
@@ -547,11 +555,13 @@ INSERT INTO public.meeting_series_template_defaults (
     sqlc.arg(calendar_series_id)::text,
     sqlc.arg(template_id)::text,
     sqlc.arg(length_mode)::text,
+    sqlc.narg(default_folder_id)::text,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, calendar_series_id) DO UPDATE
 SET template_id = EXCLUDED.template_id,
     length_mode = EXCLUDED.length_mode,
+    default_folder_id = EXCLUDED.default_folder_id,
     updated_at = clock_timestamp()
 RETURNING *;
 

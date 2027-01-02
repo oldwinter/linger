@@ -687,6 +687,42 @@ func TestProviderPrepareColdStartHostMemoryPressureBlocksPrewarm(t *testing.T) {
 	}
 }
 
+func TestProviderPrepareAllowedOnWindowsWithHealthyRAMAndLargePagefile(t *testing.T) {
+	prev := CurrentMemoryPressurePolicy()
+	t.Cleanup(func() { SetMemoryPressurePolicy(prev) })
+	SetMemoryPressurePolicy(DefaultMemoryPressurePolicy())
+
+	const gib int64 = 1 << 30
+	backend := &providerPrepareBackend{}
+	d, stream := providerPrepareFixture(t, backend)
+	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
+		return hosttelemetry.HostMemorySnapshot{
+			Platform:          "windows",
+			RAMTotalBytes:     32 * gib,
+			RAMAvailableBytes: (32 * gib * 40) / 100,
+			SwapUsedBytes:     12 * gib,
+			HasRAMTotal:       true,
+			HasRAMAvailable:   true,
+			HasSwap:           true,
+		}
+	}
+
+	if got := d.CurrentHostMemoryPressure(); got != "normal" {
+		t.Fatalf("windows healthy RAM + 12 GiB pagefile CurrentHostMemoryPressure() = %q, want normal", got)
+	}
+	if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand("win-healthy-pagefile")); err != nil {
+		t.Fatal(err)
+	}
+	receipt := waitForProviderPrepared(t, stream, "win-healthy-pagefile")
+	if receipt["outcome"] != "ready" && receipt["outcome"] != "already_ready" {
+		t.Fatalf("windows healthy RAM + 12 GiB pagefile prepare receipt = %v, want ready or already_ready", receipt)
+	}
+	d.WaitForOperations()
+	if got := len(backend.executions()); got != 1 {
+		t.Fatalf("provider executions = %d, want 1 when Windows physical RAM is healthy", got)
+	}
+}
+
 func TestHeartbeatHostMemoryPressureSpikeCancelsInFlightProviderPrepare(t *testing.T) {
 	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}

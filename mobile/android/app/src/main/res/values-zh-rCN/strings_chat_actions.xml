@@ -78,9 +78,28 @@
     <string name="chat_target_computer_notice_checking">暂时无法确认这台电脑是否可用。草稿已保留，请稍后重试或改选电脑。</string>
     <string name="chat_target_computer_notice_mismatch">当前助手在另一台电脑上运行。请选择助手所在的电脑后再发送。</string>
     <string name="chat_target_computer_switch_confirm_title">切换目标电脑？</string>
-    <string name="chat_target_computer_switch_confirm_body">此草稿包含与当前电脑关联的附件、引用或本机路径。切换电脑后请重新核对这些内容。</string>
+    <string name="chat_target_computer_switch_confirm_body">切换电脑后请核对引用和本机路径。附件仍保存在 TeamHub 同步空间中。</string>
     <string name="chat_target_computer_switch_confirm_action">仍要切换</string>
     <string name="chat_target_computer_switch_cancel_action">保持当前</string>
     <string name="chat_target_computer_picker_a11y">目标电脑选择器</string>
     <string name="chat_target_computer_picker_title">目标电脑</string>
+
+    <string name="attachment_transfer_download">下载</string>
+    <string name="attachment_transfer_open">打开</string>
+    <string name="attachment_transfer_pause">暂停</string>
+    <string name="attachment_transfer_resume">继续下载</string>
+    <string name="attachment_transfer_queued">等待下载</string>
+    <string name="attachment_transfer_verifying">正在验证文件</string>
+    <string name="attachment_transfer_paused">已暂停 · 可从断点继续</string>
+    <string name="attachment_transfer_cached">已本地缓存 · 秒开</string>
+    <string name="attachment_transfer_failed">下载中断，请重试。</string>
+    <string name="attachment_transfer_unavailable">文件不可用或访问权限已撤销</string>
+    <string name="attachment_transfer_offline">重新连接后即可下载</string>
+    <string name="attachment_transfer_open_failed">无法打开此文件</string>
+    <string name="attachment_transfer_progress">%1$s / %2$s · %3$d%%</string>
+    <string name="attachment_transfer_channel">附件下载</string>
+    <string name="attachment_transfer_execution">执行电脑 · %1$s</string>
+    <string name="attachment_transfer_automatic">智能体默认电脑</string>
+    <string name="attachment_transfer_source">文件托管来源（同步空间）· 上传和下载都通过 TeamHub 共享空间。</string>
+    <string name="attachment_transfer_fallback">执行电脑当前离线或不可用。文件仍安全保存在 TeamHub 同步空间中，可随时访问。</string>
 </resources>

@@ -1,4 +1,5 @@
 import {
+  Activity01Icon,
   AiBrain01Icon,
   ArrowDown01Icon,
   Loading03Icon,
@@ -60,6 +61,8 @@ import {
   subscribeModelRecoveryTurnStore,
   tryAcquireModelSwitchLock,
 } from "../model-recovery-lingerx/model-recovery-turn-store";
+import { composerArbiterMessages } from "../composer-arbiter-lingerx/composer-arbiter-lingerx.messages";
+import { OPEN_COMPOSER_CONTEXT_GAUGE_EVENT } from "../composer-context-gauge";
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
 import {
   THINKING_EFFORT_SLIDER_MAX_STOPS,
@@ -313,6 +316,7 @@ interface ThinkingEffortMenuProps {
   readonly menuId: string;
   readonly menuRef: RefObject<HTMLDivElement | null>;
   readonly onChooseEffort: (effort: TeamHubAgentReasoningEffort) => void;
+  readonly onOpenContextUsage?: () => void;
   readonly onOpenFullSettings: () => void;
   readonly triggerRef: RefObject<HTMLButtonElement | null>;
   readonly workspaceGrantInvalid: boolean;
@@ -329,6 +333,7 @@ function ThinkingEffortMenu({
   menuId,
   menuRef,
   onChooseEffort,
+  onOpenContextUsage,
   onOpenFullSettings,
   triggerRef,
   workspaceGrantInvalid,
@@ -550,13 +555,39 @@ function ThinkingEffortMenu({
 
       <hr className="my-1 border-0 border-t border-border/80" />
 
+      {onOpenContextUsage ? (
+        <button
+          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:outline-none motion-reduce:transition-none"
+          data-testid="thinking-effort-open-context-usage"
+          onClick={onOpenContextUsage}
+          onFocus={() => setFocusedEffort(null)}
+          ref={(node) => {
+            itemRefs.current[allowed.length] = node;
+          }}
+          role="menuitem"
+          tabIndex={-1}
+          type="button"
+        >
+          <Icon
+            aria-hidden="true"
+            className="shrink-0"
+            icon={Activity01Icon}
+            size={13}
+          />
+          <span className="truncate">
+            {t(composerArbiterMessages.modelPopoverContextUsage)}
+          </span>
+        </button>
+      ) : null}
+
       <button
         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:outline-none motion-reduce:transition-none"
         data-testid="thinking-effort-open-settings"
         onClick={onOpenFullSettings}
         onFocus={() => setFocusedEffort(null)}
         ref={(node) => {
-          itemRefs.current[allowed.length] = node;
+          itemRefs.current[allowed.length + (onOpenContextUsage ? 1 : 0)] =
+            node;
         }}
         role="menuitem"
         tabIndex={optionsDisabled ? 0 : -1}
@@ -1064,7 +1095,7 @@ export function ThinkingEffortPopover({
         className={
           isCapsuleSegment
             ? cn(
-                "inline-flex h-full shrink-0 cursor-pointer items-center gap-1 rounded-r-full py-0 pr-2 pl-1 text-[12px] font-medium leading-none text-app-muted transition-colors duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-ink motion-reduce:transition-none",
+                "inline-flex h-full shrink-0 cursor-pointer items-center gap-1 rounded-r-lg py-0 pr-2 pl-1 text-[12px] font-medium leading-none text-app-muted transition-colors duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-app-ink motion-reduce:transition-none",
                 isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
                 (errorMessage || workspaceGrantInvalid) && "text-app-danger",
               )
@@ -1128,6 +1159,20 @@ export function ThinkingEffortPopover({
           onChooseEffort={(effort) => {
             void handleChooseEffort(effort);
           }}
+          onOpenContextUsage={
+            roomId
+              ? () => {
+                  setOpen(false);
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+                        detail: { roomId },
+                      }),
+                    );
+                  }
+                }
+              : undefined
+          }
           onOpenFullSettings={() => {
             setOpen(false);
             onOpenFullSettings();

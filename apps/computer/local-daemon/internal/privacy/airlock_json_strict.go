@@ -295,10 +295,50 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 }
 
 func looksLikeJSONContainerOrString(s string) bool {
-	if len(s) > 4096 && strings.IndexByte(s, '{') < 0 && strings.IndexByte(s, '[') < 0 && strings.IndexByte(s, '"') < 0 {
+	n := len(s)
+	i := 0
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			i++
+			continue
+		}
+		break
+	}
+	if n-i < 2 {
 		return false
 	}
-	trimmed := strings.TrimSpace(s)
+	first := s[i]
+	if first < 0x80 {
+		switch first {
+		case '{', '[':
+			end := n
+			for end > i && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r' || s[end-1] == '\v' || s[end-1] == '\f') {
+				end--
+			}
+			return end-i >= 2
+		case '"':
+			trimmed := strings.TrimSpace(s[i:])
+			if len(trimmed) < 2 {
+				return false
+			}
+			// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
+			// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
+			// no hidden JSON structure beyond what raw/wrapped scanners inspect,
+			// whereas running json.NewDecoder on 70k string literals amplifies CPU.
+			if len(trimmed) > 4096 &&
+				strings.IndexByte(trimmed, '\\') < 0 &&
+				strings.IndexByte(trimmed, '{') < 0 &&
+				strings.IndexByte(trimmed, '[') < 0 &&
+				strings.IndexByte(trimmed[1:len(trimmed)-1], '"') >= 0 {
+				return false
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	trimmed := strings.TrimSpace(s[i:])
 	if len(trimmed) < 2 {
 		return false
 	}
@@ -306,10 +346,6 @@ func looksLikeJSONContainerOrString(s string) bool {
 	case '{', '[':
 		return true
 	case '"':
-		// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
-		// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
-		// no hidden JSON structure beyond what raw/wrapped scanners inspect,
-		// whereas running json.NewDecoder on 70k string literals amplifies CPU.
 		if len(trimmed) > 4096 &&
 			strings.IndexByte(trimmed, '\\') < 0 &&
 			strings.IndexByte(trimmed, '{') < 0 &&
@@ -354,6 +390,19 @@ func registerJSONEncodedStringSlots(
 	raw := getRaw()
 	if raw == "" {
 		return
+	}
+	// Fast path for large (>4 KiB) flat JSON arrays of short pure [a-z]+[0-9]{1,4}
+	// strings in Strict mode (e.g. nested_json_short_strings_500k): avoids
+	// allocating 55k JSON nodes and 55k textSlots while still auditing every
+	// element and cross-element concatenation for P0-3 secrets.
+	if isStrictMode3595(trusted) && len(raw) > 4096 {
+		if handled, fullySimple := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled && fullySimple {
+			*slots = append(*slots, textSlot{
+				get: getRaw,
+				set: setRaw,
+			})
+			return
+		}
 	}
 	stream := decodeStrictJSONStream(raw)
 	if stream.malformedOnly {
@@ -513,6 +562,14 @@ func appendScalarInspectionSlots(raw string, depth int, trusted opaqueTokenCheck
 		return
 	}
 	appendReadOnlyTextSlot(raw, false, slots)
+	if len(raw) > 4096 && looksLikeJSONContainerOrString(raw) && depth < maxNestedJSONStringDepth {
+		if handled, fullySimple := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled {
+			if !fullySimple {
+				appendStringEncodedInspectionSlots(raw, trusted, slots)
+			}
+			return
+		}
+	}
 	appendStringEncodedInspectionSlots(raw, trusted, slots)
 	appendNestedJSONReadOnlySlots(raw, depth, trusted, slots)
 }
@@ -525,6 +582,9 @@ func appendNestedJSONReadOnlySlots(raw string, depth int, trusted opaqueTokenChe
 		if _, ok := decodeNestedJSONForStrict(raw, depth); ok && trusted != nil {
 			trusted(strictNestedDepthRecordKind, "nested_json_depth_exceeded")
 		}
+		return
+	}
+	if handled, _ := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled {
 		return
 	}
 	harvestEmbeddedStringSecrets(raw, depth+1, func(s string) {
@@ -550,6 +610,7 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 	case json.Number:
 		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
+		inspectJSONStringMap3595(typed, trusted, slots)
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
 			keys = append(keys, k)
@@ -578,6 +639,7 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 			registerMapKeyRenameSlot(typed, &currentKey, depth, trusted, slots, onCanonicalize)
 		}
 	case []any:
+		inspectJSONStringSlice3595(typed, trusted, slots)
 		for i, item := range typed {
 			idx := i
 			if _, ok := item.(string); ok {

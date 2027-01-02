@@ -36,7 +36,7 @@ func prose4WrapKey3464(wrapSlice string) uint64 {
 
 func prose4CacheSlot3464(key uint64) int {
 	h := key * 11400714819323198485
-	return int((h >> 55) & (prose4CacheCap3464 - 1))
+	return int((h >> 53) & (prose4CacheCap3464 - 1))
 }
 
 // isFastBenignProse4Stack3464 extends isFastBenignProse4Stack3445 with a
@@ -163,7 +163,7 @@ func isFastBenignProse4Spans3464(raw string, spans []uint64) bool {
 			return false
 		}
 		key := uint32(raw[s]) | uint32(raw[s+1])<<8 | uint32(raw[s+2])<<16 | uint32(raw[s+3])<<24
-		cSlot := int(((key * 2654435761) >> 23) & (prose4CacheCap3464 - 1))
+		cSlot := int(((key * 2654435761) >> 21) & (prose4CacheCap3464 - 1))
 		var inv, nonP, vw int
 		if cacheKey[cSlot] == key {
 			inv = int(cacheInv[cSlot])

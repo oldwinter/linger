@@ -286,6 +286,276 @@ describe("DesktopPowerAwakeSettings", () => {
       /Follow your computer's standard sleep settings at all times/i,
     );
   });
+
+  it("blocks same-frame double-clicks on mode update and temporary pause via synchronous ref lock and unlocks after settlement (#3664 P1-5)", async () => {
+    let resolveUpdate!: (state: DesktopPowerAwakeStateSnapshot) => void;
+    let rejectUpdate!: (error: Error) => void;
+    let resolvePause!: (state: DesktopPowerAwakeStateSnapshot) => void;
+    let updateCalls = 0;
+    let pauseCalls = 0;
+
+    let current = makeState({
+      mode: "prevent-app-suspension",
+      effectiveState: "blocking",
+      blocking: true,
+      blockingMode: "prevent-app-suspension",
+      activeRunCount: 1,
+    });
+    const listeners = new Set<(s: DesktopPowerAwakeStateSnapshot) => void>();
+
+    const update = vi.fn((patch: DesktopPowerAwakePreferencesPatch) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>((resolve) => {
+          resolveUpdate = resolve;
+        });
+      }
+      if (updateCalls === 2) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>(
+          (_resolve, reject) => {
+            rejectUpdate = reject;
+          },
+        );
+      }
+      if (updateCalls === 3) {
+        throw new Error("sync powerAwake failure");
+      }
+      current = {
+        ...current,
+        mode: patch.mode ?? current.mode,
+        blockingMode:
+          patch.mode === "off" ? null : (patch.mode ?? current.blockingMode),
+      };
+      return Promise.resolve(current);
+    });
+
+    const setTemporaryPause = vi.fn((paused: boolean) => {
+      pauseCalls += 1;
+      if (pauseCalls === 1) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>((resolve) => {
+          resolvePause = resolve;
+        });
+      }
+      current = {
+        ...current,
+        temporarilyPaused: paused,
+        effectiveState: paused ? "paused_manual" : "blocking",
+        blocking: !paused,
+      };
+      return Promise.resolve(current);
+    });
+
+    const bridge: DesktopPowerAwakeBridge = {
+      getState: vi.fn(async () => current),
+      update,
+      setTemporaryPause,
+      syncActiveRuns: vi.fn(async () => current),
+      onState: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+    (window as WindowWithDesktop).lingerDesktop = { powerAwake: bridge };
+
+    render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+
+    const displayRadio = await screen.findByTestId(
+      "power-awake-mode-prevent-display-sleep",
+    );
+
+    // Same-frame double-click emits strictly 1x IPC call.
+    act(() => {
+      displayRadio.click();
+      displayRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ mode: "prevent-display-sleep" });
+
+    // Resolving unlocks cleanly for the next action.
+    current = {
+      ...current,
+      mode: "prevent-display-sleep",
+      blockingMode: "prevent-display-sleep",
+    };
+    await act(async () => {
+      resolveUpdate(current);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(displayRadio).toBeEnabled());
+
+    // Rejection releases the lock in finally.
+    const sleepRadio = screen.getByTestId(
+      "power-awake-mode-prevent-app-suspension",
+    );
+    act(() => {
+      sleepRadio.click();
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      rejectUpdate(new Error("ipc rejected"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(sleepRadio).toBeEnabled());
+    expect(screen.getByRole("alert")).toBeVisible();
+
+    // Synchronous throw also releases the lock cleanly.
+    act(() => {
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(3);
+    await waitFor(() => expect(sleepRadio).toBeEnabled());
+
+    // Subsequent mode update works cleanly.
+    act(() => {
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(4);
+    await waitFor(() =>
+      expect(sleepRadio).toHaveAttribute("aria-checked", "true"),
+    );
+
+    // Same-frame double-click on temporary pause button emits strictly 1x IPC call.
+    const pauseButton = screen.getByTestId("power-awake-settings-toggle-pause");
+    act(() => {
+      pauseButton.click();
+      pauseButton.click();
+    });
+    expect(setTemporaryPause).toHaveBeenCalledTimes(1);
+    expect(setTemporaryPause).toHaveBeenCalledWith(true);
+
+    current = {
+      ...current,
+      temporarilyPaused: true,
+      effectiveState: "paused_manual",
+      blocking: false,
+    };
+    await act(async () => {
+      resolvePause(current);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(pauseButton).toBeEnabled());
+
+    // After settlement, clicking again resumes cleanly.
+    act(() => {
+      pauseButton.click();
+    });
+    expect(setTemporaryPause).toHaveBeenCalledTimes(2);
+    expect(setTemporaryPause).toHaveBeenCalledWith(false);
+  });
+
+  it("handles battery: null and malformed battery payloads under paused_low_battery without crashing (P1-3)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mock = installDesktopPowerAwake({
+      ...makeState({
+        effectiveState: "paused_low_battery",
+        blocking: false,
+        activeRunCount: 1,
+        keepOnlineActive: false,
+      }),
+      battery: null as unknown as DesktopPowerAwakeStateSnapshot["battery"],
+    });
+
+    render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+
+    const statusBar = await screen.findByTestId("power-awake-live-status");
+    expect(statusBar).toHaveTextContent(/Paused on low battery/i);
+    expect(statusBar.textContent).not.toContain("NaN");
+
+    // Push malformed battery values via onState: NaN, Infinity, non-number string.
+    act(() => {
+      mock.push({
+        ...makeState({
+          effectiveState: "paused_low_battery",
+          blocking: false,
+          activeRunCount: 1,
+          keepOnlineActive: false,
+        }),
+        battery: {
+          supported: true,
+          onBattery: true,
+          percent: Number.NaN,
+          isLow: true,
+        },
+      });
+    });
+    expect(screen.getByTestId("power-awake-live-status")).toHaveTextContent(
+      /Paused on low battery/i,
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+      mock.push({
+        ...makeState({
+          effectiveState: "paused_low_battery",
+          blocking: false,
+          activeRunCount: 1,
+          keepOnlineActive: false,
+        }),
+        battery:
+          "broken" as unknown as DesktopPowerAwakeStateSnapshot["battery"],
+      });
+    });
+    expect(screen.getByTestId("power-awake-live-status")).toHaveTextContent(
+      zhCN.powerAwake.statusLivePausedLowBattery,
+    );
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("degrades cleanly when powerAwake getState/onState throws synchronously or returns non-function unsubscribes (P1-4)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("unsubscribe boom");
+      },
+    ]) {
+      (window as WindowWithDesktop).lingerDesktop = {
+        powerAwake: {
+          getState: vi.fn(() => {
+            throw new Error("sync getState failure");
+          }),
+          update: vi.fn(),
+          setTemporaryPause: vi.fn(),
+          onState: vi.fn(() => offReturn as () => void),
+        },
+      };
+      const { container, unmount } = render(
+        <MemoryRouter>
+          <DesktopPowerAwakeSettings />
+        </MemoryRouter>,
+      );
+      expect(container).toBeEmptyDOMElement();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    (window as WindowWithDesktop).lingerDesktop = {
+      powerAwake: {
+        getState: vi.fn(async () => makeState()),
+        update: vi.fn(),
+        setTemporaryPause: vi.fn(),
+        onState: vi.fn(() => {
+          throw new Error("sync onState failure");
+        }),
+      },
+    };
+    const { unmount } = render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("DesktopPowerAwakeSync", () => {
@@ -488,5 +758,36 @@ describe("DesktopPowerAwakeSync", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
 
     unmount();
+  });
+
+  it("degrades cleanly when computer.getStatus/onStatus or syncActiveRuns throws synchronously or returns non-function unsubscribe (#3689 P1-4)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    (window as WindowWithDesktop).lingerDesktop = {
+      powerAwake: {
+        getState: vi.fn(async () => makeState()),
+        update: vi.fn(),
+        setTemporaryPause: vi.fn(),
+        syncActiveRuns: vi.fn(() => {
+          throw new Error("sync syncActiveRuns boom");
+        }),
+        onState: vi.fn(() => ({}) as unknown as () => void),
+      },
+      computer: {
+        getStatus: vi.fn(() => {
+          throw new Error("sync computer.getStatus boom");
+        }),
+        onStatus: vi.fn(() => ({}) as unknown as () => void),
+      },
+    };
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <DesktopPowerAwakeSync tenantId="tenant-a" />
+      </QueryClientProvider>,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 });

@@ -30,26 +30,29 @@ func verifyConfinedGitLocalConfigFilesNoIncludes(
 	if err != nil {
 		return false
 	}
-	effectiveDir := resolvedRoot
-	for i := 0; i < len(globalArgs); i++ {
-		switch globalArgs[i] {
+	var globalCDirs []string
+	expectCDir := false
+	for _, arg := range globalArgs {
+		if expectCDir {
+			globalCDirs = append(globalCDirs, arg)
+			expectCDir = false
+			continue
+		}
+		switch arg {
 		case "--no-pager":
 			continue
 		case "-C":
-			if i+1 >= len(globalArgs) {
-				return false
-			}
-			cDir := globalArgs[i+1]
-			i++
-			effectiveDir = filepath.Join(effectiveDir, cDir)
-			resolvedStep, stepErr := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
-			if stepErr != nil {
-				return false
-			}
-			effectiveDir = resolvedStep
+			expectCDir = true
 		default:
 			return false
 		}
+	}
+	if expectCDir {
+		return false
+	}
+	effectiveDir, err := resolveConfinedGitEffectiveDir(resolvedRoot, resolvedRoot, globalCDirs)
+	if err != nil {
+		return false
 	}
 	_, gitDir, err := findConfinedGitRepoRoot(resolvedRoot, effectiveDir)
 	if err != nil {
@@ -77,6 +80,9 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 
 	var fileEnv []string
 	for _, cfgDir := range configDirs {
+		if err := verifyConfinedGitReftableTablesList(resolvedRoot, cfgDir); err != nil {
+			return false
+		}
 		for _, baseName := range []string{"config", "config.worktree"} {
 			cfgPath := filepath.Join(cfgDir, baseName)
 			info, lerr := os.Lstat(cfgPath)
@@ -125,17 +131,13 @@ func resolveConfinedGitCommonDir(resolvedRoot, gitDir string) (commonDir string,
 	if readErr != nil {
 		return "", false, errors.New("git commondir metadata cannot be read")
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
-	target := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-	if target == "" || strings.ContainsRune(target, '\x00') {
+	target, ok := parseSingleLineGitMetadata(raw)
+	if !ok || target == "" || target != strings.TrimSpace(target) {
 		return "", false, errors.New("git commondir target is invalid")
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(gitDir, target)
-	}
-	resolvedCommon, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
+	resolvedCommon, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, gitDir, target)
 	if dirErr != nil {
-		return "", false, dirErr
+		return "", false, errors.New("git commondir cannot be resolved safely inside confined workspace")
 	}
 	return filepath.Clean(resolvedCommon), true, nil
 }

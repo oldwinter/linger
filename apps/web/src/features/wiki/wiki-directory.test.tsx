@@ -14,6 +14,7 @@ import { setLanguage } from "@/i18n/language";
 import { LibraryLayout } from "@/features/library/library-layout";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import {
   loggedInWikiRuntime,
   serveWikiDocuments,
@@ -1586,5 +1587,48 @@ describe("Wiki directory", () => {
     expect(within(nav).getByRole("link", { name: "Projects" })).toBeVisible();
     expect(within(nav).queryByRole("link", { name: "ADRs" })).toBeNull();
     expect(within(nav).queryByRole("link", { name: "Runbooks" })).toBeNull();
+  });
+
+  it("redacts ENOENT when personal-wiki documents query fails in WikiDirectory", async () => {
+    const runtime = await loggedInWikiRuntime();
+    serveWikiDocuments(runtime).mockReturnValueOnce(
+      teamHubErrorResponse(
+        500,
+        "STORAGE_UNAVAILABLE",
+        "ENOENT: open /var/run/secret.sock",
+      ),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryLayout />,
+          children: [
+            {
+              path: "/t/:tenantId/library/wiki/:collection?",
+              element: <WikiCollectionPage />,
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/wiki/topics"] },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const filesNav = await screen.findByRole("navigation", {
+      name: "Topics files",
+    });
+    const alert = await within(filesNav).findByRole("alert");
+    expect(alert).toHaveTextContent("Wiki Documents are unavailable.");
+    expect(alert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
   });
 });

@@ -177,7 +177,43 @@ it("normalizes malformed local_plugins and guards needsRuntimeSetup and refetchI
       configured_env_keys: null,
       models: null,
       channels: [null],
-      connectors: [null],
+      connectors: [
+        null,
+        {
+          id: "future",
+          name: "Future",
+          transport: "http",
+          status: "ready",
+          tool_count: 1,
+          authorization: "future_state_v2",
+          authorization_attempt: "unknown_attempt",
+        },
+        {
+          id: "proto",
+          name: "Proto",
+          transport: "http",
+          status: "ready",
+          tool_count: 1,
+          authorization: "toString",
+        },
+        {
+          id: "obj",
+          name: "Obj",
+          transport: "http",
+          status: "ready",
+          tool_count: 1,
+          authorization: {},
+        },
+        {
+          id: "valid",
+          name: "Valid",
+          transport: "http",
+          status: "ready",
+          tool_count: 1,
+          authorization: "ready",
+          authorization_attempt: "pending",
+        },
+      ],
       skills: [null],
     },
   ]);
@@ -189,9 +225,19 @@ it("normalizes malformed local_plugins and guards needsRuntimeSetup and refetchI
     capabilities: ["runtime"],
     models: [],
     channels: [],
-    connectors: [],
     skills: [],
   });
+  expect(normalized?.[0]?.connectors).toHaveLength(4);
+  expect(normalized?.[0]?.connectors?.[0]?.authorization).toBeUndefined();
+  expect(
+    normalized?.[0]?.connectors?.[0]?.authorization_attempt,
+  ).toBeUndefined();
+  expect(normalized?.[0]?.connectors?.[1]?.authorization).toBeUndefined();
+  expect(normalized?.[0]?.connectors?.[2]?.authorization).toBeUndefined();
+  expect(normalized?.[0]?.connectors?.[3]?.authorization).toBe("ready");
+  expect(normalized?.[0]?.connectors?.[3]?.authorization_attempt).toBe(
+    "pending",
+  );
 
   expect(needsRuntimeSetup(null)).toBe(false);
   expect(

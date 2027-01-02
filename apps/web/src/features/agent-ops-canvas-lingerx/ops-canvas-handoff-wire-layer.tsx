@@ -32,13 +32,25 @@ import {
   OPS_CANVAS_RESIZE_HANDLE_INSET,
   OPS_CANVAS_RESIZE_HANDLE_SIZE,
 } from "./ops-canvas-viewport";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import { isActionableReviewOrApprovalRun } from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 const HANDOFF_WIRE_FLOW_STYLE = `@keyframes ops-canvas-wire-dash{from{stroke-dashoffset:22}to{stroke-dashoffset:0}}.ops-canvas-wire-flow{animation:ops-canvas-wire-dash 1.4s linear infinite}[data-paused="true"] .ops-canvas-wire-flow{animation-play-state:paused}@media (prefers-reduced-motion:reduce){.ops-canvas-wire-flow{animation:none!important}}`;
 
+function isActionableVisualState(state: HandoffWireVisualState): boolean {
+  return (
+    state === "awaiting_approval" ||
+    state === "awaiting_review" ||
+    state === "escalated"
+  );
+}
+
 function visualStateStrokeToken(state: HandoffWireVisualState): string {
   switch (state) {
+    case "awaiting_review":
     case "awaiting_approval":
       return "var(--app-status-warning-text)";
+    case "escalated":
     case "blocked":
     case "failed":
       return "var(--app-danger)";
@@ -52,8 +64,10 @@ function visualStateStrokeToken(state: HandoffWireVisualState): string {
 
 function visualStateMarkerUrl(state: HandoffWireVisualState): string {
   switch (state) {
+    case "awaiting_review":
     case "awaiting_approval":
       return "url(#ops-hw-arrow-warning)";
+    case "escalated":
     case "blocked":
     case "failed":
       return "url(#ops-hw-arrow-danger)";
@@ -67,8 +81,10 @@ function visualStateMarkerUrl(state: HandoffWireVisualState): string {
 
 function visualStateCalmTone(state: HandoffWireVisualState): CalmStatusTone {
   switch (state) {
+    case "awaiting_review":
     case "awaiting_approval":
       return "attention";
+    case "escalated":
     case "blocked":
     case "failed":
       return "error";
@@ -83,6 +99,10 @@ function visualStateCalmTone(state: HandoffWireVisualState): CalmStatusTone {
 
 function visualStateLabelMessage(state: HandoffWireVisualState) {
   switch (state) {
+    case "escalated":
+      return p3.stateEscalated;
+    case "awaiting_review":
+      return p3.stateAwaitingReview;
     case "awaiting_approval":
       return m.handoffStateAwaitingApproval;
     case "blocked":
@@ -100,8 +120,10 @@ function visualStateLabelMessage(state: HandoffWireVisualState) {
 
 function visualStateCompactSurface(state: HandoffWireVisualState): string {
   switch (state) {
+    case "awaiting_review":
     case "awaiting_approval":
       return "border-(--app-status-warning-border) bg-(--app-status-warning-surface)";
+    case "escalated":
     case "blocked":
     case "failed":
       return "border-(--app-status-danger-border) bg-(--app-status-danger-surface)";
@@ -210,7 +232,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
             fromNodeId === spotlightNodeId ||
             toNodeId === spotlightNodeId;
           const isActionableApproval =
-            visualState === "awaiting_approval" && Boolean(pendingApprovalRun);
+            isActionableVisualState(visualState) && Boolean(pendingApprovalRun);
           const isDimmed = Boolean(spotlightNodeId) && !isSpotlightConnected;
           const sourceTitle = truncateCodePoints(
             projectedById.get(fromNodeId)?.title ?? wire.source.id,
@@ -298,9 +320,12 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
           }
 
           const pillBorderClass =
-            visualState === "awaiting_approval"
+            visualState === "awaiting_approval" ||
+            visualState === "awaiting_review"
               ? "border-(--app-status-warning-border) bg-app-surface"
-              : visualState === "blocked" || visualState === "failed"
+              : visualState === "escalated" ||
+                  visualState === "blocked" ||
+                  visualState === "failed"
                 ? "border-(--app-status-danger-border) bg-app-surface"
                 : isSelected
                   ? "border-app-ink/60 bg-app-surface ring-2"
@@ -308,7 +333,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
 
           const isSelectedDefaultPill =
             isSelected &&
-            visualState !== "awaiting_approval" &&
+            !isActionableVisualState(visualState) &&
             visualState !== "blocked" &&
             visualState !== "failed";
 
@@ -371,9 +396,17 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                 </span>
               </button>
 
-              {visualState === "awaiting_approval" && pendingApprovalRun ? (
+              {(visualState === "awaiting_approval" ||
+                visualState === "awaiting_review" ||
+                visualState === "escalated") &&
+              pendingApprovalRun ? (
                 <button
-                  className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={cn(
+                    "inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2.5 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    visualState === "escalated"
+                      ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                      : "bg-primary text-primary-foreground hover:bg-primary/90",
+                  )}
                   data-testid={`ops-canvas-handoff-review-${wire.wireId}`}
                   data-voice-readonly=""
                   onClick={(event) => {
@@ -382,7 +415,13 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   }}
                   type="button"
                 >
-                  {t(m.handoffReviewApproval)}
+                  {t(
+                    visualState === "escalated"
+                      ? p3.pillEscalatedAction
+                      : visualState === "awaiting_review"
+                        ? p3.pillReviewAction
+                        : m.handoffReviewApproval,
+                  )}
                 </button>
               ) : null}
 
@@ -547,12 +586,12 @@ export const OpsCanvasHandoffWireLayer = memo(
         const pendingApprovalRun =
           safeWirePendingRuns(item.wire).find(
             (run) =>
-              run.status === "awaiting_approval" &&
+              isActionableReviewOrApprovalRun(run) &&
               Boolean(run.approvalRequestId),
           ) ?? null;
         const pillHalfW = compact
           ? 12
-          : visualState === "awaiting_approval"
+          : isActionableVisualState(visualState)
             ? 78
             : 54;
         const pillHalfH = compact ? 12 : 16;
@@ -672,7 +711,9 @@ export const OpsCanvasHandoffWireLayer = memo(
                 !isDimmed;
 
               const dashArray =
-                visualState === "blocked" || visualState === "failed"
+                visualState === "escalated" ||
+                visualState === "blocked" ||
+                visualState === "failed"
                   ? "5 4"
                   : visualState === "paused"
                     ? "4 6"
@@ -680,14 +721,13 @@ export const OpsCanvasHandoffWireLayer = memo(
                       ? "6 5"
                       : undefined;
 
-              const strokeWidth =
-                visualState === "awaiting_approval"
-                  ? 2.4
-                  : visualState === "paused"
-                    ? 1.8
-                    : isSelected || (Boolean(spotlightNodeId) && isConnected)
-                      ? 2.6
-                      : 2.2;
+              const strokeWidth = isActionableVisualState(visualState)
+                ? 2.4
+                : visualState === "paused"
+                  ? 1.8
+                  : isSelected || (Boolean(spotlightNodeId) && isConnected)
+                    ? 2.6
+                    : 2.2;
 
               return (
                 <g
@@ -704,13 +744,13 @@ export const OpsCanvasHandoffWireLayer = memo(
                   key={wire.wireId}
                   opacity={
                     isDimmed
-                      ? visualState === "awaiting_approval"
+                      ? isActionableVisualState(visualState)
                         ? 0.55
                         : 0.16
                       : 1
                   }
                 >
-                  {isSelected || visualState === "awaiting_approval" ? (
+                  {isSelected || isActionableVisualState(visualState) ? (
                     <path
                       d={curve.d}
                       fill="none"

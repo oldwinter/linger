@@ -9406,6 +9406,11 @@ type TransitionAgentWorkItemParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// FetchEffectiveMeetingTranscriptParams defines parameters for FetchEffectiveMeetingTranscript.
+type FetchEffectiveMeetingTranscriptParams struct {
+	OwnerActorId Id `form:"owner_actor_id" json:"owner_actor_id"`
+}
+
 // GetPersonalWikiDocumentRevisionParams defines parameters for GetPersonalWikiDocumentRevision.
 type GetPersonalWikiDocumentRevisionParams struct {
 	// IfNoneMatch ETag of the complete cached representation; authorization and current state are checked first.

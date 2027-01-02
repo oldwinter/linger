@@ -12,6 +12,7 @@ import {
   normalizePrivacyClassifierCompareResponse,
   normalizePrivacyPolicyState,
   normalizePrivacyRouterOverview,
+  normalizeSavingsCockpitSnapshot,
   sanitizeGlossaryEntries,
   type DecisionChoice,
   type GlossaryEntry,
@@ -149,6 +150,9 @@ export function useSubmitAirlockDecisionMutation(
     }) => {
       const capturedKey = key;
       const receipt = await client.submitDecision(decisionId, choice);
+      if (receipt !== undefined && !isPlainObject(receipt)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? {
@@ -177,15 +181,10 @@ export function useSetReferenceModelMutation(
     mutationFn: async (modelId: string): Promise<SavingsCockpitSnapshot> => {
       const capturedKey = key;
       const rawSavings = await client.setReferenceModel(modelId);
-      if (!isPlainObject(rawSavings)) {
+      const updatedSavings = normalizeSavingsCockpitSnapshot(rawSavings);
+      if (!updatedSavings) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const updatedSavings: SavingsCockpitSnapshot = {
-        ...(rawSavings as unknown as SavingsCockpitSnapshot),
-        per_task: Array.isArray(rawSavings.per_task)
-          ? (rawSavings.per_task as SavingsCockpitSnapshot["per_task"])
-          : [],
-      };
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? mergeUpdatedSavingsSnapshot(current, updatedSavings)

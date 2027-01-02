@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -820,6 +822,127 @@ func TestAntigravityOrcaFailureClassificationAndConsecutiveBackoff(t *testing.T)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("calls after recovery = %d, want 3", calls.Load())
+	}
+}
+
+func TestOrcaExecutableCandidates(t *testing.T) {
+	const systemApp = "/Applications/Orca.app/Contents/Resources/bin/orca"
+	const userApp = "/home/test/Applications/Orca.app/Contents/Resources/bin/orca"
+	for _, tc := range []struct {
+		name, goos, searchPath string
+		home                   string
+		files                  []string
+		noFallback             bool
+		wantLookup, processHit string
+		want                   string
+		wantProbes             []string
+	}{
+		{
+			name: "linux ignores screen reader", goos: "linux", searchPath: "/bin",
+			files: []string{"/bin/orca"}, wantLookup: "orca-ide",
+		},
+		{
+			name: "linux ignores exe suffix", goos: "linux", searchPath: "/bin",
+			files: []string{"/bin/orca-ide.exe"}, wantLookup: "orca-ide",
+			wantProbes: []string{"/bin/orca-ide"},
+		},
+		{
+			name: "linux first IDE on PATH", goos: "linux", searchPath: "/first:/second",
+			files: []string{"/first/orca", "/second/orca-ide", "/first/orca-ide"}, want: "/first/orca-ide",
+		},
+		{
+			name: "linux process fallback", goos: "linux", searchPath: "/bin",
+			files: []string{"/process/orca-ide"}, wantLookup: "orca-ide", processHit: "/process/orca-ide", want: "/process/orca-ide",
+		},
+		{
+			name: "linux no process fallback", goos: "linux", searchPath: "/bin", noFallback: true,
+			files: []string{"/process/orca-ide"}, processHit: "/process/orca-ide",
+		},
+		{
+			name: "linux rejects relative process hit", goos: "linux", searchPath: "/bin",
+			files: []string{"relative/orca-ide"}, wantLookup: "orca-ide", processHit: "relative/orca-ide",
+		},
+		{
+			name: "linux rechecks process executable", goos: "linux", searchPath: "/bin",
+			wantLookup: "orca-ide", processHit: "/missing/orca-ide",
+		},
+		{
+			name: "darwin ignores earlier exe", goos: "darwin", searchPath: "/bin:/next",
+			files: []string{"/bin/orca.exe", "/next/orca"}, want: "/next/orca",
+			wantProbes: []string{"/bin/orca", "/next/orca"},
+		},
+		{
+			name: "darwin PATH before bundles", goos: "darwin", searchPath: "/bin", home: "/home/test",
+			files: []string{systemApp, userApp, "/bin/orca-ide", "/bin/orca"}, want: "/bin/orca",
+		},
+		{
+			name: "darwin process before bundles", goos: "darwin", searchPath: "/bin", home: "/home/test",
+			files: []string{systemApp, userApp, "/process/orca"}, wantLookup: "orca", processHit: "/process/orca", want: "/process/orca",
+		},
+		{
+			name: "darwin system before user", goos: "darwin", home: "/home/test",
+			files: []string{userApp, systemApp}, wantLookup: "orca", want: systemApp,
+		},
+		{
+			name: "darwin user bundle", goos: "darwin", home: "/home/test",
+			files: []string{userApp}, wantLookup: "orca", want: userApp,
+		},
+		{
+			name: "darwin relative home", goos: "darwin", home: "relative",
+			files: []string{"relative/Applications/Orca.app/Contents/Resources/bin/orca"}, wantLookup: "orca",
+		},
+		{
+			name: "windows exe in first directory", goos: "windows", searchPath: `"C:/Orca Bin";D:/bin`,
+			files: []string{"D:/bin/orca", "C:/Orca Bin/orca.exe"}, want: "C:/Orca Bin/orca.exe",
+			wantProbes: []string{"C:/Orca Bin/orca", "C:/Orca Bin/orca.exe"},
+		},
+		{
+			name: "windows exact before exe", goos: "windows", searchPath: "C:/bin",
+			files: []string{"C:/bin/orca.exe", "C:/bin/orca"}, want: "C:/bin/orca",
+		},
+		{
+			name: "windows rejects wrong names", goos: "windows", searchPath: "C:/bin",
+			files: []string{"C:/bin/orca-ide.exe", "C:/bin/orca.cmd"}, wantLookup: "orca",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Model target paths in memory, independent of the host's volume syntax.
+			var lookedUp string
+			var probes []string
+			lookup := orcaExecutableLookup{
+				isAbs: func(goos, file string) bool {
+					if goos == "windows" {
+						return isAbsoluteOrcaPath(goos, file)
+					}
+					return path.IsAbs(filepath.ToSlash(file))
+				},
+				isExecutable: func(file string) bool {
+					file = filepath.ToSlash(file)
+					probes = append(probes, file)
+					return slices.Contains(tc.files, file)
+				},
+				lookPath: func(name string) (string, error) {
+					if lookedUp != "" {
+						t.Fatalf("unexpected second process lookup for %q after %q", name, lookedUp)
+					}
+					lookedUp = name
+					if tc.processHit == "" {
+						return "", os.ErrNotExist
+					}
+					return tc.processHit, nil
+				},
+			}
+			env := map[string]string{"PATH": tc.searchPath, "HOME": tc.home}
+			if got := filepath.ToSlash(lookup.resolve(tc.goos, env, !tc.noFallback)); got != tc.want {
+				t.Fatalf("resolved %q, want %q", got, tc.want)
+			}
+			if lookedUp != tc.wantLookup {
+				t.Fatalf("process lookup %q, want %q", lookedUp, tc.wantLookup)
+			}
+			if tc.wantProbes != nil && !slices.Equal(probes, tc.wantProbes) {
+				t.Fatalf("executable probes %q, want %q", probes, tc.wantProbes)
+			}
+		})
 	}
 }
 

@@ -47,11 +47,38 @@ func (r *postgresReader) warn(msg string, args ...any) {
 	}
 }
 
+func (r *postgresReader) isCallerEnterpriseBlocked(ctx context.Context, scope Scope) (bool, error) {
+	const query = `
+SELECT EXISTS (
+    SELECT 1
+    FROM enterprise_memberships em
+    WHERE em.tenant_id = $1
+      AND em.status <> 'active'
+      AND (
+          em.actor_id = $3
+          OR ($2 <> '' AND em.account_id = $2)
+      )
+)`
+	var blocked bool
+	if err := r.pool.QueryRow(ctx, query, scope.TenantID, scope.AccountID, scope.HumanActorID).Scan(&blocked); err != nil {
+		return false, err
+	}
+	return blocked, nil
+}
+
 // LoadRawState loads all authorized real tenant entities for the caller using
-// bounded parallel queries enforcing room membership, /btw privacy, and tenant
-// isolation.
+// bounded parallel queries enforcing room membership, /btw privacy, active
+// enterprise membership, and tenant isolation.
 func (r *postgresReader) LoadRawState(ctx context.Context, scope Scope, now time.Time) (RawState, error) {
 	if r == nil || r.pool == nil {
+		return RawState{}, nil
+	}
+
+	blocked, err := r.isCallerEnterpriseBlocked(ctx, scope)
+	if err != nil {
+		return RawState{}, fmt.Errorf("check ops canvas enterprise membership: %w", err)
+	}
+	if blocked {
 		return RawState{}, nil
 	}
 
@@ -247,39 +274,7 @@ func (r *postgresReader) loadRooms(
 	ctx context.Context,
 	scope Scope,
 ) ([]RoomRecord, []string, map[string]struct{}, map[string]string, error) {
-	const query = `
-SELECT rm.id,
-       rm.name,
-       coalesce(rm.side_chat_of_room_id, '')::text AS side_chat_of_room_id,
-       coalesce(rm.side_chat_kind, '')::text AS side_chat_kind,
-       coalesce(rm.direct_agent_actor_id, '')::text AS direct_agent_actor_id,
-       coalesce((
-           SELECT link.work_item_id
-           FROM work_item_room_links link
-           WHERE link.tenant_id = rm.tenant_id AND link.room_id = rm.id
-           ORDER BY (link.link_type = 'work') DESC, link.created_at ASC
-           LIMIT 1
-       ), '')::text AS bound_work_item_id,
-       (rm.archived_at IS NOT NULL)::boolean AS archived,
-       rm.updated_at
-FROM rooms rm
-JOIN rooms access_room
-  ON access_room.id = COALESCE(rm.parent_room_id, rm.id)
- AND access_room.deleted_at IS NULL
-JOIN active_room_members membership
-  ON membership.room_id = access_room.id
- AND membership.actor_id = $2
-WHERE rm.tenant_id = $1
-  AND rm.deleted_at IS NULL
-  AND rm.deletion_started_at IS NULL
-  AND (
-      rm.side_chat_kind <> 'btw'
-      OR rm.owner_human_actor_id = $2
-  )
-ORDER BY rm.updated_at DESC, rm.id ASC
-LIMIT $3`
-
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.HumanActorID, maxLoadedRooms)
+	rows, err := r.pool.Query(ctx, loadRoomsQuery, scope.TenantID, scope.AccountID, scope.HumanActorID, maxLoadedRooms)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -322,59 +317,7 @@ func (r *postgresReader) loadAgents(
 	ctx context.Context,
 	scope Scope,
 ) ([]AgentRecord, []string, map[string]struct{}, []string, error) {
-	const query = `
-SELECT reg.actor_id,
-       agent.display_name,
-       reg.agent_type,
-       coalesce(reg.description, '')::text AS description,
-       coalesce(reg.computer_id, '')::text AS computer_id,
-       coalesce(comp.display_name, '')::text AS computer_name,
-       (coalesce(comp.status, '') = 'online')::boolean AS computer_online,
-       coalesce(reg.workspace_grant_id, '')::text AS workspace_grant_id,
-       coalesce(comp.workspace_grants, '[]'::jsonb) AS workspace_grants,
-       coalesce(reg.local_runtime_type, '')::text AS local_runtime_type,
-       coalesce(reg.runtime_model, '')::text AS runtime_model,
-       reg.updated_at,
-       (
-           reg.agent_type IN ('general', 'anotherme')
-           AND (
-               reg.created_by_actor_id = caller.id
-               OR reg.user_artifact_owner_actor_id = caller.id
-               OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = caller.id)
-               OR (reg.agent_type = 'general' AND reg.visibility_scope = 'workspace')
-           )
-       )::boolean AS authorized_owner
-FROM agent_registrations reg
-JOIN actors agent
-  ON agent.id = reg.actor_id
- AND agent.tenant_id = reg.tenant_id
-JOIN actors caller
-  ON caller.tenant_id = reg.tenant_id
- AND caller.id = $3
- AND caller.account_id = $2
- AND caller.kind = 'human'
-LEFT JOIN runtime_local_computers comp
-  ON comp.computer_id = reg.computer_id
- AND comp.status <> 'removed'
-WHERE reg.tenant_id = $1
-  AND reg.status = 'active'
-  AND (
-      reg.visibility_scope = 'workspace'
-      OR reg.created_by_actor_id = caller.id
-      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = caller.id)
-      OR EXISTS (
-          SELECT 1
-          FROM active_room_members caller_membership
-          JOIN active_room_members agent_membership
-            ON agent_membership.room_id = caller_membership.room_id
-           AND agent_membership.actor_id = reg.actor_id
-          WHERE caller_membership.actor_id = caller.id
-      )
-  )
-ORDER BY reg.created_at ASC, reg.actor_id ASC
-LIMIT $4`
-
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.AccountID, scope.HumanActorID, maxLoadedAgents)
+	rows, err := r.pool.Query(ctx, loadAgentsQuery, scope.TenantID, scope.AccountID, scope.HumanActorID, maxLoadedAgents)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -466,8 +409,28 @@ SELECT wi.id,
            '{}'::jsonb
        ) AS latest_spec
 FROM work_items wi
+JOIN actors caller
+  ON caller.tenant_id = wi.tenant_id
+ AND caller.id = $2
+ AND caller.account_id = $6
+ AND caller.kind = 'human'
 WHERE wi.tenant_id = $1
   AND wi.archived_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
+  )
   AND (
       wi.state IN ('open', 'in_progress', 'waiting')
       OR (wi.state = 'resolved' AND wi.updated_at >= $3)
@@ -476,7 +439,7 @@ WHERE wi.tenant_id = $1
 ORDER BY wi.updated_at DESC, wi.id DESC
 LIMIT $4`
 
-	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.HumanActorID, recentCutoff, maxLoadedTasks, nonNilSlice(authorizedAgentIDs))
+	rows, err := r.pool.Query(ctx, query, scope.TenantID, scope.HumanActorID, recentCutoff, maxLoadedTasks, nonNilSlice(authorizedAgentIDs), scope.AccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -930,14 +893,19 @@ func taskVisibilitySQL(wiAlias, humanParam, authAgentsParam string) string {
           JOIN rooms origin_room
             ON origin_room.id = origin_link.room_id
            AND origin_room.deleted_at IS NULL
+           AND origin_room.deletion_started_at IS NULL
           LEFT JOIN rooms parent_room
             ON parent_room.id = origin_room.parent_room_id
            AND parent_room.deleted_at IS NULL
+           AND parent_room.deletion_started_at IS NULL
           JOIN active_room_members membership
             ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
+           AND membership.tenant_id = origin_room.tenant_id
            AND membership.actor_id = %[2]s
           WHERE origin_link.work_item_id = %[1]s.id
             AND origin_link.link_type = 'origin'
+            AND (coalesce(origin_room.side_chat_kind, '') <> 'btw' OR origin_room.owner_human_actor_id = %[2]s)
+            AND room_actor_participating(COALESCE(parent_room.id, origin_room.id), %[2]s)
       )
       OR (
           NOT EXISTS (
@@ -953,14 +921,19 @@ func taskVisibilitySQL(wiAlias, humanParam, authAgentsParam string) string {
                   JOIN rooms work_room
                     ON work_room.id = work_link.room_id
                    AND work_room.deleted_at IS NULL
+                   AND work_room.deletion_started_at IS NULL
                   LEFT JOIN rooms parent_room
                     ON parent_room.id = work_room.parent_room_id
                    AND parent_room.deleted_at IS NULL
+                   AND parent_room.deletion_started_at IS NULL
                   JOIN active_room_members membership
                     ON membership.room_id = COALESCE(parent_room.id, work_room.id)
+                   AND membership.tenant_id = work_room.tenant_id
                    AND membership.actor_id = %[2]s
                   WHERE work_link.work_item_id = %[1]s.id
                     AND work_link.link_type = 'work'
+                    AND (coalesce(work_room.side_chat_kind, '') <> 'btw' OR work_room.owner_human_actor_id = %[2]s)
+                    AND room_actor_participating(COALESCE(parent_room.id, work_room.id), %[2]s)
               )
               OR (
                   NOT EXISTS (

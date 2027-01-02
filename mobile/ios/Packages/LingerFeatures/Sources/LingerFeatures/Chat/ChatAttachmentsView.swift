@@ -36,6 +36,8 @@ struct MessageAttachmentsView: View {
     let store: LingerAppStore
     let workspace: WorkspaceLease
     let attachments: [MessageAttachmentDTO]
+    let target: String
+    let onSwitch: () -> Void
     let ink: Color
     let muted: Color
     let tileBackground: Color
@@ -44,9 +46,23 @@ struct MessageAttachmentsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            AttachmentSourceLabel(
+                target: target, computers: store.targetComputers,
+                problem: TargetComputerGuard.evaluateTargetProblem(
+                    targetComputerId: target, computers: store.targetComputers, computersLoaded: store.targetComputersLoaded
+                ),
+                ink: muted, onSwitch: onSwitch
+            )
             ForEach(attachments.indices, id: \.self) { index in
                 let att = attachments[index]
-                if att.isImage && (att.localPreviewPath != nil || att.contentPath != nil) {
+                switch att.presentation {
+                case .download:
+                    AttachmentDownloadCard(
+                        store: store, workspace: workspace, file: att,
+                        ink: ink, muted: muted, background: tileBackground
+                    )
+                    .id(att)
+                case .inlineImage:
                     AttachmentImageThumbnailView(
                         attachment: att,
                         ink: ink,
@@ -57,7 +73,7 @@ struct MessageAttachmentsView: View {
                         onOpen: onOpenLightbox
                     )
                     .id(att)
-                } else {
+                case .legacyFile:
                     AttachmentFileCardView(
                         attachment: att,
                         ink: ink,
@@ -521,10 +537,29 @@ public struct DocumentPickerSheet: UIViewControllerRepresentable {
 }
 
 struct ActivityShareSheet: UIViewControllerRepresentable {
-    let content: AttachmentContent
+    private let provider: NSItemProvider
+
+    init(content: AttachmentContent) {
+        provider = content.itemProvider()
+    }
+
+    init(file: MessageAttachmentDTO, url: URL, workspace: WorkspaceLease) {
+        let item = NSItemProvider()
+        item.suggestedName = sanitizeAttachmentFilename(file.filename)
+        let type = UTType(mimeType: file.mediaType) ?? .data
+        item.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all) { completion in
+            if workspace.isCurrent && FileManager.default.fileExists(atPath: url.path) {
+                completion(url, false, nil)
+            } else {
+                completion(nil, false, CancellationError())
+            }
+            return nil
+        }
+        provider = item
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItemsConfiguration: UIActivityItemsConfiguration(itemProviders: [content.itemProvider()]))
+        UIActivityViewController(activityItemsConfiguration: UIActivityItemsConfiguration(itemProviders: [provider]))
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

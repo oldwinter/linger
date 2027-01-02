@@ -3,9 +3,9 @@ package privacy
 import "strings"
 
 const (
-	periodicHistCap3502  = 256
-	periodicHashCap3502  = 512
-	periodicMaxChunk3502 = 4096
+	periodicHistCap3502  = 1024
+	periodicHashCap3502  = 2048
+	periodicMaxChunk3502 = 16384
 )
 
 // periodicCollapse3502 detects repeating token periods 1..256 in O(1) per token
@@ -50,7 +50,7 @@ func periodicTokKey3502(tok string) uint64 {
 }
 
 func periodicHashSlot3502(key uint64) int {
-	return int(((key * 11400714819323198485) >> 55) & (periodicHashCap3502 - 1))
+	return int(((key * 11400714819323198485) >> 53) & (periodicHashCap3502 - 1))
 }
 
 func (p *periodicCollapse3502) record(startPos int, tok string) {
@@ -651,14 +651,18 @@ func scanDigitPIICandidates3502(s string) (hasCC, hasCN, hasPhone bool) {
 	phoneDigits := 0
 	for i := 0; i < n; {
 		if ccDigits == 0 && phoneDigits == 0 {
-			for i+4 <= n &&
-				(s[i] < '0' || s[i] > '9') &&
-				(s[i+1] < '0' || s[i+1] > '9') &&
-				(s[i+2] < '0' || s[i+2] > '9') &&
-				(s[i+3] < '0' || s[i+3] > '9') {
-				i += 4
+			for i+8 <= n &&
+				s[i]-'0' > 9 &&
+				s[i+1]-'0' > 9 &&
+				s[i+2]-'0' > 9 &&
+				s[i+3]-'0' > 9 &&
+				s[i+4]-'0' > 9 &&
+				s[i+5]-'0' > 9 &&
+				s[i+6]-'0' > 9 &&
+				s[i+7]-'0' > 9 {
+				i += 8
 			}
-			for i < n && (s[i] < '0' || s[i] > '9') {
+			for i < n && s[i]-'0' > 9 {
 				i++
 			}
 			if i >= n {
@@ -669,11 +673,11 @@ func scanDigitPIICandidates3502(s string) (hasCC, hasCN, hasPhone bool) {
 		if cls == 1 {
 			start := i
 			i++
-			for i < n && s[i] >= '0' && s[i] <= '9' {
+			for i < n && s[i]-'0' <= 9 {
 				i++
 			}
 			runLen := i - start
-			if !hasCN {
+			if !hasCN && (runLen == 18 || runLen == 17) {
 				cnLen := runLen
 				cnEnd := i
 				if cnLen == 17 && i < n && (s[i] == 'X' || s[i] == 'x') {
@@ -714,6 +718,11 @@ func scanDigitPIICandidates3502(s string) (hasCC, hasCN, hasPhone bool) {
 			}
 			if hasCC && hasCN && hasPhone {
 				return true, true, true
+			}
+			if i < n && digitPIIClass3502[s[i]] == 0 {
+				ccDigits = 0
+				phoneDigits = 0
+				i++
 			}
 			continue
 		}

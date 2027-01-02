@@ -1633,6 +1633,8 @@ export class UpdaterModule implements Module {
   #checking: Promise<void> | undefined;
   #retiringCheck: Promise<void> | undefined;
   #activeCheckBackground = false;
+  #activeCheckForceDownload = false;
+  #activeCheckDeferredForAutoDownload = false;
   #manualPromotionSeq = 0;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
@@ -1702,6 +1704,8 @@ export class UpdaterModule implements Module {
     this.#clearWaitState();
     this.#checking = undefined;
     this.#activeCheckBackground = false;
+    this.#activeCheckForceDownload = false;
+    this.#activeCheckDeferredForAutoDownload = false;
     this.#downloadProgress = undefined;
     this.#lastProgressPercent = -1;
     if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
@@ -1861,6 +1865,8 @@ export class UpdaterModule implements Module {
     this.#prepareAbort = undefined;
     this.#checking = undefined;
     this.#activeCheckBackground = false;
+    this.#activeCheckForceDownload = false;
+    this.#activeCheckDeferredForAutoDownload = false;
     this.#clearWaitState();
     for (const off of this.#unsubscribe.splice(0)) off();
   }
@@ -2383,6 +2389,8 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort = undefined;
     this.#checking = undefined;
     this.#activeCheckBackground = false;
+    this.#activeCheckForceDownload = false;
+    this.#activeCheckDeferredForAutoDownload = false;
     activeAbort?.abort(new DownloadCanceledError());
     this.#prepareAbort?.abort();
     this.#setState({ kind: "idle" });
@@ -2435,6 +2443,8 @@ export class UpdaterModule implements Module {
         this.#activeCheckAbort = undefined;
         this.#checking = undefined;
         this.#activeCheckBackground = false;
+        this.#activeCheckForceDownload = false;
+        this.#activeCheckDeferredForAutoDownload = false;
         this.#clearWaitState();
         const hadStaged = this.#staged !== undefined;
         this.#staged = undefined;
@@ -2603,88 +2613,91 @@ export class UpdaterModule implements Module {
     const isBackground =
       (options.background ?? false) &&
       this.#manualPromotionSeq === promotionSeqAtEntry;
-    return this.#enqueueCheck(isBackground, () => {
+    return this.#enqueueCheck(isBackground, false, () => {
       if (isStaleDelegation()) return Promise.resolve();
-      return this.#runSingleCheck(isBackground, async (scope) => {
-        if (isStaleDelegation()) return;
-        const { feed, install, mirror } = scope;
-        const pkg = shellPackageFor(
-          shell,
-          this.#options.platform,
-          this.#options.arch,
-        );
-        const archivePkg =
-          install.kind === "windows-setup" && install.installDir
-            ? shellArchivePackageFor(
-                shell,
-                this.#options.platform,
-                this.#options.arch,
-              )
-            : undefined;
-        const selectedPkg = archivePkg ?? pkg;
-        const allowLoopback = allowLoopbackUpdateFeed();
-        const downloadUrls: URL[] = [];
-        if (selectedPkg) {
-          for (const rawUrl of [
-            selectedPkg.url,
-            ...(selectedPkg.mirrors ?? []),
-          ]) {
-            const parsed = new URL(rawUrl);
-            if (!isAllowedUpdateFeedUrl(parsed, { allowLoopback })) {
-              throw new UpdateError("The update package URL must use https");
-            }
-            downloadUrls.push(applyUpdateMirrorUrl(parsed, mirror));
-          }
-        }
-        await this.#applyResolvedPackage({
-          ...scope,
-          version: shell.version,
-          selectedPkg: selectedPkg
-            ? {
-                file: selectedPkg.file,
-                sha256: selectedPkg.sha256,
-                size: selectedPkg.size,
+      return this.#runSingleCheck(
+        this.#activeCheckBackground,
+        async (scope) => {
+          if (isStaleDelegation()) return;
+          const { feed, install, mirror } = scope;
+          const pkg = shellPackageFor(
+            shell,
+            this.#options.platform,
+            this.#options.arch,
+          );
+          const archivePkg =
+            install.kind === "windows-setup" && install.installDir
+              ? shellArchivePackageFor(
+                  shell,
+                  this.#options.platform,
+                  this.#options.arch,
+                )
+              : undefined;
+          const selectedPkg = archivePkg ?? pkg;
+          const allowLoopback = allowLoopbackUpdateFeed();
+          const downloadUrls: URL[] = [];
+          if (selectedPkg) {
+            for (const rawUrl of [
+              selectedPkg.url,
+              ...(selectedPkg.mirrors ?? []),
+            ]) {
+              const parsed = new URL(rawUrl);
+              if (!isAllowedUpdateFeedUrl(parsed, { allowLoopback })) {
+                throw new UpdateError("The update package URL must use https");
               }
-            : undefined,
-          useWindowsArchive: Boolean(
-            archivePkg &&
-            install.kind === "windows-setup" &&
-            install.installDir,
-          ),
-          downloadUrls,
-          releasePage: resolveShellReleasePageUrl(
-            selectedPkg?.url,
-            feed,
-            shell.version,
-            options.releaseNotesUrl,
-          ),
-          manifestCompat: {
-            ...(shell.requiresCleanRestart !== undefined
-              ? { requiresCleanRestart: shell.requiresCleanRestart }
-              : {}),
-            ...(shell.minCompatibleBridgeProtocol !== undefined
+              downloadUrls.push(applyUpdateMirrorUrl(parsed, mirror));
+            }
+          }
+          await this.#applyResolvedPackage({
+            ...scope,
+            version: shell.version,
+            selectedPkg: selectedPkg
               ? {
-                  minCompatibleBridgeProtocol:
-                    shell.minCompatibleBridgeProtocol,
+                  file: selectedPkg.file,
+                  sha256: selectedPkg.sha256,
+                  size: selectedPkg.size,
                 }
-              : {}),
-            ...(shell.minCompatibleBackendVersion !== undefined
-              ? {
-                  minCompatibleBackendVersion:
-                    shell.minCompatibleBackendVersion,
-                }
-              : {}),
-          },
-          signedManifest: options.signedManifest,
-          forceDownload: false,
-        });
-      });
+              : undefined,
+            useWindowsArchive: Boolean(
+              archivePkg &&
+              install.kind === "windows-setup" &&
+              install.installDir,
+            ),
+            downloadUrls,
+            releasePage: resolveShellReleasePageUrl(
+              selectedPkg?.url,
+              feed,
+              shell.version,
+              options.releaseNotesUrl,
+            ),
+            manifestCompat: {
+              ...(shell.requiresCleanRestart !== undefined
+                ? { requiresCleanRestart: shell.requiresCleanRestart }
+                : {}),
+              ...(shell.minCompatibleBridgeProtocol !== undefined
+                ? {
+                    minCompatibleBridgeProtocol:
+                      shell.minCompatibleBridgeProtocol,
+                  }
+                : {}),
+              ...(shell.minCompatibleBackendVersion !== undefined
+                ? {
+                    minCompatibleBackendVersion:
+                      shell.minCompatibleBackendVersion,
+                  }
+                : {}),
+            },
+            signedManifest: options.signedManifest,
+            forceDownload: false,
+          });
+        },
+      );
     });
   }
 
   #runCheck(background: boolean, forceDownload = false): Promise<void> {
-    return this.#enqueueCheck(background, () =>
-      this.#runSingleCheck(background, async (scope) => {
+    return this.#enqueueCheck(background, forceDownload, () =>
+      this.#runSingleCheck(this.#activeCheckBackground, async (scope) => {
         const {
           ctx,
           feed,
@@ -2732,7 +2745,7 @@ export class UpdaterModule implements Module {
           ) {
             return;
           }
-          if (keepPriorAvailable()) {
+          if (this.#activeCheckBackground && keepPriorAvailable()) {
             return;
           }
           if (checkStopped()) return;
@@ -2803,11 +2816,26 @@ export class UpdaterModule implements Module {
     );
   }
 
-  #enqueueCheck(background: boolean, run: () => Promise<void>): Promise<void> {
+  #enqueueCheck(
+    background: boolean,
+    forceDownload: boolean,
+    run: () => Promise<void>,
+  ): Promise<void> {
     if (!this.#options.install || this.#stopped) return Promise.resolve();
     if (this.#checking) {
       if (!background && this.#activeCheckBackground) {
         this.#activeCheckBackground = false;
+      }
+      if (forceDownload) {
+        this.#activeCheckForceDownload = true;
+        if (
+          this.#activeCheckAbort &&
+          !this.#activeCheckDeferredForAutoDownload &&
+          ((this.#state.kind === "available" && this.#state.downloadPending) ||
+            this.#state.kind === "failed")
+        ) {
+          this.#setState({ kind: "checking" });
+        }
       }
       return this.#checking;
     }
@@ -2844,6 +2872,26 @@ export class UpdaterModule implements Module {
         state.kind === "ready";
       if (!settled) return;
       await run();
+      // If an explicit download() joined after this check already took the
+      // autoDownloadUpdates=false deferred return (e.g. in a microtask between
+      // return and slot release), honor the explicit download immediately
+      // before releasing the single-flight check slot. Bound re-entries
+      // explicitly to guarantee termination.
+      const maxDeferredPromotions = 2;
+      let deferredPromotions = 0;
+      while (
+        deferredPromotions < maxDeferredPromotions &&
+        this.#activeCheckForceDownload &&
+        this.#activeCheckDeferredForAutoDownload &&
+        this.#generation === generation &&
+        !this.#stopped &&
+        this.#checking === runRef.pending
+      ) {
+        deferredPromotions += 1;
+        this.#activeCheckBackground = false;
+        this.#activeCheckDeferredForAutoDownload = false;
+        await run();
+      }
     };
     const state = this.#state;
     const settled =
@@ -2855,10 +2903,14 @@ export class UpdaterModule implements Module {
       return Promise.resolve();
     }
     this.#activeCheckBackground = background;
+    this.#activeCheckForceDownload = forceDownload;
+    this.#activeCheckDeferredForAutoDownload = false;
     const pending = runAfterRestore().finally(() => {
       if (this.#checking === pending) {
         this.#checking = undefined;
         this.#activeCheckBackground = false;
+        this.#activeCheckForceDownload = false;
+        this.#activeCheckDeferredForAutoDownload = false;
       }
     });
     runRef.pending = pending;
@@ -3396,6 +3448,7 @@ export class UpdaterModule implements Module {
     const runId = ++this.#checkRunId;
     const parentSignal = this.#checkAbort?.signal;
     if (parentSignal?.aborted) return;
+    this.#activeCheckDeferredForAutoDownload = false;
     const runAbort = new AbortController();
     this.#activeCheckAbort = runAbort;
     const forwardParentAbort = (): void => {
@@ -3488,6 +3541,7 @@ export class UpdaterModule implements Module {
         markInstallPhase,
       });
     } catch (error) {
+      this.#activeCheckDeferredForAutoDownload = false;
       if (installTookOver()) return;
       if (!isCurrent()) {
         if (
@@ -3700,7 +3754,13 @@ export class UpdaterModule implements Module {
           };
         }
       }
-      if (!staged && !forceDownload && !isAutoDownloadUpdatesEnabled(cfg)) {
+      const effectiveForceDownload =
+        forceDownload || this.#activeCheckForceDownload;
+      if (
+        !staged &&
+        !effectiveForceDownload &&
+        !isAutoDownloadUpdatesEnabled(cfg)
+      ) {
         this.#clearCheckFailures();
         this.#lastSucceededAt = new Date(this.#now()).toISOString();
         if (
@@ -3709,6 +3769,7 @@ export class UpdaterModule implements Module {
           this.#state.downloadPending === true &&
           this.#state.packageSize === selectedPkg.size
         ) {
+          this.#activeCheckDeferredForAutoDownload = true;
           return;
         }
         ctx.log.info("update.available_manual_download", {
@@ -3716,6 +3777,7 @@ export class UpdaterModule implements Module {
           channel,
           bytes_total: selectedPkg.size,
         });
+        this.#activeCheckDeferredForAutoDownload = true;
         this.#announce({
           kind: "available",
           version,
@@ -3723,9 +3785,26 @@ export class UpdaterModule implements Module {
           downloadPending: true,
           packageSize: selectedPkg.size,
         });
-        return;
+        if (checkStopped()) {
+          this.#activeCheckDeferredForAutoDownload = false;
+          return;
+        }
+        if (!this.#activeCheckForceDownload) {
+          return;
+        }
+        // A synchronous listener inside #announce() invoked download(): clear
+        // the defer latch atomically before leaving the defer branch so we
+        // download this already-verified package in-place without a second
+        // manifest fetch or duplicate download pass.
+        this.#activeCheckDeferredForAutoDownload = false;
+        this.#activeCheckBackground = false;
+        if (!priorStaged) {
+          this.#setState({ kind: "checking" });
+          if (checkStopped()) return;
+        }
       }
       if (!staged) {
+        this.#activeCheckDeferredForAutoDownload = false;
         const retained = this.#retainedFailedWindowsStage;
         const mayReuseRetained = Boolean(
           retained &&

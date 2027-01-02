@@ -20,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
@@ -415,20 +416,75 @@ func (a *App) requireSessionOrLocalControl() gin.HandlerFunc {
 	}
 }
 
-func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
+func (a *App) enforceEnterpriseSessionLifetime(
+	ctx context.Context,
+	digest []byte,
+	session store.GetActiveSessionRow,
+	persistClamp bool,
+) (store.GetActiveSessionRow, bool, error) {
+	maxLifetime, capped, err := a.enterpriseSessionMaxLifetimeForTenant(ctx, session.AccountID, session.HumanTenantID)
+	if err != nil {
+		return store.GetActiveSessionRow{}, false, err
+	}
+	if !capped {
+		return session, true, nil
+	}
+	if maxLifetime <= 0 {
+		return store.GetActiveSessionRow{}, false, errors.New("enterprise session lifetime cap must be positive")
+	}
+	if !session.CreatedAt.Valid {
+		return store.GetActiveSessionRow{}, false, nil
+	}
+	now := a.enterprise.Now()
+	createdAt := session.CreatedAt.Time.UTC()
+	effectiveCap := createdAt.Add(maxLifetime)
+	if nowCap := now.Add(maxLifetime); nowCap.Before(effectiveCap) && nowCap.After(createdAt) {
+		effectiveCap = nowCap
+	}
+	if persistClamp && a.sessions != nil && a.sessions.Configured() && len(digest) > 0 &&
+		(!session.ExpiresAt.Valid || session.ExpiresAt.Time.UTC().After(effectiveCap)) {
+		clampedAt, updated, clampErr := a.sessions.ClampExpiry(ctx, digest, maxLifetime)
+		if clampErr != nil {
+			return store.GetActiveSessionRow{}, false, clampErr
+		}
+		if updated {
+			session.ExpiresAt = pgtype.Timestamptz{Time: clampedAt, Valid: true}
+		}
+	}
+	if !effectiveCap.After(now) {
+		return store.GetActiveSessionRow{}, false, nil
+	}
+	if !session.ExpiresAt.Valid || session.ExpiresAt.Time.UTC().After(effectiveCap) {
+		session.ExpiresAt = pgtype.Timestamptz{Time: effectiveCap, Valid: true}
+	}
+	if !session.ExpiresAt.Time.UTC().After(now) {
+		return store.GetActiveSessionRow{}, false, nil
+	}
+	return session, true, nil
+}
+
+func (a *App) validateStreamSession(ctx context.Context, digest []byte) (store.GetActiveSessionRow, string, error) {
 	sess, err := a.activeStreamSession(ctx, digest)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "SESSION_EXPIRED", nil
+			return store.GetActiveSessionRow{}, "SESSION_EXPIRED", nil
 		}
-		return "", err
+		return store.GetActiveSessionRow{}, "", err
 	}
 	if a.cfg.Enterprise.Mode && a.enterprise != nil && strings.TrimSpace(sess.AccountID) != "" {
-		if _, mErr := a.enterprise.ResolvePrincipalMembership(ctx, sess.HumanTenantID, sess.AccountID); errors.Is(mErr, ent.ErrMemberOffboarded) || errors.Is(mErr, ent.ErrMemberSuspended) {
-			return "SESSION_EXPIRED", nil
+		if _, mErr := a.enterprise.ResolvePrincipalMembership(ctx, sess.HumanTenantID, sess.AccountID); mErr != nil {
+			if errors.Is(mErr, ent.ErrMemberOffboarded) || errors.Is(mErr, ent.ErrMemberSuspended) {
+				return store.GetActiveSessionRow{}, "SESSION_EXPIRED", nil
+			}
+			return store.GetActiveSessionRow{}, "", mErr
 		}
 	}
-	return "", nil
+	return sess, "", nil
+}
+
+func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
+	_, code, err := a.validateStreamSession(ctx, digest)
+	return code, err
 }
 
 func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {
@@ -450,25 +506,40 @@ func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {
 // cookie's digest, or a Paired Phone's device Session the Mobile Gateway
 // attached in process.
 func (a *App) principalForDigest(c *gin.Context, digest []byte) (principal, bool, error) {
+	ctx := c.Request.Context()
 	if a.sessionLoaderOverride != nil {
-		session, err := a.sessionLoaderOverride(c.Request.Context(), digest)
+		session, err := a.sessionLoaderOverride(ctx, digest)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return principal{}, false, nil
 		}
 		if err != nil {
 			return principal{}, false, err
 		}
+		session, alive, err := a.enforceEnterpriseSessionLifetime(ctx, digest, session, false)
+		if err != nil {
+			return principal{}, false, err
+		}
+		if !alive {
+			return principal{}, false, nil
+		}
 		return principal{Session: session, Token: digest}, true, nil
 	}
 	if a.sessions == nil {
 		return principal{}, false, nil
 	}
-	session, err := a.sessions.Active(c.Request.Context(), digest)
+	session, err := a.sessions.Active(ctx, digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return principal{}, false, nil
 	}
 	if err != nil {
 		return principal{}, false, err
+	}
+	session, alive, err := a.enforceEnterpriseSessionLifetime(ctx, digest, session, true)
+	if err != nil {
+		return principal{}, false, err
+	}
+	if !alive {
+		return principal{}, false, nil
 	}
 	return principal{Session: session, Token: digest}, true, nil
 }

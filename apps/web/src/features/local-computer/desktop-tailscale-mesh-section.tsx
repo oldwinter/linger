@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -18,6 +19,7 @@ import { cn } from "@/lib/cn";
 
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   DEFAULT_MESH_PORT,
   type DesktopTailscaleMeshBridge,
@@ -28,12 +30,10 @@ import {
   meshAllowsLan,
   normalizeDesktopTailscaleMeshState,
   resolveMeshEndpoints,
+  resolveTailscaleMeshError,
+  resolveTailscaleMeshHubError,
 } from "./desktop-tailscale-mesh";
 import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
-
-type LoadErrorState =
-  | { readonly kind: "default" }
-  | { readonly kind: "message"; readonly text: string };
 
 export interface DesktopTailscaleMeshSectionProps {
   readonly bridge: DesktopTailscaleMeshBridge;
@@ -52,12 +52,14 @@ export function DesktopTailscaleMeshSection({
   const allowLanId = useId();
   const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
-  const [loadError, setLoadError] = useState<LoadErrorState | null>(null);
+  const [loadError, setLoadError] = useState<Message<string> | null>(null);
   const [retryingLoad, setRetryingLoad] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<Message<string> | null>(
+    null,
+  );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [draftPort, setDraftPort] = useState(String(DEFAULT_MESH_PORT));
   const [draftCustomHost, setDraftCustomHost] = useState("");
@@ -85,13 +87,12 @@ export function DesktopTailscaleMeshSection({
 
   useEffect(() => {
     let active = true;
-    void bridge
-      .getState()
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
         if (!active) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
         if (!normalized) {
-          setLoadError({ kind: "default" });
+          setLoadError(m.loadFailed);
           return;
         }
         setLoadError(null);
@@ -104,20 +105,18 @@ export function DesktopTailscaleMeshSection({
       })
       .catch((error: unknown) => {
         if (!active) return;
-        setLoadError(
-          error instanceof Error && error.message
-            ? { kind: "message", text: error.message }
-            : { kind: "default" },
-        );
+        setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (!normalized) return;
-      setLoadError(null);
-      setState(normalized);
-    });
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (!normalized) return;
+        setLoadError(null);
+        setState(normalized);
+      }),
+    );
     return () => {
       active = false;
       off();
@@ -170,11 +169,11 @@ export function DesktopTailscaleMeshSection({
     retryingLoadRef.current = true;
     setRetryingLoad(true);
     try {
-      const initial = await bridge.getState();
+      const initial = await Promise.resolve(bridge.getState());
       if (!mountedRef.current) return;
       const normalized = normalizeDesktopTailscaleMeshState(initial);
       if (!normalized) {
-        setLoadError({ kind: "default" });
+        setLoadError(m.loadFailed);
         return;
       }
       setLoadError(null);
@@ -186,11 +185,7 @@ export function DesktopTailscaleMeshSection({
       }
     } catch (error: unknown) {
       if (!mountedRef.current) return;
-      setLoadError(
-        error instanceof Error && error.message
-          ? { kind: "message", text: error.message }
-          : { kind: "default" },
-      );
+      setLoadError(resolveTailscaleMeshError(error, "load"));
     } finally {
       retryingLoadRef.current = false;
       if (mountedRef.current) setRetryingLoad(false);
@@ -228,9 +223,7 @@ export function DesktopTailscaleMeshSection({
           </Button>
         </div>
         <div className="mt-4">
-          <FormFeedback tone="danger">
-            {loadError.kind === "message" ? loadError.text : t(m.loadFailed)}
-          </FormFeedback>
+          <FormFeedback tone="danger">{t(loadError)}</FormFeedback>
         </div>
       </section>
     );
@@ -242,7 +235,7 @@ export function DesktopTailscaleMeshSection({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);
@@ -254,11 +247,7 @@ export function DesktopTailscaleMeshSection({
       return Boolean(next);
     } catch (error) {
       if (mountedRef.current) {
-        setErrorMessage(
-          error instanceof Error && error.message
-            ? error.message
-            : t(m.actionFailed),
-        );
+        setErrorMessage(resolveTailscaleMeshError(error, "action"));
       }
       return false;
     } finally {
@@ -291,7 +280,7 @@ export function DesktopTailscaleMeshSection({
       parsedPort < 1024 ||
       parsedPort > 65535
     ) {
-      setErrorMessage(t(m.invalidPort));
+      setErrorMessage(m.invalidPort);
       return;
     }
     const trimmedHost = draftCustomHost.trim();
@@ -308,7 +297,7 @@ export function DesktopTailscaleMeshSection({
     if (runInFlightRef.current) return;
     const trimmed = joinTarget.trim();
     if (!trimmed) {
-      setErrorMessage(t(m.joinTargetRequired));
+      setErrorMessage(m.joinTargetRequired);
       return;
     }
     setJoining(true);
@@ -429,12 +418,14 @@ export function DesktopTailscaleMeshSection({
 
       {state.hubError ? (
         <div className="mt-4">
-          <FormFeedback tone="danger">{state.hubError}</FormFeedback>
+          <FormFeedback tone="danger">
+            {t(resolveTailscaleMeshHubError(state.hubError))}
+          </FormFeedback>
         </div>
       ) : null}
       {errorMessage ? (
         <div className="mt-4">
-          <FormFeedback tone="danger">{errorMessage}</FormFeedback>
+          <FormFeedback tone="danger">{t(errorMessage)}</FormFeedback>
         </div>
       ) : null}
 

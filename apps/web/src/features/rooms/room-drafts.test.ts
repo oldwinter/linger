@@ -6,9 +6,15 @@ import {
   appendRoomComposerHistory,
   clearRoomDrafts,
   draftStorageEntries,
+  flushPendingRoomDrafts,
   hasRoomDrafts,
+  MAX_PERSISTED_DRAFT_BODY_CHARS,
+  MAX_STORED_DRAFTS_TOTAL,
   readRoomComposerDraft,
+  readRoomComposerDraftMeta,
   readRoomComposerHistory,
+  registerDraftRecoveryResetter,
+  roomDraftStorageFailure,
   draftKeysByRoom,
   subscribeRoomComposerDrafts,
   writeRoomComposerDraft,
@@ -560,6 +566,205 @@ describe("Room drafts", () => {
     expect(readRoomComposerDraft(firstRoom).body).toBe("");
     expect(draftStorageEntries()).toEqual([]);
     expect(hasRoomDrafts()).toBe(false);
+  });
+
+  it("bounds persisted body size with UTF-16 surrogate safety without leaking meta fields into RoomComposerDraft", () => {
+    const oversized = `a${"🚀".repeat(MAX_PERSISTED_DRAFT_BODY_CHARS)}`;
+    writeRoomComposerDraft(firstRoom, textDraft(oversized));
+
+    const restored = readRoomComposerDraft(firstRoom);
+    expect(restored.body.length).toBeLessThanOrEqual(
+      MAX_PERSISTED_DRAFT_BODY_CHARS,
+    );
+    const lastUnit = restored.body.charCodeAt(restored.body.length - 1);
+    expect(lastUnit < 0xd800 || lastUnit > 0xdbff).toBe(true);
+    expect("savedAt" in restored).toBe(false);
+    expect("bodyTruncated" in restored).toBe(false);
+
+    const meta = readRoomComposerDraftMeta(firstRoom);
+    expect(meta.bodyTruncated).toBe(true);
+    expect(meta.persistenceState).toBe("persisted");
+    expect(typeof meta.savedAt).toBe("number");
+  });
+
+  it("allows 100+ distinct room drafts without eager pruning and enforces MAX_STORED_DRAFTS_TOTAL LRU cap above limit", () => {
+    expect(MAX_STORED_DRAFTS_TOTAL).toBeGreaterThanOrEqual(200);
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => {
+      now += 1_000;
+      return now;
+    });
+
+    for (let i = 0; i < 100; i += 1) {
+      writeRoomComposerDraft(
+        { ...firstRoom, roomId: `lru-room-${i}` },
+        textDraft(`Draft ${i}`),
+      );
+    }
+    expect(draftStorageEntries()).toHaveLength(100);
+
+    for (let i = 100; i < MAX_STORED_DRAFTS_TOTAL + 5; i += 1) {
+      writeRoomComposerDraft(
+        { ...firstRoom, roomId: `lru-room-${i}` },
+        textDraft(`Draft ${i}`),
+      );
+    }
+
+    expect(draftStorageEntries().length).toBeLessThanOrEqual(
+      MAX_STORED_DRAFTS_TOTAL,
+    );
+    expect(
+      readRoomComposerDraft({ ...firstRoom, roomId: "lru-room-0" }).body,
+    ).toBe("");
+    expect(
+      readRoomComposerDraft({
+        ...firstRoom,
+        roomId: `lru-room-${MAX_STORED_DRAFTS_TOTAL + 4}`,
+      }).body,
+    ).toBe(`Draft ${MAX_STORED_DRAFTS_TOTAL + 4}`);
+  });
+
+  it("classifies quota errors vs SecurityError and never marks intentional memoryOnly scopes as storage failures (P1-2)", () => {
+    const privateScope = { ...firstRoom, memoryOnly: true, roomId: "btw-room" };
+    writeRoomComposerDraft(privateScope, textDraft("Private BTW draft"));
+    expect(readRoomComposerDraft(privateScope).body).toBe("Private BTW draft");
+    expect(readRoomComposerDraftMeta(privateScope).persistenceState).toBe(
+      "memory_only",
+    );
+    expect(
+      readRoomComposerDraftMeta(privateScope).storageFailure,
+    ).toBeUndefined();
+    expect(roomDraftStorageFailure(privateScope)).toBeNull();
+
+    const siblingScope = { ...firstRoom, roomId: "sibling-kept" };
+    writeRoomComposerDraft(siblingScope, textDraft("Sibling must stay"));
+
+    const storage = window.localStorage;
+    const setItemSpy = vi.spyOn(storage, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage denied", "SecurityError");
+    });
+    const blockedScope = { ...firstRoom, roomId: "blocked-room" };
+    writeRoomComposerDraft(blockedScope, textDraft("Blocked storage draft"));
+    expect(readRoomComposerDraft(blockedScope).body).toBe(
+      "Blocked storage draft",
+    );
+    expect(roomDraftStorageFailure(blockedScope)).toBe("storage_unavailable");
+    expect(readRoomComposerDraftMeta(blockedScope).storageFailure).toBe(
+      "storage_unavailable",
+    );
+    // SecurityError must not evict sibling drafts.
+    expect(readRoomComposerDraft(siblingScope).body).toBe("Sibling must stay");
+
+    setItemSpy.mockImplementation(() => {
+      throw new DOMException("Quota reached", "NS_ERROR_DOM_QUOTA_REACHED");
+    });
+    const firefoxQuotaScope = { ...firstRoom, roomId: "firefox-quota-room" };
+    writeRoomComposerDraft(firefoxQuotaScope, textDraft("Firefox quota draft"));
+    expect(roomDraftStorageFailure(firefoxQuotaScope)).toBe("quota_exceeded");
+
+    setItemSpy.mockImplementation(() => {
+      throw Object.assign(new Error("Legacy quota error"), { code: 22 });
+    });
+    const legacyQuotaScope = { ...firstRoom, roomId: "legacy-quota-room" };
+    writeRoomComposerDraft(legacyQuotaScope, textDraft("Legacy quota draft"));
+    expect(roomDraftStorageFailure(legacyQuotaScope)).toBe("quota_exceeded");
+    setItemSpy.mockRestore();
+  });
+
+  it("self-heals QuotaExceededError via Tier 1 history eviction, Tier 2 stale/large draft eviction, and Tier 3 memory_only + flushPendingRoomDrafts", () => {
+    const histRoom = { ...firstRoom, roomId: "hist-room" };
+    for (let i = 0; i < 6; i += 1) {
+      appendRoomComposerHistory(
+        histRoom,
+        historyEntry(`entry ${i} ${"h".repeat(800)}`),
+      );
+    }
+    const storage = window.localStorage;
+    const origSetItem = storage.setItem.bind(storage);
+    let quotaBytes = 4_000;
+    const currentUsed = () => {
+      let total = 0;
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i)!;
+        total += k.length + (storage.getItem(k)?.length ?? 0);
+      }
+      return total;
+    };
+    const spy = vi
+      .spyOn(storage, "setItem")
+      .mockImplementation((key, value) => {
+        const existingLen = storage.getItem(key)?.length ?? 0;
+        const projected =
+          currentUsed() -
+          existingLen +
+          value.length +
+          (existingLen ? 0 : key.length);
+        if (projected > quotaBytes) {
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        }
+        origSetItem(key, value);
+      });
+
+    writeRoomComposerDraft(firstRoom, textDraft("Recovered via Tier 1"));
+    expect(readRoomComposerDraft(firstRoom).body).toBe("Recovered via Tier 1");
+    expect(readRoomComposerDraftMeta(firstRoom).persistenceState).toBe(
+      "persisted",
+    );
+    expect(readRoomComposerHistory(histRoom)).toEqual([]);
+
+    spy.mockRestore();
+    const staleRoom = { ...firstRoom, roomId: "stale-room" };
+    writeRoomComposerDraft(staleRoom, textDraft("S".repeat(18_000)));
+    quotaBytes = 10_000;
+    vi.spyOn(storage, "setItem").mockImplementation((key, value) => {
+      const existingLen = storage.getItem(key)?.length ?? 0;
+      const projected =
+        currentUsed() -
+        existingLen +
+        value.length +
+        (existingLen ? 0 : key.length);
+      if (projected > quotaBytes) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      origSetItem(key, value);
+    });
+    const targetRoom = { ...firstRoom, roomId: "tier2-target" };
+    writeRoomComposerDraft(targetRoom, textDraft("Recovered via Tier 2"));
+    expect(readRoomComposerDraft(targetRoom).body).toBe("Recovered via Tier 2");
+    expect(readRoomComposerDraftMeta(targetRoom).persistenceState).toBe(
+      "persisted",
+    );
+    expect(readRoomComposerDraft(staleRoom).body).toBe("");
+
+    quotaBytes = 10;
+    const listener = vi.fn();
+    const unsub = subscribeRoomComposerDrafts(listener);
+    const tier3Room = { ...firstRoom, roomId: "tier3-room" };
+    writeRoomComposerDraft(tier3Room, textDraft("Memory only fallback"));
+    unsub();
+    expect(readRoomComposerDraft(tier3Room).body).toBe("Memory only fallback");
+    expect(readRoomComposerDraftMeta(tier3Room).persistenceState).toBe(
+      "memory_only",
+    );
+    expect(listener).toHaveBeenLastCalledWith(
+      expect.objectContaining({ persistenceState: "memory_only" }),
+    );
+
+    quotaBytes = 100_000;
+    expect(flushPendingRoomDrafts()).toEqual({ flushed: 1, remaining: 0 });
+    expect(readRoomComposerDraftMeta(tier3Room).persistenceState).toBe(
+      "persisted",
+    );
+  });
+
+  it("invokes registered draft recovery resetters during clearRoomDrafts", () => {
+    const resetter = vi.fn();
+    const unregister = registerDraftRecoveryResetter(resetter);
+    clearRoomDrafts();
+    expect(resetter).toHaveBeenCalledTimes(1);
+    unregister();
+    clearRoomDrafts();
+    expect(resetter).toHaveBeenCalledTimes(1);
   });
 });
 

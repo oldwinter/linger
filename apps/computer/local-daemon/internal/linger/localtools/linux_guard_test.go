@@ -1543,7 +1543,7 @@ func newPipeLinuxClientForTest(t *testing.T, handler func(cmd string, args []str
 
 	client := &mcpClient{
 		pending:   map[uint64]chan rpcReply{},
-		stdin:     clientToServerW,
+		stdin:     wrapBrokenOSPipeWriterForLinuxTest(clientToServerW),
 		stdout:    serverToClientR,
 		writeSlot: make(chan struct{}, 1),
 		done:      make(chan struct{}),
@@ -1762,7 +1762,7 @@ func newBrokenOSPipeLinuxClientForTest(t *testing.T, closeWriterInstead bool) *m
 	}
 	client := &mcpClient{
 		pending:   map[uint64]chan rpcReply{},
-		stdin:     stdinW,
+		stdin:     wrapBrokenOSPipeWriterForLinuxTest(stdinW),
 		stdout:    stdoutR,
 		writeSlot: make(chan struct{}, 1),
 		done:      make(chan struct{}),
@@ -1864,6 +1864,12 @@ func TestLinuxMidLeaseRealOSPipeRespawnAndReadOnlyNoUnknownLeak(t *testing.T) {
 		}
 		if op.unknown || manager.journal.blocked() {
 			t.Fatal("failed read-only checkWindow before any input must not latch op.unknown or block journal")
+		}
+	})
+
+	t.Run("unrelated-error-never-classified-as-pipe-disconnect", func(t *testing.T) {
+		if isLinuxPipeDisconnect(nil, errors.New("permission denied")) {
+			t.Fatal("unrelated error was misclassified as Linux pipe disconnect")
 		}
 	})
 

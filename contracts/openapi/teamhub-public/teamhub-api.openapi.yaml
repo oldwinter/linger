@@ -8965,6 +8965,22 @@ paths:
     $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSummaryTemplateFavorite'
   /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}:
     $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesTemplateDefault'
+  /v0/tenants/{tenantId}/meetings/series/{seriesId}:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesHistory'
+  /v0/tenants/{tenantId}/meetings/pre-brief:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingPreBrief'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/series:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesLink'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingResumeCapture'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/resume-capture/{segmentId}/complete:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingCompleteResumedCapture'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/audio-retention:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingAudioRetentionStatus'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/retranscribe:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingRetranscribe'
+  /v0/tenants/{tenantId}/meetings/{meetingId}/audio-export:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingAudioExport'
   /v0/tenants/{tenantId}/me/meetings/{captureSessionId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'

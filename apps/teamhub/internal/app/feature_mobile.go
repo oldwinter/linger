@@ -46,6 +46,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		}
 	}
 	a.pairedPhones = pairedphone.NewWithReviewInvite(a.pool, reviewInvite)
+	a.pairedPhones.SetSessionLifetimePolicy(a.enterpriseSessionMaxLifetime)
 	a.mobileRelays = mobilerelay.New(a.pool)
 	a.mobileRelayEnvironment = cfg.RelayURL
 	a.mobileRelayLinksOff = cfg.RelayLinksOff
@@ -59,8 +60,12 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		return
 	}
 	manualHostsPath := ""
+	tunnelPath := ""
+	relayChainPath := ""
 	if strings.TrimSpace(a.cfg.AirgapHome) != "" {
 		manualHostsPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-virtual-net-hosts.json")
+		tunnelPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-intranet-tunnel.json")
+		relayChainPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-relay-chain.json")
 	}
 	a.mobileGateway = mobilegateway.New(mobilegateway.Config{
 		Key:                       key,
@@ -70,6 +75,9 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		VoiceBridgeToken:          a.cfg.NodeServicesInternalToken,
 		ActivityLedger:            &a.activity.ledger,
 		ManualVirtualNetHostsPath: manualHostsPath,
+		TunnelSettingsPath:        tunnelPath,
+		RelayChainSettingsPath:    relayChainPath,
+		TunnelOwner:               a.intranetTunnelOwner,
 		AirGapped: func() bool {
 			return airgap.Enabled() || a.isCompanionAirGapped(context.Background())
 		},
@@ -84,6 +92,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 // startMobileRelays seeds an explicit operator URL, then reconciles links.
 func (a *App) startMobileRelays(ctx context.Context) {
 	if a.mobileRelayLinksOff {
+		a.syncMobileRelays(ctx)
 		return
 	}
 	if err := a.mobileRelays.Prepare(ctx, a.mobileRelayEnvironment); err != nil {
@@ -96,7 +105,7 @@ func (a *App) startMobileRelays(ctx context.Context) {
 // changed, enforcing Air-Gapped hard-disconnect and injecting any enabled
 // LingerX Companion Relay node with its StaticPublicKey and SPKIPins.
 func (a *App) syncMobileRelays(ctx context.Context) {
-	if a.mobileGateway == nil || a.mobileRelayLinksOff {
+	if a.mobileGateway == nil {
 		return
 	}
 	a.mobileRelaySync.Lock()
@@ -104,9 +113,7 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 	// The change is already stored; a caller that stops waiting must not
 	// leave the Gateway on the old list.
 	noCancel := context.WithoutCancel(ctx)
-	if a.isCompanionAirGapped(noCancel) {
-		a.mobileGateway.SetAirGapped(true)
-		a.mobileGateway.SetRelays(nil)
+	if a.mobileGateway.ApplyRelayRestrictions(a.isCompanionAirGapped(noCancel), a.mobileRelayLinksOff) {
 		return
 	}
 	// Reconcile or clear the list before lifting a previous flight-mode
@@ -171,6 +178,15 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 				})
 			}
 		}
+	}
+	// Merge enabled host-configured hot-standby chain relays (carrying bare-IP
+	// SHA-256 certificate pins and active-first priority order).
+	for _, chainRelay := range a.mobileGateway.ActiveChainRelays() {
+		if _, seen := seenURLs[chainRelay.URL]; seen {
+			continue
+		}
+		seenURLs[chainRelay.URL] = struct{}{}
+		relays = append(relays, chainRelay)
 	}
 	// Prefer a verified Companion identity over an unpinned duplicate.
 	for _, node := range nodes {

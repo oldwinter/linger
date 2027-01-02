@@ -672,7 +672,7 @@ func TestWindowsBuildReadOnlySealedSDDLPreservesExplicitAllowBeforeInheritedDeny
 	if err != nil || dacl == nil {
 		t.Fatalf("sd.DACL: dacl=%v err=%v", dacl, err)
 	}
-	sealedSDDL, err := buildReadOnlySealedSDDL(dacl, false)
+	sealedSDDL, err := buildReadOnlySealedSDDL(dacl, false, false)
 	if err != nil {
 		t.Fatalf("buildReadOnlySealedSDDL: %v", err)
 	}

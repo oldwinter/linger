@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -15,11 +15,15 @@ import {
   roomRoutinesQueryOptions,
 } from "../room-queries";
 import { RoutineDialog } from "../task-sidebar/routine-dialog";
+import { cadenceLabel, isScheduled } from "../task-sidebar/routine-cadence";
 import {
-  cadenceLabel,
-  isScheduled,
-  isEditableRoutine,
-} from "../task-sidebar/routine-cadence";
+  findEditableSavedMeetingRoutine,
+  isMeetingRoutineVisible,
+  meetingRoutineDismissKey,
+  meetingRoutineStorageKey,
+  readMeetingRoutineDismissed,
+  readStoredMeetingRoutineId,
+} from "./meeting-routine-visibility";
 import { modeMessages as m } from "./mode.messages";
 
 export function MeetingRoutine({
@@ -29,10 +33,14 @@ export function MeetingRoutine({
   roomName,
   agent,
   onDismiss,
+  onEditingChange,
+  onSavedIdChange,
   suggest = true,
   busy = false,
 }: {
   onDismiss?: () => void;
+  onEditingChange?: (editing: boolean) => void;
+  onSavedIdChange?: (savedId: string | null) => void;
   suggest?: boolean;
   busy?: boolean;
   accountId: string;
@@ -45,44 +53,37 @@ export function MeetingRoutine({
   const { client } = useTeamHubRuntime();
   const cache = useQueryClient();
   // Only keep the link locally. The server owns the schedule and instructions.
-  const key =
-    "linger.meeting-routine.v1:" +
-    [accountId, tenantId, roomId].map(encodeURIComponent).join(":");
-  const dismissKey = key + ":dismissed";
-  const [dismissed, setDismissed] = useState(() => {
-    try {
-      return localStorage.getItem(dismissKey) === "1";
-    } catch {
-      return false;
-    }
-  });
+  const key = meetingRoutineStorageKey(accountId, tenantId, roomId);
+  const dismissKey = meetingRoutineDismissKey(accountId, tenantId, roomId);
+  const [dismissed, setDismissed] = useState(() =>
+    readMeetingRoutineDismissed(accountId, tenantId, roomId),
+  );
   function dismiss() {
     setDismissed(true);
-    onDismiss?.();
     try {
       localStorage.setItem(dismissKey, "1");
     } catch {
       // Keep the dismissal for this visit.
     }
+    onDismiss?.();
   }
   const [editing, setEditing] = useState<{
     meeting?: boolean;
     routine?: TeamHubScheduledRoutine;
   }>();
-  const [savedId, setSavedId] = useState(() => {
-    try {
-      return localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  });
+  const isEditingRoutine = Boolean(editing);
+  useEffect(() => {
+    onEditingChange?.(isEditingRoutine);
+    return () => onEditingChange?.(false);
+  }, [isEditingRoutine, onEditingChange]);
+  const [savedId, setSavedId] = useState(() =>
+    readStoredMeetingRoutineId(accountId, tenantId, roomId),
+  );
   const query = useQuery({
     ...roomRoutinesQueryOptions(client, tenantId, roomId),
     enabled: Boolean(savedId),
   });
-  const routine = (Array.isArray(query.data?.items) ? query.data.items : [])
-    .filter(isScheduled)
-    .find((item) => item.id === savedId && isEditableRoutine(item));
+  const routine = findEditableSavedMeetingRoutine(query.data?.items, savedId);
   const summary = routine
     ? t(m.summary, {
         name: routine.name,
@@ -90,16 +91,20 @@ export function MeetingRoutine({
       })
     : "";
   if (
-    !editing &&
-    (busy ||
-      (savedId && query.isLoading) ||
-      (!routine && (!suggest || dismissed)))
+    !isMeetingRoutineVisible({
+      busy,
+      dismissed,
+      editing: Boolean(editing),
+      hasSavedRoutine: Boolean(routine),
+      loadingSavedRoutine: Boolean(savedId && query.isLoading),
+      suggest,
+    })
   )
     return null;
   return (
     <div
       data-testid="automation-offer"
-      className="room-readable mb-1 flex min-w-0 items-center gap-2 text-xs text-app-muted"
+      className="room-readable flex min-w-0 items-center gap-2 text-xs text-app-muted"
     >
       {routine && (
         <span className="truncate" title={summary}>
@@ -169,6 +174,7 @@ export function MeetingRoutine({
             setEditing(undefined);
             if (next && isScheduled(next)) {
               setSavedId(next.id);
+              onSavedIdChange?.(next.id);
               try {
                 localStorage.setItem(key, next.id);
               } catch {

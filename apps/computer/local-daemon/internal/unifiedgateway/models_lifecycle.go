@@ -46,6 +46,18 @@ func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
 // deduplicated by ID, so probing its loopback endpoint cannot change that match.
 // Full listings and alias lookups still need all providers.
 func (s *Service) listModelsForID(ctx context.Context, requestedID string) ([]ModelInfo, error) {
+	return s.listModelsForIDWithOptions(ctx, requestedID, true)
+}
+
+func (s *Service) listModelsForResolution(ctx context.Context, requestedID string) ([]ModelInfo, error) {
+	return s.listModelsForIDWithOptions(ctx, requestedID, false)
+}
+
+func (s *Service) listModelsForIDWithOptions(ctx context.Context, requestedID string, includeImageStatus bool) ([]ModelInfo, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	trimmedID := strings.TrimSpace(requestedID)
 	var out []ModelInfo
 	seen := make(map[string]struct{})
 	appendUnique := func(items []ModelInfo) {
@@ -73,17 +85,30 @@ func (s *Service) listModelsForID(ctx context.Context, requestedID string) ([]Mo
 			}
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if s.speech != nil {
 		appendUnique(s.speech.ListSpeechModels(ctx))
 	}
 	if s.tts != nil {
 		appendUnique(s.tts.ListTTSModels(ctx))
 	}
-	if s.images != nil {
-		appendUnique(s.images.ListImageModels(ctx))
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if _, known := seen[trimmedID]; s.images != nil && !known {
+		if resolver, ok := s.images.(ImageModelResolver); ok {
+			appendUnique(resolver.ResolveImageModels(ctx, trimmedID, includeImageStatus))
+		} else {
+			appendUnique(s.images.ListImageModels(ctx))
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	var ocrErr error
-	if _, known := seen[requestedID]; s.ocr != nil && !known {
+	if _, known := seen[trimmedID]; s.ocr != nil && !known {
 		var ocrModels []ModelInfo
 		ocrModels, ocrErr = s.ocr.ListOCRModels(ctx)
 		if ocrErr == nil {
@@ -138,24 +163,25 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 			continue
 		}
 		entries = append(entries, ModelEntry{
-			ID:             m.ID,
-			Name:           m.Name,
-			Kind:           m.EffectiveKind(),
-			Capabilities:   m.EffectiveCapabilities(),
-			PiModel:        m.PiModel,
-			State:          m.State,
-			Engine:         m.Engine,
-			ContextTokens:  m.ContextTokens,
-			SizeBytes:      m.SizeBytes,
-			VRAMBytes:      m.VRAMBytes,
-			Vision:         m.Vision,
-			Reasoning:      m.Reasoning,
-			Efforts:        m.Efforts,
-			Voices:         m.Voices,
-			DefaultVoice:   m.DefaultVoice,
-			MaxConcurrency: m.EffectiveMaxConcurrency(),
-			Exposed:        cfg.IsModelExposed(m.ID),
-			ActiveRequests: s.limiter.ActiveFor(m.ID),
+			ID:                 m.ID,
+			Name:               m.Name,
+			Kind:               m.EffectiveKind(),
+			Capabilities:       m.EffectiveCapabilities(),
+			PiModel:            m.PiModel,
+			State:              m.State,
+			Engine:             m.Engine,
+			ContextTokens:      m.ContextTokens,
+			SizeBytes:          m.SizeBytes,
+			VRAMBytes:          m.VRAMBytes,
+			Vision:             m.Vision,
+			Reasoning:          m.Reasoning,
+			Efforts:            m.Efforts,
+			Voices:             m.Voices,
+			DefaultVoice:       m.DefaultVoice,
+			MaxConcurrency:     m.EffectiveMaxConcurrency(),
+			Exposed:            cfg.IsModelExposed(m.ID),
+			ActiveRequests:     s.limiter.ActiveFor(m.ID),
+			ImageSecurityFloor: m.ImageSecurityFloor,
 		})
 	}
 	return entries
@@ -185,20 +211,21 @@ func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
 			continue
 		}
 		entries = append(entries, CatalogModelEntry{
-			ID:            m.ID,
-			Name:          m.Name,
-			Kind:          m.EffectiveKind(),
-			Capabilities:  m.EffectiveCapabilities(),
-			State:         m.State,
-			Installed:     m.Installed,
-			Engine:        m.Engine,
-			ContextTokens: m.ContextTokens,
-			DownloadBytes: m.SizeBytes,
-			VRAMBytes:     m.VRAMBytes,
-			Downloadable:  false,
-			Vision:        m.Vision,
-			Reasoning:     m.Reasoning,
-			Exposed:       cfg.IsModelExposed(m.ID),
+			ID:                 m.ID,
+			Name:               m.Name,
+			Kind:               m.EffectiveKind(),
+			Capabilities:       m.EffectiveCapabilities(),
+			State:              m.State,
+			Installed:          m.Installed,
+			Engine:             m.Engine,
+			ContextTokens:      m.ContextTokens,
+			DownloadBytes:      m.SizeBytes,
+			VRAMBytes:          m.VRAMBytes,
+			Downloadable:       false,
+			Vision:             m.Vision,
+			Reasoning:          m.Reasoning,
+			Exposed:            cfg.IsModelExposed(m.ID),
+			ImageSecurityFloor: m.ImageSecurityFloor,
 		})
 	}
 	return CatalogSnapshot{
@@ -267,7 +294,7 @@ func (s *Service) LoadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	models, probeErr := s.listModelsForID(ctx, id)
+	models, probeErr := s.listModelsForResolution(ctx, id)
 	model, found, ambiguous := ResolveUniqueModel(models, id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
@@ -333,7 +360,7 @@ func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	models, probeErr := s.listModelsForID(ctx, id)
+	models, probeErr := s.listModelsForResolution(ctx, id)
 	model, found, ambiguous := ResolveUniqueModel(models, id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}

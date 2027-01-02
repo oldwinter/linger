@@ -16,20 +16,23 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
 const (
-	wsOpContinuation = 0x0
-	wsOpText         = 0x1
-	wsOpBinary       = 0x2
-	wsOpClose        = 0x8
-	wsOpPing         = 0x9
-	wsOpPong         = 0xA
-	wsMaxFrameBytes  = 4 << 20
-	wsMagicGUID      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpContinuation    = 0x0
+	wsOpText            = 0x1
+	wsOpBinary          = 0x2
+	wsOpClose           = 0x8
+	wsOpPing            = 0x9
+	wsOpPong            = 0xA
+	wsMaxFrameBytes     = 4 << 20
+	wsMagicGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsWriteTimeout      = 10 * time.Second
+	wsCloseWriteTimeout = 50 * time.Millisecond
 )
 
 // wsUpgradeError captures a non-101 HTTP response during WebSocket handshake so
@@ -44,10 +47,11 @@ func (e *wsUpgradeError) Error() string {
 }
 
 type wsConn struct {
-	raw     net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
-	closed  bool
+	raw          net.Conn
+	br           *bufio.Reader
+	writeMu      sync.Mutex
+	closed       atomic.Bool
+	writeTimeout time.Duration
 }
 
 func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn, error) {
@@ -101,7 +105,7 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 
 	// Ensure context cancellation immediately aborts blocked handshake I/O (including http.ReadResponse).
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 	})
 	defer stopCancel()
 
@@ -113,7 +117,7 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		return nil, err
 	}
 	secKey := base64.StdEncoding.EncodeToString(keyBytes[:])
@@ -139,7 +143,7 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	reqBuf.WriteString("\r\n")
 
 	if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -150,7 +154,7 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	reqStub := &http.Request{Method: http.MethodGet}
 	resp, err := http.ReadResponse(br, reqStub)
 	if err != nil {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -159,20 +163,20 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		return nil, &wsUpgradeError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 
 	expectedAccept := computeWebSocketAccept(secKey)
 	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != expectedAccept {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		return nil, errors.New("herdr ws: invalid Sec-WebSocket-Accept header")
 	}
 
 	// Disarm handshake cancellation hook before clearing deadline; if ctx fired concurrently,
 	// fail cleanly rather than returning a closing socket.
 	if !stopCancel() {
-		_ = conn.Close()
+		_ = closeRawConn(conn, false)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -191,26 +195,35 @@ func computeWebSocketAccept(key string) string {
 }
 
 func (w *wsConn) WriteFrame(opcode byte, payload []byte) error {
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
-	if w.closed {
+	if w.closed.Load() {
 		return net.ErrClosed
 	}
 
-	var hdr [14]byte
-	hdr[0] = 0x80 | (opcode & 0x0f)
 	n := len(payload)
+	hdrLen := 2 + 4
+	switch {
+	case n < 126:
+	case n <= 0xFFFF:
+		hdrLen = 4 + 4
+	default:
+		hdrLen = 10 + 4
+	}
+
+	// Build header + masked payload into a single buffer outside writeMu to halve
+	// write syscalls and avoid holding the lock across random masking.
+	frame := make([]byte, hdrLen+n)
+	frame[0] = 0x80 | (opcode & 0x0f)
 	idx := 2
 	switch {
 	case n < 126:
-		hdr[1] = 0x80 | byte(n)
+		frame[1] = 0x80 | byte(n)
 	case n <= 0xFFFF:
-		hdr[1] = 0x80 | 126
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		frame[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
 		idx = 4
 	default:
-		hdr[1] = 0x80 | 127
-		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		frame[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
 		idx = 10
 	}
 
@@ -218,20 +231,49 @@ func (w *wsConn) WriteFrame(opcode byte, payload []byte) error {
 	if _, err := rand.Read(maskKey[:]); err != nil {
 		return err
 	}
-	copy(hdr[idx:idx+4], maskKey[:])
-	idx += 4
-
-	masked := make([]byte, n)
+	copy(frame[idx:idx+4], maskKey[:])
+	dst := frame[hdrLen:]
 	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ maskKey[i%4]
+		dst[i] = payload[i] ^ maskKey[i%4]
 	}
 
-	if _, err := w.raw.Write(hdr[:idx]); err != nil {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.closed.Load() {
+		return net.ErrClosed
+	}
+
+	timeout := w.writeTimeout
+	if timeout <= 0 {
+		timeout = wsWriteTimeout
+	}
+	_ = w.raw.SetWriteDeadline(time.Now().Add(timeout))
+	// Re-check closed after setting deadline so a concurrent Close() expiring the
+	// write deadline cannot be overwritten before raw.Write starts.
+	if w.closed.Load() {
+		_ = w.raw.SetWriteDeadline(time.Now())
+		return net.ErrClosed
+	}
+	nWritten, err := w.raw.Write(frame)
+	if err == nil && nWritten != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		// A failed or partial write can leave the WebSocket byte stream
+		// mid-frame. Poison and close the underlying connection so no later
+		// WriteFrame can emit bytes onto a desynchronized wire stream.
+		_ = w.raw.SetWriteDeadline(time.Now())
+		_ = w.raw.SetReadDeadline(time.Now())
+		_ = closeRawConn(w.raw, false)
+		w.closed.Store(true)
 		return err
 	}
-	if n > 0 {
-		if _, err := w.raw.Write(masked); err != nil {
-			return err
+	// Clear the per-write deadline on success so a stale expired deadline never
+	// breaks idle TLS 1.3 control writes (such as KeyUpdate) on subsequent reads.
+	if !w.closed.Load() {
+		_ = w.raw.SetWriteDeadline(time.Time{})
+		if w.closed.Load() {
+			_ = w.raw.SetWriteDeadline(time.Now())
 		}
 	}
 	return nil
@@ -331,18 +373,79 @@ func (w *wsConn) readFrame() (bool, byte, []byte, error) {
 	return fin, op, payload, nil
 }
 
-func (w *wsConn) Close() error {
-	w.writeMu.Lock()
-	if w.closed {
-		w.writeMu.Unlock()
+func underlyingTLSConn(c net.Conn) *tls.Conn {
+	type netConnUnwrapper interface {
+		NetConn() net.Conn
+	}
+	for c != nil {
+		if tc, ok := c.(*tls.Conn); ok {
+			return tc
+		}
+		u, ok := c.(netConnUnwrapper)
+		if !ok {
+			return nil
+		}
+		next := u.NetConn()
+		if next == c {
+			return nil
+		}
+		c = next
+	}
+	return nil
+}
+
+func closeRawConn(raw net.Conn, graceful bool) error {
+	if raw == nil {
 		return nil
 	}
-	w.closed = true
-	w.writeMu.Unlock()
-	_ = w.raw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	var closeFrame [6]byte
-	closeFrame[0] = 0x80 | wsOpClose
-	closeFrame[1] = 0x80 // 0-length masked frame
-	_, _ = w.raw.Write(closeFrame[:])
-	return w.raw.Close()
+	tc := underlyingTLSConn(raw)
+	if tc == nil {
+		return raw.Close()
+	}
+	nc := tc.NetConn()
+	if !graceful {
+		// Close the underlying net.Conn before tls.Conn.Close so Go's stdlib
+		// closeNotify() cannot overwrite the write deadline to +5s and stall.
+		var ncErr error
+		if nc != nil {
+			ncErr = nc.Close()
+		}
+		_ = raw.Close()
+		return ncErr
+	}
+	timerDone := make(chan struct{})
+	timer := time.AfterFunc(wsCloseWriteTimeout, func() {
+		defer close(timerDone)
+		if nc != nil {
+			_ = nc.Close()
+		}
+	})
+	err := raw.Close()
+	if !timer.Stop() {
+		<-timerDone
+		return nil
+	}
+	return err
+}
+
+func (w *wsConn) Close() error {
+	if !w.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	graceful := false
+	if w.writeMu.TryLock() {
+		_ = w.raw.SetWriteDeadline(time.Now().Add(wsCloseWriteTimeout))
+		var closeFrame [6]byte
+		closeFrame[0] = 0x80 | wsOpClose
+		closeFrame[1] = 0x80 // 0-length masked frame
+		_, writeErr := w.raw.Write(closeFrame[:])
+		graceful = writeErr == nil
+		w.writeMu.Unlock()
+	} else {
+		// WriteFrame holds writeMu (possibly stalled on a blackholed socket): expire
+		// the write deadline immediately so the underlying conn/TLS write unblocks.
+		_ = w.raw.SetWriteDeadline(time.Now())
+	}
+	_ = w.raw.SetReadDeadline(time.Now())
+	return closeRawConn(w.raw, graceful)
 }

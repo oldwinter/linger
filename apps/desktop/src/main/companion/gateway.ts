@@ -1673,6 +1673,15 @@ export class CompanionGateway {
     const isAllowedTeamHubV1Path =
       pathname.startsWith("/v1/") && isAllowedV0Route(method, pathname);
     if (isV0Path || isAllowedTeamHubV1Path) {
+      if (pathname === "/v0/local/intranet-tunnel") {
+        writeError(
+          res,
+          403,
+          "RELAY_PRIVATE_FROM_PHONE",
+          "Only the host computer can manage this setting.",
+        );
+        return;
+      }
       if (isV0Path && !isAllowedV0Route(method, pathname)) {
         writeError(
           res,

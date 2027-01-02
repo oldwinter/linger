@@ -14,13 +14,18 @@ type socketHead struct {
 	Path string `json:"path"`
 }
 
-// voiceBridgePath is the only message stream a phone may open.
+// voiceBridgePath carries the authenticated Voice Bridge stream.
 const voiceBridgePath = "/v1/voice-bridge"
 
 func (s *session) dispatchSocket(st *stream, raw []byte) {
 	defer st.finish()
 	var head socketHead
-	if err := json.Unmarshal(raw, &head); err != nil || head.Path != voiceBridgePath {
+	decodeErr := json.Unmarshal(raw, &head)
+	if decodeErr == nil && isTunnelPath(head.Path) {
+		s.dispatchTunnel(st, raw, head.Path)
+		return
+	}
+	if decodeErr != nil || head.Path != voiceBridgePath {
 		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "NOT_FOUND"})
 		return
 	}

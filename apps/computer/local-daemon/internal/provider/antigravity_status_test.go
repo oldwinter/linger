@@ -177,26 +177,57 @@ func TestAntigravityAccountInspectorFallsBackToNativeSingleWhenOrcaUnavailable(t
 }
 
 func TestDefaultResolveOrcaExecutableSkipsBareOrcaOnLinux(t *testing.T) {
-	binDir := t.TempDir()
-	t.Setenv("PATH", binDir)
-	bareOrca := filepath.Join(binDir, "orca")
-	if err := os.WriteFile(bareOrca, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	home, binDir, processDir := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PATH", processDir)
+	t.Setenv("PATHEXT", ".exe")
+	t.Setenv("NoDefaultCurrentDirectoryInExePath", "1")
 	env := map[string]string{"PATH": binDir, "HOME": t.TempDir()}
-	if got := defaultResolveOrcaExecutable("linux", env); got != "" {
-		t.Fatalf("linux resolved bare orca %q; must only look up orca-ide", got)
+	write := func(dir, name string) string {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	check := func(goos, want string) {
+		t.Helper()
+		if got := defaultResolveOrcaExecutable(goos, env); got != want {
+			t.Fatalf("%s resolved %q, want %q", goos, got, want)
+		}
 	}
 
-	orcaIDE := filepath.Join(binDir, "orca-ide")
-	if err := os.WriteFile(orcaIDE, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
+	// Real directories must use the host path syntax. The workspace tests
+	// exercise all target platforms independently of the host filesystem.
+	if runtime.GOOS == "windows" {
+		write(binDir, "orca-ide.exe")
+		check("windows", "")
+		check("windows", write(binDir, "orca.exe"))
+	} else {
+		bareOrca := write(binDir, "orca")
+		check("linux", "")
+		check("linux", write(binDir, "orca-ide"))
+		check("darwin", bareOrca)
 	}
-	if got := defaultResolveOrcaExecutable("linux", env); got != orcaIDE {
-		t.Fatalf("linux resolved %q, want %q", got, orcaIDE)
+
+	name := "orca"
+	switch runtime.GOOS {
+	case "linux":
+		name = "orca-ide"
+	case "windows":
+		name = "orca.exe"
 	}
-	if got := defaultResolveOrcaExecutable("darwin", env); got != bareOrca {
-		t.Fatalf("darwin resolved %q, want %q", got, bareOrca)
+	fallback := write(processDir, name)
+	check(runtime.GOOS, filepath.Join(binDir, name))
+	if got := localworkspace.ResolveAntigravityOrcaExecutable(runtime.GOOS, env, false); got != "" {
+		t.Fatalf("isolated home resolved PATH executable %q", got)
+	}
+	env["PATH"] = t.TempDir()
+	check(runtime.GOOS, fallback)
+	if got := localworkspace.ResolveAntigravityOrcaExecutable(runtime.GOOS, env, false); got != "" {
+		t.Fatalf("isolated home resolved process executable %q", got)
 	}
 }
 

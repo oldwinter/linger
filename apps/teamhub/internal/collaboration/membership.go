@@ -683,12 +683,25 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 			}
 		}
 	}
-	if len(sideChatMembers) > 0 || len(btwPlan.ownedIDs) > 0 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: member.TenantID, RoomIds: allRoomIDs,
-		}); err != nil {
-			return 0, err
-		}
+	// Acquire delivery Room row locks (including active child Threads) and bound
+	// Document locks unconditionally before membership deletion and Room events
+	// so canonical lock order (rooms -> documents -> lock_document_event_scopes)
+	// cannot invert against concurrent Document comment or binding writes.
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		TenantID:      member.TenantID,
+		ParentRoomIds: allRoomIDs,
+	})
+	if threadErr != nil {
+		return 0, threadErr
+	}
+	deliveryRoomIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(allRoomIDs), childThreadIDs...))))
+	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: member.TenantID, RoomIds: deliveryRoomIDs,
+	}); err != nil {
+		return 0, err
+	}
+	if err := document.LockRoomScopeBoundDocuments(ctx, tx, member.TenantID, allRoomIDs); err != nil {
+		return 0, err
 	}
 	if err := RemoveRoomMember(ctx, tx, queries, member, authority.CallerActorID); err != nil {
 		return 0, err

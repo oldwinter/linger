@@ -1087,7 +1087,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(failedBadge.className).toBe("chip danger");
     expect(failedBadge.textContent).toBe("Traffic unavailable");
     expect(collectText(failedCase.byId.get("network-tbody")!)).toContain(
-      "daemon socket offline",
+      "Request failed.",
     );
   });
 
@@ -1208,7 +1208,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       "banner danger",
     );
     expect(coldBootFailed.byId.get("global-banner")!.textContent).toContain(
-      "Service reconciliation failed: missing record",
+      "Request failed.",
     );
     expect(coldBootFailed.byId.get("res-stopped-sub")!.textContent).toBe(
       "Service status unavailable",
@@ -1371,7 +1371,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     await exitBtn.dispatch("click");
     expect(exitBtn.disabled).toBe(false);
     expect(exitLabel.textContent).toBe("Return to Full LingerX");
-    expect(toast.textContent).toContain("IPC bridge disconnected");
+    expect(toast.textContent).toContain("Could not restore Full LingerX.");
     expect(toast.classList.contains("danger")).toBe(true);
   });
 
@@ -2790,22 +2790,22 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       const gwToggle = mounted.byId.get("btn-gw-toggle")!;
       await gwToggle.dispatch("click");
-      expect(toast.textContent).toBe("IPC stop timeout");
+      expect(toast.textContent).toBe("Request failed.");
       expect(toast.classList.contains("danger")).toBe(true);
       expect(gwToggle.disabled).toBe(false);
 
       await mounted.byId.get("btn-reset-key")!.dispatch("click");
       await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
-      expect(toast.textContent).toBe("Keystore write failed");
+      expect(toast.textContent).toBe("Request failed.");
       expect(toast.classList.contains("danger")).toBe(true);
       expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(false);
 
       await mounted.byId.get("switch-lan")!.dispatch("click");
-      expect(toast.textContent).toBe("LAN bind rejected");
+      expect(toast.textContent).toBe("Request failed.");
       expect(mounted.byId.get("switch-lan")!.disabled).toBe(false);
 
       await mounted.byId.get("btn-power-awake-top")!.dispatch("click");
-      expect(toast.textContent).toBe("Power guard IPC timeout");
+      expect(toast.textContent).toBe("Request failed.");
       expect(mounted.byId.get("btn-power-awake-top")!.disabled).toBe(false);
 
       expect(unhandled).toEqual([]);
@@ -3000,7 +3000,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     releaseDownload({ ok: false, message: "Mirror busy" });
     await downloadClicks;
     expect(downloadModel).toHaveBeenCalledTimes(1);
-    expect(mounted.byId.get("toast")!.textContent).toBe("Mirror busy");
+    expect(mounted.byId.get("toast")!.textContent).toBe("Request failed.");
 
     // 4. Remove-model modal Escape restores focus; confirm double-click invokes removeModel once
     const findButtonByText = (
@@ -3381,7 +3381,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(initialText).toContain(zhCN.gatewayConsole.catalogFits);
     expect(initialText).toContain("Giant 72B");
     expect(initialText).toContain(zhCN.gatewayConsole.catalogTight);
-    expect(initialText).toContain("Mirror timeout during weight download");
+    expect(initialText).toContain(zhCN.gatewayConsole.errUnknownAction);
     expect(initialText).not.toContain("[object Object]");
 
     const findByTestId = (
@@ -3958,31 +3958,31 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           name: "code-only { ok: false, code }",
           payload: { ok: false, code: "DAEMON_UNREACHABLE" },
           mode: "return",
-          expectedEn: "DAEMON_UNREACHABLE",
+          expectedEn: "Gateway unavailable",
         },
         {
           name: "string error field",
           payload: { ok: false, error: "Port busy" },
           mode: "return",
-          expectedEn: "Port busy",
+          expectedEn: "Request failed.",
         },
         {
           name: "nested error.message object",
           payload: { ok: false, error: { message: "Nested" } },
           mode: "return",
-          expectedEn: "Nested",
+          expectedEn: "Request failed.",
         },
         {
           name: "detail field",
           payload: { ok: false, detail: "Socket closed" },
           mode: "return",
-          expectedEn: "Socket closed",
+          expectedEn: "Request failed.",
         },
         {
           name: "reason field",
           payload: { ok: false, reason: "Airgap active" },
           mode: "return",
-          expectedEn: "Airgap active",
+          expectedEn: "Request failed.",
         },
         {
           name: "whitespace-only message falls back cleanly",
@@ -3994,7 +3994,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           name: "whitespace message with code uses code",
           payload: { ok: false, message: "   ", code: "PORT_IN_USE" },
           mode: "return",
-          expectedEn: "PORT_IN_USE",
+          expectedEn: "Port must be an integer between 1024 and 65535.",
         },
         {
           name: "literal [object Object] message string is sanitized",
@@ -4025,7 +4025,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
             error: "Port 23333 already bound",
           },
           mode: "return",
-          expectedEn: "Port 23333 already bound",
+          expectedEn: "Request failed.",
         },
         {
           name: "contaminated message and error fall through to valid code",
@@ -4036,7 +4036,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
             code: "DAEMON_UNREACHABLE",
           },
           mode: "return",
-          expectedEn: "DAEMON_UNREACHABLE",
+          expectedEn: "Gateway unavailable",
         },
         {
           name: "cyclic error object",
@@ -4060,7 +4060,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           name: "Error instance",
           payload: new Error("boom"),
           mode: "throw",
-          expectedEn: "boom",
+          expectedEn: "Request failed.",
         },
         {
           name: "thrown array",
@@ -4903,7 +4903,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         "sk-lx-existing-visible",
       );
       expect(preserveMounted.byId.get("toast")!.textContent).toBe(
-        "Daemon busy",
+        "Request failed.",
       );
       expect(
         preserveMounted.byId.get("toast")!.classList.contains("danger"),
@@ -5383,13 +5383,13 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       });
       const gwBanner = diagMounted.byId.get("gw-error-banner")!;
       expect(gwBanner.classList.contains("hidden")).toBe(false);
-      expect(gwBanner.textContent).toBe("PORT_IN_USE");
+      expect(gwBanner.textContent).toBe(
+        "Port must be an integer between 1024 and 65535.",
+      );
 
       const catalogText = collectText(
         diagMounted.byId.get("catalog-models-list")!,
       );
-      expect(catalogText).toContain("Model busy");
-      expect(catalogText).toContain("MODEL_CODE_ONLY");
       expect(catalogText).not.toContain("[object Object]");
 
       // Code-only status (without last_error) also displays lastErrorCode in gw-error-banner.
@@ -5402,7 +5402,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       await diagMounted.byId.get("btn-refresh-models")!.dispatch("click");
       await flushMicrotasks();
       expect(gwBanner.classList.contains("hidden")).toBe(false);
-      expect(gwBanner.textContent).toBe("PORT_IN_USE");
+      expect(gwBanner.textContent).toBe(
+        "Port must be an integer between 1024 and 65535.",
+      );
       realBridge.dispose();
     });
 
@@ -5853,4 +5855,82 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       expect(view()).toEqual(["sk-lx-fresh-new", "Hide", false, false]);
     });
   });
+});
+
+describe("#3600 gateway error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "keeps IPC paths, sockets, URLs, credentials, and stacks out of every surface (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const mounted = await mountGatewayConsoleScript({
+        language,
+        waitForBootstrap: true,
+        gatewayModeState: {
+          lastError: { code: "INTERNAL_ERROR", message: leak },
+        },
+        exitGateway: async () => {
+          throw new Error(leak);
+        },
+        networkSnapshot: async () => {
+          throw new Error(leak);
+        },
+        catalogSnapshot: async () => ({
+          available: false,
+          airgapBlocked: false,
+          reason: leak,
+          models: [],
+        }),
+        unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            daemonReachable: true,
+            running: true,
+            port: 23333,
+            lastError: { code: "INTERNAL_ERROR", message: leak },
+          }),
+        },
+      });
+      await mounted.navItems.get("models")!.dispatch("click");
+      await mounted.navItems.get("network")!.dispatch("click");
+      await flushMicrotasks();
+      await mounted.byId.get("btn-return-full")!.dispatch("click");
+      await flushMicrotasks();
+      const text = [
+        mounted.byId.get("global-banner"),
+        mounted.byId.get("gw-error-banner"),
+        mounted.byId.get("toast"),
+        mounted.byId.get("catalog-models-list"),
+        mounted.byId.get("panel-network"),
+      ]
+        .map((el) => (el ? collectText(el) : ""))
+        .join(" ");
+      expect(text).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      expect(text).toContain(
+        language === "zh-CN"
+          ? zhCN.gatewayConsole.errUnknownAction
+          : "Request failed",
+      );
+
+      const known = await mountGatewayConsoleScript({
+        language,
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            running: false,
+            daemonReachable: true,
+            lastError: { code: "PORT_IN_USE" },
+          }),
+        },
+      });
+      expect(known.byId.get("gw-error-banner")?.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.gatewayConsole.portValidationError
+          : "Port must be an integer between 1024 and 65535.",
+      );
+      expect(known.byId.get("gw-error-banner")?.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+    },
+  );
 });

@@ -12,12 +12,16 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
-import { resolvePushBase, ZERO_SHA } from "./resolve-push-base.mjs";
+import {
+  parseCliArgs,
+  resolvePushBase,
+  ZERO_SHA,
+} from "./resolve-push-base.mjs";
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -392,6 +396,121 @@ describe("resolvePushBase", { timeout: 30_000 }, () => {
     }
   });
 
+  it("retries GitHub HTTP 403 rate-limit responses with bounded backoff and fails closed when exhausted", async () => {
+    const fixture = createRepoFixture([
+      { file: "README.md", content: "v1\n", message: "feat: A" },
+      { file: "docs/note.md", content: "v2\n", message: "docs: B" },
+    ]);
+    try {
+      const [shaA, shaB] = fixture.commits;
+
+      // Recovers after HTTP 403 with Retry-After and HTTP 403 with X-RateLimit-Remaining: 0.
+      const recoverySleeps: number[] = [];
+      let recoveryAttempts = 0;
+      const recovered = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaA,
+        fetchImpl: async () => {
+          recoveryAttempts += 1;
+          if (recoveryAttempts === 1) {
+            return new Response("secondary rate limit", {
+              status: 403,
+              headers: { "Retry-After": "2" },
+            });
+          }
+          if (recoveryAttempts === 2) {
+            return new Response("primary rate limit", {
+              status: 403,
+              headers: { "X-RateLimit-Remaining": "0" },
+            });
+          }
+          return jsonResponse({
+            workflow_runs: [{ id: 10, head_sha: shaA, conclusion: "success" }],
+          });
+        },
+        git: fixture.git,
+        headSha: shaB,
+        maxRetryDelayMs: 5000,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 250,
+        runId: "11",
+        sleep: async (ms) => {
+          recoverySleeps.push(ms);
+        },
+        token: "test-token",
+      });
+      expect(recovered).toEqual({ mode: "diff", base: shaA });
+      expect(recoveryAttempts).toBe(3);
+      expect(recoverySleeps).toEqual([2000, 500]);
+
+      // Exhausted HTTP 403 secondary rate-limit clamps huge Retry-After and fails closed to mode=all under fallbackAll.
+      const fallbackSleeps: number[] = [];
+      let fallbackAttempts = 0;
+      const fallback = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaA,
+        fallbackAll: true,
+        fetchImpl: async () => {
+          fallbackAttempts += 1;
+          return new Response("secondary rate limit", {
+            status: 403,
+            headers: { "Retry-After": "120" },
+          });
+        },
+        git: fixture.git,
+        headSha: shaB,
+        maxRetryDelayMs: 4000,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 250,
+        runId: "11",
+        sleep: async (ms) => {
+          fallbackSleeps.push(ms);
+        },
+        token: "test-token",
+      });
+      expect(fallback).toMatchObject({
+        mode: "all",
+        base: shaA,
+        fallbackReason: expect.stringContaining("HTTP 403"),
+      });
+      expect(fallbackAttempts).toBe(3);
+      expect(fallbackSleeps).toEqual([4000, 4000]);
+
+      // Exhausted HTTP 403 rate-limit without fallbackAll rejects after bounded retries.
+      let strictAttempts = 0;
+      await expect(
+        resolvePushBase({
+          apiUrl: "https://api.github.test",
+          before: shaA,
+          fetchImpl: async () => {
+            strictAttempts += 1;
+            return new Response("primary rate limit", {
+              status: 403,
+              headers: { "X-RateLimit-Remaining": "0" },
+            });
+          },
+          git: fixture.git,
+          headSha: shaB,
+          refName: "main",
+          repo: "oldwinter/linger",
+          retryDelayMs: 0,
+          runId: "11",
+          token: "test-token",
+        }),
+      ).rejects.toThrow("HTTP 403");
+      expect(strictAttempts).toBe(3);
+    } finally {
+      rmSync(fixture.root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+    }
+  });
+
   it("returns mode=all with base=HEAD when before has no ancestor, and preserves before when no prior ancestor success exists", async () => {
     const fixture = createRepoFixture([
       { file: "README.md", content: "v1\n", message: "feat: A" },
@@ -691,7 +810,208 @@ exit 0
         },
       );
     } finally {
+      rmSync(fixture.root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+    }
+  });
+
+  it("supports CLI flags and fails closed to mode=all when --fallback-all encounters API or lookup errors", async () => {
+    const parsed = parseCliArgs(
+      [
+        "--api-url",
+        "https://api.example.test",
+        "--before",
+        "a".repeat(40),
+        "--head-sha",
+        "b".repeat(40),
+        "--ref-name",
+        "main",
+        "--repo",
+        "oldwinter/linger",
+        "--run-id",
+        "42",
+        "--token",
+        "tok",
+        "--fallback-all",
+      ],
+      {},
+    );
+    expect(parsed).toEqual({
+      apiUrl: "https://api.example.test",
+      before: "a".repeat(40),
+      fallbackAll: true,
+      headSha: "b".repeat(40),
+      refName: "main",
+      repo: "oldwinter/linger",
+      runId: "42",
+      token: "tok",
+    });
+    expect(() => parseCliArgs(["--unknown-flag"], {})).toThrow(
+      "Unknown argument",
+    );
+
+    const fixture = createRepoFixture([
+      { file: "README.md", content: "v1\n", message: "feat: A" },
+      {
+        file: "scripts/foo.mjs",
+        content: "export const x = 1;\n",
+        message: "feat: B",
+      },
+      { file: "docs/note.md", content: "# note\n", message: "docs: C" },
+    ]);
+    const [shaA, shaB, shaC] = fixture.commits;
+    try {
+      // Missing token with fallbackAll returns mode=all while preserving verified ancestor before.
+      const missingEnv = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaB,
+        fallbackAll: true,
+        git: fixture.git,
+        headSha: shaC,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 0,
+        runId: "13",
+        token: "",
+      });
+      expect(missingEnv).toMatchObject({
+        mode: "all",
+        base: shaB,
+        fallbackReason: expect.stringContaining(
+          "Missing GitHub Actions API environment",
+        ),
+      });
+
+      // CLI with explicit flags + --fallback-all recovers gracefully to mode=all on HTTP 500.
+      let serverStatus = 500;
+      await withMockServer(
+        (_req, res) => {
+          if (serverStatus === 500) {
+            res.writeHead(500);
+            res.end("upstream failure");
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              workflow_runs: [
+                { id: 101, head_sha: shaA, conclusion: "success" },
+              ],
+            }),
+          );
+        },
+        async (apiUrl) => {
+          const cleanEnv = {
+            ...process.env,
+            API_URL: "",
+            GH_TOKEN: "",
+            HEAD_SHA: "",
+            PUSH_BEFORE: "",
+            REF_NAME: "",
+            REPO: "",
+            RUN_ID: "",
+          };
+          const commonFlags = [
+            resolvePushBaseCli,
+            "--api-url",
+            apiUrl,
+            "--before",
+            shaB ?? "",
+            "--head-sha",
+            shaC ?? "",
+            "--ref-name",
+            "main",
+            "--repo",
+            "oldwinter/linger",
+            "--run-id",
+            "103",
+            "--token",
+            "cli-token",
+            "--fallback-all",
+          ];
+
+          const fallbackRes = await execFileAsync(
+            process.execPath,
+            commonFlags,
+            { cwd: fixture.root, env: cleanEnv, encoding: "utf8" },
+          );
+          expect(fallbackRes.stdout).toBe(`mode=all\nbase=${shaB}\n`);
+          expect(fallbackRes.stderr).toContain("::warning::");
+          expect(fallbackRes.stderr).toContain("HTTP 500");
+
+          serverStatus = 200;
+          const diffRes = await execFileAsync(process.execPath, commonFlags, {
+            cwd: fixture.root,
+            env: cleanEnv,
+            encoding: "utf8",
+          });
+          expect(diffRes.stdout).toBe(`mode=diff\nbase=${shaA}\n`);
+          expect(diffRes.stderr).toBe("");
+        },
+      );
+    } finally {
       rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed to mode=all in a shallow clone when prior successful SHA is unreachable", async () => {
+    const originFixture = createRepoFixture([
+      { file: "README.md", content: "v1\n", message: "feat: A" },
+      {
+        file: "scripts/foo.mjs",
+        content: "export const x = 1;\n",
+        message: "feat: B",
+      },
+      { file: "docs/note.md", content: "# note\n", message: "docs: C" },
+    ]);
+    const shallowParent = mkdtempSync(
+      path.join(tmpdir(), "resolve-push-base-shallow-"),
+    );
+    const shallowRepo = path.join(shallowParent, "clone");
+    try {
+      const [shaA, shaB, shaC] = originFixture.commits;
+      execFileSync(
+        "git",
+        [
+          "clone",
+          "-q",
+          "--depth=2",
+          pathToFileURL(originFixture.root).href,
+          shallowRepo,
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const shallowGit = (args: string[]) =>
+        execFileSync("git", args, {
+          cwd: shallowRepo,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+      // shaA is outside depth=2 history while shaB is present as HEAD~1.
+      const result = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaB,
+        fetchImpl: async () =>
+          jsonResponse({
+            workflow_runs: [{ id: 10, head_sha: shaA, conclusion: "success" }],
+          }),
+        git: shallowGit,
+        headSha: shaC,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 0,
+        runId: "12",
+        token: "test-token",
+      });
+      expect(result).toEqual({ mode: "all", base: shaB });
+    } finally {
+      rmSync(originFixture.root, { recursive: true, force: true });
+      rmSync(shallowParent, { recursive: true, force: true });
     }
   });
 });

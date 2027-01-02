@@ -6122,9 +6122,14 @@
         bytes < 1024 ** 3
           ? Math.max(0, Math.round(bytes / 1024 ** 2)) + " MB"
           : (bytes / 1024 ** 3).toFixed(1) + " GB";
+      const isPlainSetupObject = (value) =>
+        Boolean(value) && typeof value === "object" && !Array.isArray(value);
+      const setupObjectList = (list) =>
+        Array.isArray(list) ? list.filter(isPlainSetupObject) : [];
       // A long folder keeps its start (the drive or home) and its end (the
       // folder itself), with … between, in about `max` characters.
       const shortPath = (value, max = 34) => {
+        if (typeof value !== "string") return "";
         if (value.length <= max) return value;
         const head = Math.ceil((max - 1) * 0.4);
         return value.slice(0, head) + "…" + value.slice(-(max - 1 - head));
@@ -6147,7 +6152,7 @@
                       needed: gib(local.gpuMemory.requiredBytes),
                     })
                   : t("localModelGpuMemory")
-                : local.message;
+                : safeSetupError(local, "installerUnreachable");
       // What step 1 offers first: the local model when the localmodels tool
       // picked it for this computer and no subscription runtime is signed
       // in already; else the subscription, also while the check runs. BYOK
@@ -6155,7 +6160,7 @@
       const defaults = () => {
         const local = state.localServer;
         const models = local.localModels;
-        const signedIn = (local.runtimes ?? []).some(
+        const signedIn = setupObjectList(local.runtimes).some(
           (row) => row.runtime !== "pi" && row.signedIn,
         );
         return models.state === "checked" &&
@@ -6444,7 +6449,7 @@
           : 0;
       const runtimeRows = (local) =>
         Object.fromEntries(
-          (local.runtimes ?? []).map((row) => [row.runtime, row]),
+          setupObjectList(local.runtimes).map((row) => [row.runtime, row]),
         );
       // BYOK. Requests go to the base URL + path + endpoint, used verbatim;
       // path and endpoint are optional, and a grey value is the default that
@@ -6602,12 +6607,53 @@
         const trimmed = value.trim().replace(/\/+$/, "");
         return trimmed && !trimmed.startsWith("/") ? "/" + trimmed : trimmed;
       };
-      // An IPC error's own message, without Electron's prefix.
-      const ipcMessage = (error) =>
-        String(error?.message ?? error).replace(
-          /^Error invoking remote method '[^']+': (Error: )?/,
-          "",
-        );
+      const SETUP_ERROR_CODE_KEYS = {
+        INTERNAL_ERROR: "installerUnreachable",
+        UNKNOWN_REASON: "signInFailed",
+        RUNTIME_LOOKUP_TIMED_OUT: "runtimeLookupTimedOut",
+        RUNTIME_LOOKUP_UNREACHABLE: "runtimeLookupUnreachable",
+        INSTALLER_UNREACHABLE: "installerUnreachable",
+        NOT_SIGNED_IN: "notSignedIn",
+        SIGN_IN_FAILED: "signInFailed",
+        SIGN_IN_TIMED_OUT: "signInTimedOut",
+        BYOK_UNREACHABLE: "byokUnreachable",
+        BYOK_AUTH_FAILED: "byokKeyRefused",
+        BYOK_NOT_FOUND: "byokModelMissing",
+        BYOK_UPSTREAM_REJECTED: "byokRejected",
+        LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
+      };
+
+      const extractSetupErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode", "failure"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractSetupErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
+      };
+
+      const safeSetupError = (value, fallbackKey = "installerUnreachable") => {
+        const code = extractSetupErrorCode(value);
+        return code &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, code)
+          ? t(SETUP_ERROR_CODE_KEYS[code])
+          : t(fallbackKey);
+      };
+
+      // IPC error details stay inside the main process; only safe localized text reaches the page.
+      const ipcMessage = (error, fallbackKey = "installerUnreachable") =>
+        safeSetupError(error, fallbackKey);
       // The test's usual failures in a few words; any other keeps the
       // check's own message, which says what to change.
       const BYOK_FAILURES = {
@@ -6618,20 +6664,104 @@
         BYOK_UPSTREAM_REJECTED: "byokRejected",
         LOCALMODELS_STATE_OWNER_UNSAFE: "byokRuntimeStateOwner",
       };
-      // In detailed BYOK views (Test toast and List models status), keep
-      // upstream HTTP details verbatim while localizing local state-owner
-      // failures by their structured code.
+      // BYOK details use the same strict code allowlist as every other error.
       const byokDetailMessage = (answer) =>
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
-          : (answer?.message ?? "");
+          : safeSetupError(answer, "noAnswer");
+      const isValidByokModelEntry = (entry) =>
+        isPlainSetupObject(entry) &&
+        typeof entry.id === "string" &&
+        (entry.name === undefined || typeof entry.name === "string");
+      const validByokModels = (answer) =>
+        answer?.state === "ready" && Array.isArray(answer.models)
+          ? answer.models.filter(isValidByokModelEntry)
+          : null;
+      const isValidSetupState = (next) => {
+        if (!isPlainSetupObject(next)) return false;
+        if (
+          !Array.isArray(next.folders) ||
+          !next.folders.every(
+            (folder) =>
+              isPlainSetupObject(folder) &&
+              typeof folder.label === "string" &&
+              (folder.path === undefined || typeof folder.path === "string"),
+          )
+        )
+          return false;
+        const local = next.localServer;
+        if (!isPlainSetupObject(local)) return false;
+        if (
+          !isPlainSetupObject(local.location) ||
+          typeof local.location.path !== "string" ||
+          (local.location.rejectedPath !== undefined &&
+            typeof local.location.rejectedPath !== "string")
+        )
+          return false;
+        if (
+          !Array.isArray(local.steps) ||
+          local.steps.length === 0 ||
+          !local.steps.every((id) => typeof id === "string") ||
+          !ALL_STEPS.some(([id]) => local.steps.includes(id))
+        )
+          return false;
+        const models = local.localModels;
+        if (!isPlainSetupObject(models)) return false;
+        if (
+          models.reasons !== undefined &&
+          (!Array.isArray(models.reasons) ||
+            !models.reasons.every(
+              (entry) =>
+                isPlainSetupObject(entry) && typeof entry.code === "string",
+            ))
+        )
+          return false;
+        if (
+          models.models !== undefined &&
+          (!Array.isArray(models.models) ||
+            !models.models.every(isPlainSetupObject))
+        )
+          return false;
+        if (
+          models.runtimes !== undefined &&
+          (!Array.isArray(models.runtimes) ||
+            !models.runtimes.every(isPlainSetupObject))
+        )
+          return false;
+        if (
+          local.runtimes !== undefined &&
+          (!Array.isArray(local.runtimes) ||
+            !local.runtimes.every(isPlainSetupObject))
+        )
+          return false;
+        if (local.byokModels !== undefined) {
+          if (!isPlainSetupObject(local.byokModels)) return false;
+          if (
+            local.byokModels.state === "ready" &&
+            (!Array.isArray(local.byokModels.models) ||
+              !local.byokModels.models.every(isValidByokModelEntry))
+          )
+            return false;
+        }
+        return true;
+      };
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (!isValidSetupState(next))
+            return { state: "failed", message: t("noAnswer") };
+          state = next;
+          const result = state.localServer[field];
+          if (
+            field === "byokModels" &&
+            result?.state === "ready" &&
+            !Array.isArray(result.models)
+          )
+            return { state: "failed", message: t("noAnswer") };
           return (
-            state.localServer[field] ?? {
+            result ?? {
               state: "failed",
               message: t("noAnswer"),
             }
@@ -7226,13 +7356,18 @@
               return [{ note: tHtml("listingFrom", { url: modelsUrl() }) }];
             if (models.state === "failed")
               return [{ note: esc(byokDetailMessage(models)), tone: "err" }];
-            const count = models.models.length;
+            const readyModels = validByokModels(models);
+            if (!readyModels)
+              return [{ note: esc(byokDetailMessage(models)), tone: "err" }];
+            const count = readyModels.length;
             return [
               { note: tHtml("modelsFrom", { count, url: models.url }) },
-              ...models.models.map((model) => ({
+              ...readyModels.map((model) => ({
                 value: model.id,
                 label: [
-                  model.name !== model.id && model.name,
+                  typeof model.name === "string" &&
+                    model.name !== model.id &&
+                    model.name,
                   model.contextWindow &&
                     t("contextSize", {
                       size: contextLabel(model.contextWindow),
@@ -7264,7 +7399,7 @@
           models = answer;
           // The list it filled opens; a failure shows on the status line.
           closeCombos();
-          modelCombo.open = answer.state === "ready";
+          modelCombo.open = validByokModels(answer) !== null;
           render();
         });
         const test = root.querySelector(".test-btn");
@@ -7464,10 +7599,12 @@
           return false;
         }
       };
-      const byokFailureMessage = (answer) =>
-        BYOK_FAILURES[answer?.code]
-          ? t(BYOK_FAILURES[answer.code])
-          : answer?.message || t("noAnswer");
+      const byokFailureMessage = (answer) => {
+        const code = answer?.code;
+        return code && Object.prototype.hasOwnProperty.call(BYOK_FAILURES, code)
+          ? t(BYOK_FAILURES[code])
+          : safeSetupError(answer, "noAnswer");
+      };
       const byokFailureField = (answer) =>
         answer?.code === "BYOK_AUTH_FAILED"
           ? "key"
@@ -7593,14 +7730,15 @@
         const configKey = () => JSON.stringify(config());
 
         const visibleModels = () => {
-          const list = models?.state === "ready" ? models.models : [];
+          const list = validByokModels(models) ?? [];
           if (!filtering) return list;
           const query = f.modelId.trim().toLowerCase();
           if (!query) return list;
           return list.filter(
             (item) =>
               item.id.toLowerCase().includes(query) ||
-              Boolean(item.name && item.name.toLowerCase().includes(query)),
+              (typeof item.name === "string" &&
+                item.name.toLowerCase().includes(query)),
           );
         };
 
@@ -7638,7 +7776,7 @@
             const trimmed = f.modelId.trim();
             if (trimmed !== f.modelId) f = { ...f, modelId: trimmed };
           },
-          canOpen: () => models?.state === "ready" && models.models.length > 0,
+          canOpen: () => (validByokModels(models)?.length ?? 0) > 0,
           onOpenByKey: () => {
             filtering = false;
           },
@@ -7649,7 +7787,7 @@
             f = { ...f, modelId: nextValue };
             resetCheck();
             cancelAutoFetch();
-            if (models?.state === "ready" && models.models.length > 0) {
+            if ((validByokModels(models)?.length ?? 0) > 0) {
               filtering = Boolean(nextValue.trim());
               if (visibleModels().length > 0) combo.open = true;
               else combo.close();
@@ -7658,11 +7796,7 @@
             }
           },
           onFocus: (combo) => {
-            if (
-              models?.state === "ready" &&
-              models.models.length > 0 &&
-              !combo.open
-            ) {
+            if ((validByokModels(models)?.length ?? 0) > 0 && !combo.open) {
               filtering = false;
               combo.openList(-1);
             }
@@ -7701,11 +7835,12 @@
             "byokModels",
           );
           if (seq !== modelSeq) return;
-          if (answer.state === "ready") {
-            models = answer;
+          const readyModels = validByokModels(answer);
+          if (readyModels) {
+            models = { ...answer, models: readyModels };
             modelListError = "";
             if (
-              answer.models.length > 0 &&
+              readyModels.length > 0 &&
               (!auto || document.activeElement === model)
             ) {
               filtering = false;
@@ -7714,13 +7849,17 @@
               closeMenu();
             }
           } else {
+            const failedAnswer =
+              answer?.state === "ready"
+                ? { state: "failed", message: t("noAnswer") }
+                : answer;
             closeMenu();
             if (auto && !hasApiKey) {
               models = null;
               modelListError = "";
             } else {
-              models = answer;
-              modelListError = byokFailureMessage(answer);
+              models = failedAnswer;
+              modelListError = byokFailureMessage(failedAnswer);
             }
           }
           render();
@@ -7915,8 +8054,7 @@
             else testBtn.removeAttribute("aria-busy");
             testBtn.textContent = t(checking ? "testing" : "test");
 
-            const hasModels =
-              models?.state === "ready" && models.models.length > 0;
+            const hasModels = (validByokModels(models)?.length ?? 0) > 0;
             modelCombo.sync({
               visible,
               disabled: busy || checking,
@@ -8177,11 +8315,15 @@
         const now = Date.now();
         const seconds = eased ? (now - eased) / 1000 : 0;
         eased = now;
+        const stepCount = Math.max(
+          1,
+          Array.isArray(local.steps) ? local.steps.length : 0,
+        );
         // A failure keeps the bar where it was, within the step that failed.
         if (local.phase === "failed")
           return (shown = Math.min(
             Math.max(local.progress, shown),
-            (at + 1) / local.steps.length,
+            (at + 1) / stepCount,
           ));
         if (local.phase !== "installing") return (shown = local.progress);
         // The engine and the model share one step. Reserve the rest of that
@@ -8192,8 +8334,8 @@
           local.step === "services" &&
           transfer?.subject !== "model";
         const cap = waitingForModel
-          ? (at + 0.25) / local.steps.length
-          : (at + 1) / local.steps.length - 0.02;
+          ? (at + 0.25) / stepCount
+          : (at + 1) / stepCount - 0.02;
         shown = Math.max(local.progress, shown);
         // A download with a known size moves the bar through its step as
         // the bytes arrive; one file of several says nothing about the rest.
@@ -8201,7 +8343,7 @@
           const start = transfer.subject === "model" ? 0.25 : 0;
           const fraction =
             start + (transfer.completed / transfer.total) * (0.98 - start);
-          shown = Math.max(shown, (at + fraction) / local.steps.length);
+          shown = Math.max(shown, (at + fraction) / stepCount);
         }
         if (shown < cap) shown += (cap - shown) * (1 - Math.exp(-seconds / 90));
         return shown;
@@ -8366,9 +8508,9 @@
           signInCopied === "url" ? "copied" : "copyLink",
         );
         $("runtime-signin-error").textContent = failed
-          ? SIGN_IN_REASONS[sign.reason]
+          ? Object.prototype.hasOwnProperty.call(SIGN_IN_REASONS, sign.reason)
             ? t(SIGN_IN_REASONS[sign.reason])
-            : sign.message || t("signInFailed")
+            : safeSetupError(sign, "signInFailed")
           : signInError;
         $("runtime-signin-idle").hidden = running;
         $("runtime-signin-start").hidden = pi;
@@ -8415,7 +8557,7 @@
             })
           : t("reasonFreeMemory", { counts: counts(free, needed) });
       const blockedModelName = (models) => {
-        const list = models.models ?? [];
+        const list = setupObjectList(models?.models);
         const matched = models.model?.library
           ? list.find((option) => option.library === models.model.library)
           : undefined;
@@ -8427,7 +8569,8 @@
         return display.trim() || undefined;
       };
       const reasonText = (reason, held, freeMemory, modelName) => {
-        switch (reason.code) {
+        const code = isPlainSetupObject(reason) ? reason.code : undefined;
+        switch (code) {
           case "gpu-memory-required": {
             const values = {
               gpu: String(reason.gpuIndex),
@@ -8515,11 +8658,11 @@
       };
       const reasonsText = (models, held) => {
         const modelName = blockedModelName(models);
+        const reasons = setupObjectList(models?.reasons);
         return [
           ...new Set(
-            (models.reasons?.length ? models.reasons : [{ code: "" }]).map(
-              (reason) =>
-                reasonText(reason, held, models.freeMemory, modelName),
+            (reasons.length ? reasons : [{ code: "" }]).map((reason) =>
+              reasonText(reason, held, models?.freeMemory, modelName),
             ),
           ),
         ].join(" ");
@@ -8537,8 +8680,8 @@
         "cuda-driver-version-unknown",
       ]);
       const cudaDriverHeld = (models) =>
-        Boolean(
-          models.reasons?.some((reason) => CUDA_DRIVER_CODES.has(reason.code)),
+        setupObjectList(models?.reasons).some((reason) =>
+          CUDA_DRIVER_CODES.has(reason.code),
         );
 
       // The model step 2 shows: the one picked (while it still fits or has an
@@ -8546,7 +8689,7 @@
       // offers when the kit could list them.
       const chosenModel = (models, modelCheck) => {
         if (models.state !== "checked") return undefined;
-        const list = models.models ?? [];
+        const list = setupObjectList(models.models);
         const held = !!models.blockedNow;
         const fallback = models.model && {
           library: models.model.library,
@@ -8630,7 +8773,7 @@
         pending,
         localUsable,
       ) => {
-        const options = models.models ?? [];
+        const options = setupObjectList(models?.models);
         const total = models.totalMemoryBytes ?? models.memoryBytes;
         const gpuTotal = models.gpuTotalMemoryBytes;
         const gpuFree = models.gpuFreeMemoryBytes;
@@ -8928,7 +9071,8 @@
       // cannot run here is dimmed and says what it needs.
       let pickerKey = "";
       const renderPicker = (models, chosen, busy) => {
-        const options = models.state === "checked" ? (models.models ?? []) : [];
+        const options =
+          models?.state === "checked" ? setupObjectList(models.models) : [];
         const total = models.totalMemoryBytes ?? models.memoryBytes;
         const gpuTotal = models.gpuTotalMemoryBytes;
         $("model-sheet-title").textContent = t("pickerTitleComputer");
@@ -9138,7 +9282,9 @@
       // after closing the programs that held its memory or ports.
       const pickModel = (library) => {
         const models = state.localServer.localModels;
-        const option = (models.models ?? []).find((o) => o.library === library);
+        const option = setupObjectList(models?.models).find(
+          (o) => o.library === library,
+        );
         if (models.blockedNow || !option?.fits) return;
         const changed =
           chosenModel(models, state.localServer.modelCheck)?.library !==
@@ -9168,6 +9314,7 @@
           setup
             .run({ op: "local.model.check", model: library })
             .then((next) => {
+              if (!isValidSetupState(next)) return;
               state = next;
               render();
             })
@@ -9210,14 +9357,37 @@
       let profileAvatarImage = "";
       let profileAvatarError = "";
       let profileAvatarProcessing = false;
+      const PROFILE_AVATAR_ERROR_KEY = Symbol("profileAvatarErrorKey");
+      const PROFILE_AVATAR_ERROR_KEYS = new Set([
+        "profileAvatarTypeUnsupported",
+        "profileAvatarTooLarge",
+        "profileAvatarTooDetailed",
+      ]);
+      const createProfileAvatarValidationError = (key) => {
+        const error = new Error(key);
+        error[PROFILE_AVATAR_ERROR_KEY] = key;
+        return error;
+      };
+      const profileAvatarErrorMessage = (error) => {
+        const key =
+          error instanceof Error &&
+          Object.prototype.hasOwnProperty.call(error, PROFILE_AVATAR_ERROR_KEY)
+            ? error[PROFILE_AVATAR_ERROR_KEY]
+            : "";
+        return typeof key === "string" && PROFILE_AVATAR_ERROR_KEYS.has(key)
+          ? t(key)
+          : t("profileAvatarUnreadable");
+      };
 
       // Matches apps/web/src/features/settings/profile-image.ts prepareProfileImage(file, true).
       const prepareProfileAvatar = async (file) => {
         if (!ALLOWED_AVATAR_TYPES.has(file.type)) {
-          throw new Error(t("profileAvatarTypeUnsupported"));
+          throw createProfileAvatarValidationError(
+            "profileAvatarTypeUnsupported",
+          );
         }
         if (file.size > MAX_AVATAR_FILE_BYTES) {
-          throw new Error(t("profileAvatarTooLarge"));
+          throw createProfileAvatarValidationError("profileAvatarTooLarge");
         }
         let bitmap;
         try {
@@ -9253,7 +9423,7 @@
             const image = canvas.toDataURL("image/jpeg", quality);
             if (image.length <= MAX_AVATAR_DATA_URL_LENGTH) return image;
           }
-          throw new Error(t("profileAvatarTooDetailed"));
+          throw createProfileAvatarValidationError("profileAvatarTooDetailed");
         } finally {
           bitmap.close?.();
         }
@@ -9540,8 +9710,8 @@
           location.freeBytes != null &&
           neededBytes > 0 &&
           location.freeBytes < neededBytes;
-        const locationErrorText = (detail, fallback) => {
-          if (!detail) return fallback ?? "";
+        const locationErrorText = (detail) => {
+          if (!detail) return "";
           if (detail.code === "not_local") return t("locationNotLocal");
           if (detail.code === "not_found") return t("locationNotFound");
           if (detail.code === "not_writable") return t("locationNotWritable");
@@ -9551,10 +9721,11 @@
               free: String(detail.freeGb),
             });
           }
-          return fallback ?? "";
+          return "";
         };
         const locationWarning =
-          locationErrorText(location.errorDetail, location.error) ||
+          locationErrorText(location.errorDetail) ||
+          (location.error ? t("locationNotWritable") : "") ||
           (spaceLow
             ? t("locationSpaceLow", {
                 needed: String(Math.ceil(neededBytes / GB)),
@@ -9562,7 +9733,10 @@
               })
             : "");
         const shownPath =
-          (location.error && location.rejectedPath) || location.path;
+          (location.error &&
+            typeof location.rejectedPath === "string" &&
+            location.rejectedPath) ||
+          (typeof location.path === "string" ? location.path : "");
         $("location-row").dataset.warn = String(Boolean(locationWarning));
         // Shortened in the middle so the drive and the folder's own name
         // both stay; the whole path is in the tooltip.
@@ -9667,7 +9841,7 @@
           held ||
           (models.state === "checked" &&
             !models.eligible &&
-            !!models.reasons?.some((reason) =>
+            setupObjectList(models.reasons).some((reason) =>
               RECHECKABLE_REASONS.has(reason.code),
             ));
         const showDriverActions =
@@ -9803,11 +9977,14 @@
                 : signing
                   ? t("rtSigningIn")
                   : row.failed === "install"
-                    ? row.message || t("rtConnectFailed")
+                    ? safeSetupError(row, "rtConnectFailed")
                     : row.failed === "signin"
-                      ? SIGN_IN_REASONS[row.reason]
+                      ? Object.prototype.hasOwnProperty.call(
+                          SIGN_IN_REASONS,
+                          row.reason,
+                        )
                         ? t(SIGN_IN_REASONS[row.reason])
-                        : row.message || t("signInFailed")
+                        : safeSetupError(row, "signInFailed")
                       : done
                         ? t("rtConnected")
                         : t("rtInstalledNotSignedIn");
@@ -9935,16 +10112,15 @@
           case "source":
             return t("stepDownload");
           default:
-            return step[1]();
+            return typeof step?.[1] === "function" ? step[1]() : "";
         }
       };
       const renderLocal = (busy) => {
         const local = state.localServer;
         renderWelcome(local, busy);
         const detectedRuntimes = new Set(
-          local.localModels.state === "checked" &&
-            Array.isArray(local.localModels.runtimes)
-            ? local.localModels.runtimes
+          local.localModels.state === "checked"
+            ? setupObjectList(local.localModels.runtimes)
                 .filter((entry) => entry.installed)
                 .map((entry) => entry.runtime)
             : [],
@@ -9973,7 +10149,9 @@
           local.source === "local" && local.phase === "installing"
         );
         const section = document.querySelector('[data-step="installing"]');
-        const steps = ALL_STEPS.filter(([id]) => local.steps.includes(id));
+        const rawSteps = Array.isArray(local.steps) ? local.steps : [];
+        const matchedSteps = ALL_STEPS.filter(([id]) => rawSteps.includes(id));
+        const steps = matchedSteps.length > 0 ? matchedSteps : ALL_STEPS;
         section.dataset.failed = String(failed);
         // The scene's mark is grey once it failed, its trace stopped where
         // it was, and breathes while it works.
@@ -10035,7 +10213,7 @@
         const savedKey = saved && JSON.stringify(saved);
         if (saved && savedKey !== shownDiagnostics)
           $("diagnostics-note").textContent = saved.error
-            ? saved.error
+            ? safeSetupError(saved.error, "installerUnreachable")
             : t("savedDiagnostics", { file: saved.file });
         shownDiagnostics = savedKey;
         $("installing-actions").hidden = !failed;
@@ -10156,12 +10334,14 @@
         }
         const folders = $("folders");
         folders.replaceChildren(
-          ...state.folders.map((f) => {
-            const chip = document.createElement("span");
-            chip.textContent = f.label;
-            chip.title = f.path;
-            return chip;
-          }),
+          ...setupObjectList(state.folders)
+            .filter((f) => typeof f.label === "string")
+            .map((f) => {
+              const chip = document.createElement("span");
+              chip.textContent = f.label;
+              chip.title = typeof f.path === "string" ? f.path : "";
+              return chip;
+            }),
         );
       };
 
@@ -10176,6 +10356,10 @@
         const phase = send?.phase ?? "idle";
         $("send-modal").hidden = phase === "idle";
         if (phase === "idle") return;
+        const sendFiles = Array.isArray(send.files)
+          ? send.files.filter((file) => typeof file === "string")
+          : [];
+        const sendBytes = Number.isFinite(send.bytes) ? send.bytes : 0;
         const title = {
           preparing: "sendPreparing",
           confirm: "sendConfirm",
@@ -10192,8 +10376,8 @@
           lead.textContent =
             phase === "confirm"
               ? t("sendConfirmLead", {
-                  count: send.files.length,
-                  size: fileSize(send.bytes),
+                  count: sendFiles.length,
+                  size: fileSize(sendBytes),
                   host: send.host,
                 })
               : phase === "sending"
@@ -10207,19 +10391,19 @@
                   ? t("sendSentLead")
                   : "";
         const files = $("send-files");
-        files.hidden = phase !== "confirm";
+        files.hidden = phase !== "confirm" || sendFiles.length === 0;
         if (
           phase === "confirm" &&
-          files.dataset.shown !== send.files.join("\n")
+          files.dataset.shown !== sendFiles.join("\n")
         ) {
           files.replaceChildren(
-            ...send.files.map((file) => {
+            ...sendFiles.map((file) => {
               const item = document.createElement("li");
               item.textContent = file;
               return item;
             }),
           );
-          files.dataset.shown = send.files.join("\n");
+          files.dataset.shown = sendFiles.join("\n");
         }
         $("send-track").hidden = phase !== "sending";
         if (phase === "sending")
@@ -10227,7 +10411,17 @@
             Math.min(100, (send.sent / Math.max(1, send.total)) * 100) + "%";
         $("send-report").hidden = phase !== "sent";
         $("send-report-id").textContent = phase === "sent" ? send.reportId : "";
-        $("send-error").textContent = phase === "failed" ? send.error : "";
+        const sendCode = extractSetupErrorCode(send);
+        const sendError =
+          phase === "failed" &&
+          sendCode &&
+          Object.prototype.hasOwnProperty.call(SETUP_ERROR_CODE_KEYS, sendCode)
+            ? safeSetupError(send, "sendFailed")
+            : "";
+        $("send-error").textContent =
+          sendError === t("sendFailed") || sendCode === "INTERNAL_ERROR"
+            ? ""
+            : sendError;
         const primary = {
           confirm: "send",
           sent: copiedReport === send.reportId ? "copied" : "copyReportId",
@@ -10251,7 +10445,8 @@
         else if (errorId) $(errorId).textContent = "";
         render();
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (isValidSetupState(next)) state = next;
           return true;
         } catch (error) {
           if (errorId === "runtime-signin-error")
@@ -10363,7 +10558,7 @@
                 );
                 if (!option?.library) return undefined;
                 if (option.library === pickedModel) return option.library;
-                return models.models?.length &&
+                return setupObjectList(models?.models).length &&
                   option.fits &&
                   !option.recommended
                   ? option.library
@@ -10625,10 +10820,7 @@
         try {
           profileAvatarImage = await prepareProfileAvatar(file);
         } catch (error) {
-          profileAvatarError =
-            error instanceof Error && error.message
-              ? error.message
-              : t("profileAvatarUnreadable");
+          profileAvatarError = profileAvatarErrorMessage(error);
         } finally {
           profileAvatarProcessing = false;
           render();
@@ -10834,7 +11026,7 @@
         const models = state?.localServer?.localModels;
         const reason =
           models?.state === "checked"
-            ? models.reasons?.find(
+            ? setupObjectList(models.reasons).find(
                 (entry) =>
                   entry.code === "cuda-driver-update-required" ||
                   entry.code === "cuda-driver-version-unknown",
@@ -10934,6 +11126,7 @@
           render();
       });
       setup.onState((next) => {
+        if (!isValidSetupState(next)) return;
         const signedInNow = next.signedIn && !state?.signedIn;
         const localReady =
           next.localServer.phase === "ready" &&
@@ -10945,6 +11138,7 @@
         else render();
       });
       setup.getState().then((initial) => {
+        if (!isValidSetupState(initial)) return;
         state = initial;
         const phase = initial.localServer.phase;
         show(

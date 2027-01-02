@@ -67,6 +67,10 @@ import {
 } from "./task-progress/feature.js";
 import { createToolApprovalFeature } from "./tool-approval/feature.js";
 import {
+  createCrystalFeature,
+  type CrystalDeps,
+} from "./crystal-lingerx/feature.js";
+import {
   createRearviewFeature,
   type RearviewFeatureDeps,
 } from "./rearview-lingerx/feature.js";
@@ -134,6 +138,7 @@ export interface BuiltinFeatureServices {
   /** Independent sidecar soul-growth traits injection; absent disables it. */
   readonly soulGrowth?: SoulGrowthFeatureDeps["service"];
   /** Local zero-privacy Rearview trail ledger; absent disables it. */
+  readonly crystal?: CrystalDeps;
   readonly rearview?: RearviewFeatureDeps;
   /**
    * Domain merger for per-message text contributions. Defaults to the
@@ -296,6 +301,10 @@ const MODULE_ASSEMBLY: Record<AgentFeatureModuleName, BuiltinModuleAssembly> = {
       services.replyRhythm
         ? createReplyRhythmFeature(services.replyRhythm)
         : undefined,
+  },
+  "crystal-lingerx": {
+    service: (services) =>
+      services.crystal ? createCrystalFeature(services.crystal) : undefined,
   },
   "rearview-lingerx": {
     service: (services) =>

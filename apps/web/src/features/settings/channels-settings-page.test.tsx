@@ -1002,4 +1002,205 @@ describe("ChannelsSettingsPage", () => {
       scroll.mockRestore();
     }
   });
+
+  it("shows error and Refresh action instead of a blank dead-end modal when pairing init returns 200 {} or null", async () => {
+    for (const malformedInit of [{}, null]) {
+      let postCount = 0;
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [],
+          },
+        })),
+        POST: vi.fn(async () => {
+          postCount += 1;
+          if (postCount === 1) return { data: malformedInit };
+          return {
+            data: {
+              pairing_id: "pair_recovered",
+              provider: "wechat",
+              status: "waiting_scan",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/recovered",
+            },
+          };
+        }),
+      };
+
+      const view = renderPage(api);
+      const weChatSwitch = await screen.findByRole("switch", {
+        name: "Use WeChat",
+      });
+      await waitFor(() => expect(weChatSwitch).toBeEnabled());
+      fireEvent.click(weChatSwitch);
+
+      expect(
+        await screen.findByText(
+          "Pairing failed. Refresh the QR code to try again.",
+        ),
+      ).toBeVisible();
+      const refreshBtn = screen.getByRole("button", {
+        name: "Refresh QR code",
+      });
+      expect(refreshBtn).toBeVisible();
+
+      fireEvent.click(refreshBtn);
+      expect(
+        await screen.findByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+      view.unmount();
+    }
+  });
+
+  it("preserves active QR code on transient 200 {} poll and fails gracefully after repeated malformed polls", async () => {
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const api = {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/channels/pairings/{pairingId}") {
+            pollCount += 1;
+            return { data: {} };
+          }
+          return {
+            data: {
+              available: true,
+              supported_providers: ["wechat"],
+              plugins: [
+                {
+                  id: "wechat",
+                  name: "WeChat",
+                  pairing_hint: "scan",
+                  capabilities: ["text"],
+                  max_text_chars: 3800,
+                },
+              ],
+              bindings: [],
+            },
+          };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            pairing_id: "pair_poll_guard",
+            provider: "wechat",
+            status: "waiting_scan",
+            qr_code_url: "https://ilinkai.weixin.qq.com/qr/live",
+          },
+        })),
+      };
+
+      renderPage(api);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const qr = screen.getByRole("img", { name: "WeChat pairing QR code" });
+      expect(qr).toBeVisible();
+
+      // First malformed poll must NOT wipe the live QR code.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(pollCount).toBe(1);
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      // Repeated consecutive malformed polls transition cleanly to error + Refresh.
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+      }
+      expect(pollCount).toBe(5);
+      expect(
+        screen.getByText("Pairing failed. Refresh the QR code to try again."),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Refresh QR code" }),
+      ).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves verify-code form and shows error alert when verify-code returns 200 {}", async () => {
+    let verifyAttempts = 0;
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(async (path: string) => {
+        if (path === "/v0/channels/{provider}/pairings") {
+          return {
+            data: {
+              pairing_id: "pair_verify_empty",
+              provider: "wechat",
+              status: "need_verify_code",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/verify-empty",
+            },
+          };
+        }
+        verifyAttempts += 1;
+        if (verifyAttempts === 1) {
+          return { data: {} };
+        }
+        return {
+          data: {
+            pairing_id: "pair_verify_empty",
+            provider: "wechat",
+            status: "confirmed",
+          },
+        };
+      }),
+    };
+
+    renderPage(api);
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+    fireEvent.click(weChatSwitch);
+
+    const input = await screen.findByPlaceholderText("Verification code");
+    fireEvent.change(input, { target: { value: "654321" } });
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+
+    expect(
+      await screen.findByText("Could not update channel. Try again."),
+    ).toBeVisible();
+    expect(input).toBeVisible();
+    expect(input).toHaveValue("654321");
+
+    // User can retry immediately and succeed.
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(verifyAttempts).toBe(2));
+  });
 });

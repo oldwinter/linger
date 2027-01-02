@@ -430,11 +430,22 @@ func (b *Browser) Run(ctx context.Context) error {
 			return fmt.Errorf("discovery: open mDNS UDP socket: %w", err)
 		}
 	}
-	defer conn.Close()
+	return b.runConn(ctx, conn, dst)
+}
 
-	go func() {
-		<-ctx.Done()
+func (b *Browser) runConn(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	stopClose := context.AfterFunc(runCtx, func() {
 		_ = conn.Close()
+	})
+	ticker := time.NewTicker(4 * time.Second)
+	var wg sync.WaitGroup
+	defer func() {
+		stopClose()
+		cancelRun()
+		ticker.Stop()
+		_ = conn.Close()
+		wg.Wait()
 	}()
 
 	query := BuildBrowseQuery(ServiceType)
@@ -443,13 +454,12 @@ func (b *Browser) Run(ctx context.Context) error {
 	}
 	sendQuery()
 
-	ticker := time.NewTicker(4 * time.Second)
-	defer ticker.Stop()
-
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case now := <-ticker.C:
 				b.PruneExpired(now)

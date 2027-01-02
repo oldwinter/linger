@@ -196,6 +196,10 @@ components:
           type: array
           items:
             type: string
+        capture_segment_index:
+          type: integer
+          minimum: 0
+          description: Zero-based monotonic capture segment index (0 for initial recording, 1..N for Resume Listening continuations).
 
     MeetingSpeakerBinding:
       type: object
@@ -272,6 +276,11 @@ components:
           type: array
           items:
             $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingOriginalTranscriptSegment"
+        capture_segments:
+          type: array
+          description: Immutable capture segments composing this meeting timeline (segment 0 plus any Resume Listening continuations).
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingCaptureSegment"
         speakers:
           type: array
           items:
@@ -444,6 +453,8 @@ components:
           maxLength: 128
         length_mode:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        default_folder_id:
+          $ref: "./common.yaml#/components/schemas/Id"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
 
@@ -557,6 +568,11 @@ components:
           maxLength: 128
         length_mode:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        default_folder_id:
+          type: string
+          maxLength: 64
+          nullable: true
+          description: Optional owner Library folder ID inherited by meetings in this recurring series.
 
     MeetingAutoFormatPreference:
       type: object
@@ -585,6 +601,9 @@ components:
       properties:
         auto_summarize_meetings:
           type: boolean
+        auto_prepare_meeting_briefs:
+          type: boolean
+          description: Whether scheduled pre-meeting brief preparation is enabled (defaults to true).
         default_template_id:
           type: string
         default_length_mode:
@@ -606,6 +625,9 @@ components:
       properties:
         auto_summarize_meetings:
           type: boolean
+        auto_prepare_meeting_briefs:
+          type: boolean
+          description: Toggle scheduled automatic pre-meeting brief generation (defaults to true).
         default_template_id:
           type: string
           maxLength: 128
@@ -630,3 +652,694 @@ components:
           maxLength: 256
         force:
           type: boolean
+
+    MeetingPreBriefTriggerKind:
+      type: string
+      enum: [on_demand, scheduled]
+      x-enum-varnames:
+        [
+          MeetingPreBriefTriggerKindOnDemand,
+          MeetingPreBriefTriggerKindScheduled,
+        ]
+
+    MeetingPreBriefGenerationMode:
+      type: string
+      enum: [local_llm, runtime_llm, deterministic]
+      x-enum-varnames:
+        [
+          MeetingPreBriefGenerationModeLocalLlm,
+          MeetingPreBriefGenerationModeRuntimeLlm,
+          MeetingPreBriefGenerationModeDeterministic,
+        ]
+
+    MeetingCaptureSegmentStatus:
+      type: string
+      enum: [recording, finalizing, finalized, failed]
+      x-enum-varnames:
+        [
+          MeetingCaptureSegmentStatusRecording,
+          MeetingCaptureSegmentStatusFinalizing,
+          MeetingCaptureSegmentStatusFinalized,
+          MeetingCaptureSegmentStatusFailed,
+        ]
+
+    SetMeetingSeriesRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        calendar_series_id:
+          type: string
+          maxLength: 256
+          nullable: true
+          description: Recurring calendar series identifier to associate with this meeting; null or empty string clears the association.
+
+    MeetingSeriesLinkResult:
+      type: object
+      additionalProperties: false
+      required: [meeting_id, calendar_series_id, updated_at]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        series_default_template_id:
+          type: string
+          maxLength: 128
+        series_default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        series_default_folder_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSeriesHistoryItem:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          room_id,
+          room_name,
+          status,
+          calendar_series_id,
+          title,
+          summary_available,
+          duration_ms,
+          has_audio_retained,
+          audio_deletion_attempts,
+          capture_segment_count,
+          retranscribe_count,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+        status:
+          type: string
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        title:
+          type: string
+        summary_available:
+          type: boolean
+        summary_excerpt:
+          type: string
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        has_audio_retained:
+          type: boolean
+        audio_deleted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_last_error:
+          type: string
+        audio_deletion_failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_attempts:
+          type: integer
+          minimum: 0
+        capture_segment_count:
+          type: integer
+          minimum: 1
+        retranscribe_count:
+          type: integer
+          minimum: 0
+        last_retranscribed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSeriesHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id, items]
+      properties:
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        items:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesHistoryItem"
+        next_cursor:
+          type: string
+        series_defaults:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesTemplateDefault"
+
+    MeetingPreBriefSection:
+      type: object
+      additionalProperties: false
+      required: [heading, bullets]
+      properties:
+        heading:
+          type: string
+        bullets:
+          type: array
+          items:
+            type: string
+
+    MeetingPreBriefActionItem:
+      type: object
+      additionalProperties: false
+      required: [source, content]
+      properties:
+        id:
+          type: string
+        source:
+          type: string
+        source_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        content:
+          type: string
+        due_text:
+          type: string
+
+    MeetingPreBriefAttendeeContext:
+      type: object
+      additionalProperties: false
+      required: [display_name, page_key, document_id, excerpt]
+      properties:
+        display_name:
+          type: string
+        page_key:
+          type: string
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        excerpt:
+          type: string
+
+    GenerateMeetingPreBriefRequest:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id]
+      properties:
+        calendar_series_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        meeting_title:
+          type: string
+          maxLength: 240
+        target_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        attendees:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        scheduled_for:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        max_prior_meetings:
+          type: integer
+          minimum: 3
+          maximum: 5
+          description: Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted).
+        trigger_kind:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefTriggerKind"
+        force_regenerate:
+          type: boolean
+          description: Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted).
+        local_only:
+          type: boolean
+          description: Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted).
+        output_language:
+          type: string
+          maxLength: 32
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+
+    MeetingPreBriefResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          calendar_series_id,
+          headline,
+          brief_markdown,
+          sections,
+          suggested_agenda,
+          open_action_items,
+          attendee_context,
+          source_meeting_ids,
+          generation_mode,
+          trigger_kind,
+          offline_enforced,
+          skipped,
+          created_at,
+        ]
+      properties:
+        id:
+          type: string
+        calendar_series_id:
+          type: string
+        target_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scheduled_for:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        headline:
+          type: string
+        brief_markdown:
+          type: string
+        sections:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefSection"
+        suggested_agenda:
+          type: array
+          items:
+            type: string
+        open_action_items:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefActionItem"
+        attendee_context:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefAttendeeContext"
+        source_meeting_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        generation_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefGenerationMode"
+        model_name:
+          type: string
+        trigger_kind:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefTriggerKind"
+        offline_enforced:
+          type: boolean
+        skipped:
+          type: boolean
+        skip_reason:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingContinuationUtterance:
+      type: object
+      additionalProperties: false
+      required: [start_offset_ms, end_offset_ms, text]
+      properties:
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        speaker_id:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+          minLength: 1
+          maxLength: 20000
+
+    MeetingCaptureSegment:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          segment_id,
+          segment_index,
+          status,
+          timeline_offset_ms,
+          duration_ms,
+          audio_retained,
+          started_at,
+          transcript_entries,
+        ]
+      properties:
+        segment_id:
+          type: string
+        segment_index:
+          type: integer
+          minimum: 0
+        status:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingCaptureSegmentStatus"
+        timeline_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_retained:
+          type: boolean
+        audio_object_key:
+          type: string
+        audio_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_filename:
+          type: string
+        audio_deleted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        ended_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        transcript_entries:
+          type: integer
+          minimum: 0
+
+    ResumeMeetingCaptureRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+          description: Optional body fallback when Idempotency-Key HTTP header is omitted.
+        continuation_capture_session_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        complete:
+          type: boolean
+          default: false
+          description: When true, immediately seals and merges the supplied audio metadata and transcript_segments atomically.
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_object_key:
+          type: string
+          maxLength: 255
+        audio_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_filename:
+          type: string
+          maxLength: 255
+        audio_media_type:
+          type: string
+          maxLength: 120
+        audio_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        transcript_segments:
+          type: array
+          maxItems: 5000
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingContinuationUtterance"
+
+    CompleteResumedMeetingCaptureRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+          description: Optional body fallback when Idempotency-Key HTTP header is omitted.
+        continuation_capture_session_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_object_key:
+          type: string
+          maxLength: 255
+        audio_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        audio_filename:
+          type: string
+          maxLength: 255
+        audio_media_type:
+          type: string
+          maxLength: 120
+        audio_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        transcript_segments:
+          type: array
+          maxItems: 5000
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingContinuationUtterance"
+
+    ResumeMeetingCaptureResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          segment,
+          total_segment_count,
+          merged_transcript_segments,
+          meeting_timeline_duration_ms,
+          summary_refresh_triggered,
+          capture_segments,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        segment:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingCaptureSegment"
+        total_segment_count:
+          type: integer
+          minimum: 1
+        merged_transcript_segments:
+          type: integer
+          minimum: 0
+        meeting_timeline_duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        summary_refresh_triggered:
+          type: boolean
+        capture_segments:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingCaptureSegment"
+
+    MeetingAudioRetentionStatus:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          policy,
+          audio_retained,
+          audio_deletion_attempts,
+          segment_count,
+          retained_segment_count,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        policy:
+          $ref: "./voice-media.yaml#/components/schemas/VoiceAudioRetentionPolicy"
+        audio_retained:
+          type: boolean
+        audio_deleted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_last_error:
+          type: string
+        audio_deletion_failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_attempts:
+          type: integer
+          minimum: 0
+        segment_count:
+          type: integer
+          minimum: 1
+        retained_segment_count:
+          type: integer
+          minimum: 0
+
+    RetranscribeMeetingRequest:
+      type: object
+      additionalProperties: false
+      required: [confirm_replace_transcript]
+      properties:
+        confirm_replace_transcript:
+          type: boolean
+          description: Must be explicitly true to replace the meeting transcript; private memo_markdown is always preserved untouched.
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+          description: Optional body fallback when Idempotency-Key HTTP header is omitted.
+
+    RetranscribeMeetingResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          retranscribe_count,
+          retranscribed_at,
+          stt_provider,
+          spoken_languages,
+          custom_vocabulary_count,
+          segment_count,
+          revision_version,
+          memo_preserved,
+          summary_triggered,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        retranscribe_count:
+          type: integer
+          minimum: 1
+        retranscribed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        stt_provider:
+          type: string
+        stt_model_id:
+          type: string
+        spoken_languages:
+          type: array
+          items:
+            type: string
+        custom_vocabulary_count:
+          type: integer
+          minimum: 0
+        segment_count:
+          type: integer
+          minimum: 0
+        revision_version:
+          type: integer
+          minimum: 1
+        memo_preserved:
+          type: boolean
+          description: Always true; re-transcription never overwrites or mutates private memo_markdown.
+        summary_triggered:
+          type: boolean
+          description: True when auto_summarize_meetings is enabled and a fresh AI summary run was triggered.
+        summary_status:
+          type: string
+
+    MeetingAudioTrimRange:
+      type: object
+      additionalProperties: false
+      required: [start_offset_ms, end_offset_ms]
+      properties:
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        text:
+          type: string
+          maxLength: 20000
+
+    ExportMeetingAudioClipRequest:
+      type: object
+      additionalProperties: false
+      required: [ranges]
+      properties:
+        ranges:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAudioTrimRange"
+
+    MeetingAudioExportSlice:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          segment_id,
+          segment_index,
+          local_start_ms,
+          local_end_ms,
+          meeting_start_ms,
+          meeting_end_ms,
+        ]
+      properties:
+        segment_id:
+          type: string
+        segment_index:
+          type: integer
+          minimum: 0
+        local_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        local_end_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        meeting_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        meeting_end_ms:
+          type: integer
+          format: int64
+          minimum: 1
+
+    ExportMeetingAudioClipResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          duration_ms,
+          sample_rate,
+          channels,
+          wav_base64,
+          wav_sha256,
+          webvtt,
+          slices,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        sample_rate:
+          type: integer
+          minimum: 8000
+        channels:
+          type: integer
+          minimum: 1
+        wav_base64:
+          type: string
+        wav_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        webvtt:
+          type: string
+        slices:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAudioExportSlice"

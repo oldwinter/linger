@@ -69,6 +69,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The same account-scoped mode and one-time invitation record, synchronized across tabs.",
   "features/rooms/interface-mode/meeting-routine.tsx":
     "Only the per-Room shortcut to the saved Routine. Clearing it would hide the management link without deleting the Routine.",
+  "features/rooms/interface-mode/meeting-routine-visibility.ts":
+    "Reads the same per-Room shortcut and dismiss marker owned by meeting-routine.tsx so the composer eave arbiter matches MeetingRoutine visibility; clearing it would hide the management link without deleting the Routine.",
   "features/rooms/living-ui/preference.ts":
     "Agent sidebar layout and trial expiry, scoped to the account, tenant and device and restored inline.",
   "features/rooms/another-me-quiet.ts":

@@ -99,6 +99,8 @@ var bannedGitLongFlags = []string{
 	"--submodule",
 	"--ignore-submodules",
 	"--no-ignore-submodules",
+	"--ignore-missing",
+	"--no-ignore-missing",
 	"--with-tree",
 	"--untracked",
 	"--no-exclude-standard",
@@ -324,9 +326,9 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 			return true
 		}
 	case "shortlog":
-		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
-			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
-			hasBundledShortFlag(arg, '-', "SGILCMBUlnOw") {
+		if hasBundledShortFlag(arg, 'O', "SGILCMUl") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlOw") {
 			return true
 		}
 	case "blame":
@@ -369,11 +371,10 @@ func hasBundledShortFlag(arg string, target byte, valueTakingFlags string) bool 
 }
 
 func isUnsafeGitPathOperand(arg string) bool {
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	if arg == "" || arg != strings.TrimSpace(arg) || strings.ContainsRune(arg, '\x00') {
 		return true
 	}
-	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	normalized := strings.ReplaceAll(arg, "\\", "/")
 	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") || strings.HasPrefix(normalized, "-") {
 		return true
 	}
@@ -403,7 +404,7 @@ var gitPrecheckConfig = []string{
 	"core.alternateRefsCommand=", "core.alternateRefsPrefixes=",
 	"attr.tree=", "diff.renameLimit=1000", "grep.fallbackToNoIndex=false",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
-	"core.quotePath=false",
+	"core.quotePath=false", "log.follow=false",
 }
 
 type gitPrecheckHardenOptions struct {
@@ -448,6 +449,13 @@ func hardenGitPrecheckArgsWithOptions(args []string, opts gitPrecheckHardenOptio
 	}
 	hardened = append(hardened, args[idx+1:]...)
 	inv, parsed := parseReadOnlyGitInvocation(args)
+	// Appended protected exclude pathspecs intentionally omit a synthetic `--`
+	// separator because benign invocations may pass unseparated pathspecs
+	// (for example `git diff HEAD README.md`), where appending `--` causes Git
+	// to resolve those pathspecs as revisions and fail. Banned revision options
+	// (`--ignore-missing`, `--no-ignore-missing`, `--end-of-options`,
+	// `--no-index`, `--stdin`, `--default`) are blocked in bannedGitLongFlags
+	// so setup_revisions cannot drop or reinterpret appended exclude pathspecs.
 	switch subcmd {
 	case "grep", "status", "ls-files":
 		hardened = append(hardened, gitProtectedExcludePathspecs()...)

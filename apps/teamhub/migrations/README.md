@@ -88,8 +88,8 @@ whitelist function that uses the resulting schema.
 | 00939            | 01054        | channel_plugin_identifiers                 |
 | 00940            | 01055        | computer_plugin_inventory                  |
 | 00941            | 01063        | memory_report_subjects                     |
-| 00942            | 01064        | mobile_push_modes_and_preview_key          |
-| 00943            | 01065        | context_prompt_delivery_state              |
+| 00942            | 01065        | mobile_push_modes_and_preview_key          |
+| 00943            | 01066        | context_prompt_delivery_state              |
 
 Narrow fork live-upgrade exception to `docs/upstream-sync.md` §3.1: unpublished
 migration `01052_allow_acp_local_runtime.sql` retains the five fork-only local

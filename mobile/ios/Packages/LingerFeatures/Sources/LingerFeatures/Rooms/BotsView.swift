@@ -95,8 +95,10 @@ struct BotsView: View {
             if expanded { collapsed.insert(kind) } else { collapsed.remove(kind) }
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: "square.3.layers.3d").foregroundStyle(.teal)
-                    .frame(width: 34, height: 34).background(.teal.opacity(0.13), in: RoundedRectangle(cornerRadius: 9))
+                Image(systemName: "square.3.layers.3d")
+                    .foregroundStyle(TownNaturePalette.rain)
+                    .frame(width: 34, height: 34)
+                    .background(TownNaturePalette.rain.opacity(0.13), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(HelperUIFormatters.kindTitle(kind, language: store.languagePreference)).font(.callout)
                     HStack {
@@ -107,12 +109,7 @@ struct BotsView: View {
                 }
                 Spacer()
                 if !expanded {
-                    HStack(spacing: -7) {
-                        ForEach(members.prefix(3)) { bot in
-                            HubAvatar(store: store, bot: bot, size: 22, status: false)
-                                .overlay(Circle().stroke(colors.hubCanvas, lineWidth: 1))
-                        }
-                    }
+                    groupAvatarMosaic(members)
                 }
             }.padding(.vertical, 5).frame(minHeight: 54).contentShape(Rectangle())
         }.accessibilityIdentifier("bots.group." + kind.rawValue)
@@ -123,6 +120,71 @@ struct BotsView: View {
                     Rectangle().fill(colors.hubHint.opacity(0.26)).frame(width: 1).padding(.leading, 17)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func groupAvatarMosaic(_ members: [HubBot]) -> some View {
+        let specs = members.prefix(4).map { store.hubAvatar($0) }
+        let size: CGFloat = 34
+        if specs.count <= 1 {
+            TownAgentAvatarView(
+                spec: specs.first ?? TownAvatarSpec.fromSeed("group"),
+                size: size
+            )
+        } else if specs.count == 2 {
+            let tile: CGFloat = 14
+            ZStack {
+                TownAgentAvatarView(spec: specs[0], size: tile)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                TownAgentAvatarView(spec: specs[1], size: tile)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
+            .padding(2)
+            .frame(width: size, height: size)
+            .background(
+                RoundedRectangle(cornerRadius: size * 0.20, style: .continuous)
+                    .fill(colors.muted)
+            )
+            .accessibilityHidden(true)
+        } else {
+            let cell: CGFloat = (size - 6) / 2
+            let overflow = members.count > 4 ? members.count - 3 : 0
+            VStack(spacing: 2) {
+                HStack(spacing: 2) {
+                    TownAgentAvatarView(spec: specs[0], size: cell)
+                    TownAgentAvatarView(spec: specs[1], size: cell)
+                }
+                HStack(spacing: 2) {
+                    TownAgentAvatarView(spec: specs[2], size: cell)
+                    if overflow > 0 {
+                        Text("+\(overflow)")
+                            .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                            .foregroundStyle(colors.inkSecondary)
+                            .frame(width: cell, height: cell)
+                            .background(
+                                RoundedRectangle(cornerRadius: cell * 0.22, style: .continuous)
+                                    .fill(colors.surfaceElevated)
+                            )
+                    } else if specs.count > 3 {
+                        TownAgentAvatarView(spec: specs[3], size: cell)
+                    } else {
+                        RoundedRectangle(cornerRadius: cell * 0.22, style: .continuous)
+                            .fill(colors.surfaceElevated)
+                            .frame(width: cell, height: cell)
+                    }
+                }
+            }
+            .padding(2)
+            .frame(width: size, height: size)
+            .background(
+                RoundedRectangle(cornerRadius: size * 0.20, style: .continuous)
+                    .fill(colors.muted)
+            )
+            .accessibilityHidden(true)
         }
     }
 

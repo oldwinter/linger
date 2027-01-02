@@ -415,47 +415,54 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
        (
-         EXISTS (
-           SELECT 1
-           FROM agent_local_runs run
-           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-           JOIN active_room_members agent_member
-             ON agent_member.room_id = ctx.room_id
-            AND agent_member.actor_id = ctx.agent_actor_id
-            AND agent_member.membership_epoch_id = ctx.membership_epoch_id
-           WHERE run.status = 'running'
-             AND run.status_room_id IS NOT NULL
-             AND ctx.context_kind = 'meta'
-             AND ctx.room_id = sc.id
-             AND ctx.tenant_id = sc.tenant_id
-             AND NOT agent_local_run_replied(run.run_id)
-         )
-         OR EXISTS (
-           SELECT 1
-           FROM agent_local_runs run
-           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-           JOIN active_room_members agent_member
-             ON agent_member.room_id = ctx.room_id
-            AND agent_member.actor_id = ctx.agent_actor_id
-            AND agent_member.membership_epoch_id = ctx.membership_epoch_id
-           LEFT JOIN agent_registrations registration
-             ON registration.actor_id = ctx.agent_actor_id
-           LEFT JOIN local_computers computer
-             ON computer.computer_id = registration.computer_id
-            AND computer.removed_at IS NULL
-           WHERE run.status = 'queued'
-             AND run.status_room_id IS NOT NULL
-             AND ctx.context_kind = 'meta'
-             AND ctx.room_id = sc.id
-             AND ctx.tenant_id = sc.tenant_id
-             AND (
-               coalesce(registration.computer_id, '') = ''
-               OR computer.status = 'online'
-             )
+         (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+         AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+         AND (
+           EXISTS (
+             SELECT 1
+             FROM agent_local_runs run
+             JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+             JOIN active_room_members agent_member
+               ON agent_member.room_id = ctx.room_id
+              AND agent_member.actor_id = ctx.agent_actor_id
+              AND agent_member.membership_epoch_id = ctx.membership_epoch_id
+             WHERE run.status = 'running'
+               AND run.status_room_id IS NOT NULL
+               AND ctx.context_kind = 'meta'
+               AND ctx.room_id = sc.id
+               AND ctx.tenant_id = sc.tenant_id
+               AND NOT agent_local_run_replied(run.run_id)
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM agent_local_runs run
+             JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+             JOIN active_room_members agent_member
+               ON agent_member.room_id = ctx.room_id
+              AND agent_member.actor_id = ctx.agent_actor_id
+              AND agent_member.membership_epoch_id = ctx.membership_epoch_id
+             LEFT JOIN agent_registrations registration
+               ON registration.actor_id = ctx.agent_actor_id
+             LEFT JOIN local_computers computer
+               ON computer.computer_id = registration.computer_id
+              AND computer.removed_at IS NULL
+             WHERE run.status = 'queued'
+               AND run.status_room_id IS NOT NULL
+               AND ctx.context_kind = 'meta'
+               AND ctx.room_id = sc.id
+               AND ctx.tenant_id = sc.tenant_id
+               AND (
+                 coalesce(registration.computer_id, '') = ''
+                 OR computer.status = 'online'
+               )
+           )
          )
        )::boolean AS is_running,
        CASE
-         WHEN sc.mute_notifications THEN 0::bigint
+         WHEN sc.mute_notifications
+           OR NOT (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+           OR NOT (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+         THEN 0::bigint
          ELSE (
            SELECT count(*)
            FROM room_events message_event
@@ -501,6 +508,9 @@ JOIN rooms parent
 JOIN active_room_members membership
   ON membership.room_id = sc.id
  AND membership.actor_id = caller.id
+LEFT JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 LEFT JOIN LATERAL (
   SELECT a.kind
   FROM actors a
@@ -511,6 +521,9 @@ LEFT JOIN LATERAL (
 LEFT JOIN room_member_states state
   ON state.room_id = sc.id
  AND state.actor_id = caller.id
+LEFT JOIN room_member_states parent_state
+  ON parent_state.room_id = parent.id
+ AND parent_state.actor_id = caller.id
 LEFT JOIN LATERAL (
     SELECT message.id AS message_id, event.room_seq AS message_room_seq,
            message.body AS raw_message, message.created_at AS message_created_at,
@@ -531,6 +544,17 @@ LEFT JOIN LATERAL (
     ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND (
+        (
+          (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+          AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+        )
+        OR (
+          state.left_at IS NOT NULL
+          AND state.participation_epoch_id = membership.membership_epoch_id
+          AND event.room_seq <= state.left_room_seq
+        )
+      )
       AND message.room_id = event.room_id
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
@@ -785,7 +809,8 @@ func (q *Queries) ListActiveRoomAgentsForSideChat(ctx context.Context, arg ListA
 const listActiveRoomMembersForGroupSideChat = `-- name: ListActiveRoomMembersForGroupSideChat :many
 SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
        actor.account_id, actor.handle, actor.created_at,
-       membership.role
+       membership.role,
+       COALESCE(self_state.left_at, owner_state.left_at)::timestamptz AS parent_left_at
 FROM active_room_members membership
 JOIN actors actor
   ON actor.id = membership.actor_id
@@ -793,6 +818,22 @@ JOIN actors actor
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = actor.id
  AND registration.tenant_id = actor.tenant_id
+LEFT JOIN room_member_states self_state
+  ON self_state.room_id = membership.room_id
+ AND self_state.actor_id = membership.actor_id
+ AND self_state.participation_epoch_id = membership.membership_epoch_id
+ AND self_state.left_at IS NOT NULL
+LEFT JOIN active_room_members owner_membership
+  ON actor.kind = 'agent'
+ AND registration.agent_type = 'anotherme'
+ AND owner_membership.room_id = membership.room_id
+ AND owner_membership.tenant_id = membership.tenant_id
+ AND owner_membership.actor_id = registration.represented_human_actor_id
+LEFT JOIN room_member_states owner_state
+  ON owner_state.room_id = owner_membership.room_id
+ AND owner_state.actor_id = owner_membership.actor_id
+ AND owner_state.participation_epoch_id = owner_membership.membership_epoch_id
+ AND owner_state.left_at IS NOT NULL
 WHERE membership.room_id = $1::text
   AND membership.tenant_id = $2::text
   AND (actor.kind = 'human' OR (actor.kind = 'agent' AND registration.status = 'active'))
@@ -805,14 +846,15 @@ type ListActiveRoomMembersForGroupSideChatParams struct {
 }
 
 type ListActiveRoomMembersForGroupSideChatRow struct {
-	ID          string             `json:"id"`
-	TenantID    string             `json:"tenant_id"`
-	Kind        string             `json:"kind"`
-	DisplayName string             `json:"display_name"`
-	AccountID   pgtype.Text        `json:"account_id"`
-	Handle      pgtype.Text        `json:"handle"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	Role        string             `json:"role"`
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	Kind         string             `json:"kind"`
+	DisplayName  string             `json:"display_name"`
+	AccountID    pgtype.Text        `json:"account_id"`
+	Handle       pgtype.Text        `json:"handle"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	Role         string             `json:"role"`
+	ParentLeftAt pgtype.Timestamptz `json:"parent_left_at"`
 }
 
 func (q *Queries) ListActiveRoomMembersForGroupSideChat(ctx context.Context, arg ListActiveRoomMembersForGroupSideChatParams) ([]ListActiveRoomMembersForGroupSideChatRow, error) {
@@ -833,6 +875,7 @@ func (q *Queries) ListActiveRoomMembersForGroupSideChat(ctx context.Context, arg
 			&i.Handle,
 			&i.CreatedAt,
 			&i.Role,
+			&i.ParentLeftAt,
 		); err != nil {
 			return nil, err
 		}
@@ -999,6 +1042,35 @@ func (q *Queries) ListRecentSideChatMessagesForRecap(ctx context.Context, arg Li
 	return items, nil
 }
 
+const listRoomIDsInCanonicalLockOrder = `-- name: ListRoomIDsInCanonicalLockOrder :many
+SELECT id
+FROM rooms
+WHERE id = ANY($1::text[])
+ORDER BY (side_chat_of_room_id IS NULL AND parent_room_id IS NULL) DESC,
+         (parent_room_id IS NULL) DESC,
+         id ASC
+`
+
+func (q *Queries) ListRoomIDsInCanonicalLockOrder(ctx context.Context, roomIds []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRoomIDsInCanonicalLockOrder, roomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSideChatOriginsByRoomIDs = `-- name: ListSideChatOriginsByRoomIDs :many
 SELECT id AS room_id,
        side_chat_of_room_id::text AS side_chat_of_room_id,
@@ -1047,7 +1119,8 @@ func (q *Queries) ListSideChatOriginsByRoomIDs(ctx context.Context, roomIds []st
 
 const listSideChatsForDirectRoom = `-- name: ListSideChatsForDirectRoom :many
 WITH caller AS MATERIALIZED (
-  SELECT a.id, a.tenant_id
+  SELECT a.id, a.tenant_id,
+         parent_membership.membership_epoch_id AS parent_membership_epoch_id
   FROM rooms parent
   JOIN actors a
     ON a.tenant_id = parent.tenant_id
@@ -1124,9 +1197,16 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
          ELSE 'unknown'
        END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
-       (sc.id = ANY(running_rooms.ids))::boolean AS is_running,
+       (
+         (sc.id = ANY(running_rooms.ids))
+         AND (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+         AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM caller.parent_membership_epoch_id)
+       )::boolean AS is_running,
        CASE
-         WHEN sc.mute_notifications THEN 0::bigint
+         WHEN sc.mute_notifications
+           OR NOT (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+           OR NOT (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM caller.parent_membership_epoch_id)
+         THEN 0::bigint
          ELSE (
            SELECT count(*)
            FROM room_events message_event
@@ -1182,6 +1262,9 @@ LEFT JOIN LATERAL (
 LEFT JOIN room_member_states state
   ON state.room_id = sc.id
  AND state.actor_id = caller.id
+LEFT JOIN room_member_states parent_state
+  ON parent_state.room_id = parent.id
+ AND parent_state.actor_id = caller.id
 LEFT JOIN LATERAL (
     SELECT message.id AS message_id, event.room_seq AS message_room_seq,
            message.body AS raw_message, message.created_at AS message_created_at,
@@ -1202,6 +1285,17 @@ LEFT JOIN LATERAL (
     ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND (
+        (
+          (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+          AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM caller.parent_membership_epoch_id)
+        )
+        OR (
+          state.left_at IS NOT NULL
+          AND state.participation_epoch_id = membership.membership_epoch_id
+          AND event.room_seq <= state.left_room_seq
+        )
+      )
       AND message.room_id = event.room_id
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
@@ -1404,9 +1498,16 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
          ELSE 'unknown'
        END::text AS subsession_origin,
        sc.created_at, sc.updated_at, sc.archived_at,
-       (sc.id = ANY(running_rooms.ids))::boolean AS is_running,
+       (
+         (sc.id = ANY(running_rooms.ids))
+         AND (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+         AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+       )::boolean AS is_running,
        CASE
-         WHEN sc.mute_notifications THEN 0::bigint
+         WHEN sc.mute_notifications
+           OR NOT (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+           OR NOT (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+         THEN 0::bigint
          ELSE (
            SELECT count(*)
            FROM room_events message_event
@@ -1446,6 +1547,9 @@ CROSS JOIN running_rooms
 JOIN rooms sc
   ON sc.id = ANY(caller_room_ids.ids)
  AND sc.tenant_id = caller.tenant_id
+JOIN active_room_members membership
+  ON membership.room_id = sc.id
+ AND membership.actor_id = caller.id
 JOIN LATERAL (
   SELECT p.id, p.direct_human_actor_id, p.archived_at
   FROM rooms p
@@ -1454,6 +1558,9 @@ JOIN LATERAL (
     AND p.deletion_started_at IS NULL
   LIMIT 1
 ) parent ON parent.id = ANY(caller_room_ids.ids)
+JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 LEFT JOIN LATERAL (
   SELECT a.kind
   FROM actors a
@@ -1464,6 +1571,9 @@ LEFT JOIN LATERAL (
 LEFT JOIN room_member_states state
   ON state.room_id = sc.id
  AND state.actor_id = caller.id
+LEFT JOIN room_member_states parent_state
+  ON parent_state.room_id = parent.id
+ AND parent_state.actor_id = caller.id
 LEFT JOIN LATERAL (
     SELECT message.id AS message_id, event.room_seq AS message_room_seq,
            message.body AS raw_message, message.created_at AS message_created_at,
@@ -1484,6 +1594,17 @@ LEFT JOIN LATERAL (
     ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND (
+        (
+          (state.left_at IS NULL OR state.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+          AND (parent_state.left_at IS NULL OR parent_state.participation_epoch_id IS DISTINCT FROM parent_membership.membership_epoch_id)
+        )
+        OR (
+          state.left_at IS NOT NULL
+          AND state.participation_epoch_id = membership.membership_epoch_id
+          AND event.room_seq <= state.left_room_seq
+        )
+      )
       AND message.room_id = event.room_id
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
@@ -1653,6 +1774,38 @@ func (q *Queries) MarkSideChatRoom(ctx context.Context, arg MarkSideChatRoomPara
 	var id string
 	err := row.Scan(&id)
 	return id, err
+}
+
+const setSideChatInheritedDepartedState = `-- name: SetSideChatInheritedDepartedState :exec
+INSERT INTO room_member_states(
+  room_id, actor_id, read_through_room_seq, left_at, left_room_seq, participation_epoch_id
+)
+SELECT membership.room_id,
+       membership.actor_id,
+       0::bigint,
+       $1::timestamptz,
+       0::bigint,
+       membership.membership_epoch_id
+FROM room_members membership
+WHERE membership.room_id = $2::text
+  AND membership.actor_id = $3::text
+ON CONFLICT (room_id, actor_id) DO UPDATE
+SET participation_epoch_id = excluded.participation_epoch_id,
+    left_at = excluded.left_at,
+    left_room_seq = 0::bigint,
+    read_through_room_seq = 0::bigint,
+    updated_at = now()
+`
+
+type SetSideChatInheritedDepartedStateParams struct {
+	LeftAt  pgtype.Timestamptz `json:"left_at"`
+	RoomID  string             `json:"room_id"`
+	ActorID string             `json:"actor_id"`
+}
+
+func (q *Queries) SetSideChatInheritedDepartedState(ctx context.Context, arg SetSideChatInheritedDepartedStateParams) error {
+	_, err := q.db.Exec(ctx, setSideChatInheritedDepartedState, arg.LeftAt, arg.RoomID, arg.ActorID)
+	return err
 }
 
 const updateSideChatRoom = `-- name: UpdateSideChatRoom :one

@@ -1092,3 +1092,168 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     },
   );
 });
+
+describe("#3600 malformed mobile companion state contract", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "keeps rendering and controls usable for malformed state pushes (%s)",
+    async (language) => {
+      const consoleErrors: unknown[] = [];
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation((...args: unknown[]) => consoleErrors.push(args));
+      const mounted = await mountPage({ language });
+      const malformed = [
+        null,
+        [null],
+        { bad: true },
+        { config: null, devices: [] },
+        { ...makeState(), devices: [null] },
+      ];
+      for (const next of malformed) {
+        expect(() =>
+          mounted.pushState(next as unknown as MobileCompanionState),
+        ).not.toThrow();
+      }
+      const refresh = document.getElementById(
+        "refresh-btn",
+      ) as HTMLButtonElement;
+      expect(() => refresh.click()).not.toThrow();
+      await flushMicrotasks();
+      expect(
+        document.getElementById("toggle-enabled")?.hasAttribute("disabled"),
+      ).toBe(false);
+      expect(consoleErrors).toHaveLength(0);
+      consoleError.mockRestore();
+    },
+  );
+});
+
+describe("#3600 mobile EADDRINUSE port validation", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects path-bearing ports and preserves numeric port-in-use copy (%s)",
+    async (language) => {
+      const malicious = {
+        code: "EADDRINUSE",
+        port: "ENOENT: open '/run/mock-host/daemon.sock' at ipc.js:142",
+      };
+      const mounted = await mountPage({
+        language,
+        initialState: makeState({
+          running: false,
+          error: malicious as unknown as MobileCompanionState["error"],
+        }),
+      });
+      const banner = document.getElementById("error-banner")!;
+      const live = document.getElementById("live-status")!;
+      expect(`${banner.textContent} ${live.textContent}`).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|ipc\.js/,
+      );
+      expect(banner.textContent).toBe(
+        language === "zh-CN"
+          ? "\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002"
+          : "Action failed. Please try again.",
+      );
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: {
+            code: "EADDRINUSE",
+            port: 48210,
+          } as unknown as MobileCompanionState["error"],
+        }),
+      );
+      expect(banner.textContent).toContain("48210");
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: {
+            code: "EADDRINUSE",
+            port: "48210",
+          } as unknown as MobileCompanionState["error"],
+        }),
+      );
+      expect(banner.textContent).toContain("48210");
+    },
+  );
+});
+
+describe("#3672 nested malformed mobile companion payload hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "normalizes non-string customHost, address entries, and pairing.pin without polluting currentState (%s)",
+    async (language) => {
+      const consoleErrors: unknown[] = [];
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation((...args: unknown[]) => consoleErrors.push(args));
+      const mounted = await mountPage({ language });
+
+      const malformedNested = makeState({
+        config: {
+          enabled: true,
+          port: 48210,
+          advertiseMdns: true,
+          tls: true,
+          customHost: 12345 as unknown as string,
+        },
+        addresses: {
+          lan: [123, null, "192.168.1.42"] as unknown as string[],
+          tailscale: [{ bad: true }, "100.64.12.8"] as unknown as string[],
+        },
+        pairing: {
+          pairId: "pair_1",
+          pin: null as unknown as string,
+          pairingUri: "lingerx://pair?v=1",
+          qrSvg: SAMPLE_QR_SVG,
+          expiresAt: Date.now() + 300_000,
+        },
+      });
+
+      expect(() => mounted.pushState(malformedNested)).not.toThrow();
+
+      const addressesText =
+        document.getElementById("addresses")?.textContent ?? "";
+      expect(addressesText).toContain("https://192.168.1.42:48210");
+      expect(addressesText).toContain("https://100.64.12.8:48210");
+      expect(addressesText).not.toContain("12345");
+      expect(addressesText).not.toContain("[object Object]");
+      expect(document.getElementById("pin-display")?.textContent).toBe("");
+      const pinRow = document.getElementById("pin-display")?.parentElement;
+      const copyPinBtn = document.getElementById(
+        "copy-pin-btn",
+      ) as HTMLButtonElement;
+      expect(pinRow?.classList.contains("hidden")).toBe(true);
+      expect(copyPinBtn.classList.contains("hidden")).toBe(true);
+      expect(copyPinBtn.disabled).toBe(true);
+      expect(
+        (document.getElementById("input-custom-host") as HTMLInputElement)
+          .value,
+      ).toBe("");
+
+      // Subsequent null state push and control sync must not throw from polluted state.
+      expect(() =>
+        mounted.pushState(null as unknown as MobileCompanionState),
+      ).not.toThrow();
+      const customHostInput = document.getElementById(
+        "input-custom-host",
+      ) as HTMLInputElement;
+      customHostInput.value = "next.tailnet.ts.net";
+      expect(() =>
+        customHostInput.dispatchEvent(new Event("input", { bubbles: true })),
+      ).not.toThrow();
+      expect(
+        document.getElementById("toggle-enabled")?.hasAttribute("disabled"),
+      ).toBe(false);
+
+      // Recovery with a valid state restores PIN formatting, PIN row visibility, and customHost.
+      expect(() => mounted.pushState(makeState())).not.toThrow();
+      expect(document.getElementById("pin-display")?.textContent).toBe(
+        "482 910",
+      );
+      expect(pinRow?.classList.contains("hidden")).toBe(false);
+      expect(copyPinBtn.classList.contains("hidden")).toBe(false);
+      expect(copyPinBtn.disabled).toBe(false);
+      expect(consoleErrors).toHaveLength(0);
+      consoleError.mockRestore();
+    },
+  );
+});

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -945,5 +946,337 @@ func TestStreamManagerExpiresOnRelayPhoneRevocation(t *testing.T) {
 				t.Fatalf("expected StreamManager to stop after 1 revoked dial, got %d", got)
 			}
 		})
+	}
+}
+
+func TestRunPresentationTrackerEvictsLRUBeyondCap(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"event_ordinal":1,"type":"step","title":"ok"}],"published_through_ordinal":1}`))
+	}))
+	defer ts.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	tracker := realtime.NewRunPresentationTracker(client, nil)
+	ctx := context.Background()
+
+	// Fill to the 64-run cap.
+	for i := 1; i <= 64; i++ {
+		runID := fmt.Sprintf("run_%03d", i)
+		if err := tracker.SyncRun(ctx, "room_1", runID); err != nil {
+			t.Fatalf("SyncRun(%s): %v", runID, err)
+		}
+		if got := tracker.LastOrdinal(runID); got != 1 {
+			t.Fatalf("LastOrdinal(%s) = %d, want 1", runID, got)
+		}
+	}
+
+	// Touch run_001 so it becomes MRU and run_002 becomes LRU.
+	if err := tracker.SyncRun(ctx, "room_1", "run_001"); err != nil {
+		t.Fatalf("SyncRun(run_001 touch): %v", err)
+	}
+
+	// Inserting run_065 must evict run_002 while keeping run_001 and run_065.
+	if err := tracker.SyncRun(ctx, "room_1", "run_065"); err != nil {
+		t.Fatalf("SyncRun(run_065): %v", err)
+	}
+	if got := tracker.LastOrdinal("run_002"); got != 0 {
+		t.Fatalf("expected LRU run_002 to be evicted (ordinal 0), got %d", got)
+	}
+	if got := tracker.LastOrdinal("run_001"); got != 1 {
+		t.Fatalf("expected recently touched run_001 to stay tracked (ordinal 1), got %d", got)
+	}
+	if got := tracker.LastOrdinal("run_065"); got != 1 {
+		t.Fatalf("expected new run_065 to be tracked (ordinal 1), got %d", got)
+	}
+
+	// Concurrent SyncRun + LastOrdinal calls stay race-free and keep old entries evicted.
+	var wg sync.WaitGroup
+	for i := 66; i <= 110; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("run_%03d", idx)
+			_ = tracker.SyncRun(ctx, "room_1", id)
+			_ = tracker.LastOrdinal(id)
+		}(i)
+	}
+	wg.Wait()
+
+	trackedCount := 0
+	for i := 1; i <= 110; i++ {
+		if tracker.LastOrdinal(fmt.Sprintf("run_%03d", i)) > 0 {
+			trackedCount++
+		}
+	}
+	if trackedCount > 64 {
+		t.Fatalf("expected tracked runs bounded to <= 64, got %d", trackedCount)
+	}
+}
+
+func TestVoiceSessionStreamRunOnceUnblocksOnContextCancel(t *testing.T) {
+	t.Parallel()
+	releaseServer := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: voice.ready\ndata: {}\n\n"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		// Deliberately ignore r.Context().Done() to simulate an idle/non-responsive
+		// stream where only client-side resp.Body.Close() unblocks ReadSSE.
+		<-releaseServer
+	}))
+	defer func() {
+		close(releaseServer)
+		ts.Close()
+	}()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	readyCh := make(chan struct{}, 1)
+	vs := realtime.NewVoiceSessionStream(client, "vs_cancel", realtime.VoiceStreamCallbacks{
+		OnReady: func() {
+			select {
+			case readyCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- vs.RunOnce(ctx)
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for voice.ready")
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled when RunOnce is canceled while idle, got %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("VoiceSessionStream.RunOnce did not unblock promptly on context cancellation")
+	}
+
+	// Clean server EOF while ctx is still active must still return nil.
+	eofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: voice.ready\ndata: {}\n\n"))
+	}))
+	defer eofSrv.Close()
+
+	eofClient, err := api.NewClient(api.ClientConfig{
+		BaseURL:        eofSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(eof): %v", err)
+	}
+	var eofReady atomic.Bool
+	eofVS := realtime.NewVoiceSessionStream(eofClient, "vs_eof", realtime.VoiceStreamCallbacks{
+		OnReady: func() { eofReady.Store(true) },
+	})
+	if err := eofVS.RunOnce(context.Background()); err != nil {
+		t.Fatalf("expected nil on clean server EOF with active ctx, got %v", err)
+	}
+	if !eofReady.Load() {
+		t.Fatal("expected voice.ready callback before clean EOF")
+	}
+}
+
+func TestVoiceSessionStreamRunOnceCancelOverRelayAlwaysReturnsContextCanceled(t *testing.T) {
+	t.Parallel()
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		wire := relaytransport.NewWSWire(conn)
+		defer wire.Close(relaytransport.CloseNormal, "")
+
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: relaytransport.CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    relaytransport.Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil || wire.Write(r.Context(), second) != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, recvCipher, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcomeRaw, _ := json.Marshal(relaytransport.WelcomePayload{Type: "welcome", PhoneID: "phone_voice_cancel"})
+		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
+			return
+		}
+
+		sendFrame := func(kind relaytransport.FrameType, stream uint32, payload []byte) error {
+			encoded, err := relaytransport.EncodeFrame(kind, stream, payload)
+			if err != nil {
+				return err
+			}
+			ct, err := sendCipher.Encrypt(nil, nil, encoded)
+			if err != nil {
+				return err
+			}
+			return wire.Write(r.Context(), ct)
+		}
+
+		for {
+			ct, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			plain, err := recvCipher.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			f, err := relaytransport.DecodeFrame(plain)
+			if err != nil {
+				return
+			}
+			if f.Kind == relaytransport.FrameRequest {
+				var reqHead relaytransport.RequestHead
+				_ = json.Unmarshal(f.Payload, &reqHead)
+				respHead, _ := json.Marshal(relaytransport.ResponseHead{
+					Status:  http.StatusOK,
+					Headers: map[string][]string{"Content-Type": {"text/event-stream"}},
+				})
+				if err := sendFrame(relaytransport.FrameResponse, f.Stream, respHead); err != nil {
+					return
+				}
+				if err := sendFrame(relaytransport.FrameData, f.Stream, []byte("event: voice.ready\ndata: {}\n\n")); err != nil {
+					return
+				}
+				if strings.Contains(reqHead.Path, "vs_relay_eof") {
+					if err := sendFrame(relaytransport.FrameEnd, f.Stream, nil); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client, err := api.NewClient(api.ClientConfig{
+		Mode:            api.AuthModeRelay,
+		LANNoiseURLs:    []string{wsURL},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	const iterations = 50
+	for i := range iterations {
+		readyCh := make(chan struct{}, 1)
+		vs := realtime.NewVoiceSessionStream(client, "vs_relay_cancel", realtime.VoiceStreamCallbacks{
+			OnReady: func() {
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- vs.RunOnce(ctx)
+		}()
+
+		select {
+		case <-readyCh:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("iter %d: timed out waiting for voice.ready", i)
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("iter %d: RunOnce returned %v after cancel over relay, want context.Canceled", i, runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: RunOnce did not unblock promptly on cancel over relay", i)
+		}
+	}
+
+	// Clean server EOF over relay while ctx.Err() == nil must preserve nil return.
+	var relayEOFReady atomic.Bool
+	eofVS := realtime.NewVoiceSessionStream(client, "vs_relay_eof", realtime.VoiceStreamCallbacks{
+		OnReady: func() { relayEOFReady.Store(true) },
+	})
+	if err := eofVS.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce clean relay EOF returned %v, want nil", err)
+	}
+	if !relayEOFReady.Load() {
+		t.Fatal("expected voice.ready callback before clean relay EOF")
 	}
 }

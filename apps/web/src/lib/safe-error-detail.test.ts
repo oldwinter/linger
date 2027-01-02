@@ -17,10 +17,14 @@ describe("formatSafeUiError", () => {
       new URIError("URI malformed"),
       new EvalError("eval failure"),
       new AggregateError([new Error("inner")], "Multiple errors"),
+      new DOMException("The operation was aborted.", "AbortError"),
+      new DOMException("Quota exceeded.", "QuotaExceededError"),
+      new DOMException("Benign looking text inside DOMException"),
       { message: "Looks safe", name: "TypeError" },
       { message: "Looks safe", name: "ReferenceError" },
       { message: "Looks safe", name: "SyntaxError" },
       { message: "Looks safe", name: "RangeError" },
+      { message: "Looks safe", name: "DOMException" },
     ];
 
     for (const error of nativeErrors) {
@@ -111,13 +115,74 @@ describe("formatSafeUiError", () => {
     }
   });
 
+  it("rejects loopback and private network URLs, credential headers/tokens, and bare syscall or POSIX net errors", () => {
+    const unsafeMessages = [
+      'Post "http://127.0.0.1:9400/rpc": context deadline exceeded',
+      'Get "http://[::1]:8080/health": EOF',
+      'Post "https://localhost:3000/v0/internal": context canceled',
+      'Get "http://0.0.0.0:8080/readyz": EOF',
+      'Post "http://10.0.1.5:5432/query": failed',
+      'Get "http://192.168.1.42:9000/rpc": timeout',
+      'Post "http://172.16.0.1/metrics": failed',
+      'Post "http://172.31.255.254:8080/rpc": failed',
+      "ws://127.0.0.1:7880/rtc disconnected",
+      "Upstream auth failed: Authorization: Bearer sk-ant-api03-secret123456789",
+      "Request failed: Proxy-Authorization: Basic dXNlcjpwYXNz",
+      "Header X-Api-Key: secret_key_987654 rejected",
+      "Cookie: sid=secret-session-cookie-123",
+      "Set-Cookie: session=abc123; HttpOnly",
+      "Upstream token Bearer ghp_secretExampleToken123456 expired",
+      "syscall open failed: connect: connection refused",
+      "syscall: 'connect'",
+      "syscall connect",
+      "syscall read",
+      "errno: -111, syscall: 'connect'",
+      '{"errno": -111, "syscall": "connect"}',
+      "connect ECONNREFUSED",
+      "connect: connection refused",
+      "connect: connection reset by peer",
+      "dial tcp 10.0.0.1:5432: i/o timeout",
+      "Dial Unix /tmp/daemon.sock: failed",
+      "syscall.ECONNREFUSED",
+    ];
+
+    for (const message of unsafeMessages) {
+      expect(hasUnsafeErrorDetail(message), message).toBe(true);
+      expect(
+        formatSafeUiError(
+          new TeamHubError({
+            code: "UPSTREAM_UNAVAILABLE",
+            message,
+            status: 502,
+          }),
+          fallback,
+        ),
+        message,
+      ).toBe(fallback);
+      expect(formatSafeUiError(new Error(message), fallback), message).toBe(
+        fallback,
+      );
+      expect(formatSafeUiError({ message }, fallback), message).toBe(fallback);
+    }
+  });
+
   it("preserves clean legitimate user-facing domain messages from Error, TeamHubError, and plain objects", () => {
     const safeMessages = [
       "Invalid current password",
+      "Invalid password",
+      "\u5f53\u524d\u5bc6\u7801\u4e0d\u6b63\u786e",
       "Skill already installed",
       "Email already in use",
       "Skill binding version conflict.",
       "Previous Revision is unavailable.",
+      "Connection refused by workspace policy",
+      "External MCP server URLs must use https://.",
+      "Bearer token is expired.",
+      "The syscall failed",
+      "The syscall timed out.",
+      "Syscall policy rejected this request.",
+      "Visit https://docs.example.com/setup for help.",
+      "Upstream http://172.32.0.1/status returned 503",
     ];
 
     for (const message of safeMessages) {

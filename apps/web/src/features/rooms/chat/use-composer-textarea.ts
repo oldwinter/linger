@@ -45,6 +45,10 @@ import {
   syncFocusedPreviewStripVisibility,
 } from "./composer-viewport-budget";
 import type { MessageComposerHandle } from "./message-composer";
+import {
+  DISCARDED_DRAFT_MIN_CHARS,
+  type DiscardedDraftPayload,
+} from "./draft-recovery-lingerx/draft-recovery-store";
 import { translate } from "@/i18n/language";
 import { chatMessages } from "./chat.messages";
 import type { ComposerAttachments } from "./use-composer-attachments";
@@ -66,6 +70,7 @@ export interface ComposerTextareaInput {
   customHeight?: number | null;
   draft: ComposerDraft;
   insertion: ComposerReferenceInsertion;
+  onCaptureDiscardedDraft?: (payload: DiscardedDraftPayload) => void;
   picker: ComposerPicker;
   quoteReply: ComposerQuoteReply;
   ref: ForwardedRef<MessageComposerHandle>;
@@ -106,6 +111,7 @@ export function useComposerTextarea({
     visibleBody,
   },
   insertion: { insertEveryoneMentionAtCursor, insertMentionAtCursor },
+  onCaptureDiscardedDraft,
   picker: { closePicker, mentionQuery, rearviewComposer, slashPickerOpen },
   quoteReply: { stageQuoteReply, stagedQuoteReply },
   ref,
@@ -231,6 +237,29 @@ export function useComposerTextarea({
     textareaRef,
     voiceModeEntered,
   ]);
+  function clearDraft() {
+    onCaptureDiscardedDraft?.({
+      body: bodyRef.current,
+      documentContexts: [...documentContexts],
+      documentReferences: [...selectedDocumentsRef.current],
+      mentions: [...selectedMentionsRef.current],
+      mentionTokens: { ...selectedMentionTokensRef.current },
+      skillReferences: [...selectedSkillsRef.current],
+    });
+    blockQuote.remove();
+    rearviewComposer.clearAttachedEntries();
+    setDocumentContexts([]);
+    updateBody("", []);
+    setAttachmentError(null);
+    setMessageError(null);
+    updateSelectedFiles(() => []);
+    attachmentIntentKeyRef.current = undefined;
+    closePicker();
+    selectedMentionsRef.current = [];
+    selectedMentionTokensRef.current = {};
+    selectedDocumentsRef.current = [];
+    selectedSkillsRef.current = [];
+  }
   useImperativeHandle(ref, () => ({
     submitDraft,
     addFiles,
@@ -245,21 +274,7 @@ export function useComposerTextarea({
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
     },
-    clearDraft: () => {
-      blockQuote.remove();
-      rearviewComposer.clearAttachedEntries();
-      setDocumentContexts([]);
-      updateBody("", []);
-      setAttachmentError(null);
-      setMessageError(null);
-      updateSelectedFiles(() => []);
-      attachmentIntentKeyRef.current = undefined;
-      closePicker();
-      selectedMentionsRef.current = [];
-      selectedMentionTokensRef.current = {};
-      selectedDocumentsRef.current = [];
-      selectedSkillsRef.current = [];
-    },
+    clearDraft,
     focus: (options) => {
       const textarea = textareaRef.current;
       textarea?.focus(options);
@@ -272,6 +287,21 @@ export function useComposerTextarea({
       insertMentionAtCursor(actor, { focus: false }),
     replaceAttachment,
     replaceBody: (nextBody) => {
+      const previousBody = bodyRef.current;
+      if (
+        nextBody !== previousBody &&
+        previousBody.trim().length >= DISCARDED_DRAFT_MIN_CHARS
+      ) {
+        onCaptureDiscardedDraft?.({
+          body: previousBody,
+          documentContexts: [...documentContexts],
+          documentReferences: [...selectedDocumentsRef.current],
+          mentions: [...selectedMentionsRef.current],
+          mentionTokens: { ...selectedMentionTokensRef.current },
+          replacedBody: nextBody,
+          skillReferences: [...selectedSkillsRef.current],
+        });
+      }
       closePicker();
       pendingCaretRef.current = nextBody.length;
       updateBody(nextBody);
@@ -343,6 +373,7 @@ export function useComposerTextarea({
     customHeight,
     attachmentLayoutKey,
   );
+  return clearDraft;
 }
 
 export function syncComposerHighlightScroll(

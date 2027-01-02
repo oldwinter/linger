@@ -3,6 +3,7 @@ package privacy
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -59,7 +60,8 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 	span := raw[start:closeQuote]
 	var inBuf [4096]byte
 	var outBuf [4096]byte
-	out := make([]byte, 0, len(span))
+	var out strings.Builder
+	out.Grow(len(span))
 	outLen := 0
 	off := 0
 	inLen := 0
@@ -81,15 +83,49 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 		}
 		j := 0
 		for j < limit {
-			if outLen > len(outBuf)-8 {
-				out = append(out, outBuf[:outLen]...)
+			if outLen >= len(outBuf)-8 {
+				out.Write(outBuf[:outLen])
 				outLen = 0
 			}
 			c := inBuf[j]
-			if c >= 0x20 && c < utf8.RuneSelf && c != '\\' {
-				outBuf[outLen] = c
-				outLen++
-				j++
+			if cleanJSONUnescPlainClass3668[c] != 0 {
+				maxCopy := len(outBuf) - 8 - outLen
+				runLim := limit
+				if j+maxCopy < runLim {
+					runLim = j + maxCopy
+				}
+				for j+4 <= runLim {
+					c0, c1, c2, c3 := inBuf[j], inBuf[j+1], inBuf[j+2], inBuf[j+3]
+					if (cleanJSONUnescPlainClass3668[c0] & cleanJSONUnescPlainClass3668[c1] &
+						cleanJSONUnescPlainClass3668[c2] & cleanJSONUnescPlainClass3668[c3]) == 0 {
+						break
+					}
+					outBuf[outLen] = c0
+					outBuf[outLen+1] = c1
+					outBuf[outLen+2] = c2
+					outBuf[outLen+3] = c3
+					outLen += 4
+					j += 4
+				}
+				for j < runLim {
+					ch := inBuf[j]
+					if cleanJSONUnescPlainClass3668[ch] == 0 {
+						break
+					}
+					outBuf[outLen] = ch
+					outLen++
+					j++
+				}
+				if j < limit && outLen < len(outBuf)-8 && inBuf[j] == 0xe2 && j+2 < inLen {
+					b1, b2 := inBuf[j+1], inBuf[j+2]
+					if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf {
+						outBuf[outLen] = 0xe2
+						outBuf[outLen+1] = b1
+						outBuf[outLen+2] = b2
+						outLen += 3
+						j += 3
+					}
+				}
 				continue
 			}
 			if c < 0x20 {
@@ -171,9 +207,9 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 		}
 	}
 	if outLen > 0 {
-		out = append(out, outBuf[:outLen]...)
+		out.Write(outBuf[:outLen])
 	}
-	return string(out), closeQuote + 1, true, nil
+	return out.String(), closeQuote + 1, true, nil
 }
 
 // writeCanonicalJSONStringEscapedFast3432 accelerates large (>=2 KiB) JSON
@@ -197,19 +233,44 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		}
 		c := s[i]
 		if c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' {
-				maxRun := min(n, i+(len(outBuf)-8-outLen))
-				outBuf[outLen] = c
-				outLen++
-				i++
-				for i < maxRun {
+			if cleanJSONASCIIClass3668[c] != 0 {
+				maxCopy := len(outBuf) - 8 - outLen
+				runLim := n
+				if i+maxCopy < runLim {
+					runLim = i + maxCopy
+				}
+				for i+4 <= runLim {
+					c0, c1, c2, c3 := s[i], s[i+1], s[i+2], s[i+3]
+					if (cleanJSONASCIIClass3668[c0] & cleanJSONASCIIClass3668[c1] &
+						cleanJSONASCIIClass3668[c2] & cleanJSONASCIIClass3668[c3]) == 0 {
+						break
+					}
+					outBuf[outLen] = c0
+					outBuf[outLen+1] = c1
+					outBuf[outLen+2] = c2
+					outBuf[outLen+3] = c3
+					outLen += 4
+					i += 4
+				}
+				for i < runLim {
 					ch := s[i]
-					if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
+					if cleanJSONASCIIClass3668[ch] == 0 {
 						break
 					}
 					outBuf[outLen] = ch
 					outLen++
 					i++
+				}
+				if i < n && outLen < len(outBuf)-8 && s[i] == 0xe2 && i+2 < n {
+					b1, b2 := s[i+1], s[i+2]
+					if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+						!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
+						outBuf[outLen] = 0xe2
+						outBuf[outLen+1] = b1
+						outBuf[outLen+2] = b2
+						outLen += 3
+						i += 3
+					}
 				}
 				continue
 			}
@@ -244,6 +305,18 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 			i++
 			continue
 		}
+		if c == 0xe2 && i+2 < n {
+			b1, b2 := s[i+1], s[i+2]
+			if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+				!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
+				outBuf[outLen] = c
+				outBuf[outLen+1] = b1
+				outBuf[outLen+2] = b2
+				outLen += 3
+				i += 3
+				continue
+			}
+		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
 			outLen += copy(outBuf[outLen:], `\ufffd`)
@@ -266,4 +339,56 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		buf.Write(outBuf[:outLen])
 	}
 	return true
+}
+
+// validateUnescapedJSONStringFast3595 validates large (>=4 KiB) unescaped
+// non-ASCII JSON string bytes through a 4 KiB stack buffer with an inline
+// 3-byte U+2000..U+2FFF (0xe2 0x80..0xbf 0x80..0xbf) fast path, avoiding
+// per-byte heap raceread instrumentation under Go -race.
+func validateUnescapedJSONStringFast3595(rawSpan []byte) (string, bool, error) {
+	if len(rawSpan) < fastStrictJSONMinBytes3338 {
+		return "", false, nil
+	}
+	var inBuf [4096]byte
+	off := 0
+	inLen := 0
+	for {
+		if off < len(rawSpan) && inLen < len(inBuf) {
+			cp := copy(inBuf[inLen:], rawSpan[off:])
+			inLen += cp
+			off += cp
+		}
+		if inLen == 0 {
+			return string(rawSpan), true, nil
+		}
+		lim := inLen
+		if off < len(rawSpan) {
+			lim = inLen - 4
+		}
+		j := 0
+		for j < lim {
+			c := inBuf[j]
+			if c >= 0x20 && c < utf8.RuneSelf {
+				j++
+				continue
+			}
+			if c < 0x20 {
+				return "", true, errors.New("invalid control character in JSON string")
+			}
+			if c == 0xe2 && j+2 < inLen && inBuf[j+1] >= 0x80 && inBuf[j+1] <= 0xbf && inBuf[j+2] >= 0x80 && inBuf[j+2] <= 0xbf {
+				j += 3
+				continue
+			}
+			r, size := utf8.DecodeRune(inBuf[j:inLen])
+			if r == utf8.RuneError && size == 1 {
+				return "", false, nil
+			}
+			j += size
+		}
+		rem := inLen - j
+		if rem > 0 {
+			copy(inBuf[:rem], inBuf[j:inLen])
+		}
+		inLen = rem
+	}
 }

@@ -21,10 +21,12 @@ import type { DecisionMessageCard } from "../room-message-card-contract";
 import { approvalUxMessages } from "./approval-ux.messages";
 import {
   getActiveApprovalCard,
+  getDockedApprovalDecision,
   isApprovalUxHostActive,
   isRoomKeyboardShortcutsEligible,
   makeApprovalUxScopeKey,
   removePendingApprovalCard,
+  setApprovalCardInViewport,
   subscribeApprovalUxScope,
   upsertPendingApprovalCard,
   type ApprovalShortcutAction,
@@ -53,10 +55,11 @@ const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
   "runtime_permission",
 ]);
 
-function isPendingDecidableApprovalCard(
+export function isPendingDecidableApprovalCard(
   card: DecisionMessageCard,
   currentActorId?: string,
   roomMemberDecisionAllowed?: boolean,
+  now: number = Date.now(),
 ): boolean {
   if (!APPROVAL_CARD_KINDS.has(card.kind)) return false;
   if (card.status !== "pending") return false;
@@ -76,7 +79,7 @@ function isPendingDecidableApprovalCard(
   if (!authorized) return false;
   if (card.expires_at) {
     const parsed = Date.parse(card.expires_at);
-    if (Number.isFinite(parsed) && parsed <= Date.now()) {
+    if (Number.isFinite(parsed) && parsed <= now) {
       return false;
     }
   }
@@ -171,6 +174,7 @@ function useApprovalCardRegistration({
             actionsRef.current[index]?.invoke();
           },
           kind: action.kind,
+          caption: action.caption,
           opensSecondConfirm: action.opensSecondConfirm,
         }))
       : [];
@@ -200,6 +204,44 @@ function useApprovalCardRegistration({
     scopeKey,
     secondConfirmOpen,
   ]);
+
+  // Report whether the inline card is at least half visible so the docked
+  // card stays hidden while the reader can already see these actions.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (
+      !guardEnabled ||
+      !container ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+    const visibleTargets = new Set<Element>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const rootHeight = entry.rootBounds?.height ?? Infinity;
+          const visible =
+            entry.isIntersecting &&
+            (entry.intersectionRatio >= 0.5 ||
+              entry.intersectionRect.height >= rootHeight / 2);
+          if (visible) visibleTargets.add(entry.target);
+          else visibleTargets.delete(entry.target);
+        }
+        setApprovalCardInViewport(
+          scopeKey,
+          cardDecisionId,
+          visibleTargets.size > 0,
+        );
+      },
+      { threshold: [0, 0.5, 1] },
+    );
+    for (const child of container.children) observer.observe(child);
+    return () => {
+      observer.disconnect();
+      setApprovalCardInViewport(scopeKey, cardDecisionId, false);
+    };
+  }, [cardDecisionId, cardVersion, containerRef, guardEnabled, scopeKey]);
 }
 
 /**
@@ -247,6 +289,10 @@ export function ApprovalUxCardProvider({
     () => isRoomKeyboardShortcutsEligible(scopeKey),
     [scopeKey],
   );
+  const getDockedCardId = useCallback(
+    () => getDockedApprovalDecision(scopeKey),
+    [scopeKey],
+  );
 
   const hostActive = useSyncExternalStore(
     subscribe,
@@ -262,6 +308,11 @@ export function ApprovalUxCardProvider({
     subscribe,
     getKeyboardEligible,
     getKeyboardEligible,
+  );
+  const dockedCardId = useSyncExternalStore(
+    subscribe,
+    getDockedCardId,
+    getDockedCardId,
   );
 
   const active = forceActive || hostActive;
@@ -411,7 +462,7 @@ export function ApprovalUxCardProvider({
       const nextSignature = actions
         .map(
           (action) =>
-            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}`,
+            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}|${action.caption ?? ""}`,
         )
         .join("\0");
       setActionsSignature((prev) =>
@@ -441,6 +492,7 @@ export function ApprovalUxCardProvider({
     hostActive &&
     keyboardEligible &&
     activeCardId === card.decision_id &&
+    dockedCardId !== card.decision_id &&
     !cooldownActive &&
     !requiresExpandBeforeApprove &&
     !secondConfirmOpen &&

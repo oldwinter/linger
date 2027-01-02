@@ -117,6 +117,8 @@ function mountCapsulePage(options?: {
       stateListener?.(payload as GlobalDictationCapsulePayload),
     pushLanguage: (lang: "en" | "zh-CN") =>
       langListener?.(resolvePageMessages(globalDictationCapsuleMessages, lang)),
+    pushRawLanguage: (payload: unknown) =>
+      langListener?.(payload as ResolvedPageMessages),
     reinitScript: () => {
       // Re-run only the capsule controller IIFE without redeclaring messages.html top-level consts.
       const capsuleScript =
@@ -438,7 +440,8 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
       }),
     );
     const noticeEl = document.getElementById("notice")!;
-    expect(noticeEl.textContent).toBe(unsafeNotice);
+    expect(noticeEl.textContent).toBe(zh.noticeAsrUnavailable);
+    expect(noticeEl.textContent).not.toContain(unsafeNotice);
     expect(noticeEl.querySelector("img")).toBeNull();
   });
 
@@ -483,5 +486,136 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
     expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
     expect(document.getElementById("copy-btn")?.textContent).toBe("Copy");
     expect(document.getElementById("cancel-btn")?.textContent).toBe("Esc");
+  });
+});
+
+describe("#3600 dictation notice sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "ignores whitespace-only notice messages (%s)",
+    (language) => {
+      const page = mountCapsulePage({ language });
+      page.pushState(
+        samplePayload({
+          noticeCode: "" as never,
+          noticeMessage: "   ",
+          blockedReason: null,
+        }),
+      );
+      expect(document.getElementById("notice")?.textContent).toBe("");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps unknown notice details out of the capsule while preserving known copy (%s)",
+    (language) => {
+      const leak =
+        "ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at dictation/ipc.js:142";
+      const page = mountCapsulePage({ language });
+      page.pushState(
+        samplePayload({
+          expanded: true,
+          noticeCode: "INTERNAL_ERROR" as never,
+          noticeMessage: leak,
+        }),
+      );
+      const notice = document.getElementById("notice")!;
+      expect(notice.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      page.pushState(
+        samplePayload({
+          expanded: true,
+          noticeCode: "unknown_notice" as never,
+          noticeMessage: leak,
+        }),
+      );
+      expect(notice.textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      page.pushState(samplePayload({ noticeCode: "no_editable_target" }));
+      expect(notice.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.globalDictationCapsule.noticeNoEditableTarget
+          : "No editable text field was detected. Copy your last dictation from memory.",
+      );
+    },
+  );
+});
+
+describe("#3710 global dictation capsule BCP-47 and non-empty catalog hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs in localized mode (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const page = mountCapsulePage({ language });
+      page.pushState(samplePayload({ expanded: false }));
+
+      const expectedExpand =
+        language === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand";
+      const validOther = resolvePageMessages(
+        globalDictationCapsuleMessages,
+        otherLanguage,
+      ).messages;
+
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        {
+          language: otherLanguage,
+          messages: { expandAction: ["zh_CN", "Expand"] },
+        },
+      ]) {
+        expect(() => page.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        expectedExpand,
+      );
+
+      page.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand",
+      );
+    },
+  );
+
+  it("enforces identical BCP-47 and non-empty catalog guards in standalone mode", () => {
+    const page = mountCapsulePage({ standalone: true, language: "en" });
+    page.pushState(samplePayload({ expanded: false }));
+
+    const validZh = resolvePageMessages(
+      globalDictationCapsuleMessages,
+      "zh-CN",
+    ).messages;
+    for (const bad of [
+      null,
+      { language: "zh_CN", messages: validZh },
+      { language: "zh-CN", messages: {} },
+      { language: "zh-CN", messages: Object.create(null) },
+      { language: "zh-CN", messages: { expandAction: ["zh_CN", "Expand"] } },
+      { language: "zh-CN", messages: { expandAction: 42 } },
+    ]) {
+      expect(() => page.pushRawLanguage(bad)).not.toThrow();
+    }
+
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+
+    page.pushRawLanguage({ language: "zh-cn", messages: validZh });
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.getElementById("expand-btn")?.textContent).toBe(
+      zhCN.globalDictationCapsule.expandAction,
+    );
   });
 });

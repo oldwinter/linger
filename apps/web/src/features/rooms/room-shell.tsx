@@ -45,7 +45,6 @@ import {
 } from "@/features/desktop-update/desktop-update-entry";
 import { SetupTelemetryEntry } from "@/features/setup-telemetry/setup-telemetry-entry";
 import { isTowerHash } from "@/features/live-studio/studio-hash";
-import { authMessages } from "@/features/auth/auth.messages";
 import { setCleanupScope } from "./safe-cleanup-lingerx/cleanup-session";
 import { useLogout } from "@/features/auth/use-logout";
 
@@ -91,7 +90,6 @@ import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
-import { EngineeringRouteBanner } from "./interface-mode/engineering-route-banner";
 import { ComposerTools } from "./interface-mode/mode-controls";
 import { useActionCenterShortcut } from "./action-center-shortcut";
 import {
@@ -119,12 +117,15 @@ import { RoomShellBridges } from "./room-shell-bridges";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
 
 import { VoiceModeSessionProvider } from "./chat/voice-mode/voice-mode-session";
+import {
+  ShellDemotedEngineeringChip,
+  ShellTopBannerHost,
+  useShellBannerArbitration,
+} from "./chat/composer-arbiter-lingerx/shell-banner-host";
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
-import { roomSurfaceMessages } from "./room-surface.messages";
-import { WrappedBanner } from "../wrapped-lingerx/wrapped-banner-slot";
 import {
   AuthenticatedRouteLoading,
   RoomNavigationLoading,
@@ -156,7 +157,6 @@ import {
   VoiceModeWindowHost,
   RecordingWindowHost,
 } from "./voice-control/room-voice-windows";
-import { VoiceCallCapsuleHost } from "./chat/voice-mode/voice-call-capsule-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const PocketNoteHost = lazy(() =>
@@ -1207,6 +1207,18 @@ function RoomShellContent({
   const settingsOpen =
     location.pathname === `/t/${tenantId}/settings` ||
     location.pathname.startsWith(`/t/${tenantId}/settings/`);
+  const shellBannerArbitration = useShellBannerArbitration({
+    carriedMeeting: Boolean(carriedMeeting),
+    hasConnectComputer: Boolean(onConnectComputer),
+    hasLogoutError: Boolean(logout.error),
+    pathname: location.pathname,
+    search: location.search,
+    settingsOpen,
+    simpleMode,
+    tenantId,
+  });
+  const demotedEngineeringNotice =
+    shellBannerArbitration.demotedBanners.includes("engineering_mode");
   const pendingPathname = navigation.location?.pathname;
   const changingPage =
     navigation.state !== "idle" &&
@@ -1331,44 +1343,15 @@ function RoomShellContent({
                 ) : null}
                 <div className="contents" data-arrival-top-slot="" />
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-                  {settingsOpen ? null : (
-                    <EngineeringRouteBanner tenantId={tenantId} />
-                  )}
-                  <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
-                  <WrappedBanner />
-                  {onConnectComputer ? (
-                    <div
-                      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
-                      role="status"
-                    >
-                      <span>{t(roomSurfaceMessages.readOnlyModeBanner)}</span>
-                      <Button
-                        onClick={onConnectComputer}
-                        size="compact"
-                        tone="secondary"
-                      >
-                        {t(roomSurfaceMessages.connectComputer)}
-                      </Button>
-                    </div>
-                  ) : null}
-                  {logout.error ? (
-                    <div
-                      className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
-                      role="alert"
-                    >
-                      <span>{t(authMessages.logoutUnconfirmed)}</span>
-                      <Button
-                        data-voice-risk="never"
-                        loading={logout.isPending}
-                        onClick={logout.mutate}
-                        tone="ghost"
-                      >
-                        {logout.isPending
-                          ? t(roomSurfaceMessages.loggingOut)
-                          : t(roomSurfaceMessages.retryLogout)}
-                      </Button>
-                    </div>
-                  ) : null}
+                  <ShellTopBannerHost
+                    activeBanner={shellBannerArbitration.activeBanner}
+                    anotherMeActorId={anotherMeActorId}
+                    logoutError={Boolean(logout.error)}
+                    logoutPending={logout.isPending}
+                    onConnectComputer={onConnectComputer}
+                    onRetryLogout={logout.mutate}
+                    tenantId={tenantId}
+                  />
                   <DesktopBarSlot value={frameTitleSlot}>
                     {changingPage ? (
                       <AuthenticatedRouteLoading
@@ -1395,6 +1378,11 @@ function RoomShellContent({
                   <Suspense fallback={null}>
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
+                ) : null}
+                {demotedEngineeringNotice ? (
+                  <ShellDemotedEngineeringChip
+                    onSwitchToEngineering={() => chooseInterfaceMode("expert")}
+                  />
                 ) : null}
                 <TearOffHost tenantId={tenantId} rooms={tearOffRooms} />
                 <BotFmMiniBar

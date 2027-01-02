@@ -15,40 +15,41 @@ func hasGitPathspecMagic(arg string) bool {
 }
 
 func validateGitPathOperandLexical(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || hasGitPathspecMagic(trimmed) || isUnsafeGitPathOperand(trimmed) {
+	if raw == "" || raw != strings.TrimSpace(raw) || hasGitPathspecMagic(raw) || isUnsafeGitPathOperand(raw) {
 		return false
 	}
-	return !isProtectedPrecheckPath(trimmed)
+	return !isProtectedPrecheckPath(raw)
 }
 
 func validateGitLineRangeSpecLexical(spec string) bool {
+	if spec == "" || spec != strings.TrimSpace(spec) {
+		return false
+	}
 	filePath, ok := extractGitLineRangeFilePath(spec)
 	if !ok {
 		return false
 	}
-	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
+	if filePath == "" || filePath != strings.TrimSpace(filePath) ||
+		filePath == "." || filePath == "./" ||
+		strings.HasSuffix(filePath, "/") || strings.HasSuffix(filePath, `\`) {
 		return false
 	}
-	return validateGitPathOperandLexical(trimmed)
+	return validateGitPathOperandLexical(filePath)
 }
 
 func validateGitPositionalArgLexical(arg string) bool {
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	if arg == "" || arg != strings.TrimSpace(arg) || strings.ContainsRune(arg, '\x00') {
 		return false
 	}
-	if hasGitPathspecMagic(trimmed) || isUnsafeGitPathOperand(trimmed) || isProtectedPrecheckPath(trimmed) {
+	if hasGitPathspecMagic(arg) || isUnsafeGitPathOperand(arg) || isProtectedPrecheckPath(arg) {
 		return false
 	}
-	for rest := trimmed; ; {
+	for rest := arg; ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok {
 			break
 		}
-		if pathPart == "" {
+		if pathPart == "" || pathPart != strings.TrimSpace(pathPart) {
 			return false
 		}
 		if hasGitPathspecMagic(pathPart) || isUnsafeGitPathOperand(pathPart) || isProtectedPrecheckPath(pathPart) {
@@ -96,15 +97,10 @@ func gitOperandHasWorkspaceDiskCollision(resolvedRoot, topLevel, workDir string,
 	if resolvedRoot == "" {
 		return true
 	}
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	if arg == "" || arg != strings.TrimSpace(arg) || strings.ContainsRune(arg, '\x00') {
 		return true
 	}
-	effectiveDir := workDir
-	for _, cDir := range globalCDirs {
-		effectiveDir = filepath.Join(effectiveDir, cDir)
-	}
-	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	resolvedEff, err := resolveConfinedGitEffectiveDir(resolvedRoot, workDir, globalCDirs)
 	if err != nil {
 		return true
 	}
@@ -122,7 +118,7 @@ func gitOperandHasWorkspaceDiskCollision(resolvedRoot, topLevel, workDir string,
 	addDir(topLevel)
 	addDir(resolvedRoot)
 
-	relArg := filepath.FromSlash(trimmed)
+	relArg := filepath.FromSlash(arg)
 	for _, base := range dirs {
 		candidate := filepath.Join(base, relArg)
 		if _, lerr := os.Lstat(candidate); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {

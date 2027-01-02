@@ -169,17 +169,76 @@ func skipPerlBareRegex(s string, start int) (body string, afterFlags int, ok boo
 	return s[start+1:], n, false
 }
 
+type pythonFStrFrame struct {
+	quote      byte
+	triple     bool
+	isRaw      bool
+	inExpr     bool
+	braceDepth int
+}
+
 // normalizePythonCodeForScan strips Python string literals (preserving `{...}`
-// expressions inside f-strings) and `#` comments, folds `\`+`\n` physical line
-// continuations, and collapses horizontal/newline whitespace around `.` so
-// `os . system`, `from os import\\\nsystem as s`, and builtin aliases are
-// analyzed cleanly without false positives on string literals.
+// expressions inside f-strings via a strict single-pass O(N) explicit-stack
+// lexer, preventing O(N^2) recursive blowups on unclosed `f'{'` runs) and `#`
+// comments, folds `\`+`\n` physical line continuations, and collapses
+// horizontal/newline whitespace around `.` so `os . system`,
+// `from os import\\\nsystem as s`, and builtin aliases are analyzed cleanly
+// without false positives on string literals.
 func normalizePythonCodeForScan(code string) string {
 	n := len(code)
 	var b strings.Builder
 	b.Grow(n)
+	stack := make([]pythonFStrFrame, 0, 8)
 	i := 0
 	for i < n {
+		// Inside f-string literal text (outside `{...}` expressions).
+		if len(stack) > 0 && !stack[len(stack)-1].inExpr {
+			f := &stack[len(stack)-1]
+			ch := code[i]
+			if ch == '\\' && i+1 < n {
+				// Only skip escaped backslash or quote; `\{` still starts an
+				// f-string expression in Python (e.g. `f"\{os.system(...)}"`).
+				next := code[i+1]
+				if next == '\\' || next == f.quote || (!f.isRaw && next != '{' && next != '}') {
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+			if f.triple {
+				if i+2 < n && ch == f.quote && code[i+1] == f.quote && code[i+2] == f.quote {
+					stack = stack[:len(stack)-1]
+					b.WriteByte(' ')
+					i += 3
+					continue
+				}
+			} else if ch == f.quote {
+				stack = stack[:len(stack)-1]
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if ch == '{' {
+				if i+1 < n && code[i+1] == '{' {
+					i += 2
+					continue
+				}
+				f.inExpr = true
+				f.braceDepth = 1
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if ch == '}' && i+1 < n && code[i+1] == '}' {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Code mode (top-level or inside an f-string `{...}` expression).
 		ch := code[i]
 		if ch == '#' {
 			for i < n && code[i] != '\n' {
@@ -199,8 +258,29 @@ func normalizePythonCodeForScan(code string) string {
 				continue
 			}
 		}
+		if len(stack) > 0 && stack[len(stack)-1].inExpr {
+			if ch == '{' {
+				stack[len(stack)-1].braceDepth++
+				b.WriteByte(ch)
+				i++
+				continue
+			}
+			if ch == '}' {
+				stack[len(stack)-1].braceDepth--
+				if stack[len(stack)-1].braceDepth == 0 {
+					stack[len(stack)-1].inExpr = false
+					b.WriteByte(' ')
+					i++
+					continue
+				}
+				b.WriteByte(ch)
+				i++
+				continue
+			}
+		}
 		// Check optional string prefix (`r`, `b`, `u`, `f` and 2-char combos).
 		isFStr := false
+		isRaw := false
 		quotePos := -1
 		if ch == '\'' || ch == '"' {
 			quotePos = i
@@ -208,11 +288,13 @@ func normalizePythonCodeForScan(code string) string {
 			(ch == 'f' || ch == 'F' || ch == 'r' || ch == 'R' || ch == 'b' || ch == 'B' || ch == 'u' || ch == 'U') {
 			if i+1 < n && (code[i+1] == '\'' || code[i+1] == '"') {
 				isFStr = ch == 'f' || ch == 'F'
+				isRaw = ch == 'r' || ch == 'R'
 				quotePos = i + 1
 			} else if i+2 < n && (code[i+2] == '\'' || code[i+2] == '"') {
 				c2 := code[i+1]
 				if c2 == 'f' || c2 == 'F' || c2 == 'r' || c2 == 'R' || c2 == 'b' || c2 == 'B' {
 					isFStr = ch == 'f' || ch == 'F' || c2 == 'f' || c2 == 'F'
+					isRaw = ch == 'r' || ch == 'R' || c2 == 'r' || c2 == 'R'
 					quotePos = i + 2
 				}
 			}
@@ -226,82 +308,29 @@ func normalizePythonCodeForScan(code string) string {
 			}
 			b.WriteByte(' ')
 			if isFStr {
-				// Extract `{...}` expressions inside f-strings as code.
-				for j < n {
-					if code[j] == '\\' && j+1 < n {
-						j += 2
-						continue
-					}
-					if triple {
-						if j+2 < n && code[j] == q && code[j+1] == q && code[j+2] == q {
-							j += 3
-							break
-						}
-					} else if code[j] == q {
-						j++
+				stack = append(stack, pythonFStrFrame{
+					quote:  q,
+					triple: triple,
+					isRaw:  isRaw,
+				})
+				i = j
+				continue
+			}
+			for j < n {
+				if code[j] == '\\' && j+1 < n {
+					j += 2
+					continue
+				}
+				if triple {
+					if j+2 < n && code[j] == q && code[j+1] == q && code[j+2] == q {
+						j += 3
 						break
 					}
-					if code[j] == '{' {
-						if j+1 < n && code[j+1] == '{' {
-							j += 2
-							continue
-						}
-						j++
-						depth := 1
-						innerQ := byte(0)
-						exprStart := j
-						for j < n && depth > 0 {
-							c := code[j]
-							if innerQ != 0 {
-								if c == '\\' && j+1 < n {
-									j += 2
-									continue
-								}
-								if c == innerQ {
-									innerQ = 0
-								}
-								j++
-								continue
-							}
-							if c == '\'' || c == '"' {
-								innerQ = c
-							} else if c == '{' {
-								depth++
-							} else if c == '}' {
-								depth--
-								if depth == 0 {
-									break
-								}
-							}
-							j++
-						}
-						b.WriteByte(' ')
-						b.WriteString(normalizePythonCodeForScan(code[exprStart:j]))
-						b.WriteByte(' ')
-						if j < n && code[j] == '}' {
-							j++
-						}
-						continue
-					}
+				} else if code[j] == q {
 					j++
+					break
 				}
-			} else {
-				for j < n {
-					if code[j] == '\\' && j+1 < n {
-						j += 2
-						continue
-					}
-					if triple {
-						if j+2 < n && code[j] == q && code[j+1] == q && code[j+2] == q {
-							j += 3
-							break
-						}
-					} else if code[j] == q {
-						j++
-						break
-					}
-					j++
-				}
+				j++
 			}
 			b.WriteByte(' ')
 			i = j
@@ -472,6 +501,11 @@ func pythonHasUnsafeDictLookup(low string) bool {
 		}
 		pos = end
 	}
+	var (
+		closeToOpen []int
+		parensBuilt bool
+		scannedSpan int
+	)
 	const key = "__dict__"
 	for pos := 0; pos+len(key) <= n; {
 		idx := strings.Index(low[pos:], key)
@@ -492,21 +526,31 @@ func pythonHasUnsafeDictLookup(low string) bool {
 			return true
 		}
 		if low[rEnd] == ')' {
-			depth := 1
-			openP := rEnd - 1
-			for openP >= 0 && depth > 0 {
-				if low[openP] == ')' {
-					depth++
-				} else if low[openP] == '(' {
-					depth--
+			if !parensBuilt {
+				closeToOpen = make([]int, n)
+				for k := range closeToOpen {
+					closeToOpen[k] = -1
 				}
-				openP--
+				var pStack []int
+				for k := 0; k < n; k++ {
+					if low[k] == '(' {
+						pStack = append(pStack, k)
+					} else if low[k] == ')' && len(pStack) > 0 {
+						closeToOpen[k] = pStack[len(pStack)-1]
+						pStack = pStack[:len(pStack)-1]
+					}
+				}
+				parensBuilt = true
 			}
-			if depth != 0 {
+			openP := closeToOpen[rEnd]
+			if openP < 0 {
 				return true
 			}
-			openP++
 			inner := low[openP+1 : rEnd]
+			scannedSpan += len(inner)
+			if scannedSpan > 2*n+64 {
+				return true
+			}
 			if containsIdentWord(inner, "lambda") {
 				return true
 			}
@@ -650,8 +694,3 @@ func analyzePosixPythonCode3562(code string) []*permission.Desktop {
 	}
 	return nil
 }
-
-// extractRubyCodeRegions strips single/double quoted string literals (while
-// preserving `#{...}` interpolation code inside double-quoted strings), `#`
-// comments, and `/.../` regex literals so keyword/call checks never match
-// plain text strings like `puts "use method(x) carefully"`.

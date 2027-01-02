@@ -812,7 +812,7 @@ function OfflineSteps({
         ) : null}
         {desktopComputer.error ? (
           <p className="w-full text-xs text-app-danger" role="alert">
-            {desktopComputer.error}
+            {t(desktopComputer.error)}
           </p>
         ) : null}
       </div>
@@ -1143,7 +1143,12 @@ function HarnessTile({
       {t(runtimeLabel(onlineAppStates, rawStatus))}
     </span>
   ) : null;
-  const health = runtime?.health;
+  const health =
+    runtime?.health &&
+    typeof runtime.health === "object" &&
+    !Array.isArray(runtime.health)
+      ? runtime.health
+      : undefined;
 
   return (
     <div
@@ -1214,12 +1219,31 @@ function RuntimeHealthSummary({
 }) {
   const t = useT();
   const [controlPlaneUnavailable, setControlPlaneUnavailable] = useState(false);
+  const readProbe = (value: unknown) => {
+    const probe =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? (value as { state?: unknown; next?: unknown })
+        : undefined;
+    return {
+      state: typeof probe?.state === "string" ? probe.state : "unknown",
+      next: typeof probe?.next === "string" && probe.next ? probe.next : "none",
+    };
+  };
   const probes = [
-    [computersMessages.runtimeHealthProbeModel, health.model],
-    [computersMessages.runtimeHealthProbeCommunication, health.communication],
-    [computersMessages.runtimeHealthProbeExecution, health.execution],
-    [computersMessages.runtimeHealthProbeFiles, health.files],
-    [computersMessages.runtimeHealthProbePermissions, health.permissions],
+    [computersMessages.runtimeHealthProbeModel, readProbe(health.model)],
+    [
+      computersMessages.runtimeHealthProbeCommunication,
+      readProbe(health.communication),
+    ],
+    [
+      computersMessages.runtimeHealthProbeExecution,
+      readProbe(health.execution),
+    ],
+    [computersMessages.runtimeHealthProbeFiles, readProbe(health.files)],
+    [
+      computersMessages.runtimeHealthProbePermissions,
+      readProbe(health.permissions),
+    ],
   ] as const;
   const stateMessage = (state: string): Message<string> => {
     switch (state) {
@@ -1262,7 +1286,9 @@ function RuntimeHealthSummary({
         return computersMessages.runtimeHealthNextNone;
     }
   };
-  const overall = t(stateMessage(health.overall_state));
+  const overallState =
+    typeof health.overall_state === "string" ? health.overall_state : "unknown";
+  const overall = t(stateMessage(overallState));
   const next =
     probes.find(([, probe]) => probe.state === "failed")?.[1]?.next ??
     probes.find(([, probe]) => probe.state !== "healthy")?.[1]?.next ??
@@ -1281,9 +1307,9 @@ function RuntimeHealthSummary({
         <span
           className={cn(
             "font-medium",
-            health.overall_state === "healthy"
+            overallState === "healthy"
               ? "text-app-success"
-              : health.overall_state === "failed"
+              : overallState === "failed"
                 ? "text-app-warning"
                 : "text-muted-foreground",
           )}

@@ -48,6 +48,7 @@ var (
 	ErrInviteInvalid  = errors.New("pairing invite is invalid, used or expired")
 	ErrBadPairRequest = errors.New("pairing request is malformed")
 	ErrPairingExpired = errors.New("pairing was not approved in time")
+	ErrSessionExpired = errors.New("phone session has expired")
 )
 
 // Phones authenticates Paired Phones by the static key their handshake
@@ -71,6 +72,9 @@ type Relay struct {
 	// digests (unpadded base64url, primary + backup for rotation). Advertised
 	// to paired phones in Welcome and pairing payloads when non-empty.
 	SPKIPins []string `json:"spki_pins,omitempty"`
+	// CertPinSHA256 is an optional canonical 64-hex SHA-256 leaf certificate or
+	// SPKI fingerprint pin used for bare-IP and self-signed custom relays.
+	CertPinSHA256 string `json:"cert_pin_sha256,omitempty"`
 	// StaticPublicKey is the optional unpadded base64url 32-byte Ed25519
 	// static identity public key of this Relay node, verified on host
 	// control-link challenges before sending the host proof.
@@ -87,6 +91,7 @@ type relayLink struct {
 	url             string
 	publicOnly      bool
 	spkiPins        []string
+	certPinSHA256   string
 	staticPublicKey string
 	authToken       string
 	cancel          context.CancelFunc
@@ -96,8 +101,12 @@ type relayLink struct {
 
 // Config is everything the Gateway needs; the app builds it from config.
 type Config struct {
-	Key          StaticKey
-	ComputerName string
+	// TunnelOwner resolves the deployment owner only for a live device Session.
+	TunnelOwner            func(context.Context, Phone) string
+	TunnelSettingsPath     string
+	RelayChainSettingsPath string
+	Key                    StaticKey
+	ComputerName           string
 	// LANAddress is where the LAN listener binds; empty turns it off.
 	LANAddress string
 	// Relays are the nodes to link to from the start; SetRelays replaces them.
@@ -124,6 +133,8 @@ type Config struct {
 
 // Gateway owns every live phone session.
 type Gateway struct {
+	tunnels          *tunnelManager
+	relayChain       *relayChainManager
 	key              StaticKey
 	computerName     string
 	lanAddress       string
@@ -190,8 +201,9 @@ func cloneRelays(src []Relay) []Relay {
 // New builds a Gateway that dispatches into handler. It starts nothing.
 func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *Gateway {
 	manualHosts := loadManualVirtualNetHostsFile(cfg.ManualVirtualNetHostsPath)
-	return &Gateway{
-		key: cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
+	g := &Gateway{
+		tunnels: newTunnelManager(cfg),
+		key:     cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
@@ -209,6 +221,8 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		relayBackoffBase:          defaultRelayBackoffBase,
 		relayBackoffCap:           defaultRelayBackoffCap,
 	}
+	g.relayChain = newRelayChainManager(cfg, g)
+	return g
 }
 
 func (g *Gateway) effectivePendingTimeout() time.Duration {
@@ -226,11 +240,31 @@ func (g *Gateway) IsAirGapped() bool {
 	return g.airGappedFn != nil && g.airGappedFn()
 }
 
+// ApplyRelayRestrictions enforces Air-Gap even on direct-only installations.
+// It returns true if the caller must skip normal relay reconciliation.
+func (g *Gateway) ApplyRelayRestrictions(airGapped, relayLinksOff bool) bool {
+	if !airGapped && !relayLinksOff {
+		return false
+	}
+	// Clear stale nodes before lifting a block on a direct-only host.
+	if airGapped {
+		g.SetAirGapped(true)
+	}
+	g.SetRelays(nil)
+	if !airGapped {
+		g.SetAirGapped(false)
+	}
+	return true
+}
+
 // SetAirGapped toggles the Gateway's Air-Gapped state. Turning Air-Gapped on
 // immediately cancels every active outbound Relay link while retaining the
 // configured Relay list for seamless recovery when Air-Gapped turns off.
 func (g *Gateway) SetAirGapped(blocked bool) {
 	g.airGapped.Store(blocked)
+	if blocked {
+		g.tunnels.stop("")
+	}
 	g.mu.Lock()
 	var hooks []func()
 	if blocked && len(g.airgapHooks) > 0 {
@@ -325,6 +359,7 @@ func (g *Gateway) reconcileRelaysLocked() {
 		relay, ok := wanted[url]
 		if !ok || link.publicOnly != relay.PublicOnly ||
 			!slices.Equal(link.spkiPins, relay.SPKIPins) ||
+			link.certPinSHA256 != relay.CertPinSHA256 ||
 			link.staticPublicKey != relay.StaticPublicKey ||
 			link.authToken != relay.AuthToken {
 			link.cancel()
@@ -340,6 +375,7 @@ func (g *Gateway) reconcileRelaysLocked() {
 			url:             relay.URL,
 			publicOnly:      relay.PublicOnly,
 			spkiPins:        append([]string(nil), relay.SPKIPins...),
+			certPinSHA256:   relay.CertPinSHA256,
 			staticPublicKey: relay.StaticPublicKey,
 			authToken:       relay.AuthToken,
 			cancel:          cancel,
@@ -376,7 +412,10 @@ func (g *Gateway) Run(ctx context.Context) {
 	g.runCtx = ctx
 	g.reconcileRelaysLocked()
 	g.mu.Unlock()
-	unsubAirgap := airgap.OnChange(func(_ bool) {
+	unsubAirgap := airgap.OnChange(func(enabled bool) {
+		if enabled {
+			g.tunnels.stop("")
+		}
 		g.mu.Lock()
 		g.reconcileRelaysLocked()
 		g.mu.Unlock()
@@ -450,6 +489,7 @@ func (g *Gateway) Approve(phoneID string, digest []byte) {
 // removed. Its device Session is already revoked, so a session that races
 // this call still cannot reach TeamHub.
 func (g *Gateway) Disconnect(phoneID string) {
+	g.tunnels.stop(phoneID)
 	g.mu.Lock()
 	var matched []*session
 	for s := range g.sessions {
@@ -460,6 +500,8 @@ func (g *Gateway) Disconnect(phoneID string) {
 	g.mu.Unlock()
 	for _, s := range matched {
 		s.shutdown(ErrPhoneRevoked)
+	}
+	for _, s := range matched {
 		s.wire.Close(closeRefused, "PHONE_REMOVED")
 	}
 }

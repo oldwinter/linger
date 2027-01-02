@@ -77,7 +77,6 @@
 
 .app-dialog.porcelain-confirm-dialog .app-dialog-title {
   font-weight: 600;
-  letter-spacing: -0.02em;
 }
 
 .app-dialog.porcelain-confirm-dialog .app-dialog-description {
@@ -141,7 +140,7 @@
   font-size: 1rem;
   line-height: 1.5rem;
   font-weight: 580;
-  letter-spacing: 0.0175em;
+  letter-spacing: -0.015em;
   color: hsl(var(--town-foreground));
 }
 
@@ -1247,7 +1246,7 @@
   background: transparent;
   font-size: 14px;
   font-weight: 400;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--app-tracking-body);
   line-height: 20px;
   transition:
     width var(--app-emphasized-duration) var(--app-out-quint),
@@ -1820,16 +1819,36 @@
   flex: none;
 }
 
-/* Keep the primary action satin ink-black in both themes. */
+/* Primary card action follows Town high-contrast action ink in every theme. */
 .card-surface .card-primary {
   padding-inline: 18px;
   background: var(--chat-card-primary-bg);
-  color: var(--color-white);
-  box-shadow: var(--chat-card-primary-shadow);
+  color: var(--app-action-foreground);
+  box-shadow:
+    0 1px 2px rgba(23, 23, 21, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .card-surface .card-primary:hover:not(:disabled) {
   background: linear-gradient(180deg, #353531 0%, #1f1f1d 100%);
+}
+
+.card-surface .card-primary:active:not(:disabled) {
+  background: #111110;
+}
+
+:root[data-theme="dark"] .card-surface .card-primary {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+:root[data-theme="dark"] .card-surface .card-primary:hover:not(:disabled) {
+  background: var(--app-action-hover);
+}
+
+:root[data-theme="dark"] .card-surface .card-primary:active:not(:disabled) {
+  background: var(--app-action-active);
 }
 
 .card-surface .card-primary:disabled:not([aria-busy]) {
@@ -4589,8 +4608,15 @@ button.question-choice:focus-visible {
 
 .room-message-card[data-current-actor="true"] .room-message-bubble {
   --room-bubble-background: var(--chat-own-bubble-bg);
+  --chat-own-bubble-code-bg: hsl(var(--town-foreground) / 0.08);
   margin-left: auto;
   color: var(--chat-own-bubble-text);
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble {
+  --chat-own-bubble-code-bg: hsl(0 0% 100% / 0.12);
 }
 
 .room-message-card[data-current-actor="true"]
@@ -4622,13 +4648,20 @@ button.question-choice:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
+  blockquote {
+  border-left-color: color-mix(in srgb, currentColor 28%, transparent);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
   :not(pre)
   > code,
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown
   > pre {
-  background: hsl(0 0% 100% / 0.14);
+  background: var(--chat-own-bubble-code-bg);
   color: inherit;
 }
 
@@ -4641,7 +4674,7 @@ button.question-choice:focus-visible {
   .room-message-bubble[data-bot-bubble="true"]
   .message-markdown
   > pre {
-  background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
+  background: var(--bot-bubble-code-bg, var(--chat-own-bubble-code-bg));
   color: inherit;
 }
 
@@ -4831,7 +4864,7 @@ button.question-choice:focus-visible {
   font-size: 15px;
   font-weight: 400;
   line-height: 1.375;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   word-spacing: 0;
 }
 
@@ -5089,7 +5122,7 @@ button.question-choice:focus-visible {
   color: var(--app-ink);
   font-size: 0.75rem;
   font-weight: 470;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   transition:
     border-color var(--app-micro-duration) ease,
     background-color var(--app-micro-duration) ease;
@@ -5361,7 +5394,7 @@ button.question-choice:focus-visible {
   font-size: 0.75rem;
   font-weight: 400;
   line-height: 18px;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
   text-align: center;
   opacity: 0;
   pointer-events: none;
@@ -6230,4 +6263,194 @@ button.question-choice:focus-visible {
     animation: none;
     opacity: 0.45;
   }
+}
+
+/* ==========================================================================
+   LingerX Package C: 1:1 reading flow and unified activity timeline rail.
+   Group and own bubbles keep the reserved side action lane above, so hover
+   actions never cover text, avatars, or adjacent Messages.
+   ========================================================================== */
+
+.room-message-card[data-reading-mode="direct-borderless"] {
+  display: block;
+  padding: 10px 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start]
+  > .room-message-avatar {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 0;
+  width: 24px;
+  height: 24px;
+  padding-top: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  > .room-message-avatar
+  :is(button, [role="img"], img, svg) {
+  width: 24px;
+  height: 24px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="false"]
+  > .room-message-avatar {
+  display: none;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  > .room-message-content,
+.room-message-card[data-reading-mode="direct-borderless"]
+  :is(.room-message-body-line, .room-message-body-main) {
+  width: 100%;
+  max-width: 100%;
+  padding-inline: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"] .room-message-header {
+  min-height: 24px;
+  margin-bottom: 8px;
+  padding-inline-start: 32px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"] {
+  --room-bubble-background: transparent;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]:is(
+    :has(> .message-row-meta),
+    [data-has-reactions="true"]
+  ) {
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-row-body
+  > :not(pre):not(table):not(figure):not(.agent-status-card) {
+  max-width: 100%;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :not(.agent-status-card) {
+  max-width: min(100%, 720px);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :is(pre, table, figure, .tiptap-table-scroll-wrapper, .message-code-block) {
+  width: 100%;
+  max-width: min(100%, var(--room-readable-width, 768px));
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > table {
+  display: block;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  :is(.message-code-block, :not(pre) > code) {
+  background: var(--app-surface-soft);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  + .message-reactions {
+  margin-top: 6px;
+  padding-inline-start: 0;
+}
+
+/* Borderless replies keep actions in flow below the prose. */
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta {
+  position: static;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 6px 0 0;
+  transform: none;
+  pointer-events: auto;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta
+  > .message-row-actions {
+  padding: 0;
+  background: transparent;
+}
+
+@media (pointer: coarse) {
+  .room-message-card[data-reading-mode="direct-borderless"]
+    .room-message-bubble[data-borderless="true"]
+    > .message-row-meta
+    > .message-row-actions {
+    opacity: 0.78;
+    pointer-events: auto;
+  }
+}
+
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .room-message-card[data-reading-mode="direct-borderless"][data-group-start]
+    > .room-message-avatar {
+    top: 20px;
+  }
+
+  .room-message-card[data-reading-mode="direct-borderless"]
+    .room-message-header {
+    margin-bottom: 4px;
+  }
+}
+
+/* One continuous 1px rail threads every timeline node's 16px icon box. */
+[data-activity-group-timeline][data-unified-rail="true"] {
+  margin-left: 11.5px;
+}
+
+ul[data-unified-rail="true"] {
+  margin-left: 7.5px;
+}
+
+.reading-flow-timeline-list
+  > li:not(
+    [data-testid="activity-elapsed-bar"],
+    [data-timeline-earlier-toggle="true"]
+  ) {
+  position: relative;
+}
+
+.reading-flow-timeline-list
+  > li:not(
+    [data-testid="activity-elapsed-bar"],
+    [data-timeline-earlier-toggle="true"],
+    :last-child
+  )::before {
+  position: absolute;
+  top: 22px;
+  bottom: -14px;
+  left: 7.5px;
+  width: 1px;
+  background: var(--app-border);
+  content: "";
+  pointer-events: none;
 }

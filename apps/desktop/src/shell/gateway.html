@@ -2336,43 +2336,48 @@
           }
         }
 
-        function sanitizeErrorText(val) {
-          if (typeof val !== "string") return "";
-          const trimmed = val.trim();
-          if (!trimmed || trimmed.includes("[object Object]")) return "";
-          return trimmed;
-        }
-
-        function extractErrorText(val, seen) {
-          if (val == null) return "";
-          if (typeof val === "string") return sanitizeErrorText(val);
-          if (typeof val !== "object" || Array.isArray(val)) return "";
+        function extractErrorCode(val, seen) {
+          if (typeof val === "string") {
+            const code = val.trim();
+            return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+          }
+          if (val == null || typeof val !== "object" || Array.isArray(val))
+            return "";
           if (seen.has(val)) return "";
           seen.add(val);
           try {
-            const msg =
-              typeof val.message === "string"
-                ? sanitizeErrorText(val.message)
-                : extractErrorText(val.message, seen);
-            if (msg) return msg;
-            const nestedErr = extractErrorText(val.error, seen);
-            if (nestedErr) return nestedErr;
-            const detail = extractErrorText(val.detail, seen);
-            if (detail) return detail;
-            const reason = extractErrorText(val.reason, seen);
-            if (reason) return reason;
-            const code = sanitizeErrorText(val.code);
-            if (code) return code;
+            for (const key of ["code", "errorCode"]) {
+              const code = extractErrorCode(val[key], seen);
+              if (code) return code;
+            }
+            for (const key of ["error", "detail", "reason", "message"]) {
+              const nested = extractErrorCode(val[key], seen);
+              if (nested) return nested;
+            }
           } catch {
             return "";
           }
           return "";
         }
 
-        function formatErrorMessage(err, fallback) {
-          const extracted = extractErrorText(err, new Set());
-          if (extracted) return extracted;
-          return sanitizeErrorText(fallback) || t("errUnknownAction");
+        const GATEWAY_ERROR_CODE_KEYS = {
+          COPY_FAILED: "toastCopyFailed",
+          MODEL_BUSY: "catalogUnavailable",
+          INTERNAL_ERROR: "errUnknownAction",
+          DAEMON_UNREACHABLE: "statusOffline",
+          PORT_IN_USE: "portValidationError",
+          INVALID_PORT: "portValidationError",
+          MODEL_CODE_ONLY: "catalogUnavailable",
+        };
+
+        function formatErrorMessage(err, fallbackKey = "errUnknownAction") {
+          const code = extractErrorCode(err, new Set());
+          if (
+            code &&
+            Object.prototype.hasOwnProperty.call(GATEWAY_ERROR_CODE_KEYS, code)
+          )
+            return t(GATEWAY_ERROR_CODE_KEYS[code]);
+          return t(fallbackKey);
         }
 
         function normalizeCatalogItemError(rawError) {
@@ -4418,9 +4423,10 @@
             state.networkLoaded = true;
           } catch (err) {
             state.networkEvents = [];
+            const detail = formatErrorMessage(err);
             state.networkError = {
               hasError: true,
-              detail: extractErrorText(err, new Set()) || null,
+              detail: detail === t("errUnknownAction") ? null : detail,
             };
             state.networkLoaded = true;
           }
@@ -5303,7 +5309,7 @@
               const res = await api.gatewayMode.upgradeStandaloneToFull();
               if (!res || !res.ok) {
                 showToast(
-                  formatErrorMessage(res, t("upgradeErrorFallback")),
+                  formatErrorMessage(res, "upgradeErrorFallback"),
                   true,
                 );
               }
@@ -5382,10 +5388,10 @@
               state.gatewayMode = res.state;
             } else {
               if (res && res.state) state.gatewayMode = res.state;
-              showToast(formatErrorMessage(res, t("exitFailedFallback")), true);
+              showToast(formatErrorMessage(res, "exitFailedFallback"), true);
             }
           } catch (err) {
-            showToast(formatErrorMessage(err, t("exitFailedFallback")), true);
+            showToast(formatErrorMessage(err, "exitFailedFallback"), true);
           } finally {
             if (!exitedOk) {
               state.exiting = false;
@@ -5427,7 +5433,7 @@
               if (res?.ok) showToast(t("settingsDiagnosticsSaved"));
               else if (res?.code !== "CANCELLED")
                 showToast(
-                  formatErrorMessage(res, t("resourcesExportFailed")),
+                  formatErrorMessage(res, "resourcesExportFailed"),
                   true,
                 );
             },
@@ -5682,14 +5688,21 @@
 
         // Live push subscriptions
         api.settings.onLanguageChanged?.((payload) => {
-          if (!payload?.messages || payload.language === MESSAGES.language)
+          if (
+            !isPlainMessageObject(payload) ||
+            !isValidBcp47Tag(payload.language) ||
+            !isValidMessageCatalog(payload.messages)
+          ) {
             return;
+          }
+          const nextLanguage = canonicalBcp47Tag(payload.language);
+          if (!nextLanguage || nextLanguage === MESSAGES.language) return;
           // The saved language arrives before the settings reply finishes
           // reading daemon status. A reversal can start immediately.
-          if (payload.language === pendingLanguage?.language)
+          if (nextLanguage === pendingLanguage?.language)
             pendingLanguage = null;
           dismissToast(languageErrorTimer);
-          renderStaticMessages(payload);
+          if (!renderStaticMessages(payload)) return;
           if (themeErrorTimer && themeErrorTimer === state.toastTimer)
             $("toast").textContent = t("settingsThemeFailed");
           renderLanguageChoice();

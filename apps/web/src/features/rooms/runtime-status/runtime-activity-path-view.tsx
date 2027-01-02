@@ -1,7 +1,10 @@
+import "@/app/room-chat-surface.css";
+import { readingFlowMessages as rfm } from "../chat/reading-flow-lingerx/reading-flow.messages";
 import {
   Alert02Icon,
   ArrowDown01Icon,
   ArrowDown02Icon,
+  ArrowRight01Icon,
   BubbleChatIcon,
   Clock01Icon,
   CommandLineIcon,
@@ -450,9 +453,10 @@ export function RuntimeActivityPath({
       aria-label={t(m.activityLog)}
       className={
         embedded
-          ? "bg-card px-4 py-3 text-[13.5px] font-normal text-app-activity-muted"
-          : "workspace-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain bg-card px-[26px] pt-2 pb-[76px] text-[13.5px] font-normal text-app-activity-muted"
+          ? "reading-flow-timeline-list bg-card px-4 py-3 text-[13px] font-normal text-app-muted"
+          : "reading-flow-timeline-list workspace-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain bg-card px-[26px] pt-2 pb-[76px] text-[13px] font-normal text-app-muted"
       }
+      data-unified-activity-rail="true"
       onScroll={updateScrollState}
       ref={containerRef}
     >
@@ -462,11 +466,12 @@ export function RuntimeActivityPath({
         <ActivityElapsedBar
           isRunActive={isRunActive}
           startedAt={startedAt}
+          toolCallCount={countToolCallSteps(fullBlocks)}
           updatedAt={updatedAt}
         />
       ) : null}
       {earlierCount > 0 || showEarlier ? (
-        <li className="mb-3">
+        <li className="mb-3" data-timeline-earlier-toggle="true">
           <button
             className="inline-flex min-h-7 cursor-pointer items-center rounded-md px-1 text-[12px] font-normal text-app-activity-muted transition-colors hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
             onClick={() => {
@@ -567,13 +572,27 @@ function countDisplayEntries(blocks: readonly RuntimeActivityDisplayBlock[]) {
   return count;
 }
 
+function countToolCallSteps(
+  blocks: readonly RuntimeActivityDisplayBlock[],
+): number {
+  let count = 0;
+  for (const block of blocks) {
+    if (block.kind === "action_cluster") {
+      count += block.steps.length;
+    }
+  }
+  return count;
+}
+
 function ActivityElapsedBar({
   isRunActive,
   startedAt,
+  toolCallCount = 0,
   updatedAt,
 }: {
   isRunActive: boolean;
   startedAt: string;
+  toolCallCount?: number;
   updatedAt?: string;
 }) {
   const t = useT();
@@ -596,7 +615,7 @@ function ActivityElapsedBar({
 
   return (
     <li
-      className="mb-5 border-b border-dashed border-app-activity-dashed pb-3 text-[13px] leading-[1.4] font-normal text-app-activity-muted tabular-nums"
+      className="mb-5 border-b border-dashed border-app-border pb-3 text-[13px] leading-[1.4] font-normal text-app-activity-muted tabular-nums"
       data-testid="activity-elapsed-bar"
     >
       <span className={isRunActive ? "activity-shimmer" : undefined}>
@@ -604,6 +623,11 @@ function ActivityElapsedBar({
           ? t(m.elapsedWorking, { seconds })
           : t(m.elapsedWorked, { seconds })}
       </span>
+      {!isRunActive && toolCallCount > 0 ? (
+        <span className="ml-1.5 text-app-muted">
+          · {t(rfm.toolCallsCount, { count: toolCallCount })}
+        </span>
+      ) : null}
     </li>
   );
 }
@@ -976,17 +1000,18 @@ function ActionClusterRow({
     return (
       <li
         className={cn(
-          "mb-5 last:mb-0",
+          "mb-3 last:mb-0",
           singleStepHighlighted &&
             "-mx-1.5 rounded-lg bg-(--app-status-warning-surface)/50 px-1.5 py-0.5 ring-1 ring-(--app-status-warning-border)/60 transition-colors",
         )}
         data-activity-id={singleStep?.step.id}
         data-activity-live="true"
+        data-timeline-node="tool"
       >
         <button
           aria-controls={canPeek ? panelId : undefined}
           aria-expanded={canPeek ? open : undefined}
-          className="-ml-0.5 inline-flex max-w-full cursor-pointer items-center rounded-[6px] py-[1px] pr-1.5 pl-0.5 text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:cursor-default disabled:hover:bg-transparent"
+          className="inline-flex max-w-full cursor-pointer items-center rounded-[6px] py-px pr-1.5 pl-0 text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:cursor-default disabled:hover:bg-transparent"
           disabled={!canPeek}
           onClick={() => {
             if (canPeek) setOpen((current) => !current);
@@ -1001,7 +1026,7 @@ function ActionClusterRow({
             text={frontierEntry.presentation.summary}
           />
           {activeSteps.length > 1 ? (
-            <span className="ml-2 shrink-0 text-xs text-app-activity-muted">
+            <span className="ml-2 shrink-0 text-xs text-app-muted">
               {t(m.parallelToolsActive, { count: activeSteps.length })}
             </span>
           ) : null}
@@ -1009,18 +1034,23 @@ function ActionClusterRow({
         {canPeek ? (
           <ActivityAccordion id={panelId} open={open}>
             {singleStep ? (
-              <RuntimeActivityEntries
-                entries={singleStep.step.entries}
-                kind={singleStep.step.kind}
-                outcome={singleStep.step.outcome}
-                title={t(m.labeled, {
-                  label: singleStep.presentation.label,
-                  value: singleStep.step.tool,
-                })}
-                tool={singleStep.step.tool}
-              />
+              <div className="ml-6">
+                <RuntimeActivityEntries
+                  entries={singleStep.step.entries}
+                  kind={singleStep.step.kind}
+                  outcome={singleStep.step.outcome}
+                  title={t(m.labeled, {
+                    label: singleStep.presentation.label,
+                    value: singleStep.step.tool,
+                  })}
+                  tool={singleStep.step.tool}
+                />
+              </div>
             ) : (
-              <ul className="flex flex-col gap-2 pt-1.5">
+              <ul
+                className="mt-1 flex flex-col gap-1.5 border-l border-app-border pl-4"
+                data-unified-rail="true"
+              >
                 {presentedSteps.map(({ step, presentation }, index) => (
                   <SettledStepRow
                     focusActivityId={focusActivityId}
@@ -1045,7 +1075,7 @@ function ActionClusterRow({
     const only = presentedSteps[0]!;
     return (
       <SettledStepRow
-        className="mb-5 last:mb-0"
+        className="mb-3 last:mb-0"
         focusActivityId={focusActivityId}
         focusTargetKey={focusTargetKey}
         highlightedActivityId={highlightedActivityId}
@@ -1083,31 +1113,37 @@ function ActionClusterRow({
   );
 
   return (
-    <li className="mb-5 last:mb-0">
+    <li className="mb-3 last:mb-0" data-timeline-node="tool">
       <button
         aria-controls={panelId}
         aria-expanded={open}
-        className="group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal text-app-activity-muted transition-colors duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+        className="group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-2 rounded-[6px] py-1 pr-1.5 pl-0 text-left text-[13px] leading-5 font-normal text-app-activity-muted transition-colors duration-150 hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
         onClick={() => setOpen((current) => !current)}
         title={groupLabel}
         type="button"
       >
-        <span className="inline-flex size-[15px] shrink-0 items-center justify-center text-app-activity-muted transition-colors duration-150 group-hover:text-app-activity-muted-hover">
+        <span
+          className="inline-flex size-4 shrink-0 items-center justify-center text-app-muted transition-colors duration-150 group-hover:text-app-ink"
+          data-timeline-node-icon="true"
+        >
           <Icon icon={groupGlyph} size={14} />
         </span>
         <span className="min-w-0 truncate">{groupLabel}</span>
         <span
           aria-hidden="true"
           className={cn(
-            "inline-flex size-[14px] shrink-0 items-center justify-center text-app-activity-chevron transition-[transform,color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:text-app-activity-muted-hover motion-reduce:transition-none",
-            open && "rotate-180",
+            "inline-flex size-[14px] shrink-0 items-center justify-center text-app-activity-chevron transition-[transform,color] duration-150 group-hover:text-app-ink motion-reduce:transition-none",
+            open && "rotate-90",
           )}
         >
-          <Icon icon={ArrowDown01Icon} size={13} />
+          <Icon icon={ArrowRight01Icon} size={13} />
         </span>
       </button>
       <ActivityAccordion id={panelId} open={open}>
-        <ul className="flex flex-col gap-2 pt-1.5">
+        <ul
+          className="mt-1 flex flex-col gap-1.5 border-l border-app-border pl-4"
+          data-unified-rail="true"
+        >
           {presentedSteps.map(({ step, presentation }, index) => (
             <SettledStepRow
               focusActivityId={focusActivityId}
@@ -1184,17 +1220,19 @@ function SettledStepRow({
       <li
         className={cn("min-w-0", highlightClass, className)}
         data-activity-id={step.id}
+        data-timeline-node="tool"
       >
         <div
           className={cn(
-            "-ml-0.5 inline-flex max-w-full cursor-default items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal",
+            "inline-flex min-h-7 max-w-full cursor-default items-center gap-2 rounded-[6px] py-1 pr-1.5 pl-0 text-left text-[13px] leading-5 font-normal",
             messageDelivery ? "text-app-ink" : "text-app-activity-muted",
           )}
           title={activityStepTooltip(step.entries, step.kind) ?? labeledName}
         >
           <span
             aria-label={presentation.label}
-            className="inline-flex size-[15px] shrink-0 items-center justify-center"
+            className="inline-flex size-4 shrink-0 items-center justify-center"
+            data-timeline-node-icon="true"
             role="img"
           >
             <Icon icon={presentation.glyph} size={14} />
@@ -1202,7 +1240,7 @@ function SettledStepRow({
           <span className="min-w-0 truncate">{presentation.summary}</span>
           {status}
           {step.unconfirmed ? (
-            <span className="shrink-0 text-[11px] text-app-activity-muted">
+            <span className="shrink-0 text-[11px] text-app-muted">
               {t(m.unconfirmed)}
             </span>
           ) : null}
@@ -1215,12 +1253,13 @@ function SettledStepRow({
     <li
       className={cn("min-w-0", highlightClass, className)}
       data-activity-id={step.id}
+      data-timeline-node="tool"
     >
       <button
         aria-controls={panelId}
         aria-expanded={open}
         className={cn(
-          "group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+          "group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-2 rounded-[6px] py-1 pr-1.5 pl-0 text-left text-[13px] leading-5 font-normal transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
           messageDelivery
             ? "text-app-ink"
             : "text-app-activity-muted hover:text-app-activity-muted-hover",
@@ -1231,7 +1270,8 @@ function SettledStepRow({
       >
         <span
           aria-label={presentation.label}
-          className="inline-flex size-[15px] shrink-0 items-center justify-center"
+          className="inline-flex size-4 shrink-0 items-center justify-center"
+          data-timeline-node-icon="true"
           role="img"
         >
           <Icon icon={presentation.glyph} size={14} />
@@ -1239,28 +1279,30 @@ function SettledStepRow({
         <span className="min-w-0 truncate">{presentation.summary}</span>
         {status}
         {step.unconfirmed ? (
-          <span className="shrink-0 text-[11px] text-app-activity-muted">
+          <span className="shrink-0 text-[11px] text-app-muted">
             {t(m.unconfirmed)}
           </span>
         ) : null}
         <span
           aria-hidden="true"
           className={cn(
-            "inline-flex size-[14px] shrink-0 items-center justify-center text-app-activity-chevron transition-[transform,color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:text-app-activity-muted-hover motion-reduce:transition-none",
-            open && "rotate-180",
+            "inline-flex size-[14px] shrink-0 items-center justify-center text-app-activity-chevron transition-[transform,color] duration-150 group-hover:text-app-ink motion-reduce:transition-none",
+            open && "rotate-90",
           )}
         >
-          <Icon icon={ArrowDown01Icon} size={13} />
+          <Icon icon={ArrowRight01Icon} size={13} />
         </span>
       </button>
       <ActivityAccordion id={panelId} open={open}>
-        <RuntimeActivityEntries
-          entries={step.entries}
-          kind={step.kind}
-          outcome={step.outcome}
-          title={labeledName}
-          tool={step.tool}
-        />
+        <div className="ml-6">
+          <RuntimeActivityEntries
+            entries={step.entries}
+            kind={step.kind}
+            outcome={step.outcome}
+            title={labeledName}
+            tool={step.tool}
+          />
+        </div>
       </ActivityAccordion>
     </li>
   );

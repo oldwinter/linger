@@ -225,10 +225,11 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if mflux == nil {
 		var err error
 		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
-			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
-			ExtraPathDirs: extraPathDirs,
-			ModelBaseDir:  modelBaseDir,
-			Arbiter:       arbiter,
+			BinaryPath:                   strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
+			ExtraPathDirs:                extraPathDirs,
+			ModelBaseDir:                 modelBaseDir,
+			Arbiter:                      arbiter,
+			RequireVerifiedSecurityFloor: true,
 		})
 		if err != nil {
 			return nil, err
@@ -862,7 +863,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 			"video_models":         multimodal.BuiltinVideoPresets(),
 		}
 	}
-	mf := s.mflux.Status()
+	mf := s.mflux.StatusContext(ctx)
 	wv := s.wanVideo.Status()
 	ox := s.onnx.Status()
 	// Capture one consistent arbiter snapshot generation containing live LLMs,
@@ -953,6 +954,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		},
 		"video_models": wv.Presets,
 	}
+	applyMFluxSecurityStatusToPayload(payload, mf)
 	if resolvedMgrStatus != nil {
 		payload["management_available"] = true
 		payload["platform_supported"] = resolvedMgrStatus.Platform.Supported
@@ -1294,6 +1296,12 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 // ImageStatus reports mflux availability and per-preset readiness for
 // local image generation consumers such as Unified Gateway.
 func (s *LocalMediaService) ImageStatus() multimodal.MFluxStatus {
+	return s.ImageStatusContext(context.Background())
+}
+
+// ImageStatusContext reports mflux availability and per-preset readiness using
+// ctx so runtime probes stop when the caller cancels.
+func (s *LocalMediaService) ImageStatusContext(ctx context.Context) multimodal.MFluxStatus {
 	if s == nil || s.mflux == nil {
 		return multimodal.MFluxStatus{
 			Installed:      false,
@@ -1302,7 +1310,7 @@ func (s *LocalMediaService) ImageStatus() multimodal.MFluxStatus {
 			Presets:        multimodal.BuiltinImagePresets(),
 		}
 	}
-	return s.mflux.Status()
+	return s.mflux.StatusContext(ctx)
 }
 
 // GenerateImage runs a local mflux image generation request under MemoryArbiter
@@ -1381,7 +1389,7 @@ func (s *LocalMediaService) handleModels(w http.ResponseWriter, r *http.Request)
 		writeLocalMediaJSON(w, http.StatusOK, map[string]any{"ocr": localMediaOCRStatus(s.onnx.Status(), s.ONNXResidentMemoryBreakdown())})
 		return
 	}
-	writeLocalMediaJSON(w, http.StatusOK, s.StatusPayload())
+	writeLocalMediaJSON(w, http.StatusOK, s.StatusPayloadContext(r.Context()))
 }
 
 type localMediaGenerateBody struct {
@@ -2114,6 +2122,9 @@ func classifyLocalMediaError(err error) (int, string) {
 	}
 	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return http.StatusServiceUnavailable, arbCode
+	}
+	if status, code, ok := classifyMFluxSecurityError(err); ok {
+		return status, code
 	}
 	switch {
 	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):

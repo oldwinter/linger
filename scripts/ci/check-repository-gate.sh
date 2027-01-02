@@ -48,6 +48,12 @@ fi
 # Every variable runtime code reads is documented in .env.example or the inventory.
 pnpm env:inventory:check
 
+# Always-on agent context and skill description byte budgets.
+node "$script_root/check-agent-context-budget.mjs"
+
+# Root directory allowlist and PR binary media guard.
+node "$script_root/check-root-cleanliness.mjs" --base "$base" --head "$head_sha"
+
 # Format, lint and check the English-only rule on the files this branch adds
 # or changes. ESLint skips the prefixes in app-linted-paths.txt: CI selects
 # the owning app's check whenever a path under a prefix changes, and that

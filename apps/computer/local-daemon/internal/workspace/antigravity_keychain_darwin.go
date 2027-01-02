@@ -37,45 +37,23 @@ func buildAntigravityKeychainSecurityEnv(parentEnv []string) []string {
 
 var (
 	antigravityKeychainSecurityBin     = "/usr/bin/security"
-	antigravityKeychainLaunchTimeout   = antigravityKeychainTimeout
 	antigravityKeychainLaunchWaitDelay = 500 * time.Millisecond
 )
 
-func antigravityKeychainMetadataArgs() []string {
-	// Strictly omit -w and -g so macOS Keychain never triggers an interactive
-	// access prompt when polling credential revision metadata.
-	return []string{
-		"find-generic-password",
-		"-s", AntigravityKeychainService,
-		"-a", AntigravityKeychainAccount,
-	}
-}
-
-func antigravityKeychainLaunchSecretArgs() []string {
-	return []string{
-		"find-generic-password",
-		"-s", AntigravityKeychainService,
-		"-a", AntigravityKeychainAccount,
-		"-w",
-	}
-}
-
-func probeAntigravityKeychainMetadataPlatform(ctx context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+func probeAntigravityKeychainMetadataForAccountPlatform(ctx context.Context, account string) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, err
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "security", antigravityKeychainMetadataArgs()...)
+	cmd := exec.CommandContext(ctx, "security", antigravityKeychainMetadataArgsForAccount(account)...)
 	cmd.Env = buildAntigravityKeychainSecurityEnv(os.Environ())
 	process.Prepare(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		if cmdCtx.Err() != nil {
-			return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, cmdCtx.Err()
+		if ctx.Err() != nil {
+			return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, ctx.Err()
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == antigravityKeychainNotFoundErr {
@@ -83,13 +61,17 @@ func probeAntigravityKeychainMetadataPlatform(ctx context.Context) (AntigravityK
 		}
 		return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, errors.New("antigravity macOS Keychain metadata could not be queried")
 	}
-	return ParseAntigravityKeychainMetadata(string(out)), AntigravityKeychainFound, nil
+	meta := ParseAntigravityKeychainMetadata(string(out))
+	if meta.Account == "" {
+		meta.Account = account
+	}
+	return meta, AntigravityKeychainFound, nil
 }
 
-// readAntigravityKeychainSecretForLaunchPlatform reads only the single
-// `gemini/antigravity` macOS Keychain item via `/usr/bin/security` during
-// active runtime launch. It never echoes raw stderr, stdout, or secret bytes.
-func readAntigravityKeychainSecretForLaunchPlatform(ctx context.Context) ([]byte, error) {
+// readAntigravityKeychainSecretForAccountPlatform reads one Antigravity macOS
+// Keychain item (`gemini/<account>`) via `/usr/bin/security` during active
+// runtime launch. It never echoes raw stderr, stdout, or secret bytes.
+func readAntigravityKeychainSecretForAccountPlatform(ctx context.Context, account string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -98,15 +80,11 @@ func readAntigravityKeychainSecretForLaunchPlatform(ctx context.Context) ([]byte
 	}
 	antigravityKeychainHooksMu.RLock()
 	securityBin := antigravityKeychainSecurityBin
-	timeout := antigravityKeychainLaunchTimeout
 	antigravityKeychainHooksMu.RUnlock()
-	if timeout <= 0 {
-		timeout = antigravityKeychainTimeout
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, securityBin, antigravityKeychainLaunchSecretArgs()...)
+	cmd := exec.CommandContext(cmdCtx, securityBin, antigravityKeychainLaunchSecretArgsForAccount(account)...)
 	cmd.Env = buildAntigravityKeychainSecurityEnv(os.Environ())
 	process.Prepare(cmd)
 	cmd.Cancel = func() error {

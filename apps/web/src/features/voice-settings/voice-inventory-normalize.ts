@@ -7,6 +7,7 @@ import type {
   TeamHubLocalTtsView,
   TeamHubLocalTtsVoice,
 } from "@/features/teamhub/teamhub-types";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -51,6 +52,16 @@ export function normalizeLocalTtsVoices(
   return out;
 }
 
+function asFinite(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asOptionalFiniteNonNeg(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 function normalizeVoiceRuntime<
   TRuntime extends TeamHubLocalSpeechRuntime | TeamHubLocalTtsRuntime,
 >(raw: unknown): TRuntime | undefined {
@@ -58,8 +69,10 @@ function normalizeVoiceRuntime<
   const activeModel = asOptionalTrimmed(raw.active_model);
   const effectiveDevice = asOptionalTrimmed(raw.effective_device);
   const engine = asOptionalTrimmed(raw.engine);
-  const fallbackDetail = asOptionalTrimmed(raw.fallback_detail);
   const fallbackReason = asOptionalTrimmed(raw.fallback_reason);
+  const idleRemainingSeconds = asOptionalFiniteNonNeg(
+    raw.idle_remaining_seconds,
+  );
   const requestedDevice = asOptionalTrimmed(raw.requested_device);
   return {
     ...(raw as unknown as TRuntime),
@@ -71,12 +84,14 @@ function normalizeVoiceRuntime<
       ? { effective_device: effectiveDevice as TRuntime["effective_device"] }
       : { effective_device: undefined }),
     ...(engine !== undefined ? { engine } : { engine: undefined }),
-    ...(fallbackDetail !== undefined
-      ? { fallback_detail: fallbackDetail }
-      : { fallback_detail: undefined }),
+    // Strip raw daemon/sidecar fallback_detail so host paths, Unix socket
+    // addresses, and raw stack traces never reach the UI layer.
+    fallback_detail: undefined,
     ...(fallbackReason !== undefined
       ? { fallback_reason: fallbackReason as TRuntime["fallback_reason"] }
       : { fallback_reason: undefined }),
+    idle_remaining_seconds: idleRemainingSeconds,
+    keep_loaded_seconds: asFinite(raw.keep_loaded_seconds),
     ram_used_bytes: asFiniteNonNeg(raw.ram_used_bytes),
     ...(requestedDevice !== undefined
       ? { requested_device: requestedDevice as TRuntime["requested_device"] }
@@ -87,12 +102,31 @@ function normalizeVoiceRuntime<
   };
 }
 
+const VOICE_SYSCALL_TAIL_RE =
+  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
+
+/**
+ * Sanitizes a raw local voice model error message for UI display, rejecting
+ * Unix sockets, host paths, Windows pipes, raw syscall/errno tails, and stack
+ * frames while preserving clean human-readable messages.
+ */
+export function sanitizeVoiceErrorMessage(rawMessage: unknown): string {
+  const safe = formatSafeUiError({ message: asString(rawMessage) }, "");
+  if (!safe || VOICE_SYSCALL_TAIL_RE.test(safe)) return "";
+  return safe;
+}
+
 function normalizeModelError<TError>(raw: unknown): TError | undefined {
   if (!isPlainObject(raw)) return undefined;
+  const code = asOptionalTrimmed(raw.code) ?? "";
+  // Sanitize raw daemon/sidecar error messages at the inventory boundary so
+  // Unix sockets, host paths, Windows pipes, errno tails, and stack frames
+  // never reach the UI layer; consumers map empty messages via error.code.
+  const message = sanitizeVoiceErrorMessage(raw.message);
   return {
     ...(raw as unknown as TError),
-    code: asString(raw.code),
-    message: asString(raw.message),
+    code,
+    message,
   };
 }
 

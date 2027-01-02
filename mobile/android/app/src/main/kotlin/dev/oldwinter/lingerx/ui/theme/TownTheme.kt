@@ -109,6 +109,16 @@ data class TownColors(
     val focus: Color = ink,
     val attentionSurface: Color = if (isDark) Color(0xFF252B35) else Color(0xFFE9EEF6),
     val voiceAction: Color = Color(0xFFFF7262),
+    val composerSurface: Color = if (isDark) surfaceElevated else surface,
+    val composerBorder: Color = if (isDark) Color(0xFF2D303A) else Color(0xFFDFDFD6),
+    val composerActionBg: Color = if (isDark) Color(0xFF23262F) else Color(0xFFF2F2EC),
+    val composerSendBg: Color = if (isDark) focus else ink,
+    val composerSendInk: Color = onPrimary,
+    val needsYouBg: Color = warnSoft,
+    val needsYouInk: Color = warnText,
+    val needsYouBorder: Color = if (isDark) Color(0x47F5BD66) else Color(0x3DC77B00),
+    val bubbleOwnBorder: Color = if (isDark) Color(0x12FFFFFF) else Color(0x141A1A16),
+    val rowPressed: Color = if (isDark) surfaceElevated else selectedRow,
 )
 
 val TownLightColors = TownColors(
@@ -129,10 +139,10 @@ val TownLightColors = TownColors(
     onPrimary = Color(0xFFFFFFFF),
     onFill = Color(0xFFFFFFFF),
     bubblePeer = Color(0xFFF2F2EC),
-    bubbleOwn = Color(0xFFDCE5F1),
-    bubbleOwnInk = Color(0xFF182432),
-    mentionOwnBg = Color(0x140F365F),
-    mentionOwnInk = Color(0xFF163A62),
+    bubbleOwn = Color(0xFFEFEEE8),
+    bubbleOwnInk = Color(0xFF1A1A16),
+    mentionOwnBg = Color(0x141A1A16),
+    mentionOwnInk = Color(0xFF1A1A16),
     borderHairline = Color(0xFFE6E6DF),
     borderStrong = Color(0xFFD5D5CC),
     dividerInset = Color(0xFFECECE6),
@@ -174,34 +184,45 @@ val TownLightColors = TownColors(
     viewfinderBot = Color(0xFF131310),
     viewfinderInk = Color(0xFFF9F9F4),
     dockGlass = Color(0xE8FBFBF8),
+    composerSurface = Color(0xFFFFFFFF),
+    composerBorder = Color(0xFFDFDFD6),
+    composerActionBg = Color(0xFFF2F2EC),
+    composerSendBg = Color(0xFF1A1A16),
+    composerSendInk = Color(0xFFFFFFFF),
+    needsYouBg = Color(0x1CC77B00),
+    needsYouInk = Color(0xFF8F5400),
+    needsYouBorder = Color(0x3DC77B00),
+    bubbleOwnBorder = Color(0x141A1A16),
+    rowPressed = Color(0xFFF0F0EA),
 )
 
-// Keep list, reading and raised surfaces distinct without individual row cards.
+// Aligned to Web Matte Graphite 5-level surface ladder (#07080A -> #0D0E11 ->
+// #121316 -> #191B20 -> #1F2229); OLED Pure Black lives in OledThemePolicy.
 val TownDarkColors = TownColors(
     isDark = true,
-    canvasFlush = Color(0xFF0B0B0B),
-    canvasChat = Color(0xFF171717),
-    canvas = Color(0xFF171717),
+    canvasFlush = Color(0xFF07080A),
+    canvasChat = Color(0xFF07080A),
+    canvas = Color(0xFF07080A),
     sidebar = Color(0xFF0D0E11),
-    selectedRow = Color(0xFF242424),
-    surface = Color(0xFF262626),
-    surfaceElevated = Color(0xFF292929),
-    muted = Color(0xFF262626),
-    mutedHover = Color(0xFF303030),
-    ink = Color(0xFFF7F7F7),
-    inkSecondary = Color(0xFFC8C8C8),
-    inkMuted = Color(0xFFA9A9A9),
-    inkSubtle = Color(0xFF999999),
+    selectedRow = Color(0xFF1F2229),
+    surface = Color(0xFF121316),
+    surfaceElevated = Color(0xFF191B20),
+    muted = Color(0xFF1F2229),
+    mutedHover = Color(0xFF282C35),
+    ink = Color(0xFFF5F5F7),
+    inkSecondary = Color(0xFFC7CAD1),
+    inkMuted = Color(0xFFA6AAB4),
+    inkSubtle = Color(0xFF999FA9),
     onPrimary = Color(0xFF07080A),
     onFill = Color(0xFFFFFFFF),
-    bubblePeer = Color(0xFF242424),
-    bubbleOwn = Color(0xFF282828),
-    bubbleOwnInk = Color(0xFFF7F7F7),
+    bubblePeer = Color(0xFF191B20),
+    bubbleOwn = Color(0xFF272A32),
+    bubbleOwnInk = Color(0xFFF5F5F7),
     mentionOwnBg = Color(0x22FFFFFF),
-    mentionOwnInk = Color(0xFFF7F7F7),
-    borderHairline = Color(0xFF303030),
-    borderStrong = Color(0xFF444444),
-    dividerInset = Color(0xFF282828),
+    mentionOwnInk = Color(0xFFF5F5F7),
+    borderHairline = Color(0xFF23252C),
+    borderStrong = Color(0xFF363942),
+    dividerInset = Color(0xFF202228),
     scrim = Color(0x8C000000),
     unread = Color(0xFFFF6363),
     danger = Color(0xFFFF8585),
@@ -225,11 +246,11 @@ val TownDarkColors = TownColors(
     swipeRead = Color(0xFF295980),
     swipeDanger = Color(0xFFA72C42),
     swipeOk = Color(0xFF20634E),
-    codePlateBg = Color(0xFF0B0B0B),
+    codePlateBg = Color(0xFF0D0E11),
     codePlateHeader = Color(0xFF191B20),
-    codePlateBorder = Color(0xFF2A2C32),
-    codePlateInk = Color(0xFFF7F7F7),
-    codePlateMuted = Color(0xFFA9A9A9),
+    codePlateBorder = Color(0xFF23252C),
+    codePlateInk = Color(0xFFF5F5F7),
+    codePlateMuted = Color(0xFFA6AAB4),
     diffAdd = Color(0xFF5ED9AC),
     diffAddBg = Color(0x245ED9AC),
     diffDel = Color(0xFFFF8585),
@@ -237,10 +258,20 @@ val TownDarkColors = TownColors(
     diffHunk = Color(0xFF86BAFF),
     viewfinderTop = Color(0xFF07080A),
     viewfinderMid = Color(0xFF191B20),
-    viewfinderBot = Color(0xFF0B0B0B),
-    viewfinderInk = Color(0xFFF7F7F7),
+    viewfinderBot = Color(0xFF0D0E11),
+    viewfinderInk = Color(0xFFF5F5F7),
     dockGlass = Color(0xEE121316),
     focus = Color(0xFFFF6363),
+    composerSurface = Color(0xFF191B20),
+    composerBorder = Color(0xFF2D303A),
+    composerActionBg = Color(0xFF23262F),
+    composerSendBg = Color(0xFFFF6363),
+    composerSendInk = Color(0xFF07080A),
+    needsYouBg = Color(0x24F5BD66),
+    needsYouInk = Color(0xFFF5BD66),
+    needsYouBorder = Color(0x47F5BD66),
+    bubbleOwnBorder = Color(0x12FFFFFF),
+    rowPressed = Color(0xFF191B20),
 )
 
 /**
@@ -318,7 +349,9 @@ data class TownShapes(
     val control: RoundedCornerShape = RoundedCornerShape(8.dp),
     val card: RoundedCornerShape = RoundedCornerShape(12.dp),
     val bubble: RoundedCornerShape = RoundedCornerShape(12.dp),
+    val bubbleOwn: RoundedCornerShape = RoundedCornerShape(16.dp),
     val composer: RoundedCornerShape = RoundedCornerShape(16.dp),
+    val composerPill: RoundedCornerShape = RoundedCornerShape(24.dp),
     val sheet: RoundedCornerShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
     val avatar: RoundedCornerShape = RoundedCornerShape(percent = 20),
     val pill: RoundedCornerShape = RoundedCornerShape(percent = 50),
@@ -330,10 +363,26 @@ data class TownSpacing(
     val pageHorizontal: Dp = 16.dp,
     val cardPadding: Dp = 14.dp,
     val sectionGap: Dp = 12.dp,
+    val rowIconWell: Dp = 40.dp,
+    val rowDividerWellInset: Dp = 68.dp,
     val roomDividerInset: Dp = 74.dp,
+    val chatGroupedGap: Dp = 4.dp,
+    val chatTurnGap: Dp = 16.dp,
     val touchTarget: Dp = 48.dp,
     val hairline: Dp = 0.5.dp,
 )
+
+/** Calibrated vertical spacing between chat items: tighter within one speaker's burst, wider across speaker turns. */
+object ChatTimelineRhythm {
+    val groupedGap: Dp = 4.dp
+    val turnGap: Dp = 16.dp
+
+    fun topSpacing(isFirst: Boolean, groupedWithPrevious: Boolean): Dp = when {
+        isFirst -> 0.dp
+        groupedWithPrevious -> groupedGap
+        else -> turnGap
+    }
+}
 
 private val NoFontPadding = PlatformTextStyle(includeFontPadding = false)
 

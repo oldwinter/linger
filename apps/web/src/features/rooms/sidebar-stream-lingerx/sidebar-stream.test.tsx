@@ -124,9 +124,10 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
   });
 
   it("switches between Default sections and Group by status with 3 disjoint buckets and lossless custom section restoration", () => {
-    const roomApproval = makeRoom("room-approval", "Release Signoff", {
+    const roomPinned = makeRoom("room-pinned-top", "Pinned Launch", {
       pinned_at: "2026-12-20T09:00:00Z",
     });
+    const roomApproval = makeRoom("room-approval", "Release Signoff");
     const roomRunning = makeAgent("agent-build", "Build Helper");
     const roomIdle = makeRoom("room-retro", "Sprint Retro");
 
@@ -136,7 +137,7 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
         { id: "sec_team", name: "Core Team", roomIds: [roomIdle.id] },
       ],
       manualOrder: [roomRunning.id],
-      pinnedOrder: [roomApproval.id],
+      pinnedOrder: [roomPinned.id],
       sortMode: "manual",
     });
 
@@ -159,7 +160,7 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
             activeRoomId={roomIdle.id}
             onCloseMobile={() => undefined}
             onCreateRoom={() => undefined}
-            rooms={[roomApproval, roomRunning, roomIdle]}
+            rooms={[roomPinned, roomApproval, roomRunning, roomIdle]}
             runningRoomIds={[roomApproval.id, roomRunning.id]}
             runningTasks={[waitingTask]}
             tenant={{
@@ -182,9 +183,16 @@ describe("F6 Sidebar Status-Grouped Stream, Custom Visibility & Collapsed Single
     fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
     fireEvent.click(screen.getByTestId("sidebar-view-mode-status"));
 
+    const pinnedTop = screen.getByTestId("sidebar-global-pinned-section");
+    expect(within(pinnedTop).getByText("Pinned Launch")).toBeVisible();
+    expect(screen.getAllByRole("link", { name: "Pinned Launch" })).toHaveLength(
+      1,
+    );
+
     const stream = screen.getByTestId("sidebar-status-grouped-stream");
     expect(stream).toBeVisible();
     expect(screen.getByTestId("sidebar-status-view-chip")).toBeVisible();
+    expect(within(stream).queryByText("Pinned Launch")).not.toBeInTheDocument();
 
     const needsAttention = within(stream).getByTestId(
       "status-bucket-needs-attention",

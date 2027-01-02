@@ -7,6 +7,7 @@ import type {
   SetStateAction,
 } from "react";
 
+import type { CanvasAgentFigureInfo } from "./canvas-figure-sync";
 import { resolveWireEndpointNodeId } from "./ops-canvas-handoff-model";
 import type {
   OpsCanvasEdge,
@@ -260,6 +261,8 @@ export interface OpsCanvasStageProps {
   readonly onToggleRoomPreview: (nodeId: string) => void;
   readonly onCancelQueueRule: (ruleId: string) => void;
   readonly onInspectNodeContext?: (nodeId: string) => void;
+  readonly agentFigures?: ReadonlyMap<string, CanvasAgentFigureInfo>;
+  readonly onInspectFigure?: (nodeId: string) => void;
 }
 
 /**

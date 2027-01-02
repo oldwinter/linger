@@ -30,6 +30,7 @@ import {
   canDisconnect,
   connectorAction,
   connectorDetailAction,
+  connectorLabel,
   connectorLabels,
   connectorState,
 } from "./plugin-status";
@@ -128,7 +129,7 @@ export function PluginRow({
     : issue
       ? t(issue)
       : state && state !== "available"
-        ? t(connectorLabels[state])
+        ? t(connectorLabel(state))
         : !plugin.enabled && !setup
           ? t(pluginsMessages.statusDisabled)
           : pluginCategory(plugin, t);
@@ -237,6 +238,8 @@ export function PluginDetails({
   const [confirming, setConfirming] = useState(false);
   const confirmSubmitRef = useRef(false);
   const plugin = normalizeLocalPlugin(rawPlugin) ?? rawPlugin;
+  const description =
+    typeof plugin.description === "string" ? plugin.description.trim() : "";
   const allowedEnv = Array.isArray(plugin.allowed_env)
     ? plugin.allowed_env
     : [];
@@ -282,9 +285,9 @@ export function PluginDetails({
         />
         <div className="min-w-0 flex-1 basis-52">
           <h1 className="break-words text-xl font-medium">{plugin.name}</h1>
-          {plugin.description?.trim() ? (
+          {description ? (
             <p className="mt-1 break-words text-[13px] text-muted-foreground">
-              {plugin.description}
+              {description}
             </p>
           ) : null}
           {issue ? (
@@ -372,14 +375,13 @@ export function PluginDetails({
                   description={
                     state === "unavailable" && connector.message
                       ? connector.message
-                      : connector.description?.trim() !==
-                          plugin.description?.trim()
+                      : connector.description?.trim() !== description
                         ? connector.description
                         : undefined
                   }
                 >
                   <span className="text-xs text-muted-foreground">
-                    {t(connectorLabels[state])}
+                    {t(connectorLabel(state))}
                   </span>
                   {plugin.enabled && canDisconnect(connector) ? (
                     <Button
@@ -417,7 +419,7 @@ export function PluginDetails({
                 description={
                   (typeof skill.description === "string"
                     ? skill.description.trim()
-                    : "") !== plugin.description?.trim()
+                    : "") !== description
                     ? skill.description
                     : undefined
                 }

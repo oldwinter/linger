@@ -241,6 +241,8 @@ components:
           type: boolean
         relay_enabled:
           type: boolean
+        intranet_tunnel_enabled:
+          type: boolean
         air_gapped:
           type: boolean
         air_gapped_by_env:

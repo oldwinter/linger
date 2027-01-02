@@ -16,6 +16,7 @@ export {
 } from "@/features/local-models/steady-download";
 
 import { voiceInventoryItems } from "./voice-inventory";
+import { sanitizeVoiceErrorMessage } from "./voice-inventory-normalize";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 
 const fallbackMessages: Record<
@@ -67,13 +68,20 @@ export const speechUnavailableMessages: Record<
   TOOL_NOT_INSTALLED: m.unavailableToolNotInstalled,
 };
 
+export function knownFallbackReasonCopy(
+  reason: unknown,
+  t: Translate,
+): string | undefined {
+  return typeof reason === "string" && Object.hasOwn(fallbackMessages, reason)
+    ? t(fallbackMessages[reason as TeamHubLocalSpeechFallbackReason])
+    : undefined;
+}
+
 export function fallbackReasonCopy(
   reason: TeamHubLocalSpeechFallbackReason,
   t: Translate,
 ): string {
-  return typeof reason === "string" && Object.hasOwn(fallbackMessages, reason)
-    ? t(fallbackMessages[reason])
-    : t(m.fallbackUnknown);
+  return knownFallbackReasonCopy(reason, t) ?? t(m.fallbackUnknown);
 }
 
 export function speechActionErrorCopy(
@@ -84,6 +92,39 @@ export function speechActionErrorCopy(
     return t(actionErrorMessages[code as TeamHubLocalSpeechErrorCode]);
   }
   return t(m.errorActionFailed);
+}
+
+const speechModelErrorCodeMessages: Readonly<Record<string, Message<string>>> =
+  {
+    DISK_INSUFFICIENT: m.errorDiskInsufficient,
+    ENGINE_START_FAILED: m.unavailableToolFailed,
+    INVALID_STATE: m.errorInvalidState,
+    JOB_RUNNING: m.errorJobRunning,
+    LOAD_FAILED: m.unavailableToolFailed,
+    MEMORY_INSUFFICIENT: m.errorMemoryInsufficient,
+    MODEL_LOAD_FAILED: m.unavailableToolFailed,
+    MODEL_UNKNOWN: m.errorModelUnknown,
+    PLATFORM_UNSUPPORTED: m.errorPlatformUnsupported,
+    RUNTIME_ERROR: m.unavailableToolFailed,
+    TOOL_FAILED: m.unavailableToolFailed,
+  };
+
+/**
+ * Formats a local ASR model error for display, sanitizing raw daemon strings
+ * and falling back to safe localized copy mapped by `error.code`.
+ */
+export function speechModelErrorCopy(
+  error: TeamHubLocalSpeechModel["error"] | undefined,
+  t: Translate,
+): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const safeMessage = sanitizeVoiceErrorMessage(error.message);
+  if (safeMessage) return safeMessage;
+  const code = typeof error.code === "string" ? error.code.trim() : "";
+  if (code && Object.hasOwn(speechModelErrorCodeMessages, code)) {
+    return t(speechModelErrorCodeMessages[code]!);
+  }
+  return speechActionErrorCopy(code || undefined, t);
 }
 
 export function formatSpeechSize(bytes: number, t: Translate): string {

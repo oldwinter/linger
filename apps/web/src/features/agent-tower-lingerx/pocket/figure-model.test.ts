@@ -10,13 +10,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as preload from "@/app/vite-preload-recovery";
 import {
   acquireSharedFigureCache,
+  clearFigureByteCache,
   cloneFigureInstance,
   DEFAULT_FIGURE_CACHE_CAPACITY,
   disposeFigureCache,
   FigureCache,
+  getFigureByteCacheSize,
   getSharedFigureCacheStats,
   loadFigure,
   MAX_CONCURRENT_FIGURE_LOADS,
+  preloadFigureAndDecoder,
   releaseSharedFigureCache,
   SOLOIST_FIGURES,
 } from "./figure-model";
@@ -41,6 +44,7 @@ function makeMockFigure(id: string, height = 1.6, minY = 0) {
 
 afterEach(() => {
   disposeFigureCache();
+  clearFigureByteCache();
   vi.restoreAllMocks();
 });
 
@@ -395,5 +399,30 @@ describe("Shared LRU FigureCache & concurrency queue", () => {
     loadSpy.mockResolvedValue(makeMockFigure("note_02").gltf);
     const recovered = await loadFigure("note_02");
     expect(recovered.getObjectByName("note_02")).toBeTruthy();
+  });
+
+  it("caches raw GLB bytes in a pure-JS LRU cache across GPU cache disposal cycles", async () => {
+    const fetchSpy = vi
+      .spyOn(T.FileLoader.prototype, "loadAsync")
+      .mockResolvedValue(new ArrayBuffer(32));
+    const parseSpy = vi
+      .spyOn(GLTFLoader.prototype, "parseAsync")
+      .mockImplementation(async () => makeMockFigure("band_01").gltf);
+
+    // Preload warms pure-JS byte cache with 0 GPU instances created.
+    await preloadFigureAndDecoder("band_01");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(getFigureByteCacheSize()).toBe(1);
+
+    // Repeated mount/unmount cycles re-parse from cached bytes with zero extra fetches.
+    for (let cycle = 0; cycle < 4; cycle++) {
+      const cache = acquireSharedFigureCache();
+      const inst = await cache.instantiate("band_01", { useByteCache: true });
+      inst.release();
+      releaseSharedFigureCache();
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(parseSpy).toHaveBeenCalledTimes(4);
+    expect(getSharedFigureCacheStats().cached).toBe(0);
   });
 });

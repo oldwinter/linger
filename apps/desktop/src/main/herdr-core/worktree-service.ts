@@ -2,7 +2,6 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs, {
   closeSync,
-  constants as fsConstants,
   lstatSync,
   mkdirSync,
   read,
@@ -38,16 +37,14 @@ import {
   type HardenedGitStderrResult,
 } from "../companion/git-hardening.js";
 import {
-  validateBigIntFileSize,
-  validateOpenedRegularFileIdentity,
-  validatePreOpenRegularFileIdentity,
+  isSensitiveWorkspaceFilePath,
+  openConfinedRegularFileSync,
 } from "../companion/workspace-path-guard.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   inspectWorkspaceGit,
   isDisallowedAutoWorkspaceRoot,
-  isSensitiveFilePath,
   listWorkspaceTree,
   MAX_FILE_READ_BYTES,
   MIN_FILE_READ_BYTES,
@@ -569,11 +566,13 @@ async function defaultDetectPr(
   env?: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform = process.platform,
   probeSession?: GitHardeningSession,
+  trustedWorktreesBase?: string,
 ): Promise<WorktreePRInfo | null> {
   const hardened = await buildHardenedGitSubprocessEnv(dirReal, {
     platform,
     env,
     probeSession,
+    trustedWorktreesBase,
   });
   if (!hardened.ok) return null;
   try {
@@ -896,7 +895,13 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     this.#detectPr =
       options.detectPr ??
       ((dirReal, probeSession) =>
-        defaultDetectPr(dirReal, this.#env, this.#platform, probeSession));
+        defaultDetectPr(
+          dirReal,
+          this.#env,
+          this.#platform,
+          probeSession,
+          this.#stateDir,
+        ));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
   }
@@ -944,6 +949,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       env: this.#env,
       probeSession,
       extraProbeDir,
+      trustedWorktreesBase: this.#stateDir,
     });
   }
 
@@ -1056,6 +1062,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       topReal,
       rawMain,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!repoReal) {
       return unsafeGitConfigError(
@@ -1068,6 +1075,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const mainBoundary = await validateRepoDotGitBoundary(
       repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (
       !mainBoundary.ok ||
@@ -1410,6 +1418,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const preAddCheck = await validateRepoDotGitBoundary(
       repo.repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!preAddCheck.ok) return unsafeGitConfigError(preAddCheck.reason);
 
@@ -1602,6 +1611,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const mainCheck = await validateRepoDotGitBoundary(
       repo.repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!mainCheck.ok) return unsafeGitConfigError(mainCheck.reason);
     const adminCheck = await verifyConfinedLinkedWorktreeAdmin({
@@ -1882,17 +1892,20 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "File path is required.",
       };
     }
-    if (
-      hasSensitiveDirectorySegment(validated.rootReal) ||
-      isSensitiveFilePath(norm.relPath)
-    ) {
+    if (isSensitiveWorkspaceFilePath(validated.rootReal, norm.relPath)) {
       return blockedError("Sensitive credential files cannot be read.");
     }
 
     const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
     if (!resolved.ok) return resolved;
 
-    if (isSensitiveFilePath(resolved.relFromRoot)) {
+    if (
+      isSensitiveWorkspaceFilePath(
+        validated.rootReal,
+        resolved.relFromRoot,
+        resolved.realPath,
+      )
+    ) {
       return blockedError("Sensitive credential files cannot be read.");
     }
 
@@ -1904,28 +1917,25 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           )
         : MAX_FILE_READ_BYTES;
 
-    // Validate pre-open BigInt lstat against post-open BigInt fstat so TOCTOU
-    // swaps, hardlinks, FIFOs, and zero/mismatched 64-bit inodes fail closed.
-    const openFlags =
-      fsConstants.O_RDONLY |
-      (fsConstants.O_NOFOLLOW ?? 0) |
-      (fsConstants.O_NONBLOCK ?? 0);
+    // Validate pre/post-open ancestor segments, O_NOFOLLOW | O_NONBLOCK, 64-bit
+    // BigInt (dev, ino), nlink === 1n, and Linux /proc/self/fd confinement.
+    const opened = openConfinedRegularFileSync(
+      resolved.rootReal,
+      resolved.realPath,
+      {
+        relFromRoot: resolved.relFromRoot,
+        expectedIdentity: resolved.targetIdentity,
+        platform: this.#platform,
+        isDisallowedPath: isDisallowedAutoWorkspaceRoot,
+      },
+    );
+    if (!opened.ok) return opened;
 
-    let fd: number | undefined;
-    let fileSize: number;
+    let fd: number | undefined = opened.fd;
+    const fileSize = opened.sizeBytes;
     let bytesRead = 0;
     let buf: Buffer;
     try {
-      const preOpenStat = fs.lstatSync(resolved.realPath, { bigint: true });
-      const preErr = validatePreOpenRegularFileIdentity(preOpenStat);
-      if (preErr) return preErr;
-      fd = fs.openSync(resolved.realPath, openFlags);
-      const st = fs.fstatSync(fd, { bigint: true });
-      const postErr = validateOpenedRegularFileIdentity(preOpenStat, st);
-      if (postErr) return postErr;
-      const sizeCheck = validateBigIntFileSize(st.size);
-      if (!sizeCheck.ok) return sizeCheck;
-      fileSize = sizeCheck.sizeBytes;
       if (range) {
         const result = readLineRange(
           fd,
@@ -1943,7 +1953,9 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         return result;
       }
       const maxBytesBig = BigInt(maxBytes);
-      const toRead = Number(st.size < maxBytesBig ? st.size : maxBytesBig);
+      const toRead = Number(
+        opened.sizeBigInt < maxBytesBig ? opened.sizeBigInt : maxBytesBig,
+      );
       buf = Buffer.alloc(toRead);
       while (bytesRead < toRead) {
         const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
@@ -1967,20 +1979,6 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           code: "NOT_A_FILE",
           message: "Target path is not a regular file.",
         };
-      }
-      if (code === "EPERM" && this.#platform === "win32") {
-        try {
-          if (statSync(resolved.realPath).isDirectory()) {
-            return {
-              ok: false,
-              status: 400,
-              code: "NOT_A_FILE",
-              message: "Target path is not a regular file.",
-            };
-          }
-        } catch {
-          // Fall through to READ_FAILED.
-        }
       }
       if (code === "ELOOP") {
         return {

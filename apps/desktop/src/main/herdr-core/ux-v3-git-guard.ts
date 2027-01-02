@@ -3,11 +3,24 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  runHardenedGit,
+  type GitHardeningSession,
+} from "../companion/git-hardening.js";
+import {
   discoverRepoBoundary,
   verifyExternalGitDirOwnership,
 } from "../companion/git-hardening-gitdir.js";
 import { validateRepoLocalConfigFiles } from "../companion/git-hardening-includes.js";
-import { validateGitDirInternals } from "../companion/git-hardening-internals.js";
+import {
+  isContainedRealDirectory,
+  validateGitDirInternals,
+} from "../companion/git-hardening-internals.js";
+import {
+  parseStrictGitDirPointerString,
+  parseStrictPathPointerString,
+  validateWorkspaceGitControlFiles,
+} from "../companion/git-hardening-metadata.js";
+import { resolvePointerPathNoLexicalCollapseAsync } from "../companion/git-hardening-pointer-resolve.js";
 import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
@@ -173,6 +186,17 @@ async function assertSafeValidatedGitRepo(
       path.join(repoRootReal, ".gitattributes"),
       ".gitattributes",
     );
+    await assertRegularOrAbsentControlFile(
+      path.join(repoRootReal, ".gitignore"),
+      ".gitignore",
+    );
+    const wsControlRes = await validateWorkspaceGitControlFiles(
+      repoRootReal,
+      process.platform,
+    );
+    if (!wsControlRes.ok) {
+      throw new Error(wsControlRes.reason);
+    }
   }
   const internals = await validateGitDirInternals(
     gitDirReal,
@@ -267,6 +291,10 @@ export async function assertSafeUxV3GitControlFiles(
     path.join(cwdReal, ".gitattributes"),
     ".gitattributes",
   );
+  await assertRegularOrAbsentControlFile(
+    path.join(cwdReal, ".gitignore"),
+    ".gitignore",
+  );
   const boundary = await discoverRepoBoundary(cwdReal, process.platform);
   if (boundary.kind === "unsafe") {
     throw new Error(boundary.reason);
@@ -348,14 +376,19 @@ export async function resolveSafeUxV3GitDirs(
     dotGit,
     MAX_GIT_REF_FILE_BYTES,
   );
-  const raw = rawFile?.trim() ?? "";
-  if (!raw.startsWith("gitdir:")) throw new Error("Not a git repository");
-  const target = raw.slice("gitdir:".length).trim();
-  if (!target) throw new Error("Not a git repository");
-  const gitDirCandidate = path.isAbsolute(target)
-    ? target
-    : path.resolve(repoRootReal, target);
-  const realGitDir = await realpath(gitDirCandidate);
+  const target = parseStrictGitDirPointerString(rawFile);
+  if (!target) {
+    throw new Error("Not a valid git directory: invalid .git gitdir pointer");
+  }
+  const resolvedGitDir = await resolvePointerPathNoLexicalCollapseAsync(
+    repoRootReal,
+    target,
+    process.platform,
+  );
+  if (!resolvedGitDir.ok) {
+    throw new Error(`Not a valid git directory: ${resolvedGitDir.reason}`);
+  }
+  const realGitDir = resolvedGitDir.resolvedReal;
   const gitDirInfo = await stat(realGitDir).catch(() => null);
   if (
     !gitDirInfo?.isDirectory() ||
@@ -388,4 +421,158 @@ export async function resolveSafeUxV3GitDirs(
     owned.isVerifiedLinkedWorktree,
   );
   return { gitDir: realGitDir, commonDir: realCommonDir };
+}
+
+function isHexOid(s: string): boolean {
+  return /^[0-9a-f]{40,64}$/iu.test(s);
+}
+
+/**
+ * Reports whether an already-validated `(gitDir, commonDir)` repository uses
+ * Git's Reftable ref storage backend.
+ */
+export async function isReftableRepoAsync(
+  gitDir: string,
+  commonDir: string,
+): Promise<boolean> {
+  const realGitDir = await realpath(gitDir);
+  if (
+    await isContainedRealDirectory(realGitDir, ["reftable"], process.platform)
+  ) {
+    return true;
+  }
+  const realCommonDir =
+    commonDir === gitDir ? realGitDir : await realpath(commonDir);
+  if (
+    realCommonDir !== realGitDir &&
+    (await isContainedRealDirectory(
+      realCommonDir,
+      ["reftable"],
+      process.platform,
+    ))
+  ) {
+    return true;
+  }
+  const rawHead = await readContainedRefFile(realGitDir, "HEAD");
+  return parseStrictPathPointerString(rawHead) === "ref: refs/heads/.invalid";
+}
+
+/**
+ * Resolves the current HEAD branch name (or detached commit OID) for a
+ * validated Reftable repository using hardened read-only Git commands.
+ */
+export async function readHeadBranchReftableAsync(
+  absRepo: string,
+  probeSession: GitHardeningSession,
+): Promise<string> {
+  await assertSafeUxV3GitControlFiles(absRepo);
+  const symRes = await runHardenedGit(
+    absRepo,
+    ["symbolic-ref", "--short", "HEAD"],
+    {
+      timeoutMs: UX_V3_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_GIT_REF_FILE_BYTES,
+      probeSession,
+    },
+  );
+  if (symRes.ok) {
+    const branch = symRes.stdout.replace(/\r?\n$/u, "");
+    if (!branch || !isValidGitRefName(branch)) {
+      throw new Error("Invalid symbolic HEAD ref");
+    }
+    return branch;
+  }
+  if (symRes.blocked) {
+    throw new Error(
+      symRes.reason ?? "Repository Git configuration was blocked.",
+    );
+  }
+  // Detached HEAD fails `symbolic-ref`; resolve commit OID to match files-backend semantics.
+  const revRes = await runHardenedGit(
+    absRepo,
+    ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+    {
+      timeoutMs: UX_V3_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_GIT_REF_FILE_BYTES,
+      probeSession,
+    },
+  );
+  if (revRes.ok) {
+    const oid = revRes.stdout.trim();
+    if (isHexOid(oid)) return oid.toLowerCase();
+  }
+  if (!revRes.ok && revRes.blocked) {
+    throw new Error(
+      revRes.reason ?? "Repository Git configuration was blocked.",
+    );
+  }
+  throw new Error("Git HEAD not found");
+}
+
+/**
+ * Resolves a validated ref name or commit OID to its commit SHA for a
+ * validated Reftable repository using hardened read-only `git rev-parse`.
+ */
+export async function resolveRefReftableAsync(
+  absRepo: string,
+  ref: string,
+  probeSession: GitHardeningSession,
+): Promise<string> {
+  const trimmed = ref.trim();
+  if (isHexOid(trimmed)) return trimmed.toLowerCase();
+  if (!isValidGitRefName(trimmed)) {
+    throw new Error("Invalid git ref name");
+  }
+  await assertSafeUxV3GitControlFiles(absRepo);
+  const res = await runHardenedGit(
+    absRepo,
+    ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`],
+    {
+      timeoutMs: UX_V3_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_GIT_REF_FILE_BYTES,
+      probeSession,
+    },
+  );
+  if (!res.ok) {
+    if (res.blocked) {
+      throw new Error(
+        res.reason ?? "Repository Git configuration was blocked.",
+      );
+    }
+    throw new Error(`Ref not found: ${trimmed}`);
+  }
+  const oid = res.stdout.trim();
+  if (!isHexOid(oid)) {
+    throw new Error(`Ref not found: ${trimmed}`);
+  }
+  return oid.toLowerCase();
+}
+
+/**
+ * Detects the default base branch (`main` or `master`) for a validated
+ * Reftable repository using hardened read-only `git rev-parse`.
+ */
+export async function detectReftableBaseRefAsync(
+  absRepo: string,
+  probeSession: GitHardeningSession,
+): Promise<string> {
+  await assertSafeUxV3GitControlFiles(absRepo);
+  for (const cand of ["main", "master"]) {
+    const res = await runHardenedGit(
+      absRepo,
+      ["rev-parse", "--verify", "--end-of-options", `${cand}^{commit}`],
+      {
+        timeoutMs: UX_V3_GIT_TIMEOUT_MS,
+        maxBuffer: MAX_GIT_REF_FILE_BYTES,
+        probeSession,
+      },
+    );
+    if (res.ok && isHexOid(res.stdout.trim())) return cand;
+    if (!res.ok && res.blocked) {
+      throw new Error(
+        res.reason ?? "Repository Git configuration was blocked.",
+      );
+    }
+  }
+  return "main";
 }

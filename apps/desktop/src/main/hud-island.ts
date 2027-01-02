@@ -48,7 +48,9 @@ import {
   MAX_DROP_TOTAL_BYTES,
   readValidatedDropFile,
   validateDropFilePath,
+  type DropFileIdentity,
   type DropFileValidationResult,
+  type ReadValidatedDropOptions,
 } from "./hud-island-drop.js";
 import {
   buildHudWindowOptions,
@@ -102,7 +104,9 @@ export {
   MAX_DROP_TOTAL_BYTES,
   readValidatedDropFile,
   validateDropFilePath,
+  type DropFileIdentity,
   type DropFileValidationResult,
+  type ReadValidatedDropOptions,
 };
 
 type Schemas = components["schemas"];
@@ -182,6 +186,9 @@ export interface HudIslandOptions {
   readonly sessionCookie: (serverUrl: string) => Promise<string | undefined>;
   readonly userDataDir?: string;
   readonly homeDir?: string;
+  readonly localServerRootDir?: string | (() => string | undefined);
+  readonly extraBlockedRoots?: readonly string[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly platform?: VoiceWindowPlatform;
   readonly fetcher?: typeof fetch;
   readonly now?: () => number;
@@ -1197,18 +1204,33 @@ export class HudIslandModule implements Module {
     const maxTotalBytes =
       this.#options.maxDropTotalBytes ?? MAX_DROP_TOTAL_BYTES;
 
+    const resolveDropPolicyOptions = () => {
+      const localServerRootDir =
+        typeof this.#options.localServerRootDir === "function"
+          ? this.#options.localServerRootDir()
+          : this.#options.localServerRootDir;
+      return {
+        homeDir: this.#options.homeDir,
+        userDataDir: this.#options.userDataDir,
+        localServerRootDir,
+        extraBlockedRoots: this.#options.extraBlockedRoots,
+        env: this.#options.env,
+        platform: this.#platform,
+      };
+    };
+
     const validatedFiles: {
       resolvedPath: string;
       filename: string;
       mediaType: string;
+      dev: bigint;
+      ino: bigint;
     }[] = [];
     let declaredBatchBytes = 0;
     for (const filePath of parsed.data.filePaths) {
       const check = validateDropFilePath(filePath, {
-        homeDir: this.#options.homeDir,
-        userDataDir: this.#options.userDataDir,
+        ...resolveDropPolicyOptions(),
         maxBytes: maxFileBytes,
-        platform: this.#platform,
       });
       if (!check.ok) {
         const messageKey =
@@ -1244,6 +1266,10 @@ export class HudIslandModule implements Module {
         const readResult = await readValidatedDropFile(
           file.resolvedPath,
           perFileLimit,
+          {
+            expectedIdentity: { dev: file.dev, ino: file.ino },
+            ...resolveDropPolicyOptions(),
+          },
         );
         if (!readResult.ok) {
           const messageKey =

@@ -1355,10 +1355,13 @@ export function MagpieGatewayCard({
 
       {installDialogOpen ? (
         <MagpieInstallDialog
+          computerId={computerId}
           isLocalDesktop={isLocalDesktop}
+          key={`${tenantId}:${computerId}:${isLocalDesktop ? "desktop" : "web"}`}
           onClose={() => setInstallDialogOpen(false)}
           onStartedWaiting={startHandshakeWaiting}
           status={status}
+          tenantId={tenantId}
         />
       ) : null}
 

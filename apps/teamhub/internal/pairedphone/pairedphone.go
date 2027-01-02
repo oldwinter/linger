@@ -65,12 +65,19 @@ func NewReviewInvite(encodedToken, accountEmail string, expiresAt time.Time) (*R
 	return &ReviewInvite{Token: decoded, AccountEmail: email, ExpiresAt: expiresAt.UTC()}, nil
 }
 
+// SessionLifetimePolicy resolves an optional enterprise maximum session
+// lifetime for accountID. When capped is false, pairedphone keeps its default
+// 90-day device session lifetime and sliding refresh. Returning a non-nil error
+// fails closed so pairing approval and Noise resume never mint uncapped sessions.
+type SessionLifetimePolicy func(ctx context.Context, accountID string) (maxLifetime time.Duration, capped bool, err error)
+
 // Service stores Pairing Invites and Paired Phones.
 type Service struct {
-	pool    *pgxpool.Pool
-	queries *store.Queries
-	review  *ReviewInvite
-	now     func() time.Time
+	pool          *pgxpool.Pool
+	queries       *store.Queries
+	review        *ReviewInvite
+	now           func() time.Time
+	sessionPolicy SessionLifetimePolicy
 }
 
 // New builds the Service with standard single-use pairing invites only.
@@ -81,6 +88,41 @@ func New(pool *pgxpool.Pool) *Service {
 // NewWithReviewInvite builds the Service with an optional store-review invite.
 func NewWithReviewInvite(pool *pgxpool.Pool, review *ReviewInvite) *Service {
 	return &Service{pool: pool, queries: store.New(pool), review: review, now: time.Now}
+}
+
+// SetSessionLifetimePolicy installs an optional enterprise max-session-TTL
+// resolver enforced across Approve, review-invite Pair, and Noise Resume.
+func (s *Service) SetSessionLifetimePolicy(policy SessionLifetimePolicy) {
+	if s != nil {
+		s.sessionPolicy = policy
+	}
+}
+
+func (s *Service) resolveEnterpriseMaxLifetime(ctx context.Context, accountID string) (time.Duration, bool, error) {
+	if s == nil || s.sessionPolicy == nil {
+		return 0, false, nil
+	}
+	maxLifetime, capped, err := s.sessionPolicy(ctx, accountID)
+	if err != nil {
+		return 0, false, err
+	}
+	if !capped {
+		return 0, false, nil
+	}
+	if maxLifetime <= 0 {
+		return 0, true, errors.New("enterprise session lifetime policy must be positive")
+	}
+	return maxLifetime, true, nil
+}
+
+func effectiveSessionCap(createdAt, now time.Time, maxLifetime time.Duration) time.Time {
+	createdUTC := createdAt.UTC()
+	nowUTC := now.UTC()
+	capDeadline := createdUTC.Add(maxLifetime)
+	if nowCap := nowUTC.Add(maxLifetime); nowCap.Before(capDeadline) && nowCap.After(createdUTC) {
+		return nowCap
+	}
+	return capDeadline
 }
 
 func (s *Service) reviewInviteActive() bool {
@@ -193,7 +235,7 @@ func (s *Service) Pair(ctx context.Context, request mobilegateway.PairRequest) (
 		return mobilegateway.Phone{}, fmt.Errorf("record pending phone: %w", err)
 	}
 	if isReview {
-		sessionID, digest, err := createSession(ctx, q, accountID)
+		sessionID, digest, err := s.createSession(ctx, q, accountID)
 		if err != nil {
 			return mobilegateway.Phone{}, err
 		}
@@ -259,7 +301,42 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 		}
 		return mobilegateway.Phone{ID: row.ID, Pending: true, ConfirmationCode: row.ConfirmationCode}, nil
 	}
+	maxLifetime, capped, err := s.resolveEnterpriseMaxLifetime(ctx, row.AccountID)
+	if err != nil {
+		return mobilegateway.Phone{}, fmt.Errorf("resolve enterprise session lifetime: %w", err)
+	}
 	digest := row.SessionTokenHash
+	if capped {
+		now := s.now().UTC()
+		if !row.SessionID.Valid || row.SessionRevokedAt.Valid || !row.SessionCreatedAt.Valid || !row.SessionExpiresAt.Valid {
+			return mobilegateway.Phone{}, mobilegateway.ErrSessionExpired
+		}
+		effectiveCap := effectiveSessionCap(row.SessionCreatedAt.Time, now, maxLifetime)
+		needsClamp := row.SessionExpiresAt.Time.UTC().After(effectiveCap)
+		if needsClamp {
+			if err := q.ClampPhoneSessionExpiry(ctx, store.ClampPhoneSessionExpiryParams{
+				ID:          row.SessionID.String,
+				MaxLifetime: interval(maxLifetime),
+			}); err != nil {
+				return mobilegateway.Phone{}, fmt.Errorf("clamp device session: %w", err)
+			}
+		}
+		if !row.SessionExpiresAt.Time.UTC().After(now) || !effectiveCap.After(now) {
+			if needsClamp {
+				if err := tx.Commit(ctx); err != nil {
+					return mobilegateway.Phone{}, fmt.Errorf("commit device session clamp: %w", err)
+				}
+			}
+			return mobilegateway.Phone{}, mobilegateway.ErrSessionExpired
+		}
+		if err := q.TouchPairedPhone(ctx, row.ID); err != nil {
+			return mobilegateway.Phone{}, fmt.Errorf("touch paired phone: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mobilegateway.Phone{}, fmt.Errorf("commit resume: %w", err)
+		}
+		return mobilegateway.Phone{ID: row.ID, SessionDigest: digest}, nil
+	}
 	if !row.SessionID.Valid || row.SessionRevokedAt.Valid || time.Until(row.SessionExpiresAt.Time) < sessionRefresh {
 		if row.SessionID.Valid {
 			if err := q.RevokePhoneSession(ctx, store.RevokePhoneSessionParams{ID: row.SessionID.String, Reason: "phone_rotated"}); err != nil {
@@ -267,7 +344,7 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 			}
 		}
 		var sessionID string
-		sessionID, digest, err = createSession(ctx, q, row.AccountID)
+		sessionID, digest, err = s.createSession(ctx, q, row.AccountID)
 		if err != nil {
 			return mobilegateway.Phone{}, err
 		}
@@ -295,7 +372,7 @@ func (s *Service) Approve(ctx context.Context, accountID, phoneID string) ([]byt
 	}
 	defer tx.Rollback(ctx)
 	q := store.New(tx)
-	sessionID, digest, err := createSession(ctx, q, accountID)
+	sessionID, digest, err := s.createSession(ctx, q, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -315,13 +392,23 @@ func (s *Service) Approve(ctx context.Context, accountID, phoneID string) ([]byt
 	return digest, nil
 }
 
-// createSession inserts a device Session. Its token hash is random, not the
-// hash of any token, so the Session is reachable only through the Gateway.
-func createSession(ctx context.Context, q *store.Queries, accountID string) (string, []byte, error) {
+// createSession inserts a device Session capped by the account's strictest
+// enterprise max_session_ttl_hours when an enterprise policy applies. Its token
+// hash is random, not the hash of any token, so the Session is reachable only
+// through the Gateway.
+func (s *Service) createSession(ctx context.Context, q *store.Queries, accountID string) (string, []byte, error) {
+	lifetime := sessionLifetime
+	maxLifetime, capped, err := s.resolveEnterpriseMaxLifetime(ctx, accountID)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve enterprise session lifetime: %w", err)
+	}
+	if capped && maxLifetime < lifetime {
+		lifetime = maxLifetime
+	}
 	digest := make([]byte, 32)
 	_, _ = rand.Read(digest)
 	id, err := q.CreatePhoneSession(ctx, store.CreatePhoneSessionParams{
-		ID: idgen.New("session"), AccountID: accountID, TokenHash: digest, Lifetime: interval(sessionLifetime),
+		ID: idgen.New("session"), AccountID: accountID, TokenHash: digest, Lifetime: interval(lifetime),
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("create device session: %w", err)

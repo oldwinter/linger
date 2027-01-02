@@ -257,6 +257,10 @@ README demo materials
       apps/desktop/src/shared/rearview-lingerx.ts
       apps/desktop/src/main/desktop-ipc-rearview-lingerx.ts
       apps/web/src/features/rearview-lingerx/
+      Crystal dispersion gates, three active seeds and six checklists:
+      packages/service-kit/src/crystal-lingerx.ts
+      packages/service-kit/src/node/crystal-lingerx/
+      apps/node-services/src/agent/agent-features/crystal-lingerx/
       apps/web/src/features/rooms/chat/infographic-lingerx/
       apps/teamhub/internal/activitysummary/segment_key.go
       apps/teamhub/internal/activitysummary/clean.go
@@ -267,6 +271,10 @@ README demo materials
       apps/web/src/features/rooms/chat/activity-group/summary-lingerx/activity-summary-store.ts
     This feature also draws on the local working-agent settle pattern from
     reference commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
+    The owner-only intranet web tunnel in TeamHub, Desktop and Web is a
+    clean-room implementation inspired by yetone/alma (MIT License,
+    Copyright (c) 2025-2026 yetone), baseline
+    b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
     License text: third_party/licenses/alma-MIT.txt
 
 13. herdr-app (herdrdev/herdr-app)

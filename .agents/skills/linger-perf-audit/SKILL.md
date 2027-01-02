@@ -1,6 +1,6 @@
 ---
 name: linger-perf-audit
-description: Audit, optimize, and prevent performance, resource-leak, startup, bundle, database, and CI bottlenecks across oldwinter/linger with functionally lossless changes. Use before optimizing Go/PostgreSQL, Local Daemon, Node Services, Voice Runtime, Web, Desktop, Mobile, or GitHub Actions workflows, when triaging slow CI runs or flaky tests, or before merging high-risk hot-path PRs.
+description: "Audit and optimize performance, leaks, startup, bundle, DB, and CI bottlenecks across Linger with baseline measurements and lossless regression guards."
 ---
 
 # Linger Performance Audit & Optimization
@@ -92,6 +92,6 @@ Load only the playbook covering the files you are auditing:
 - [ ] Baseline metric captured before edits; post-fix delta reproduced with the identical command.
 - [ ] Lossless Grade (`L0`/`L1`/`L2`) assigned and justified with zero functional or security regressions.
 - [ ] `node .agents/skills/linger-perf-audit/scripts/perf-scan.mjs --base origin/main` reports zero new `error` findings.
-- [ ] `node scripts/ci/readiness-gates.mjs all` and `bash scripts/ci/check-changed-files.sh origin/main --worktree` pass cleanly.
+- [ ] `node scripts/file-size-ratchet.mjs --check`, `node scripts/ci/check-agent-context-budget.mjs`, and `bash scripts/ci/check-changed-files.sh origin/main --worktree` pass cleanly.
 - [ ] Affected `make check BASE=origin/main` targets pass (including `go test -race` for Go and `make check-web-build` for Web).
 - [ ] Isolated worktree and temporary databases cleaned up; host LingerX state and `evolution/**` untouched.

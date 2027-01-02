@@ -29,6 +29,10 @@ import { Hint } from "@/features/local-computer/computer-hint";
 import type { TeamHubLocalComputerPlugin } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import {
+  normalizeMarketplaceState,
+  normalizeReceipt,
+} from "./marketplace-state";
 import { PluginIcon } from "./plugin-icon";
 import { pluginsMessages as m } from "./plugins.messages";
 
@@ -50,6 +54,31 @@ interface Listing {
   previous?: PackageReceipt;
 }
 
+class MarketplaceFailure extends Error {
+  constructor(
+    readonly code: Extract<MarketplaceResult, { ok: false }>["error"],
+  ) {
+    super();
+  }
+}
+
+function marketplaceErrorMessage(error: unknown) {
+  if (!(error instanceof MarketplaceFailure)) return m.failed;
+  switch (error.code) {
+    case "unavailable":
+      return m.marketUnavailable;
+    case "invalid":
+    case "duplicate":
+    case "changed":
+    case "conflict":
+    case "modified":
+    case "corrupt":
+      return m[error.code];
+    default:
+      return m.failed;
+  }
+}
+
 export function useMarketplace(
   id: string | undefined,
   api: MarketApi | undefined,
@@ -67,18 +96,10 @@ export function useMarketplace(
   const run = async (input: MarketplaceRequest) => {
     if (!id || !api) throw new Error(t(m.failed));
     const result = await api(id, input);
-    if (!result.ok)
-      throw new Error(
-        result.message ||
-          t(
-            m[
-              result.error === "unavailable"
-                ? "marketUnavailable"
-                : result.error
-            ],
-          ),
-      );
-    return result;
+    if (result?.ok !== true) throw new MarketplaceFailure(result?.error);
+    if ("state" in result)
+      return { ...result, state: normalizeMarketplaceState(result.state) };
+    return { ...result, published: normalizeReceipt(result.published) };
   };
   const query = useQuery({
     queryKey: key,
@@ -91,6 +112,7 @@ export function useMarketplace(
     retry: false,
   });
   const state = query.data ?? initial;
+  const inFlight = useRef(false);
   const mutation = useMutation({
     mutationFn: run,
     onMutate: () => key,
@@ -122,21 +144,36 @@ export function useMarketplace(
       }
     },
     onError: () => void client.invalidateQueries({ queryKey: key }),
+    onSettled: () => {
+      inFlight.current = false;
+    },
   });
+  function submit(
+    command: MarketplaceRequest,
+    options?: Parameters<typeof mutation.mutate>[1],
+  ) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    mutation.mutate(command, options);
+  }
   function show(next?: typeof dialog) {
-    if (mutation.isPending) return;
+    if (inFlight.current) return;
     mutation.reset();
     setDialog(next);
   }
   // Opening the settings page alone must not contact any GitHub repository.
   const opened = useRef<string | undefined>(undefined);
   function open() {
-    if (!id || opened.current === id || mutation.isPending) return;
+    if (!id || opened.current === id || inFlight.current) return;
     opened.current = id;
-    mutation.mutate({ action: "refresh" });
+    submit({ action: "refresh" });
   }
+  const error = mutation.error ?? query.error;
   const refreshFailed =
-    query.error && mutation.data && "published" in mutation.data;
+    !mutation.error &&
+    query.error &&
+    mutation.data &&
+    "published" in mutation.data;
   return {
     state,
     source,
@@ -145,9 +182,14 @@ export function useMarketplace(
     show,
     open,
     mutation,
-    error:
-      mutation.error ??
-      (refreshFailed ? new Error(t(m.refreshAfterInstall)) : query.error),
+    submit,
+    error: error
+      ? t(
+          refreshFailed
+            ? m.refreshAfterInstall
+            : marketplaceErrorMessage(error),
+        )
+      : undefined,
   };
 }
 
@@ -291,10 +333,10 @@ export function MarketDialog({
   function confirm() {
     if (!dialog || !repo || pending) return;
     if (dialog.kind === "add")
-      mutation.mutate({ action: "add", repo }, { onSuccess: onAdded });
-    if (dialog.kind === "remove") mutation.mutate({ action: "remove", repo });
+      market.submit({ action: "add", repo }, { onSuccess: onAdded });
+    if (dialog.kind === "remove") market.submit({ action: "remove", repo });
     if (dialog.kind === "review")
-      mutation.mutate({
+      market.submit({
         action: "install",
         repo,
         release: dialog.release,
@@ -365,7 +407,7 @@ export function MarketDialog({
         )}
         {error ? (
           <p className="mt-3 text-xs text-app-danger" role="alert">
-            {error.message}
+            {error}
           </p>
         ) : null}
       </div>
@@ -399,6 +441,10 @@ function installStatus(
   const { plugin, repo } = item;
   if (
     plugin.manifest_version !== 1 ||
+    !item.release ||
+    !plugin.version ||
+    !plugin.sha256 ||
+    !plugin.capabilities.length ||
     (plugin.platforms.length && !plugin.platforms.includes(state.platform))
   )
     return "unsupported";
@@ -590,9 +636,7 @@ export function MarketplaceRows({
                 cmd.repo === repo
               }
               disabled={market.mutation.isPending}
-              onClick={() =>
-                market.mutation.mutate({ action: "refresh", repo })
-              }
+              onClick={() => market.submit({ action: "refresh", repo })}
             >
               {t(m.refresh)}
             </Button>

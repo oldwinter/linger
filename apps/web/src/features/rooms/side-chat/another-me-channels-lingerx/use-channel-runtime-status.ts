@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import {
   normalizeDesktopIMessageStatus,
+  readDesktopIMessageBridge,
   type DesktopIMessageStatus,
 } from "@/features/local-computer/desktop-imessage";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -70,55 +71,79 @@ export interface ChannelVisualStatus {
   readonly tooltipMessage: Message<string> | null;
 }
 
-const UNKNOWN_STATUS: ChannelVisualStatus = {
-  health: "unknown",
-  isHistoricalDisconnected: false,
-  labelMessage: null,
-  reason: "unknown",
-  showSidebarDot: false,
-  tone: "neutral",
-  tooltipMessage: null,
-};
+function visualStatus(
+  health: ChannelHealthState,
+  reason: ChannelStatusReason,
+  labelMessage: Message<string> | null,
+  tooltipMessage: Message<string> | null,
+  tone: ChannelStatusTone,
+  showSidebarDot = false,
+  isHistoricalDisconnected = false,
+): ChannelVisualStatus {
+  return {
+    health,
+    isHistoricalDisconnected,
+    labelMessage,
+    reason,
+    showSidebarDot,
+    tone,
+    tooltipMessage,
+  };
+}
 
-const CONNECTED_STATUS: ChannelVisualStatus = {
-  health: "connected",
-  isHistoricalDisconnected: false,
-  labelMessage: m.statusConnected,
-  reason: "connected",
-  showSidebarDot: false,
-  tone: "success",
-  tooltipMessage: null,
-};
+function issueStatus(
+  health: "warning" | "danger",
+  reason: ChannelStatusReason,
+  labelMessage: Message<string>,
+  tooltipMessage: Message<string>,
+): ChannelVisualStatus {
+  return visualStatus(
+    health,
+    reason,
+    labelMessage,
+    tooltipMessage,
+    health,
+    true,
+  );
+}
 
-const STARTING_STATUS: ChannelVisualStatus = {
-  health: "starting",
-  isHistoricalDisconnected: false,
-  labelMessage: m.statusStarting,
-  reason: "starting",
-  showSidebarDot: false,
-  tone: "info",
-  tooltipMessage: m.statusStarting,
-};
+const UNKNOWN_STATUS = visualStatus(
+  "unknown",
+  "unknown",
+  null,
+  null,
+  "neutral",
+);
+const CONNECTED_STATUS = visualStatus(
+  "connected",
+  "connected",
+  m.statusConnected,
+  null,
+  "success",
+);
+const STARTING_STATUS = visualStatus(
+  "starting",
+  "starting",
+  m.statusStarting,
+  m.statusStarting,
+  "info",
+);
+const DISCONNECTED_HISTORY_STATUS = visualStatus(
+  "disconnected",
+  "disconnected_history",
+  m.statusDisconnectedHistory,
+  m.tooltipDisconnectedHistory,
+  "neutral",
+  false,
+  true,
+);
 
-const DISCONNECTED_HISTORY_STATUS: ChannelVisualStatus = {
-  health: "disconnected",
-  isHistoricalDisconnected: true,
-  labelMessage: m.statusDisconnectedHistory,
-  reason: "disconnected_history",
-  showSidebarDot: false,
-  tone: "neutral",
-  tooltipMessage: m.tooltipDisconnectedHistory,
-};
-
-const AIRGAP_PAUSED_STATUS: ChannelVisualStatus = {
-  health: "warning",
-  isHistoricalDisconnected: false,
-  labelMessage: m.statusAirgapPaused,
-  reason: "airgap_paused",
-  showSidebarDot: true,
-  tone: "warning",
-  tooltipMessage: m.tooltipAirgapPaused,
-};
+const AIRGAP_PAUSED_STATUS = issueStatus(
+  "warning",
+  "airgap_paused",
+  m.statusAirgapPaused,
+  m.tooltipAirgapPaused,
+);
 
 export function resolveIMessageVisualStatus(
   status: DesktopIMessageStatus | undefined,
@@ -139,51 +164,34 @@ export function resolveIMessageVisualStatus(
     typeof status.pairing.code === "string" &&
     status.pairing.code.length > 0;
   if (status.bridge === "signed_out" || status.iMessageSignedIn === "no") {
-    return {
-      health: "danger",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusSignedOut,
-      reason: "signed_out",
-      showSidebarDot: true,
-      tone: "danger",
-      tooltipMessage: m.tooltipSignedOut,
-    };
+    return issueStatus(
+      "danger",
+      "signed_out",
+      m.statusSignedOut,
+      m.tooltipSignedOut,
+    );
   }
   if (status.bridge === "error" || status.runtime === "failed") {
-    return {
-      health: "danger",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusError,
-      reason: "error",
-      showSidebarDot: true,
-      tone: "danger",
-      tooltipMessage: m.tooltipError,
-    };
+    return issueStatus("danger", "error", m.statusError, m.tooltipError);
   }
   if (status.bridge === "no_another_me") {
-    return {
-      health: "warning",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusNoAnotherMe,
-      reason: "no_another_me",
-      showSidebarDot: true,
-      tone: "warning",
-      tooltipMessage: m.tooltipNoAnotherMe,
-    };
+    return issueStatus(
+      "warning",
+      "no_another_me",
+      m.statusNoAnotherMe,
+      m.tooltipNoAnotherMe,
+    );
   }
   if (status.bridge === "starting" || status.runtime === "installing") {
     return STARTING_STATUS;
   }
   if (hasPairing && handles.length === 0) {
-    return {
-      health: "warning",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusWaitingPairing,
-      reason: "waiting_pairing",
-      showSidebarDot: true,
-      tone: "warning",
-      tooltipMessage: m.tooltipWaitingPairing,
-    };
+    return issueStatus(
+      "warning",
+      "waiting_pairing",
+      m.statusWaitingPairing,
+      m.tooltipWaitingPairing,
+    );
   }
   const permissionsGranted =
     status.runtime === "ready" &&
@@ -198,15 +206,12 @@ export function resolveIMessageVisualStatus(
   ) {
     return CONNECTED_STATUS;
   }
-  return {
-    health: "warning",
-    isHistoricalDisconnected: false,
-    labelMessage: m.statusNeedsSetup,
-    reason: "needs_setup",
-    showSidebarDot: true,
-    tone: "warning",
-    tooltipMessage: m.tooltipNeedsSetup,
-  };
+  return issueStatus(
+    "warning",
+    "needs_setup",
+    m.statusNeedsSetup,
+    m.tooltipNeedsSetup,
+  );
 }
 
 export function resolveChannelVisualStatus({
@@ -245,69 +250,46 @@ export function resolveChannelVisualStatus({
 
   if (binding.provider !== "wechat" && !binding.remote_user_id) {
     if (binding.runtime_status === "auth_expired") {
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusAuthExpired,
-        reason: "auth_expired",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipAuthExpired,
-      };
+      return issueStatus(
+        "danger",
+        "auth_expired",
+        m.statusAuthExpired,
+        m.tooltipAuthExpired,
+      );
     }
     if (binding.runtime_status === "error") {
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusError,
-        reason: "error",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipError,
-      };
+      return issueStatus("danger", "error", m.statusError, m.tooltipError);
     }
     if (binding.pairing_locked) {
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusPairingLocked,
-        reason: "pairing_locked",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipPairingLocked,
-      };
+      return issueStatus(
+        "danger",
+        "pairing_locked",
+        m.statusPairingLocked,
+        m.tooltipPairingLocked,
+      );
     }
     if (binding.pairing_active) {
-      return {
-        health: "warning",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusWaitingPairing,
-        reason: "waiting_pairing",
-        showSidebarDot: true,
-        tone: "warning",
-        tooltipMessage: m.tooltipWaitingPairing,
-      };
+      return issueStatus(
+        "warning",
+        "waiting_pairing",
+        m.statusWaitingPairing,
+        m.tooltipWaitingPairing,
+      );
     }
     if (binding.pairing_expires_at) {
-      return {
-        health: "warning",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusPairingExpired,
-        reason: "pairing_expired",
-        showSidebarDot: true,
-        tone: "warning",
-        tooltipMessage: m.tooltipPairingExpired,
-      };
+      return issueStatus(
+        "warning",
+        "pairing_expired",
+        m.statusPairingExpired,
+        m.tooltipPairingExpired,
+      );
     }
-    return {
-      health: "warning",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusWaitingPairing,
-      reason: "waiting_pairing",
-      showSidebarDot: true,
-      tone: "warning",
-      tooltipMessage: m.tooltipWaitingPairing,
-    };
+    return issueStatus(
+      "warning",
+      "waiting_pairing",
+      m.statusWaitingPairing,
+      m.tooltipWaitingPairing,
+    );
   }
 
   switch (binding.runtime_status) {
@@ -316,71 +298,34 @@ export function resolveChannelVisualStatus({
     case "starting":
       return STARTING_STATUS;
     case "cooldown":
-      return {
-        health: "warning",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusCooldown,
-        reason: "cooldown",
-        showSidebarDot: true,
-        tone: "warning",
-        tooltipMessage: m.tooltipCooldown,
-      };
+      return issueStatus(
+        "warning",
+        "cooldown",
+        m.statusCooldown,
+        m.tooltipCooldown,
+      );
     case "conflict":
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusConflict,
-        reason: "conflict",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipConflict,
-      };
+      return issueStatus(
+        "danger",
+        "conflict",
+        m.statusConflict,
+        m.tooltipConflict,
+      );
     case "auth_expired":
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusAuthExpired,
-        reason: "auth_expired",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipAuthExpired,
-      };
+      return issueStatus(
+        "danger",
+        "auth_expired",
+        m.statusAuthExpired,
+        m.tooltipAuthExpired,
+      );
     case "error":
     case "disconnected":
       // An enabled binding whose runtime dropped to "disconnected" is a live
       // connection issue, never a disabled historical channel.
-      return {
-        health: "danger",
-        isHistoricalDisconnected: false,
-        labelMessage: m.statusError,
-        reason: "error",
-        showSidebarDot: true,
-        tone: "danger",
-        tooltipMessage: m.tooltipError,
-      };
+      return issueStatus("danger", "error", m.statusError, m.tooltipError);
     default:
       return UNKNOWN_STATUS;
   }
-}
-
-interface DesktopIMessageBridgeApi {
-  getStatus(): Promise<DesktopIMessageStatus>;
-  onStatus(callback: (status: DesktopIMessageStatus) => void): () => void;
-}
-
-function readDesktopIMessageBridge(): DesktopIMessageBridgeApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { imessage?: DesktopIMessageBridgeApi } }
-  ).lingerDesktop?.imessage;
-  if (
-    candidate &&
-    typeof candidate.getStatus === "function" &&
-    typeof candidate.onStatus === "function"
-  ) {
-    return candidate;
-  }
-  return undefined;
 }
 
 /**
@@ -425,23 +370,45 @@ export function useChannelRuntimeStatusMap({
     const api = readDesktopIMessageBridge();
     if (!api) return;
     let active = true;
-    const applyStatus = (next: unknown): void => {
+    let epoch = 0;
+    const applyPush = (next: unknown): void => {
       const normalized = normalizeDesktopIMessageStatus(next);
-      if (active && normalized) setDesktopIMessage(normalized);
+      if (!active || !normalized) return;
+      epoch += 1;
+      setDesktopIMessage(normalized);
     };
     const refresh = () => {
-      void api
-        .getStatus()
-        .then(applyStatus)
-        .catch(() => undefined);
+      const reqEpoch = ++epoch;
+      try {
+        void Promise.resolve(api.getStatus())
+          .then((next) => {
+            if (!active || epoch !== reqEpoch) return;
+            const normalized = normalizeDesktopIMessageStatus(next);
+            if (normalized) setDesktopIMessage(normalized);
+          })
+          .catch(() => undefined);
+      } catch {
+        // Fail closed when the preload bridge throws synchronously.
+      }
     };
     refresh();
-    const unsubscribe = api.onStatus(applyStatus);
+    let unsubscribe: unknown;
+    try {
+      unsubscribe = api.onStatus(applyPush);
+    } catch {
+      unsubscribe = undefined;
+    }
     window.addEventListener("focus", refresh);
     return () => {
       active = false;
-      unsubscribe();
       window.removeEventListener("focus", refresh);
+      if (typeof unsubscribe === "function") {
+        try {
+          unsubscribe();
+        } catch {
+          // Ignore disposer errors during unmount.
+        }
+      }
     };
   }, [enabled, hasIMessageRoom]);
 

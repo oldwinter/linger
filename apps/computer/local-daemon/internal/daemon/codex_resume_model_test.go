@@ -17,7 +17,6 @@ import (
 // A missing thread provider is local to one session. A model refusal would
 // instead evict the model from the Computer's catalog for all Contexts.
 func TestCodexResumePreservesModelCatalog(t *testing.T) {
-	t.Parallel()
 	f := newJoinProviderFixture(t, "codex")
 	d := f.daemon
 	d.runtimeFailureDetail.Store(true)
@@ -50,7 +49,9 @@ func TestCodexResumePreservesModelCatalog(t *testing.T) {
 		return terminal
 	}
 	unconfigured := filepath.Join(t.TempDir(), "codex")
-	if err := os.WriteFile(unconfigured, []byte(missingThreadProviderScript), 0o700); err != nil {
+	// A child publishes the script so this process never holds a writer fd
+	// that a sibling fork can inherit into execve (golang/go#22315).
+	if err := writeExecutableFromChild(unconfigured, missingThreadProviderScript); err != nil {
 		t.Fatal(err)
 	}
 	failed := run("missing", "context-1", unconfigured)

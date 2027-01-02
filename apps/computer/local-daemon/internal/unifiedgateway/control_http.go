@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 const maxControlBodyBytes = 64 << 10
@@ -42,6 +43,7 @@ func decodeStrictControlJSON(r *http.Request, dst any) error {
 // Owner-ACL Named Pipe).
 func (s *Service) ControlHTTPHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(multimodal.WithMFluxRequestProbeScope(r.Context()))
 		path := strings.TrimRight(r.URL.Path, "/")
 		switch path {
 		case "/v1/unified-gateway/status":

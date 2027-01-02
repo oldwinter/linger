@@ -138,6 +138,7 @@ function mountHudIsland(options: MountOptions = {}) {
   expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
 
   document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
   const json = document.createElement("script");
   json.type = "application/json";
   json.id = "linger-messages";
@@ -163,6 +164,9 @@ function mountHudIsland(options: MountOptions = {}) {
     pushState: (snap: HudSnapshot) => stateListener?.(snap),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(hudIslandMessages, nextLang));
+    },
+    pushRawLanguage: (payload: unknown) => {
+      langListener?.(payload as ResolvedPageMessages);
     },
   };
 }
@@ -372,7 +376,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     const closeBtn = document.getElementById(
       "drop-close-btn",
     ) as HTMLButtonElement;
-    expect(status?.textContent).toBe("Files must be 20 MB or smaller.");
+    expect(status?.textContent).toBe("Couldn't hand off files. Try again.");
     expect(status?.dataset.tone).toBe("error");
     expect(closeBtn.hidden).toBe(false);
     expect(closeBtn.disabled).toBe(false);
@@ -1071,7 +1075,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "Agent ready — Return to desk",
     );
     expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
-      "Builder finished tests",
+      "An Agent needs your input",
     );
 
     document.getElementById("radio-recall-return-btn")!.click();
@@ -1317,4 +1321,381 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     // Null snapshot push is safely ignored without throwing.
     expect(() => hud.pushState(null as unknown as HudSnapshot)).not.toThrow();
   });
+});
+
+describe("#3600 HUD error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "falls back for prototype recall reasons and IPC error payloads (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          worldRadio: {
+            enabled: true,
+            playing: false,
+            breakMode: {
+              active: true,
+              recalled: true,
+              recallReason: "toString",
+            },
+          },
+        } as unknown as Partial<HudSnapshot>),
+        decideResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDecisionResult,
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      await Promise.resolve();
+      expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+        language === "zh-CN"
+          ? zhCN.hudIsland.radioRecallReasonNeedsYou
+          : "An Agent needs your input",
+      );
+      expect(
+        document.getElementById("radio-recall-reason")?.textContent,
+      ).not.toContain("toString");
+
+      hud.pushState(
+        defaultSnapshot({
+          state: "needs_you",
+          needsYouItems: [
+            {
+              decisionId: "d1",
+              expectedVersion: 1,
+              roomId: "room-am",
+              roomName: "Another Me",
+              requesterName: "Another Me",
+              title: "Review this",
+              riskTier: "low",
+              canInlineApprove: true,
+              kind: "approval",
+              requiresSecondStepConfirm: false,
+            },
+          ],
+        }),
+      );
+      expect(() =>
+        (
+          document.getElementById("ny-approve-btn") as HTMLButtonElement
+        ).click(),
+      ).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("ny-status")?.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+
+      const drop = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({ state: "drop_hungry" }),
+        handoffResult: {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        } as unknown as HudDropHandoffResult,
+      });
+      const event = new Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { dataTransfer: { files: File[] } };
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [new File(["x"], "demo.txt")] },
+      });
+      document.dispatchEvent(event);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("drop-status")?.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      expect(drop.handoffFiles).toHaveBeenCalled();
+    },
+  );
+});
+
+describe("#3672 nested malformed HUD dropTargets and worldRadio hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "guards non-string dropTargets[].label and worldRadio string fields without throwing (%s)",
+    async (language) => {
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          worldRadio: {
+            enabled: true,
+            playing: true,
+            buffering: false,
+            muted: false,
+            countryCode: "JP",
+            city: "Tokyo",
+            localTime: "10:15",
+            stationName: "Shibuya FM",
+            sourceMode: "world-radio",
+          },
+        } as unknown as Partial<HudSnapshot>),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      document.getElementById("toggle-expand-btn")!.click();
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({
+            state: "drop_hungry",
+            dropTargets: [
+              { roomId: "room-num", label: 12345, isDefault: true },
+              { roomId: "room-obj", label: { bad: true } },
+              { roomId: "room-ok", label: "Studio" },
+            ] as unknown as HudSnapshot["dropTargets"],
+            worldRadio: {
+              enabled: true,
+              playing: true,
+              buffering: false,
+              muted: false,
+              countryCode: "JP",
+              city: 123,
+              localTime: 456,
+              stationName: 789,
+              sourceMode: "local-ambient",
+            },
+          } as unknown as Partial<HudSnapshot>),
+        ),
+      ).not.toThrow();
+
+      const pills = [
+        ...document.querySelectorAll<HTMLButtonElement>(".drop-target-pill"),
+      ];
+      expect(pills.map((pill) => pill.title)).toEqual([
+        "Another Me",
+        "Another Me",
+        "Studio",
+      ]);
+      expect(
+        pills.map(
+          (pill) => pill.querySelector(".drop-target-pill-name")?.textContent,
+        ),
+      ).toEqual(["Another Me", "Another Me", "Studio"]);
+      expect(
+        pills.map(
+          (pill) => pill.querySelector(".drop-target-pill-avatar")?.textContent,
+        ),
+      ).toEqual(["A", "A", "S"]);
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({
+            state: "ambient",
+            dropTargets: [
+              { roomId: "room-num", label: 12345, isDefault: true },
+            ] as unknown as HudSnapshot["dropTargets"],
+            worldRadio: {
+              enabled: true,
+              playing: true,
+              buffering: false,
+              muted: false,
+              countryCode: "JP",
+              city: 123,
+              localTime: 456,
+              stationName: 789,
+              sourceMode: "local-ambient",
+            },
+          } as unknown as Partial<HudSnapshot>),
+        ),
+      ).not.toThrow();
+
+      expect(() =>
+        document.getElementById("toggle-expand-btn")!.click(),
+      ).not.toThrow();
+
+      const expectedFallback =
+        language === "zh-CN"
+          ? zhCN.hudIsland.radioSourceLocalAmbient
+          : "Local Ambient";
+      expect(document.getElementById("radio-card-station")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-city") as HTMLElement).hidden,
+      ).toBe(true);
+      expect(document.getElementById("pill-primary")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-clock-weather") as HTMLElement)
+          .hidden,
+      ).toBe(true);
+
+      // When stationName differs from the Local Ambient city label, radio-card-city stays visible.
+      hud.pushState(
+        defaultSnapshot({
+          state: "ambient",
+          worldRadio: {
+            enabled: true,
+            playing: true,
+            buffering: false,
+            muted: false,
+            countryCode: "JP",
+            city: 123,
+            localTime: 456,
+            stationName: "Rain on Cedar",
+            sourceMode: "local-ambient",
+          },
+        } as unknown as Partial<HudSnapshot>),
+      );
+      expect(document.getElementById("radio-card-station")?.textContent).toBe(
+        "Rain on Cedar",
+      );
+      expect(document.getElementById("radio-card-city")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-city") as HTMLElement).hidden,
+      ).toBe(false);
+    },
+  );
+});
+
+describe("#3710 BCP-47 and non-empty catalog hardening in hud-island.html", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN partial catalogs, empty catalogs, and malformed entries without degrading HUD labels (%s)",
+    async (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          blockedTerminalsCount: 2,
+        }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const expected =
+        language === "zh-CN"
+          ? {
+              two: zhCN.hudIsland.blockedBadge.replace("{count}", "2"),
+              five: zhCN.hudIsland.blockedBadge.replace("{count}", "5"),
+              expand: zhCN.hudIsland.expandHud,
+              openDrop: zhCN.hudIsland.openDropPanel,
+              hide: zhCN.hudIsland.hideHud,
+              openInLinger: zhCN.hudIsland.openInLinger,
+            }
+          : {
+              two: "2 blocked",
+              five: "5 blocked",
+              expand: "Expand",
+              openDrop: "Drop files",
+              hide: "Hide HUD",
+              openInLinger: "Open in LingerX",
+            };
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expected.two,
+      );
+
+      const badPayloads: unknown[] = [
+        null,
+        undefined,
+        // P1-2: POSIX zh_CN partial catalog
+        {
+          language: "zh_CN",
+          messages: {
+            blockedBadge: ["zh_CN", "{count} blocked"],
+            ambientIdle: ["zh_CN", "Idle"],
+          },
+        },
+        // P1-3: empty and null-proto empty catalogs
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        // Malformed entries
+        { language: otherLanguage, messages: { bogus: 123 } },
+        {
+          language: otherLanguage,
+          messages: { expandHud: ["zh_CN", "Expand"] },
+        },
+      ];
+
+      for (const bad of badPayloads) {
+        expect(() => hud.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(expected.expand);
+      expect(
+        document
+          .getElementById("toggle-expand-btn")
+          ?.getAttribute("aria-label"),
+      ).toBe(expected.expand);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("title"),
+      ).toBe(expected.openDrop);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.openDrop);
+      expect(document.getElementById("hide-btn")?.getAttribute("title")).toBe(
+        expected.hide,
+      );
+      expect(
+        document.getElementById("hide-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.hide);
+      expect(
+        document.querySelector('[data-t="openInLinger"]')?.textContent,
+      ).toBe(expected.openInLinger);
+
+      for (const rawKey of [
+        "expandHud",
+        "openDropPanel",
+        "openInLinger",
+        "hideHud",
+        "blockedBadge",
+      ]) {
+        expect(
+          document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.getElementById("hide-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.querySelector('[data-t="openInLinger"]')?.textContent,
+        ).not.toBe(rawKey);
+      }
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({ state: "ambient", blockedTerminalsCount: 5 }),
+        ),
+      ).not.toThrow();
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expected.five,
+      );
+
+      // Subsequent valid canonicalizable BCP-47 payload still switches cleanly.
+      const validOther = resolvePageMessages(hudIslandMessages, otherLanguage);
+      hud.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "en-US",
+        messages: validOther.messages,
+      });
+      expect(document.documentElement.lang).toBe(
+        otherLanguage === "zh-CN" ? "zh-CN" : "en-US",
+      );
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(otherLanguage === "zh-CN" ? zhCN.hudIsland.expandHud : "Expand");
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.hudIsland.blockedBadge.replace("{count}", "5")
+          : "5 blocked",
+      );
+    },
+  );
 });

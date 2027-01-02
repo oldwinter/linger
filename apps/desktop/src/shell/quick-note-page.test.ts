@@ -28,6 +28,7 @@ interface MountOptions {
   language?: "en" | "zh-CN";
   platform?: string;
   submitResult?: { ok: true } | { ok: false; message: string };
+  apiOverrides?: Record<string, unknown>;
 }
 
 function mountQuickNote(options: MountOptions = {}) {
@@ -58,6 +59,7 @@ function mountQuickNote(options: MountOptions = {}) {
       cancel,
       cancelAutoClose,
       setAutoClosePaused,
+      ...options.apiOverrides,
       onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
         langListener = cb;
         return () => {
@@ -85,6 +87,7 @@ function mountQuickNote(options: MountOptions = {}) {
   expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
 
   document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
   const json = document.createElement("script");
   json.type = "application/json";
   json.id = "linger-messages";
@@ -110,6 +113,9 @@ function mountQuickNote(options: MountOptions = {}) {
       }),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
+    },
+    pushRawLanguage: (payload: unknown) => {
+      langListener?.(payload as ResolvedPageMessages);
     },
   };
 }
@@ -959,4 +965,120 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
       "Rendered safely",
     );
   });
+});
+
+describe("#3600 quick-note error surface sanitization", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes submit, context, ask snapshot, and dispatch failures (%s)",
+    async (language) => {
+      const leak =
+        "127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val ENOENT /run/mock-host/daemon.sock Bearer sk_synthetic_placeholder at quick/ipc.js:142";
+      let snapshotListener: ((snapshot: unknown) => void) | undefined;
+      const getContext = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const askStart = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const dispatch = vi.fn(async () => {
+        throw new Error(leak);
+      });
+      const mounted = mountQuickNote({
+        language,
+        apiOverrides: {
+          getContext,
+          askStart,
+          dispatch,
+          onAskSnapshot: (cb: (snapshot: unknown) => void) => {
+            snapshotListener = cb;
+            return () => undefined;
+          },
+        },
+      });
+      const note = document.getElementById("note") as HTMLTextAreaElement;
+      note.value = "Save this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      mounted.submit.mockRejectedValueOnce(new Error(leak));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      const clean = () => {
+        const text = `${document.getElementById("status")?.textContent ?? ""} ${document.getElementById("preview-status-text")?.textContent ?? ""}`;
+        expect(text).not.toMatch(
+          /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+        );
+      };
+      clean();
+
+      document.getElementById("tab-ask")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      note.value = "Ask this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      snapshotListener?.({
+        sideChatId: "sc-leak",
+        title: "Leaked response",
+        runStatus: "failed",
+        error: leak,
+        messages: [],
+      });
+      clean();
+
+      document.getElementById("tab-dispatch")!.click();
+      note.value = "Dispatch this";
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("save")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      clean();
+      expect(getContext).toHaveBeenCalled();
+      expect(askStart).toHaveBeenCalled();
+      expect(dispatch).toHaveBeenCalled();
+    },
+  );
+});
+
+describe("#3710 quick-note BCP-47 and non-empty catalog hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs without corrupting labels (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const mounted = mountQuickNote({ language });
+      const expectedTabAsk =
+        language === "zh-CN" ? zhCN.quickNote.modeAsk : "Ask";
+      const validOther = resolvePageMessages(
+        quickNoteMessages,
+        otherLanguage,
+      ).messages;
+
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        { language: otherLanguage, messages: { modeAsk: ["zh_CN", "Ask"] } },
+      ]) {
+        expect(() => mounted.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("tab-ask")?.textContent).toBe(
+        expectedTabAsk,
+      );
+
+      mounted.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("tab-ask")?.textContent).toBe(
+        otherLanguage === "zh-CN" ? zhCN.quickNote.modeAsk : "Ask",
+      );
+    },
+  );
 });

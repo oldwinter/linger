@@ -16,6 +16,7 @@ export interface HostMemoryPressurePolicyInput {
 }
 
 export interface HostMemoryHeartbeatSample {
+  readonly platform?: string;
   readonly pressure?: HostMemoryPressureTier;
   readonly pressureSource?: "native" | "derived";
   readonly swapUsedBytes?: number;
@@ -80,6 +81,7 @@ export const HOST_AVAIL_PCT_WARNING = 15;
 export const HOST_AVAIL_PCT_NORMAL_EXIT = 20;
 export const HOST_AVAIL_PCT_CRITICAL = 8;
 export const HOST_AVAIL_PCT_CRITICAL_EXIT = 12;
+export const WINDOWS_PAGEFILE_RAM_GATE_HEADROOM_PCT = 5;
 export const DEFAULT_WARNING_MAX_BACKGROUND_IN_FLIGHT = 2;
 export const DEFAULT_NORMAL_EXIT_CONSECUTIVE_BEATS = 2;
 
@@ -139,6 +141,13 @@ interface EffectivePressureThresholds {
   readonly ramNormalExitAvailPct: number;
   readonly ramCriticalAvailPct: number;
   readonly ramCriticalExitAvailPct: number;
+  readonly windowsSwapGateEnterAvailPct: number;
+  readonly windowsSwapGateExitAvailPct: number;
+}
+
+export function isWindowsHostPlatform(platform: string | undefined): boolean {
+  const normalized = platform?.trim().toLowerCase();
+  return normalized === "win32" || normalized === "windows";
 }
 
 function finiteNonNeg(value: number | undefined, fallback: number): number {
@@ -160,6 +169,15 @@ function resolveEffectiveThresholds(
   policy: HostMemoryPressurePolicyInput | undefined,
 ): EffectivePressureThresholds {
   if (!policy) {
+    const windowsSwapGateEnterAvailPct = Math.min(
+      99,
+      HOST_AVAIL_PCT_WARNING + WINDOWS_PAGEFILE_RAM_GATE_HEADROOM_PCT,
+    );
+    const windowsSwapGateExitAvailPct = Math.min(
+      99,
+      Math.max(HOST_AVAIL_PCT_NORMAL_EXIT, windowsSwapGateEnterAvailPct) +
+        WINDOWS_PAGEFILE_RAM_GATE_HEADROOM_PCT,
+    );
     return {
       swapWarningBytes: HOST_SWAP_WARNING_BYTES,
       swapNormalExitBytes: HOST_SWAP_NORMAL_EXIT_BYTES,
@@ -169,6 +187,8 @@ function resolveEffectiveThresholds(
       ramNormalExitAvailPct: HOST_AVAIL_PCT_NORMAL_EXIT,
       ramCriticalAvailPct: HOST_AVAIL_PCT_CRITICAL,
       ramCriticalExitAvailPct: HOST_AVAIL_PCT_CRITICAL_EXIT,
+      windowsSwapGateEnterAvailPct,
+      windowsSwapGateExitAvailPct,
     };
   }
   const swapWarningBytes = finiteNonNeg(
@@ -230,6 +250,16 @@ function resolveEffectiveThresholds(
     ),
   );
 
+  const windowsSwapGateEnterAvailPct = Math.min(
+    99,
+    ramWarningAvailPct + WINDOWS_PAGEFILE_RAM_GATE_HEADROOM_PCT,
+  );
+  const windowsSwapGateExitAvailPct = Math.min(
+    99,
+    Math.max(ramNormalExitAvailPct, windowsSwapGateEnterAvailPct) +
+      WINDOWS_PAGEFILE_RAM_GATE_HEADROOM_PCT,
+  );
+
   return {
     swapWarningBytes,
     swapNormalExitBytes,
@@ -239,7 +269,45 @@ function resolveEffectiveThresholds(
     ramNormalExitAvailPct,
     ramCriticalAvailPct,
     ramCriticalExitAvailPct,
+    windowsSwapGateEnterAvailPct,
+    windowsSwapGateExitAvailPct,
   };
+}
+
+function shouldEvaluateSwapOnEnter(
+  sample: HostMemoryHeartbeatSample,
+  availPct: number | undefined,
+  thresholds: EffectivePressureThresholds,
+): boolean {
+  // On Windows, pagefile.sys TotalInUse retains historical backing allocations
+  // long after physical RAM recovers. Only escalate on pagefile usage while
+  // physical RAM headroom is tight.
+  if (
+    isWindowsHostPlatform(sample.platform) &&
+    availPct !== undefined &&
+    availPct >= thresholds.windowsSwapGateEnterAvailPct
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function shouldEvaluateSwapOnExit(
+  sample: HostMemoryHeartbeatSample,
+  availPct: number | undefined,
+  thresholds: EffectivePressureThresholds,
+): boolean {
+  // Mirror the Windows pagefile gate with a hysteresis margin on exit so a
+  // sticky historical pagefile never pins a recovered Windows host in
+  // warning/critical while still avoiding oscillation around the enter gate.
+  if (
+    isWindowsHostPlatform(sample.platform) &&
+    availPct !== undefined &&
+    availPct >= thresholds.windowsSwapGateExitAvailPct
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function nativePressureOf(
@@ -258,7 +326,9 @@ function rawTierFromSample(
   const nativePressure = nativePressureOf(sample);
   const availPct = computeAvailablePct(sample);
   const swap =
-    sample.swapUsedBytes !== undefined && Number.isFinite(sample.swapUsedBytes)
+    shouldEvaluateSwapOnEnter(sample, availPct, thresholds) &&
+    sample.swapUsedBytes !== undefined &&
+    Number.isFinite(sample.swapUsedBytes)
       ? Math.max(0, sample.swapUsedBytes)
       : undefined;
 
@@ -287,14 +357,15 @@ function meetsNormalExitHysteresis(
   if (nativePressure === "warning" || nativePressure === "critical") {
     return false;
   }
+  const availPct = computeAvailablePct(sample);
   if (
+    shouldEvaluateSwapOnExit(sample, availPct, thresholds) &&
     sample.swapUsedBytes !== undefined &&
     Number.isFinite(sample.swapUsedBytes) &&
     sample.swapUsedBytes >= thresholds.swapNormalExitBytes
   ) {
     return false;
   }
-  const availPct = computeAvailablePct(sample);
   if (availPct !== undefined && availPct < thresholds.ramNormalExitAvailPct) {
     return false;
   }
@@ -309,14 +380,15 @@ function meetsCriticalExitHysteresis(
   if (nativePressure === "critical") {
     return false;
   }
+  const availPct = computeAvailablePct(sample);
   if (
+    shouldEvaluateSwapOnExit(sample, availPct, thresholds) &&
     sample.swapUsedBytes !== undefined &&
     Number.isFinite(sample.swapUsedBytes) &&
     sample.swapUsedBytes >= thresholds.swapCriticalExitBytes
   ) {
     return false;
   }
-  const availPct = computeAvailablePct(sample);
   if (availPct !== undefined && availPct < thresholds.ramCriticalExitAvailPct) {
     return false;
   }
@@ -560,6 +632,7 @@ export function observeHostHeartbeat(
   },
   computerId: string,
   envelope: HeartbeatMemoryFields,
+  platform?: string,
 ): void {
   if (
     envelope.host_memory_pressure === undefined &&
@@ -601,6 +674,7 @@ export function observeHostHeartbeat(
       }
     : undefined;
   const transition = owners.hostAdmission().observeHeartbeat(computerId, {
+    ...(platform !== undefined ? { platform } : {}),
     ...(envelope.host_memory_pressure !== undefined
       ? { pressure: envelope.host_memory_pressure }
       : {}),

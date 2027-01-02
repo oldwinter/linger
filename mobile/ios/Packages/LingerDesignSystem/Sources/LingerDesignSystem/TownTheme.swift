@@ -91,6 +91,16 @@ public struct TownColors: Equatable, Sendable {
     public let focus: Color
     public let attentionSurface: Color
     public let voiceAction: Color
+    public let composerSurface: Color
+    public let composerBorder: Color
+    public let composerActionBg: Color
+    public let composerSendBg: Color
+    public let composerSendInk: Color
+    public let needsYouBg: Color
+    public let needsYouInk: Color
+    public let needsYouBorder: Color
+    public let bubbleOwnBorder: Color
+    public let rowPressed: Color
 
     /// High-contrast SwiftUI `Toggle` active track tint (prevents white thumb blending into white ink track in Dark mode).
     public var switchTint: Color {
@@ -115,10 +125,10 @@ public struct TownColors: Equatable, Sendable {
         onPrimary: Color(sRGBHex: 0xFFFFFF),
         onFill: Color(sRGBHex: 0xFFFFFF),
         bubblePeer: Color(sRGBHex: 0xF2F2EC),
-        bubbleOwn: Color(sRGBHex: 0xDCE5F1),
-        bubbleOwnInk: Color(sRGBHex: 0x182432),
-        mentionOwnBg: Color(sRGBHex: 0x0F365F, alpha: 0.08),
-        mentionOwnInk: Color(sRGBHex: 0x163A62),
+        bubbleOwn: Color(sRGBHex: 0xEFEEE8),
+        bubbleOwnInk: Color(sRGBHex: 0x1A1A16),
+        mentionOwnBg: Color(sRGBHex: 0x1A1A16, alpha: 0.08),
+        mentionOwnInk: Color(sRGBHex: 0x1A1A16),
         borderHairline: Color(sRGBHex: 0xE6E6DF),
         borderStrong: Color(sRGBHex: 0xD5D5CC),
         dividerInset: Color(sRGBHex: 0xECECE6),
@@ -162,34 +172,44 @@ public struct TownColors: Equatable, Sendable {
         dockGlass: Color(sRGBHex: 0xFBFBF8, alpha: 0.91),
         focus: Color(sRGBHex: 0x1A1A16),
         attentionSurface: Color(sRGBHex: 0xE9EEF6),
-        voiceAction: Color(sRGBHex: 0xFF7262)
+        voiceAction: Color(sRGBHex: 0xFF7262),
+        composerSurface: Color(sRGBHex: 0xFFFFFF),
+        composerBorder: Color(sRGBHex: 0xDFDFD6),
+        composerActionBg: Color(sRGBHex: 0xF2F2EC),
+        composerSendBg: Color(sRGBHex: 0x1A1A16),
+        composerSendInk: Color(sRGBHex: 0xFFFFFF),
+        needsYouBg: Color(sRGBHex: 0xC77B00, alpha: 0.11),
+        needsYouInk: Color(sRGBHex: 0x8F5400),
+        needsYouBorder: Color(sRGBHex: 0xC77B00, alpha: 0.24),
+        bubbleOwnBorder: Color(sRGBHex: 0x1A1A16, alpha: 0.08),
+        rowPressed: Color(sRGBHex: 0xF0F0EA)
     )
 
     public static let dark = TownColors(
         isDark: true,
-        canvasFlush: Color(sRGBHex: 0x121416),
-        canvasChat: Color(sRGBHex: 0x101215),
-        canvas: Color(sRGBHex: 0x121416),
+        canvasFlush: Color(sRGBHex: 0x07080A),
+        canvasChat: Color(sRGBHex: 0x07080A),
+        canvas: Color(sRGBHex: 0x07080A),
         sidebar: Color(sRGBHex: 0x0D0E11),
-        selectedRow: Color(sRGBHex: 0x1E2026),
-        surface: Color(sRGBHex: 0x1A1D21),
-        surfaceElevated: Color(sRGBHex: 0x1E2126),
-        muted: Color(sRGBHex: 0x26292F),
-        mutedHover: Color(sRGBHex: 0x292C34),
+        selectedRow: Color(sRGBHex: 0x1F2229),
+        surface: Color(sRGBHex: 0x121316),
+        surfaceElevated: Color(sRGBHex: 0x191B20),
+        muted: Color(sRGBHex: 0x1F2229),
+        mutedHover: Color(sRGBHex: 0x282C35),
         ink: Color(sRGBHex: 0xF5F5F7),
         inkSecondary: Color(sRGBHex: 0xC7CAD1),
         inkMuted: Color(sRGBHex: 0xA6AAB4),
         inkSubtle: Color(sRGBHex: 0x999FA9),
         onPrimary: Color(sRGBHex: 0x07080A),
         onFill: Color(sRGBHex: 0xFFFFFF),
-        bubblePeer: Color(sRGBHex: 0x24272D),
-        bubbleOwn: Color(sRGBHex: 0x3A465B),
+        bubblePeer: Color(sRGBHex: 0x191B20),
+        bubbleOwn: Color(sRGBHex: 0x272A32),
         bubbleOwnInk: Color(sRGBHex: 0xF5F5F7),
         mentionOwnBg: Color(sRGBHex: 0xFFFFFF, alpha: 0.13),
         mentionOwnInk: Color(sRGBHex: 0xF5F5F7),
-        borderHairline: Color(sRGBHex: 0x32353B),
-        borderStrong: Color(sRGBHex: 0x41444E),
-        dividerInset: Color(sRGBHex: 0x272B30),
+        borderHairline: Color(sRGBHex: 0x23252C),
+        borderStrong: Color(sRGBHex: 0x363942),
+        dividerInset: Color(sRGBHex: 0x202228),
         scrim: Color(sRGBHex: 0x000000, alpha: 0.55),
         unread: Color(sRGBHex: 0xFF6363),
         danger: Color(sRGBHex: 0xFF8585),
@@ -215,7 +235,7 @@ public struct TownColors: Equatable, Sendable {
         swipeOk: Color(sRGBHex: 0x20634E),
         codePlateBg: Color(sRGBHex: 0x0D0E11),
         codePlateHeader: Color(sRGBHex: 0x191B20),
-        codePlateBorder: Color(sRGBHex: 0x2A2C32),
+        codePlateBorder: Color(sRGBHex: 0x23252C),
         codePlateInk: Color(sRGBHex: 0xF5F5F7),
         codePlateMuted: Color(sRGBHex: 0xA6AAB4),
         diffAdd: Color(sRGBHex: 0x5ED9AC),
@@ -230,7 +250,17 @@ public struct TownColors: Equatable, Sendable {
         dockGlass: Color(sRGBHex: 0x121316, alpha: 0.93),
         focus: Color(sRGBHex: 0xFF6363),
         attentionSurface: Color(sRGBHex: 0x252B35),
-        voiceAction: Color(sRGBHex: 0xFF7262)
+        voiceAction: Color(sRGBHex: 0xFF7262),
+        composerSurface: Color(sRGBHex: 0x191B20),
+        composerBorder: Color(sRGBHex: 0x2D303A),
+        composerActionBg: Color(sRGBHex: 0x23262F),
+        composerSendBg: Color(sRGBHex: 0xFF6363),
+        composerSendInk: Color(sRGBHex: 0x07080A),
+        needsYouBg: Color(sRGBHex: 0xF5BD66, alpha: 0.14),
+        needsYouInk: Color(sRGBHex: 0xF5BD66),
+        needsYouBorder: Color(sRGBHex: 0xF5BD66, alpha: 0.28),
+        bubbleOwnBorder: Color(sRGBHex: 0xFFFFFF, alpha: 0.07),
+        rowPressed: Color(sRGBHex: 0x191B20)
     )
 
     public static func resolved(isDark: Bool) -> TownColors {
@@ -303,7 +333,9 @@ public enum TownRadius {
     public static let control: CGFloat = 8
     public static let card: CGFloat = 12
     public static let bubble: CGFloat = 12
+    public static let bubbleOwn: CGFloat = 16
     public static let composer: CGFloat = 16
+    public static let composerPill: CGFloat = 24
     public static let sheet: CGFloat = 18
 }
 
@@ -313,8 +345,23 @@ public enum TownSpacing {
     public static let narrowPageHorizontal: CGFloat = 12
     public static let cardPadding: CGFloat = 14
     public static let sectionGap: CGFloat = 12
+    public static let rowIconWell: CGFloat = 40
+    public static let rowDividerWellInset: CGFloat = 68
     public static let roomDividerInset: CGFloat = 74
+    public static let chatGroupedGap: CGFloat = 4
+    public static let chatTurnGap: CGFloat = 16
     public static let touchTarget: CGFloat = 44
+}
+
+/// Calibrated vertical spacing between chat rows: tighter within grouped bursts, wider across speaker turns.
+public enum TownChatRhythm {
+    public static let groupedGap: CGFloat = TownSpacing.chatGroupedGap
+    public static let turnGap: CGFloat = TownSpacing.chatTurnGap
+
+    public static func topSpacing(isFirst: Bool, groupedWithPrevious: Bool) -> CGFloat {
+        if isFirst { return 0 }
+        return groupedWithPrevious ? groupedGap : turnGap
+    }
 }
 
 public enum TownFontRegistry {

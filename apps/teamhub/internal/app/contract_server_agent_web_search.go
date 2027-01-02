@@ -46,7 +46,7 @@ func webSearchCommandAction(input any) string {
 
 // authorizeWebSearch decodes a web search command and authorizes its Agent.
 func (a *App) authorizeWebSearch(c *gin.Context, input any, optional bool) (string, agentauth.Authorization, bool) {
-	token, ok := a.agentCommandBearer(c)
+	token, ok := a.enterpriseAgentWebSearchBearer(c)
 	if !ok {
 		return "", agentauth.Authorization{}, false
 	}

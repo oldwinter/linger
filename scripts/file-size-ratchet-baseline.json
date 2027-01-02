@@ -190,7 +190,7 @@
     "apps/desktop/src/main/unified-gateway.ts": 1247,
     "apps/desktop/src/main/update-fetch.ts": 1319,
     "apps/desktop/src/main/update-part-file.ts": 1059,
-    "apps/desktop/src/main/updater.ts": 6932,
+    "apps/desktop/src/main/updater.ts": 7026,
     "apps/desktop/src/main/v2-db-backup.ts": 1121,
     "apps/desktop/src/main/watch-pip-lingerx/module.ts": 2237,
     "apps/desktop/src/main/window-manager.ts": 3747,

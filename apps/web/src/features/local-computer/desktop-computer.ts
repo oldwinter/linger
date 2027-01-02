@@ -1,19 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
-import { translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 
+import type {
+  DesktopComputerActionKey,
+  DesktopComputerActionLocks,
+  DesktopComputerHookState,
+  DesktopComputerStatus,
+} from "./desktop-computer-actions";
 import { desktopComputerMessages } from "./desktop-computer.messages";
 
 // The part of the desktop shell API (`window.lingerDesktop`, exposed by the
 // Electron preload) that the Agent creation flow uses. In a browser it is
 // absent and the CLI setup instructions are shown instead.
-export interface DesktopComputerStatus {
-  readonly bridge: string;
-  readonly runtime: string;
-  readonly computerId?: string;
-  readonly activeOperations: number;
-}
+export type { DesktopComputerStatus };
 
 interface DesktopComputerApi {
   getStatus(): Promise<DesktopComputerStatus>;
@@ -25,11 +26,20 @@ interface DesktopComputerApi {
   }>;
 }
 
-export const desktopComputerApi = (): DesktopComputerApi | undefined =>
+const readDesktopHost = () =>
   typeof window === "undefined"
     ? undefined
-    : (window as { lingerDesktop?: { computer?: DesktopComputerApi } })
-        .lingerDesktop?.computer;
+    : (
+        window as {
+          lingerDesktop?: {
+            computer?: DesktopComputerApi;
+            permissions?: DesktopPermissions;
+          };
+        }
+      ).lingerDesktop;
+
+export const desktopComputerApi = (): DesktopComputerApi | undefined =>
+  readDesktopHost()?.computer;
 
 /**
  * Whether the active server ships a downloadable CLI Computer release.
@@ -48,11 +58,13 @@ export interface DesktopComputer {
   readonly settled: boolean;
   readonly connecting: boolean;
   readonly refreshing: boolean;
-  readonly error: string | undefined;
+  readonly error: Message<string> | null;
   connect(): void;
   refreshStatus(): Promise<DesktopComputerStatus | undefined>;
   recheckRuntimeHealth(): Promise<boolean>;
 }
+
+const loadActions = () => import("./desktop-computer-actions");
 
 let desktopComputerOverrideForTest: (() => DesktopComputer | undefined) | null =
   null;
@@ -71,118 +83,101 @@ if (import.meta.env.MODE === "test") {
   });
 }
 
+const INITIAL_STATE: DesktopComputerHookState = {
+  status: undefined,
+  settled: false,
+  connecting: false,
+  refreshing: false,
+  error: null,
+};
+
 // The computer this desktop app runs on, or undefined in a browser.
 export function useDesktopComputer(): DesktopComputer | undefined {
   const override =
     import.meta.env.MODE === "test" ? desktopComputerOverrideForTest : null;
-  const [api] = useState(() => (override ? undefined : desktopComputerApi()));
-  const [status, setStatus] = useState<DesktopComputerStatus>();
-  const [settled, setSettled] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string>();
+  const [api] = useState(override ? undefined : desktopComputerApi);
+  const [state, setState] = useState<DesktopComputerHookState>(INITIAL_STATE);
+  const refs = useRef<DesktopComputerActionLocks>({ m: true });
 
   useEffect(() => {
     if (!api) return;
     let active = true;
-    // A status read that never answers must not hold the page back for long.
-    const settleTimer = setTimeout(() => setSettled(true), 2_000);
-    void api
-      .getStatus()
-      .then((next) => {
-        if (active) setStatus(next);
+    let cleanup: (() => void) | undefined;
+    const locks: DesktopComputerActionLocks = { m: true };
+    refs.current = locks;
+    void loadActions()
+      .then((mod) => {
+        if (active) cleanup = mod.mount(api, setState);
       })
-      .catch(() => undefined)
-      .finally(() => {
-        clearTimeout(settleTimer);
-        if (active) setSettled(true);
+      .catch(() => {
+        if (active) setState((cur) => ({ ...cur, settled: true }));
       });
-    const off = api.onStatus((next) => setStatus(next));
     return () => {
       active = false;
-      clearTimeout(settleTimer);
-      off();
+      locks.m = false;
+      cleanup?.();
     };
-  }, [api]);
-
-  const refreshStatus = useCallback(async () => {
-    if (!api) return undefined;
-    setRefreshing(true);
-    setError(undefined);
-    try {
-      const next = await api.getStatus();
-      setStatus(next);
-      return next;
-    } catch (reason: unknown) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : translate(desktopComputerMessages.couldNotCheck),
-      );
-      return undefined;
-    } finally {
-      setRefreshing(false);
-    }
-  }, [api]);
-
-  const connect = useCallback(() => {
-    if (!api) return;
-    setConnecting(true);
-    setError(undefined);
-    api
-      .enroll()
-      .then(async ({ computerId }) => {
-        setStatus((current) =>
-          current ? { ...current, computerId } : current,
-        );
-        try {
-          const next = await api.getStatus();
-          setStatus({ ...next, computerId: next.computerId ?? computerId });
-        } catch {
-          // Keep the enrolled computerId even if an immediate status read fails.
-        }
-      })
-      .catch((reason: unknown) =>
-        setError(
-          reason instanceof Error
-            ? reason.message
-            : translate(desktopComputerMessages.couldNotConnect),
-        ),
-      )
-      .finally(() => setConnecting(false));
-  }, [api]);
-
-  const recheckRuntimeHealth = useCallback(async () => {
-    if (!api?.recheckRuntimeHealth) return false;
-    try {
-      const result = await api.recheckRuntimeHealth();
-      return result.queued === true;
-    } catch (reason: unknown) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : translate(desktopComputerMessages.couldNotCheck),
-      );
-      return false;
-    }
   }, [api]);
 
   if (override) {
     return override();
   }
+  if (!api) {
+    return undefined;
+  }
 
-  return api
-    ? {
-        status,
-        settled,
-        connecting,
-        refreshing,
-        error,
-        connect,
-        refreshStatus,
-        recheckRuntimeHealth,
+  const dispatch = async (key: DesktopComputerActionKey) => {
+    const fn = api[key];
+    const locks = refs.current;
+    const isRecheck = key === "recheckRuntimeHealth";
+    if (typeof fn !== "function" || locks[key]) {
+      return isRecheck ? false : undefined;
+    }
+    locks[key] = true;
+    let outcome: Promise<unknown>;
+    try {
+      outcome = Promise.resolve((fn as () => unknown).call(api));
+    } catch (error: unknown) {
+      outcome = Promise.reject(error);
+    }
+    outcome.catch(() => undefined);
+    try {
+      const mod = await loadActions();
+      return await mod.run(
+        api,
+        key,
+        outcome,
+        locks,
+        setState,
+        desktopComputerMessages,
+      );
+    } catch {
+      locks[key] = false;
+      if (locks.m) {
+        setState((cur) => ({
+          ...cur,
+          connecting: false,
+          refreshing: false,
+          error:
+            key === "enroll"
+              ? desktopComputerMessages.couldNotConnect
+              : desktopComputerMessages.couldNotCheck,
+        }));
       }
-    : undefined;
+      return isRecheck ? false : undefined;
+    }
+  };
+
+  return {
+    ...state,
+    connect: () => {
+      void dispatch("enroll");
+    },
+    refreshStatus: () =>
+      dispatch("getStatus") as Promise<DesktopComputerStatus | undefined>,
+    recheckRuntimeHealth: () =>
+      dispatch("recheckRuntimeHealth") as Promise<boolean>,
+  };
 }
 
 export type DesktopPermissionId =
@@ -256,8 +251,5 @@ export interface DesktopPermissions {
 
 // The desktop app's permission steps, or undefined in a browser or off macOS.
 export function desktopPermissions(): DesktopPermissions | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { permissions?: DesktopPermissions } })
-        .lingerDesktop?.permissions;
+  return readDesktopHost()?.permissions;
 }

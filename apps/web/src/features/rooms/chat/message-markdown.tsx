@@ -13,7 +13,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   createContext,
-  isValidElement,
   lazy,
   memo,
   Suspense,
@@ -31,6 +30,7 @@ import ReactMarkdown, {
 } from "react-markdown";
 
 import "./message-markdown.css";
+import { inspectCodeBlockChildren } from "./markdown-code-children";
 
 import { usePowerSavingMode } from "@/app/power-saving";
 import { Icon } from "@/components/ui/icon";
@@ -39,7 +39,10 @@ import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
-import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
+import {
+  POWER_SAVING_STREAM_INTERVAL_MS,
+  useThrottledStreamingValue,
+} from "@/lib/use-throttled-streaming-value";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
@@ -92,6 +95,20 @@ const InlineInfographicBlock = lazy(async () => ({
 
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
+const CODE_WRAP_STYLE = {
+  overflowWrap: "anywhere",
+  whiteSpace: "pre-wrap",
+  wordBreak: "break-word",
+} as const;
+const CODE_NOWRAP_STYLE = {
+  overflowWrap: "normal",
+  whiteSpace: "pre",
+  wordBreak: "normal",
+} as const;
+const LONG_STREAM_MEDIUM_CHARS = 2_400;
+const LONG_STREAM_MEDIUM_INTERVAL_MS = 80;
+const LONG_STREAM_HEAVY_CHARS = 12_000;
+const LONG_STREAM_HEAVY_INTERVAL_MS = 140;
 const VAULT_CITE_PREFIX = "[vault:" + "lvlt_";
 const VAULT_CITE_RE = new RegExp(
   "\\[vault:" +
@@ -265,9 +282,17 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
 >) {
   const t = useT();
   const powerSaving = usePowerSavingMode();
+  const streamIntervalMs = powerSaving
+    ? POWER_SAVING_STREAM_INTERVAL_MS
+    : body.length >= LONG_STREAM_HEAVY_CHARS
+      ? LONG_STREAM_HEAVY_INTERVAL_MS
+      : body.length >= LONG_STREAM_MEDIUM_CHARS
+        ? LONG_STREAM_MEDIUM_INTERVAL_MS
+        : 0;
   const throttledBody = useThrottledStreamingValue(
     body,
-    Boolean(streaming) && powerSaving,
+    Boolean(streaming) && streamIntervalMs > 0,
+    streamIntervalMs || POWER_SAVING_STREAM_INTERVAL_MS,
   );
   const mentionContent = prepareMentionContent(
     throttledBody,
@@ -1227,32 +1252,6 @@ function escapeRegularExpression(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function extractCodeText(node: ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(extractCodeText).join("");
-  if (isValidElement<{ children?: ReactNode }>(node)) {
-    return extractCodeText(node.props.children);
-  }
-  return "";
-}
-
-function inspectCodeBlockChildren(children: ReactNode): {
-  codeClassName?: string;
-  language?: string;
-  rawCode: string;
-} {
-  if (isValidElement<{ children?: ReactNode; className?: string }>(children)) {
-    const codeClassName = children.props.className;
-    const languageMatch = /\blanguage-([^\s]+)/i.exec(codeClassName ?? "");
-    return {
-      codeClassName,
-      language: languageMatch?.[1]?.toLowerCase(),
-      rawCode: extractCodeText(children.props.children),
-    };
-  }
-  return { rawCode: extractCodeText(children) };
-}
-
 function CodeDownloadButton({
   code,
   language,
@@ -1325,7 +1324,7 @@ function MarkdownCodeBlock({
 }) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
-  const { streaming } = useContext(MarkdownLinksContext);
+  const { streaming: isStreamingMarkdown } = useContext(MarkdownLinksContext);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -1392,8 +1391,8 @@ function MarkdownCodeBlock({
   }, [copyState]);
 
   useEffect(() => {
-    if (!canHighlight || !language) {
-      setTokens(null);
+    if (!canHighlight || !language || isStreamingMarkdown) {
+      setTokens((prev) => (prev === null ? prev : null));
       return;
     }
     let cancelled = false;
@@ -1405,7 +1404,7 @@ function MarkdownCodeBlock({
     return () => {
       cancelled = true;
     };
-  }, [canHighlight, displayedCode, language]);
+  }, [canHighlight, displayedCode, isStreamingMarkdown, language]);
 
   const copyCode = () => {
     const text = normalizedCode || (preRef.current?.textContent ?? "");
@@ -1418,6 +1417,12 @@ function MarkdownCodeBlock({
       },
     );
   };
+
+  const wrapClass = isWrapped
+    ? "whitespace-pre-wrap break-words"
+    : "whitespace-pre break-normal";
+  const wrapStyle = isWrapped ? CODE_WRAP_STYLE : CODE_NOWRAP_STYLE;
+  const wrapAttr = isWrapped ? "true" : "false";
 
   const codeBlockElement = (
     <div
@@ -1484,50 +1489,15 @@ function MarkdownCodeBlock({
       </div>
       <div className="message-code-body">
         <pre
-          className={
-            isWrapped
-              ? "whitespace-pre-wrap break-words"
-              : "whitespace-pre break-normal overflow-x-auto"
-          }
-          data-code-wrap={isWrapped ? "true" : "false"}
+          className={isWrapped ? wrapClass : `${wrapClass} overflow-x-auto`}
+          data-code-wrap={wrapAttr}
           ref={preRef}
-          style={
-            isWrapped
-              ? {
-                  overflowWrap: "anywhere",
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-word",
-                }
-              : {
-                  overflowWrap: "normal",
-                  whiteSpace: "pre",
-                  wordBreak: "normal",
-                }
-          }
+          style={wrapStyle}
         >
           <code
-            className={[
-              codeClassName,
-              isWrapped
-                ? "whitespace-pre-wrap break-words"
-                : "whitespace-pre break-normal",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-            data-code-wrap={isWrapped ? "true" : "false"}
-            style={
-              isWrapped
-                ? {
-                    overflowWrap: "anywhere",
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                  }
-                : {
-                    overflowWrap: "normal",
-                    whiteSpace: "pre",
-                    wordBreak: "normal",
-                  }
-            }
+            className={[codeClassName, wrapClass].filter(Boolean).join(" ")}
+            data-code-wrap={wrapAttr}
+            style={wrapStyle}
           >
             {tokens
               ? tokens.map((token, index) =>
@@ -1583,7 +1553,7 @@ function MarkdownCodeBlock({
           lineCount={lineCount}
           onCopy={copyCode}
           quoteAction={quoteAction}
-          streaming={Boolean(streaming)}
+          streaming={Boolean(isStreamingMarkdown)}
         />
       </Suspense>
     );

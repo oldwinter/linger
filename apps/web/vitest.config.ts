@@ -1,6 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
+import { resolveVitestMaxWorkers } from "../../scripts/vitest-max-workers.mjs";
 import { hugeiconsPerIconImports } from "./vitest.hugeicons-imports";
 import { partitionWebTestFiles } from "./vitest.isolation";
 
@@ -32,8 +33,9 @@ export default defineConfig({
     unstubGlobals: true,
     unstubEnvs: true,
     restoreMocks: true,
-    // Four workers leave room for the dev stack.
-    maxWorkers: 4,
+    // Four workers in CI; locally capped to avoid multi-agent jsdom OOM unless
+    // LINGER_LOCAL_MAX_WORKERS overrides it.
+    maxWorkers: resolveVitestMaxWorkers(4),
     // Threads share one process: about half the system CPU of forks.
     pool: "threads",
     // Logic tests skip jsdom; files with `// @vitest-environment jsdom` are

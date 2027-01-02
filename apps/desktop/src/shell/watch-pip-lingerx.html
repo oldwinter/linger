@@ -1117,28 +1117,10 @@
           invokeBridge(api?.openMenu);
         });
 
-        function applyStaticTranslations() {
-          for (const el of document.querySelectorAll("[data-t]")) {
-            el.textContent = t(el.dataset.t);
-          }
-          for (const attr of ["title", "aria-label", "placeholder", "alt"]) {
-            for (const el of document.querySelectorAll(
-              "[data-t-" + attr + "]",
-            )) {
-              el.setAttribute(attr, t(el.getAttribute("data-t-" + attr)));
-            }
-          }
-        }
-
         if (api) {
           api.onStateChanged?.((snap) => render(snap));
           api.onLanguageChanged?.((payload) => {
-            if (payload && typeof payload === "object" && payload.messages) {
-              MESSAGES.language = payload.language || MESSAGES.language;
-              MESSAGES.messages = payload.messages;
-              document.documentElement.lang = MESSAGES.language;
-            }
-            applyStaticTranslations();
+            if (!renderStaticMessages(payload)) return;
             if (currentSnapshot) render(currentSnapshot);
           });
           if (typeof api.getSnapshot === "function") {

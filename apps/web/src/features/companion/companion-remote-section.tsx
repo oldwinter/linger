@@ -7,7 +7,7 @@ import {
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -42,6 +42,7 @@ import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
+import { IntranetTunnelCard } from "./intranet-tunnel-card-lingerx";
 import {
   formatCompanionBytes,
   invalidateCompanionQueries,
@@ -58,6 +59,12 @@ import {
 } from "./companion-ui";
 
 const phonesListPollMs = 3_000;
+
+// Keep the multi-relay chain panel code-split off the initial Companion chunk.
+const LazyRelayChainCard = lazy(async () => ({
+  default: (await import("./relay-chain-lingerx/relay-chain-card-lingerx"))
+    .RelayChainCard,
+}));
 
 function RoutingTierCard({
   address,
@@ -250,6 +257,20 @@ export function CompanionRemoteSection({
       description={t(vl.remoteSectionDescription)}
       title={t(m.remoteSectionTitle)}
     >
+      <IntranetTunnelCard
+        key={tenantId}
+        tenantId={tenantId}
+        localClient={localClient}
+        enabled={status.intranet_tunnel_enabled === true}
+        airGapped={status.air_gapped}
+      />
+      <Suspense fallback={null}>
+        <LazyRelayChainCard
+          airGapped={status.air_gapped}
+          localClient={localClient}
+          tenantId={tenantId}
+        />
+      </Suspense>
       <CompanionCard>
         <div className="space-y-2.5 px-4 py-3">
           <p className="text-xs font-medium text-muted-foreground">

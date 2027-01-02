@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -56,10 +58,37 @@ func (a *App) registerEnterprise(cfg config.Config, deps Deps) error {
 			Logger:    a.logger,
 		})
 	}
+	if a.accounts != nil {
+		a.accounts.SetSessionMaxLifetimeResolver(a.enterpriseSessionMaxLifetime)
+	}
+	if a.pairedPhones != nil {
+		a.pairedPhones.SetSessionLifetimePolicy(a.enterpriseSessionMaxLifetime)
+	}
 	if cfg.Enterprise.Mode && a.enterprise != nil {
 		a.enterpriseActivityUnreg = a.activity.ledger.RegisterSink(a.enterprise.HandleNetworkActivity)
 	}
 	return nil
+}
+
+func (a *App) enterpriseSessionMaxLifetime(ctx context.Context, accountID string) (time.Duration, bool, error) {
+	return a.enterpriseSessionMaxLifetimeForTenant(ctx, accountID, "")
+}
+
+func (a *App) enterpriseSessionMaxLifetimeForTenant(ctx context.Context, accountID, primaryTenantID string) (time.Duration, bool, error) {
+	if a == nil || !a.cfg.Enterprise.Mode {
+		return 0, false, nil
+	}
+	if a.enterprise == nil {
+		return 0, false, errors.New("enterprise service is not configured")
+	}
+	if !a.enterprise.ModeEnabled() {
+		return 0, false, nil
+	}
+	var tenantIDs []string
+	if trimmed := strings.TrimSpace(primaryTenantID); trimmed != "" {
+		tenantIDs = []string{trimmed}
+	}
+	return a.enterprise.StrictestSessionMaxLifetime(ctx, accountID, tenantIDs)
 }
 
 func (a *App) buildEnterpriseSecretBox(cfg config.Config) (*secretbox.Box, error) {

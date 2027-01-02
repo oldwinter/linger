@@ -217,12 +217,22 @@ import {
   findRoomCustomSectionId,
   hasDuplicateSectionName,
   renameCustomSection,
-  reorderRoomInSection,
   setSidebarSortMode,
-  shiftRoomInSection,
   toggleSidebarSectionCollapsed,
   type SidebarSection,
 } from "./sidebar-organization/sidebar-organization";
+import {
+  buildSidebarCustomizePopoverData,
+  collectCustomSectionsWithPinned,
+  expandCollapsedSectionsForReveal,
+  isCustomSectionPinned,
+} from "./sidebar-organization/global-pinned-lingerx";
+import {
+  CustomSectionContextMenuHost,
+  GlobalPinnedSection,
+  PinnedTypeCue,
+} from "./sidebar-organization/global-pinned-section";
+import { useGlobalPinnedSidebar } from "./sidebar-organization/use-global-pinned-sidebar";
 import { resolveCollapsedRowSignal } from "./sidebar-stream-lingerx/collapsed-row-signal";
 import {
   pickNextFolderPendingTarget,
@@ -231,10 +241,7 @@ import {
 } from "./sidebar-stream-lingerx/folder-needs-you";
 import { FolderNeedsYouBadge } from "./sidebar-stream-lingerx/folder-needs-you-badge";
 import { createSourceJumpState } from "./source-jump";
-import {
-  useSidebarStreamPreferences,
-  type BuiltinVisibilitySectionId,
-} from "./sidebar-stream-lingerx/sidebar-stream-storage";
+import { useSidebarStreamPreferences } from "./sidebar-stream-lingerx/sidebar-stream-storage";
 import {
   ActiveHiddenSectionFallback,
   HiddenSectionsNoticeBar,
@@ -253,7 +260,6 @@ import {
   SidebarActiveFilterChip,
   SidebarFilterSortMenu,
 } from "./sidebar-organization/sidebar-sort-menu";
-import { useSidebarDragDrop } from "./sidebar-organization/use-sidebar-drag-drop";
 import {
   AgentHostTag,
   SidebarComputerGroupHeader,
@@ -747,10 +753,17 @@ export function RoomSecondaryNavigation({
   const unreadRoomCount = markAllRoomsReadTargets(markAllReadRooms).length;
   const roomRename = useRoomRename(tenant.id);
   const agentRename = useAgentRename(tenant.id);
-  const [openMenu, setOpenMenu] = useState<{
+  const [rawOpenMenu, setRawOpenMenu] = useState<{
+    accountId: string | undefined;
     anchorPoint: ContextMenuPoint | null;
     roomId: string;
+    tenantId: string;
   } | null>(null);
+  const openMenu =
+    rawOpenMenu?.tenantId === tenant.id && rawOpenMenu.accountId === accountId
+      ? rawOpenMenu
+      : null;
+  const clearRoomMenu = useCallback(() => setRawOpenMenu(null), []);
   const [renaming, setRenaming] = useState<
     | { kind: "room"; roomId: string }
     | {
@@ -782,8 +795,11 @@ export function RoomSecondaryNavigation({
     );
   }
   function handleMenuOpenChange(roomId: string, nextOpen: boolean) {
-    setOpenMenu((current) => {
-      if (nextOpen) return { anchorPoint: null, roomId };
+    if (nextOpen) globalPinned.closeCustomSectionMenu();
+    setRawOpenMenu((current) => {
+      if (nextOpen) {
+        return { accountId, anchorPoint: null, roomId, tenantId: tenant.id };
+      }
       return current?.roomId === roomId ? null : current;
     });
   }
@@ -801,10 +817,13 @@ export function RoomSecondaryNavigation({
     }
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
+    globalPinned.closeCustomSectionMenu();
     const isKeyboard = event.clientX === 0 && event.clientY === 0;
-    setOpenMenu({
+    setRawOpenMenu({
+      accountId,
       anchorPoint: isKeyboard ? null : { x: event.clientX, y: event.clientY },
       roomId,
+      tenantId: tenant.id,
     });
   }
   const visibleAnotherMeRoom =
@@ -940,6 +959,34 @@ export function RoomSecondaryNavigation({
     setViewMode,
     toggleSectionVisibility,
   } = useSidebarStreamPreferences(accountId, tenant.id);
+  const canPinOnServer = typeof client.api?.PUT === "function";
+  const handleManualOrderSwitch = useCallback(
+    () => setManualOrderNoticeVisible(true),
+    [],
+  );
+  const globalPinned = useGlobalPinnedSidebar({
+    accountId,
+    activeActivityRoomIds,
+    activeRoomId,
+    canPinOnServer,
+    effectiveActiveParentRoomId,
+    effectiveRunningTasksByRoom,
+    extraUnreadByRoomId,
+    filterMode,
+    hiddenSectionIds: streamPreferences.hiddenSectionIds,
+    latestActivityByRoomId,
+    onClearRoomMenu: clearRoomMenu,
+    onPinRoom: roomPin.mutate,
+    onSwitchedToManual: handleManualOrderSwitch,
+    organization,
+    runningRooms,
+    sections,
+    shownChats,
+    tenantId: tenant.id,
+    updateOrganization,
+    viewMode: streamPreferences.viewMode,
+  });
+  const { allVisibleUnpinnedIds, dragDrop, roomById } = globalPinned;
   const [customizePopoverState, setCustomizePopoverState] = useState<{
     readonly anchorEl: HTMLElement | null;
     readonly tenantId: string;
@@ -994,7 +1041,12 @@ export function RoomSecondaryNavigation({
             failedRoomIds: failedRooms,
             failedRoomsByRoomId,
             latestActivityByRoomId,
-            rooms: shownChats,
+            rooms:
+              globalPinned.statusDedupRoomIds.size > 0
+                ? shownChats.filter(
+                    (room) => !globalPinned.statusDedupRoomIds.has(room.id),
+                  )
+                : shownChats,
             runningRoomIds: runningRooms,
             runningTasksByRoom: effectiveRunningTasksByRoom,
             sideChatRollupByParentId,
@@ -1006,6 +1058,7 @@ export function RoomSecondaryNavigation({
       extraUnreadByRoomId,
       failedRooms,
       failedRoomsByRoomId,
+      globalPinned.statusDedupRoomIds,
       latestActivityByRoomId,
       runningRooms,
       shownChats,
@@ -1025,120 +1078,43 @@ export function RoomSecondaryNavigation({
         customSectionIds: customSectionVisibilityIds,
         effectiveActiveParentRoomId,
         hiddenSectionIds: streamPreferences.hiddenSectionIds,
-        sections,
+        sections: globalPinned.effectiveSections,
       }),
     [
       activeRoomId,
       archivedChats,
       customSectionVisibilityIds,
       effectiveActiveParentRoomId,
-      sections,
+      globalPinned.effectiveSections,
       streamPreferences.hiddenSectionIds,
     ],
   );
-  const customizePopoverData = useMemo(() => {
-    const counts: Record<BuiltinVisibilitySectionId, number> = {
-      agents: 0,
-      archived: archivedChats.length,
-      groups: 0,
-      pinned: 0,
-      running: 0,
-      snoozed: snoozedChats.length,
-    };
-    const isActiveMatch = (roomId: string) =>
-      (Boolean(activeRoomId) && roomId === activeRoomId) ||
-      (Boolean(effectiveActiveParentRoomId) &&
-        roomId === effectiveActiveParentRoomId);
-    let activeBuiltinSectionId: BuiltinVisibilitySectionId | null = null;
-
-    for (const section of sections) {
-      if (section.kind === "running") {
-        counts.running += section.rooms.length;
-        if (section.rooms.some((room) => isActiveMatch(room.id))) {
-          activeBuiltinSectionId = "running";
-        }
-      } else if (section.kind === "pinned") {
-        counts.pinned += section.rooms.length;
-        if (section.rooms.some((room) => isActiveMatch(room.id))) {
-          activeBuiltinSectionId = "pinned";
-        }
-      } else if (section.kind === "groups") {
-        counts.groups += section.rooms.length;
-        if (section.rooms.some((room) => isActiveMatch(room.id))) {
-          activeBuiltinSectionId = "groups";
-        }
-      } else if (section.kind === "agents") {
-        counts.agents += section.rooms.length;
-        if (section.rooms.some((room) => isActiveMatch(room.id))) {
-          activeBuiltinSectionId = "agents";
-        }
-      } else if (section.kind === "all") {
-        for (const room of section.rooms) {
-          const target: BuiltinVisibilitySectionId =
-            room.kind === "direct" ? "agents" : "groups";
-          counts[target] += 1;
-          if (isActiveMatch(room.id)) {
-            activeBuiltinSectionId = target;
-          }
-        }
-      }
-    }
-
-    if (
-      !activeBuiltinSectionId &&
-      archivedChats.some((room) => isActiveMatch(room.id))
-    ) {
-      activeBuiltinSectionId = "archived";
-    }
-
-    const sectionByCustomId = new Map(
-      sections
-        .filter(
-          (section) => section.kind === "custom" && section.customSectionId,
-        )
-        .map((section) => [section.customSectionId!, section]),
-    );
-    const customOptions = organization.customSections.map((custom) => {
-      const matched = sectionByCustomId.get(custom.id);
-      const roomList = matched?.rooms ?? [];
-      return {
-        containsActive: roomList.some((room) => isActiveMatch(room.id)),
-        id: customSectionKey(custom.id),
-        name: custom.name,
-        roomCount: roomList.length,
-      };
-    });
-
-    return {
-      activeBuiltinSectionId,
-      builtinCounts: counts,
-      customSections: customOptions,
-    };
-  }, [
-    activeRoomId,
-    archivedChats,
-    effectiveActiveParentRoomId,
-    organization.customSections,
-    sections,
-    snoozedChats.length,
-  ]);
-  const orderedShownChats = useMemo(
-    () => sections.flatMap((section) => section.rooms),
-    [sections],
+  const customizePopoverData = useMemo(
+    () =>
+      buildSidebarCustomizePopoverData({
+        activeRoomId,
+        archivedChats,
+        customSections: organization.customSections,
+        effectiveActiveParentRoomId,
+        effectiveSections: globalPinned.effectiveSections,
+        globalPinnedEntries: globalPinned.globalPinnedEntries,
+        sections,
+        snoozedCount: snoozedChats.length,
+      }),
+    [
+      activeRoomId,
+      archivedChats,
+      effectiveActiveParentRoomId,
+      globalPinned.effectiveSections,
+      globalPinned.globalPinnedEntries,
+      organization.customSections,
+      sections,
+      snoozedChats.length,
+    ],
   );
-  const allVisibleUnpinnedIds = useMemo(() => {
-    const ids: string[] = [];
-    for (const section of sections) {
-      if (section.kind === "pinned") continue;
-      for (const room of section.rooms) {
-        if (!room.pinned_at) ids.push(room.id);
-      }
-    }
-    return ids;
-  }, [sections]);
-  const roomById = useMemo(
-    () => new Map(shownChats.map((room) => [room.id, room])),
-    [shownChats],
+  const orderedShownChats = useMemo(
+    () => globalPinned.effectiveSections.flatMap((section) => section.rooms),
+    [globalPinned.effectiveSections],
   );
   const allRoomsById = useMemo(
     () => new Map(rooms.map((room) => [room.id, room])),
@@ -1146,8 +1122,10 @@ export function RoomSecondaryNavigation({
   );
   const folderNeedsYouBySectionId = useMemo(() => {
     const summaries = new Map<string, CustomFolderNeedsYouSummary>();
-    for (const section of sections) {
-      if (section.kind !== "custom") continue;
+    for (const section of collectCustomSectionsWithPinned(
+      sections,
+      globalPinned.visibleGlobalPinnedEntries,
+    )) {
       const summary = summarizeCustomFolderNeedsYou({
         activeDecisions: activeNeedsYouDecisions,
         allRoomsById,
@@ -1165,11 +1143,11 @@ export function RoomSecondaryNavigation({
     activeNeedsYouDecisions,
     allRoomsById,
     effectiveRunningTasksByRoom,
+    globalPinned.visibleGlobalPinnedEntries,
     sections,
     sideChatIndex.parentBySideChatId,
     tenant.id,
   ]);
-  const canPinOnServer = typeof client.api?.PUT === "function";
 
   const handleSortModeChange = useCallback(
     (mode: RoomSidebarSortMode) => {
@@ -1212,104 +1190,6 @@ export function RoomSecondaryNavigation({
     [canPinOnServer, roomById, roomPin, updateOrganization],
   );
 
-  const handleDropOnRow = useCallback(
-    ({
-      position,
-      section,
-      sourceRoomId,
-      targetRoomId,
-    }: {
-      position: "before" | "after";
-      section: SidebarSection;
-      sourceRoomId: string;
-      targetRoomId: string;
-    }) => {
-      const sourceRoom = roomById.get(sourceRoomId);
-      if (!sourceRoom) return;
-      if (section.kind === "pinned") {
-        if (!sourceRoom.pinned_at && canPinOnServer) {
-          roomPin.mutate({ pinned: true, roomId: sourceRoomId });
-        }
-      } else if (sourceRoom.pinned_at && canPinOnServer) {
-        roomPin.mutate({ pinned: false, roomId: sourceRoomId });
-      }
-      let switched = false;
-      updateOrganization((current) => {
-        const result = reorderRoomInSection(current, {
-          allVisibleUnpinnedIds,
-          customSectionId: section.customSectionId,
-          position,
-          sectionKind: section.kind,
-          sectionRoomIds: section.rooms.map((item) => item.id),
-          sourceRoomId,
-          targetRoomId,
-        });
-        switched = result.switchedToManual;
-        return result.organization;
-      });
-      if (switched) {
-        setManualOrderNoticeVisible(true);
-      }
-    },
-    [
-      allVisibleUnpinnedIds,
-      canPinOnServer,
-      roomById,
-      roomPin,
-      updateOrganization,
-    ],
-  );
-
-  const handleDropOnSection = useCallback(
-    ({
-      section,
-      sourceRoomId,
-    }: {
-      section: SidebarSection;
-      sourceRoomId: string;
-    }) => {
-      const sourceRoom = roomById.get(sourceRoomId);
-      if (!sourceRoom) return;
-      if (section.kind === "custom" && section.customSectionId) {
-        if (sourceRoom.pinned_at && canPinOnServer) {
-          roomPin.mutate({ pinned: false, roomId: sourceRoomId });
-        }
-        updateOrganization((current) =>
-          assignRoomToCustomSection(
-            current,
-            sourceRoomId,
-            section.customSectionId!,
-          ),
-        );
-        return;
-      }
-      if (section.kind === "pinned") {
-        if (!sourceRoom.pinned_at && canPinOnServer) {
-          roomPin.mutate({ pinned: true, roomId: sourceRoomId });
-        }
-        return;
-      }
-      if (
-        section.kind === "groups" ||
-        section.kind === "agents" ||
-        section.kind === "all"
-      ) {
-        if (sourceRoom.pinned_at && canPinOnServer) {
-          roomPin.mutate({ pinned: false, roomId: sourceRoomId });
-        }
-        updateOrganization((current) =>
-          assignRoomToCustomSection(current, sourceRoomId, null),
-        );
-      }
-    },
-    [canPinOnServer, roomById, roomPin, updateOrganization],
-  );
-
-  const dragDrop = useSidebarDragDrop({
-    onDropOnRow: handleDropOnRow,
-    onDropOnSection: handleDropOnSection,
-  });
-
   const listRef = useRef<HTMLDivElement>(null);
   const revealContextRef = useRef({
     activeRoomId,
@@ -1317,8 +1197,9 @@ export function RoomSecondaryNavigation({
     anotherMeThreadIds: new Set<string>(),
     archivedRoomIds: new Set<string>(),
     expandSideChatParent,
+    globalPinnedEntries: globalPinned.visibleGlobalPinnedEntries,
     rooms,
-    sections,
+    sections: globalPinned.effectiveSections,
     sideChatParentById: sideChatIndex.parentBySideChatId,
     updateOrganization,
   });
@@ -1329,8 +1210,9 @@ export function RoomSecondaryNavigation({
       anotherMeThreadIds: new Set(anotherMeThreads.map((room) => room.id)),
       archivedRoomIds: new Set(archivedChats.map((room) => room.id)),
       expandSideChatParent,
+      globalPinnedEntries: globalPinned.visibleGlobalPinnedEntries,
       rooms,
-      sections,
+      sections: globalPinned.effectiveSections,
       sideChatParentById: sideChatIndex.parentBySideChatId,
       updateOrganization,
     };
@@ -1340,8 +1222,9 @@ export function RoomSecondaryNavigation({
     anotherMeThreads,
     archivedChats,
     expandSideChatParent,
+    globalPinned.effectiveSections,
+    globalPinned.visibleGlobalPinnedEntries,
     rooms,
-    sections,
     sideChatIndex.parentBySideChatId,
     updateOrganization,
   ]);
@@ -1379,18 +1262,14 @@ export function RoomSecondaryNavigation({
         if (ctx.archivedRoomIds.has(sectionLookupId)) {
           setRevealArchivedNonce((value) => value + 1);
         }
-        const containingSection = ctx.sections.find(
-          (section) =>
-            section.collapsed &&
-            section.rooms.some((room) => room.id === sectionLookupId),
+        ctx.updateOrganization((current) =>
+          expandCollapsedSectionsForReveal(
+            current,
+            ctx.sections,
+            ctx.globalPinnedEntries,
+            sectionLookupId,
+          ),
         );
-        if (containingSection) {
-          ctx.updateOrganization((current) =>
-            current.collapsedSections[containingSection.id]
-              ? toggleSidebarSectionCollapsed(current, containingSection.id)
-              : current,
-          );
-        }
       }
 
       setRevealTarget({ roomId: targetId, seq: event.seq });
@@ -1410,8 +1289,13 @@ export function RoomSecondaryNavigation({
     scrollAndHighlightRevealedElement(target);
   }, [revealTarget]);
   const reorderKeyParts: string[] = [];
-  for (const section of sections) {
+  for (const section of globalPinned.effectiveSections) {
     if (section.collapsed) continue;
+    if (section.kind === "pinned") {
+      for (const key of globalPinned.globalPinnedEntryKeys) {
+        reorderKeyParts.push(`pin:${key}`);
+      }
+    }
     for (const room of section.rooms) {
       reorderKeyParts.push(`${room.id}:${room.pinned_at ? 1 : 0}`);
     }
@@ -2173,28 +2057,21 @@ export function RoomSecondaryNavigation({
                       : null;
                   const shiftRow = (direction: "up" | "down") => {
                     if (!section) return;
-                    let switched = false;
-                    updateOrganization((current) => {
-                      const result = shiftRoomInSection(current, {
-                        allVisibleUnpinnedIds,
-                        customSectionId: section.customSectionId,
-                        direction,
-                        roomId: room.id,
-                        sectionKind: section.kind,
-                        sectionRoomIds,
-                      });
-                      switched = result.switchedToManual;
-                      return result.organization;
+                    globalPinned.shiftRow({
+                      direction,
+                      roomId: room.id,
+                      section,
+                      sectionRoomIds,
                     });
-                    if (switched) {
-                      setManualOrderNoticeVisible(true);
-                    }
                   };
                   const organizationActions: RoomOrganizationMenuActions = {
                     canMoveDown:
                       section !== undefined &&
                       section.kind !== "running" &&
-                      roomIndex < sectionRooms.length - 1,
+                      roomIndex <
+                        (section.kind === "pinned"
+                          ? globalPinned.globalPinnedEntryKeys.length - 1
+                          : sectionRooms.length - 1),
                     canMoveUp:
                       section !== undefined &&
                       section.kind !== "running" &&
@@ -2526,6 +2403,11 @@ export function RoomSecondaryNavigation({
                                 }
                                 muted={muted}
                                 pinned={Boolean(room.pinned_at)}
+                                pinnedTypeKind={
+                                  section?.kind === "pinned"
+                                    ? "group"
+                                    : undefined
+                                }
                                 snoozed={snoozed}
                               >
                                 {room.name}
@@ -2889,6 +2771,9 @@ export function RoomSecondaryNavigation({
                           onNavigate={(event) =>
                             completeNavigation(event, room.id)
                           }
+                          pinnedTypeKind={
+                            section?.kind === "pinned" ? "agent" : undefined
+                          }
                           room={room}
                           showHostTag={
                             !inComputerGroup && layout.showHost(peer.id)
@@ -2920,20 +2805,53 @@ export function RoomSecondaryNavigation({
                   );
                 };
 
+                const renderGlobalPinnedSection = (
+                  pinnedSection: SidebarSection,
+                ) => (
+                  <GlobalPinnedSection
+                    dragDrop={dragDrop}
+                    entries={globalPinned.visibleGlobalPinnedEntries}
+                    folderNeedsYouBySectionId={folderNeedsYouBySectionId}
+                    key={pinnedSection.id}
+                    onCustomSectionContextMenu={
+                      globalPinned.handleCustomSectionContextMenu
+                    }
+                    onFolderNeedsYouJump={handleFolderNeedsYouJump}
+                    onOpenSectionDialog={(mode, section) =>
+                      setSectionDialogIntent({ mode, section })
+                    }
+                    onToggleCustomSectionPin={
+                      globalPinned.handleToggleCustomSectionPin
+                    }
+                    pinnedRoomIds={globalPinned.globalPinnedRoomIds}
+                    pinnedSection={pinnedSection}
+                    renderRoom={renderRoomRow}
+                    updateOrganization={updateOrganization}
+                  />
+                );
+
                 if (streamPreferences.viewMode === "status") {
                   return (
-                    <StatusGroupedSidebarStream
-                      buckets={statusBuckets}
-                      collapsedBuckets={statusCollapsedBuckets}
-                      onToggleBucket={toggleStatusBucket}
-                      renderRoom={(room, index) =>
-                        renderRoomRow({
-                          inComputerGroup: false,
-                          room,
-                          roomIndex: index,
-                        })
-                      }
-                    />
+                    <>
+                      {globalPinned.showGlobalPinnedInStatus &&
+                      globalPinned.globalPinnedSidebarSection
+                        ? renderGlobalPinnedSection(
+                            globalPinned.globalPinnedSidebarSection,
+                          )
+                        : null}
+                      <StatusGroupedSidebarStream
+                        buckets={statusBuckets}
+                        collapsedBuckets={statusCollapsedBuckets}
+                        onToggleBucket={toggleStatusBucket}
+                        renderRoom={(room, index) =>
+                          renderRoomRow({
+                            inComputerGroup: false,
+                            room,
+                            roomIndex: index,
+                          })
+                        }
+                      />
+                    </>
                   );
                 }
 
@@ -2952,16 +2870,17 @@ export function RoomSecondaryNavigation({
                       </ActiveHiddenSectionFallback>
                     ) : null}
                     {visibilityResult.visibleSections.map((section) => {
+                      if (section.kind === "pinned") {
+                        return renderGlobalPinnedSection(section);
+                      }
                       const sectionTitle =
                         section.kind === "running"
                           ? t(roomListMessages.sectionRunning)
-                          : section.kind === "pinned"
-                            ? t(roomListMessages.sectionPinned)
-                            : section.kind === "groups"
-                              ? t(roomListMessages.sectionGroupRooms)
-                              : section.kind === "agents"
-                                ? t(roomListMessages.sectionSpecialistAgents)
-                                : (section.name ?? "");
+                          : section.kind === "groups"
+                            ? t(roomListMessages.sectionGroupRooms)
+                            : section.kind === "agents"
+                              ? t(roomListMessages.sectionSpecialistAgents)
+                              : (section.name ?? "");
                       const customRecord = section.customSectionId
                         ? organization.customSections.find(
                             (item) => item.id === section.customSectionId,
@@ -3030,6 +2949,15 @@ export function RoomSecondaryNavigation({
                                   />
                                 ) : undefined;
                               })()}
+                              onContextMenu={
+                                customRecord
+                                  ? (event) =>
+                                      globalPinned.handleCustomSectionContextMenu(
+                                        event,
+                                        customRecord.id,
+                                      )
+                                  : undefined
+                              }
                               onDelete={
                                 customRecord
                                   ? () =>
@@ -3067,6 +2995,22 @@ export function RoomSecondaryNavigation({
                                     section.id,
                                   ),
                                 )
+                              }
+                              onTogglePin={
+                                customRecord
+                                  ? () =>
+                                      globalPinned.handleToggleCustomSectionPin(
+                                        customRecord.id,
+                                      )
+                                  : undefined
+                              }
+                              pinned={
+                                customRecord
+                                  ? isCustomSectionPinned(
+                                      organization,
+                                      customRecord.id,
+                                    )
+                                  : false
                               }
                               section={section}
                               title={sectionTitle}
@@ -3303,6 +3247,18 @@ export function RoomSecondaryNavigation({
           />
         </Suspense>
       ) : null}
+      <CustomSectionContextMenuHost
+        onClose={globalPinned.closeCustomSectionMenu}
+        onDelete={(section) =>
+          setSectionDialogIntent({ mode: "delete", section })
+        }
+        onRename={(section) =>
+          setSectionDialogIntent({ mode: "rename", section })
+        }
+        onTogglePin={globalPinned.handleToggleCustomSectionPin}
+        openMenu={globalPinned.openCustomSectionMenu}
+        organization={organization}
+      />
       {deletingRoom
         ? createPortal(
             <Suspense fallback={null}>
@@ -3673,6 +3629,7 @@ function RoomRowTitle({
   host,
   muted = false,
   pinned,
+  pinnedTypeKind,
   snoozed = false,
 }: {
   children: ReactNode;
@@ -3682,6 +3639,7 @@ function RoomRowTitle({
   host?: ReactNode;
   muted?: boolean;
   pinned: boolean;
+  pinnedTypeKind?: "agent" | "group";
   snoozed?: boolean;
 }) {
   const t = useT();
@@ -3720,6 +3678,7 @@ function RoomRowTitle({
         <span className="my-[2px] flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-span-full">
           <span className="min-w-0 truncate">{children}</span>
           {pinned ? <RoomPinnedMarker /> : null}
+          {pinnedTypeKind ? <PinnedTypeCue kind={pinnedTypeKind} /> : null}
         </span>
         {hasDetails ? (
           <span
@@ -3767,6 +3726,7 @@ function DirectRoomLink({
   duration,
   failed,
   hideStatus = false,
+  pinnedTypeKind,
   showHostTag = false,
   showLocalName,
   working,
@@ -3783,6 +3743,7 @@ function DirectRoomLink({
   duration?: WorkingDuration;
   failed?: boolean;
   hideStatus?: boolean;
+  pinnedTypeKind?: "agent" | "group";
   showHostTag?: boolean;
   showLocalName?: boolean;
   working: boolean;
@@ -3850,6 +3811,7 @@ function DirectRoomLink({
             ) : null
           }
           pinned={Boolean(room.pinned_at)}
+          pinnedTypeKind={pinnedTypeKind}
         >
           {displayName}
         </RoomRowTitle>

@@ -5,6 +5,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  lazy,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -14,8 +15,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useParams } from "react-router";
+import { useLocation, useParams } from "react-router";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -24,6 +26,10 @@ import {
   usePrefersReducedMotion,
 } from "@/features/live-studio/queries";
 import type { StudioApprovalDrawer as ApprovalDrawerComponent } from "@/features/live-studio/studio-approval-drawer";
+import type {
+  StudioSelectionHandoff,
+  StudioSelectionStore,
+} from "@/features/live-studio/studio-hash";
 import {
   needsYouInboxQueryKey,
   useNeedsYouInbox,
@@ -35,6 +41,11 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  selectionHandoffForCanvasNode,
+  useCanvasFigureController,
+} from "./canvas-figure-sync";
+import { CanvasTurntableBoundary } from "./canvas-turntable-shell";
 import { OpsCanvasConflictBar } from "./ops-canvas-conflict-bar";
 import { OpsCanvasHandoffApprovalCard } from "./ops-canvas-handoff-approval-card";
 import { OpsCanvasHandoffConfigPopover } from "./ops-canvas-handoff-config-popover";
@@ -49,10 +60,9 @@ import {
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
 import {
-  useApproveOpsCanvasHandoffWire,
   useCreateOpsCanvasHandoffWire,
   useDeleteOpsCanvasHandoffWire,
-  useRejectOpsCanvasHandoffWire,
+  useOpsCanvasHandoffDecisionHandlers,
   useUpdateOpsCanvasHandoffWire,
 } from "./ops-canvas-handoff-queries";
 import { OpsCanvasHandoffWireLayer } from "./ops-canvas-handoff-wire-layer";
@@ -153,11 +163,20 @@ import {
   opsCanvasOverlayReducer,
   useIsMobileViewport,
 } from "./ops-canvas-view-state";
+import { OpsCanvasWorkflowDrawerHost } from "./workflow-phase3-lingerx/ops-canvas-workflow-drawer-host";
+import { isActionableReviewOrApprovalRun } from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
+
+const LazyCanvasTurntablePopover = lazy(() =>
+  withLocalPreloadRetry(() => import("./canvas-turntable-popover")),
+);
 
 export interface OpsCanvasViewProps {
   readonly StudioApprovalDrawer: typeof ApprovalDrawerComponent;
   readonly handoffWireExtension?: OpsCanvasHandoffWireExtension;
   readonly groupContextExtension?: OpsCanvasGroupContextExtension;
+  readonly initialSelection?: StudioSelectionHandoff;
+  readonly onSelectionChange?: (selection: StudioSelectionHandoff) => void;
+  readonly selectionStore?: StudioSelectionStore;
 }
 
 /**
@@ -182,13 +201,17 @@ function OpsCanvasWorkspace({
   StudioApprovalDrawer,
   groupContextExtension,
   handoffWireExtension,
+  initialSelection,
+  onSelectionChange,
   runtime,
+  selectionStore,
   tenantId,
 }: OpsCanvasViewProps & {
   readonly runtime: TeamHubRuntime;
   readonly tenantId: string;
 }) {
   const t = useT();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
@@ -220,8 +243,6 @@ function OpsCanvasWorkspace({
   const createHandoffMutation = useCreateOpsCanvasHandoffWire(tenantId);
   const updateHandoffMutation = useUpdateOpsCanvasHandoffWire(tenantId);
   const deleteHandoffMutation = useDeleteOpsCanvasHandoffWire(tenantId);
-  const approveHandoffMutation = useApproveOpsCanvasHandoffWire(tenantId);
-  const rejectHandoffMutation = useRejectOpsCanvasHandoffWire(tenantId);
 
   const hasServerZonesSupport = Array.isArray(snapshotQuery.data?.zones);
   const mobileOutlineQuery = useOpsCanvasMobileOutline(
@@ -296,7 +317,6 @@ function OpsCanvasWorkspace({
   const toggleWireInFlightRef = useRef(new Set<string>());
   const saveWireInFlightRef = useRef(new Set<string>());
   const cutWireInFlightRef = useRef(false);
-  const decisionWireInFlightRef = useRef(false);
   const createZoneInFlightRef = useRef(false);
   const zoneMemberInFlightRef = useRef(new Set<string>());
   const zoneLifecycleInFlightRef = useRef(false);
@@ -509,6 +529,7 @@ function OpsCanvasWorkspace({
   const contextInspectTarget = overlay.contextInspectTarget;
   const zoneConfirmAction = readOnly ? null : overlay.zoneConfirmAction;
   const zoneConfirmError = readOnly ? null : overlay.zoneConfirmError;
+  const workflowDrawerOpen = readOnly ? false : overlay.workflowDrawerOpen;
 
   const inspectingZone = overlay.inspectingZoneId
     ? (activeZonesById.get(overlay.inspectingZoneId) ?? null)
@@ -530,7 +551,7 @@ function OpsCanvasWorkspace({
     const liveRun = liveWire?.pendingRuns.find(
       (run) =>
         run.operationId === session.target.operationId &&
-        run.status === "awaiting_approval",
+        isActionableReviewOrApprovalRun(run),
     );
     return liveWire && liveRun ? session : null;
   }, [
@@ -582,6 +603,31 @@ function OpsCanvasWorkspace({
     }
     return map;
   }, [projectedNodes]);
+
+  const closeFigureInspector = useCallback(
+    () => dispatchOverlay({ type: "close_figure_inspector" }),
+    [],
+  );
+  const figureCtrl = useCanvasFigureController({
+    client: runtime.client,
+    flyViewportTo,
+    geometries,
+    initialSelection,
+    inspectingNodeId: overlay.inspectingFigureNodeId,
+    location,
+    nodes,
+    onCloseFigureInspector: closeFigureInspector,
+    onSelectionChange,
+    projectedById,
+    selectedNodeId,
+    selectionStore,
+    setSelectedNodeId,
+    stageSizeRef,
+    tenantId,
+    viewportRef,
+    visible,
+  });
+  const inspectingFigureNodeId = figureCtrl.inspectingTarget?.nodeId ?? null;
 
   const needsYouNodes = useMemo(
     () => projectedNodes.filter((entry) => isNodeNeedingAttention(entry.node)),
@@ -1821,11 +1867,14 @@ function OpsCanvasWorkspace({
         const hasStandardDecision =
           Boolean(
             entry.node.approvalId &&
-            !entry.node.approvalId.startsWith("hwapr_"),
+            !entry.node.approvalId.startsWith("hwapr_") &&
+            !entry.node.approvalId.startsWith("hwrev_"),
           ) ||
           (entry.node.blockedBy ?? []).some(
             (id) =>
-              id.startsWith("approval:") && !id.startsWith("approval:hwapr_"),
+              id.startsWith("approval:") &&
+              !id.startsWith("approval:hwapr_") &&
+              !id.startsWith("approval:hwrev_"),
           );
         handleOpenHandoffApproval(
           handoffMatch.wire,
@@ -2178,95 +2227,34 @@ function OpsCanvasWorkspace({
     );
   }, [cutConfirmWire, deleteHandoffMutation, readOnly, simple, t, tenantId]);
 
-  const handleApproveHandoffRun = useCallback(
-    (reason?: string) => {
-      if (
-        readOnly ||
-        !handoffApprovalSession ||
-        decisionWireInFlightRef.current
-      )
-        return;
-      decisionWireInFlightRef.current = true;
-      const { operationId, wireId } = handoffApprovalSession.target;
-      const requestedTenantId = tenantId;
-      const isStillCurrent = () =>
-        mountedRef.current && activeTenantRef.current === requestedTenantId;
-      dispatchOverlay({ error: null, type: "set_handoff_approval_error" });
-      approveHandoffMutation.mutate(
-        {
-          body: {
-            operationId,
-            ...(reason ? { reason } : {}),
-          },
-          tenantId: requestedTenantId,
-          wireId,
-        },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_handoff_approval_error",
-            });
-          },
-          onSettled: () => {
-            decisionWireInFlightRef.current = false;
-          },
-          onSuccess: () => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({ type: "close_handoff_approval" });
-            setStatusNotice(t(m.handoffNoticeApproved));
-          },
-        },
-      );
+  const handleSetHandoffApprovalError = useCallback(
+    (error: OpsCanvasActionError | null) => {
+      dispatchOverlay({ error, type: "set_handoff_approval_error" });
     },
-    [approveHandoffMutation, handoffApprovalSession, readOnly, t, tenantId],
+    [],
   );
 
-  const handleRejectHandoffRun = useCallback(
-    (reason?: string) => {
-      if (
-        readOnly ||
-        !handoffApprovalSession ||
-        decisionWireInFlightRef.current
-      )
-        return;
-      decisionWireInFlightRef.current = true;
-      const { operationId, wireId } = handoffApprovalSession.target;
-      const requestedTenantId = tenantId;
-      const isStillCurrent = () =>
-        mountedRef.current && activeTenantRef.current === requestedTenantId;
-      dispatchOverlay({ error: null, type: "set_handoff_approval_error" });
-      rejectHandoffMutation.mutate(
-        {
-          body: {
-            operationId,
-            ...(reason ? { reason } : {}),
-          },
-          tenantId: requestedTenantId,
-          wireId,
-        },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_handoff_approval_error",
-            });
-          },
-          onSettled: () => {
-            decisionWireInFlightRef.current = false;
-          },
-          onSuccess: () => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({ type: "close_handoff_approval" });
-            setStatusNotice(t(m.handoffNoticeRejected));
-          },
-        },
-      );
-    },
-    [handoffApprovalSession, readOnly, rejectHandoffMutation, t, tenantId],
-  );
+  const handleCloseHandoffApproval = useCallback(() => {
+    dispatchOverlay({ type: "close_handoff_approval" });
+  }, []);
+
+  const {
+    approving: approvingHandoff,
+    handleApproveHandoffRun,
+    handleRejectHandoffRun,
+    handleSendBackHandoffRun,
+    rejecting: rejectingHandoff,
+    sendingBack: sendingBackHandoff,
+  } = useOpsCanvasHandoffDecisionHandlers({
+    activeTenantRef,
+    mountedRef,
+    onCloseApproval: handleCloseHandoffApproval,
+    onSetError: handleSetHandoffApprovalError,
+    onStatusNotice: setStatusNotice,
+    readOnly,
+    sessionTarget: handoffApprovalSession?.target ?? null,
+    tenantId,
+  });
 
   const handleCancelQueueRule = useCallback(
     (ruleId: string) => {
@@ -2366,6 +2354,7 @@ function OpsCanvasWorkspace({
       expandedRoomNodeId,
       handoffApprovalSession,
       handoffDraft,
+      inspectingFigureNodeId,
       inspectingWireId,
       inspectingZoneId,
       onCenterZoom: handleCenterZoom,
@@ -2375,6 +2364,7 @@ function OpsCanvasWorkspace({
       pendingWire,
       selectedNodeId,
       viewport: viewportRef.current,
+      workflowDrawerOpen,
       workspaceEl: workspaceRef.current,
       zoneConfirmAction,
       zoneCreateOpen,
@@ -2477,12 +2467,29 @@ function OpsCanvasWorkspace({
     ],
   );
 
-  const handleSelectNodeStable = useCallback((id: string | null) => {
-    setSelectedNodeId(id);
-    if (id === null) {
-      setExpandedRoomNodeId(null);
-    }
-  }, []);
+  const handleSelectNodeStable = useCallback(
+    (id: string | null) => {
+      setSelectedNodeId(id);
+      if (id === null) {
+        setExpandedRoomNodeId(null);
+        dispatchOverlay({ type: "close_figure_inspector" });
+      }
+      onSelectionChange?.(
+        selectionHandoffForCanvasNode(id ? projectedById.get(id)?.node : null),
+      );
+    },
+    [onSelectionChange, projectedById],
+  );
+
+  const handleInspectFigure = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      const node = projectedById.get(nodeId)?.node;
+      if (node) onSelectionChange?.(selectionHandoffForCanvasNode(node));
+      dispatchOverlay({ nodeId, type: "open_figure_inspector" });
+    },
+    [onSelectionChange, projectedById],
+  );
 
   const handleToggleRoomPreviewStable = useCallback((id: string) => {
     setExpandedRoomNodeId((current) => (current === id ? null : id));
@@ -2494,6 +2501,14 @@ function OpsCanvasWorkspace({
 
   const handleOpenZoneCreate = useCallback(() => {
     dispatchOverlay({ type: "open_zone_create" });
+  }, []);
+
+  const handleOpenWorkflowDrawer = useCallback(() => {
+    dispatchOverlay({ type: "open_workflow_drawer" });
+  }, []);
+
+  const handleCloseWorkflowDrawer = useCallback(() => {
+    dispatchOverlay({ type: "close_workflow_drawer" });
   }, []);
 
   const handleExportCanvasClick = useCallback(() => {
@@ -2625,6 +2640,7 @@ function OpsCanvasWorkspace({
           onOpenHandoffApproval={(wire, run, targetNodeId) =>
             handleOpenHandoffApproval(wire, run, targetNodeId)
           }
+          onOpenWorkflowDrawer={handleOpenWorkflowDrawer}
           onQueueAfter={submitQueueAfter}
           onRequestCutHandoffWire={handleRequestCutWire}
           onRequestPauseZone={handleRequestPauseZone}
@@ -2643,6 +2659,7 @@ function OpsCanvasWorkspace({
         <div className="relative hidden min-h-0 flex-1 overflow-hidden md:flex">
           <OpsCanvasStage
             activeZones={activeZones}
+            agentFigures={figureCtrl.figureByNodeId}
             cancellingRuleId={cancellingRuleId}
             edges={edges}
             expandedRoomNodeId={expandedRoomNodeId}
@@ -2656,6 +2673,7 @@ function OpsCanvasWorkspace({
             onCompleteWire={handleCompleteWire}
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
             onDragStateChange={handleDragStateChange}
+            onInspectFigure={handleInspectFigure}
             onInspectNodeContext={handleInspectNodeContext}
             onKeyboardResizeGroup={handleKeyboardResizeGroup}
             onMoveGroup={handleMoveGroup}
@@ -2686,20 +2704,25 @@ function OpsCanvasWorkspace({
             isExporting={isExporting}
             isRefreshing={snapshotQuery.isFetching}
             lens={lens}
+            listHref={figureCtrl.hudListHref}
             needsYouCount={needsYouNodes.length}
             onAutoArrange={handleAutoArrangeClick}
+            onBeforeNavigateStudio={figureCtrl.handleBeforeNavigateStudio}
             onCenterZoom={handleCenterZoom}
             onCreateGroup={handleCreateGroup}
             onCreateZone={handleOpenZoneCreate}
             onExportCanvas={handleExportCanvasClick}
             onFitAll={handleFitAll}
             onLensChange={handleLensChange}
+            onOpenWorkflowDrawer={handleOpenWorkflowDrawer}
             onRedLightFlight={handleRedLightFlight}
             onRefresh={handleRefreshCanvasClick}
             onZoomIn={handleZoomInClick}
             onZoomOut={handleZoomOutClick}
             readOnly={readOnly}
             simple={simple}
+            towerHref={figureCtrl.hudTowerHref}
+            towerState={figureCtrl.hudTowerState}
             zoom={viewport.zoom}
           />
 
@@ -2708,9 +2731,11 @@ function OpsCanvasWorkspace({
             approvalDrawerOpen={Boolean(
               approvalTarget ||
               handoffApprovalSession ||
+              inspectingFigureNodeId ||
               inspectingWire ||
               inspectingZone ||
-              contextInspectTarget,
+              contextInspectTarget ||
+              workflowDrawerOpen,
             )}
             conflicts={conflicts}
             onCancelPendingWire={() =>
@@ -2830,14 +2855,15 @@ function OpsCanvasWorkspace({
           style={{ maxHeight: "calc(100% - 8.5rem)" }}
         >
           <OpsCanvasHandoffApprovalCard
-            approving={approveHandoffMutation.isPending}
+            approving={approvingHandoff}
             hasFallbackDecision={Boolean(
               handoffApprovalSession.target.fallbackDecisionNodeId,
             )}
             key={`${tenantId}:${handoffApprovalSession.target.wireId}:${handoffApprovalSession.target.operationId}`}
             onApprove={handleApproveHandoffRun}
-            onClose={() => dispatchOverlay({ type: "close_handoff_approval" })}
+            onClose={handleCloseHandoffApproval}
             onReject={handleRejectHandoffRun}
+            onSendBack={handleSendBackHandoffRun}
             onSwitchToDecision={
               handoffApprovalSession.target.fallbackDecisionNodeId
                 ? () =>
@@ -2847,8 +2873,9 @@ function OpsCanvasWorkspace({
                 : undefined
             }
             readOnly={readOnly}
-            rejecting={rejectHandoffMutation.isPending}
+            rejecting={rejectingHandoff}
             run={activeApprovalRun}
+            sendingBack={sendingBackHandoff}
             serverError={handoffApprovalError}
             simple={simple}
             sourceTitle={
@@ -2890,6 +2917,60 @@ function OpsCanvasWorkspace({
             tenantId={tenantId}
           />
         </div>
+      ) : null}
+
+      {figureCtrl.inspectingTarget &&
+      !handoffApprovalSession &&
+      !approvalTarget ? (
+        <CanvasTurntableBoundary
+          actorId={figureCtrl.inspectingTarget.actorId}
+          agentTitle={figureCtrl.inspectingTarget.agentTitle}
+          figureInfo={figureCtrl.inspectingTarget.figureInfo}
+          nodeId={figureCtrl.inspectingTarget.nodeId}
+          onBeforeOpenTower={() => {
+            closeFigureInspector();
+            onSelectionChange?.(figureCtrl.inspectingTarget!.handoff);
+          }}
+          onClose={closeFigureInspector}
+          roomHref={figureCtrl.inspectingTarget.roomHref}
+          towerHref={figureCtrl.inspectingTarget.towerHref}
+          towerState={figureCtrl.hudTowerState}
+        >
+          <LazyCanvasTurntablePopover
+            actorId={figureCtrl.inspectingTarget.actorId}
+            agentTitle={figureCtrl.inspectingTarget.agentTitle}
+            figureInfo={figureCtrl.inspectingTarget.figureInfo}
+            manageFocusRestore={false}
+            nodeId={figureCtrl.inspectingTarget.nodeId}
+            onBeforeOpenTower={() => {
+              closeFigureInspector();
+              onSelectionChange?.(figureCtrl.inspectingTarget!.handoff);
+            }}
+            onClose={closeFigureInspector}
+            onResetFigure={(actorId) => figureCtrl.updateAgentFigure(actorId)}
+            onSelectFigure={(actorId, figureId) =>
+              figureCtrl.updateAgentFigure(actorId, figureId)
+            }
+            reducedMotion={reducedMotion}
+            roomHref={figureCtrl.inspectingTarget.roomHref}
+            towerHref={figureCtrl.inspectingTarget.towerHref}
+            towerState={figureCtrl.hudTowerState}
+            visible={visible}
+          />
+        </CanvasTurntableBoundary>
+      ) : null}
+
+      {workflowDrawerOpen ? (
+        <OpsCanvasWorkflowDrawerHost
+          key={tenantId}
+          nodes={nodes}
+          onClose={handleCloseWorkflowDrawer}
+          onImportApplied={setStatusNotice}
+          projectedById={projectedById}
+          readOnly={readOnly}
+          simple={simple}
+          tenantId={tenantId}
+        />
       ) : null}
 
       {zoneCreateOpen ? (

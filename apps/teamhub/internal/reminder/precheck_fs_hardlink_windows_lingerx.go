@@ -4,6 +4,7 @@ package reminder
 
 import (
 	"errors"
+	"io"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -97,4 +98,75 @@ func precheckVerifyRegularSingleLinkControlFile(target string, info os.FileInfo)
 		return true
 	}
 	return err == nil && links == 1
+}
+
+func verifyExistingRegularSingleLinkFile(target string) error {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(target, info) || !info.Mode().IsRegular() {
+		return errors.New("not a regular file")
+	}
+	links, err := precheckFileLinkCount(target, info)
+	if err != nil {
+		return err
+	}
+	if links != 1 {
+		return errors.New("hard-link file is forbidden")
+	}
+	return nil
+}
+
+func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, error) {
+	utf16Path, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(
+		utf16Path,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	fileType, typeErr := windows.GetFileType(handle)
+	if typeErr != nil || fileType != windows.FILE_TYPE_DISK {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("not a regular file")
+	}
+	var byHandle windows.ByHandleFileInformation
+	if err := precheckGetFileInfoByHandle(handle, &byHandle); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if byHandle.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		byHandle.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("not a regular file")
+	}
+	if byHandle.NumberOfLinks != 1 {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("hard-link file is forbidden")
+	}
+	fileSize := (int64(byHandle.FileSizeHigh) << 32) | int64(byHandle.FileSizeLow)
+	if fileSize < 0 || fileSize > maxBytes {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("metadata file exceeds size limit")
+	}
+	f := os.NewFile(uintptr(handle), target)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("metadata file exceeds size limit")
+	}
+	return data, nil
 }

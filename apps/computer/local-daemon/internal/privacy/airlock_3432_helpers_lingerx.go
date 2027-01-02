@@ -395,6 +395,8 @@ func isBenignGluedSegment3432(seg string, nextByte byte) bool {
 		isUpperSnakeCaseIdentifier(seg) || isISO8601DateHourPrefix3432(seg) ||
 		(isLowercaseBenignPathSlug(seg) && !hasEdgeOrConsecutiveSlugSep(seg)) ||
 		isBenignLowerKebabBEMSlug3502(seg) ||
+		isBenignTemplateKebabAffix3595(seg, nextByte) ||
+		isBenignLeadingDashIdent3595(seg) ||
 		isBenignTrailingEqToken3386(seg, nextByte) || isBenignKeyValueToken3432(seg) ||
 		isBenignHyphenUnderscoreToken3432(seg) || isHyphenatedTitleCaseHeaderName3445(seg) {
 		return true
@@ -441,7 +443,7 @@ func probeDashUnderscoreAffixes3432(
 	trusted opaqueTokenChecker,
 	probeWhole bool,
 ) {
-	if len(seg) < 12 || isBenignGluedSegment3432(seg, nextByte) {
+	if len(seg) < 12 || isMultilineRuleSeparator3366(seg) || isBenignGluedSegment3432(seg, nextByte) {
 		return
 	}
 	if probeWhole {
@@ -600,7 +602,7 @@ func probeGluedEmbeddedBase64Budgeted3464(
 		return
 	}
 	hasPlus := strings.IndexByte(tok, '+') >= 0
-	if hasPlus && isBenignPlusGluedTokenFast3464(tok) {
+	if hasPlus && (isBenignPlusGluedTokenFast3464(tok) || isBenignTrailingPlusIdent3595(tok, nextByte)) {
 		return
 	}
 	if !hasPlus && isBenignGluedSegment3432(tok, nextByte) {

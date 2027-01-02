@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isPathWithinRoot,
   isWindowsDeviceNamespacePath,
@@ -22,6 +21,14 @@ import {
   isContainedRealDirectory,
   validateGitDirInternals,
 } from "./git-hardening-internals.js";
+import {
+  readStrictGitDirPointerAsync,
+  readStrictPathPointerAsync,
+} from "./git-hardening-metadata.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+} from "./git-hardening-pointer-resolve.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
@@ -116,22 +123,6 @@ export function isMalformedPathLiteral(
   );
 }
 
-export async function readSafePointerText(
-  filePath: string,
-): Promise<string | undefined> {
-  const readRes = await readConfinedRegularFileAsync(
-    filePath,
-    MAX_GITDIR_FILE_BYTES,
-  );
-  if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
-    return undefined;
-  }
-  return readRes.bytes
-    .toString("utf8")
-    .replace(/\r?\n$/u, "")
-    .trim();
-}
-
 /**
  * Reports whether `targetPath` names a disallowed OS, home, temp root, or
  * sensitive credential/metadata directory for a worktree root or redirect.
@@ -222,7 +213,10 @@ async function hasGitObjectAndRefDirs(
 }
 
 async function hasValidHeadFile(dirReal: string): Promise<boolean> {
-  const head = await readSafePointerText(path.join(dirReal, "HEAD"));
+  const head = await readStrictPathPointerAsync(
+    path.join(dirReal, "HEAD"),
+    MAX_GITDIR_FILE_BYTES,
+  );
   return head !== undefined && GIT_HEAD_CONTENT_RE.test(head);
 }
 
@@ -301,18 +295,26 @@ async function resolveConfigCoreWorktreeSingleRoot(
         "Refusing to run Git: external gitdir core.worktree value is disallowed.",
       );
     }
-    const candidate = isAbsolutePlatformPath(rawVal, platform)
-      ? rawVal
-      : pathApi.resolve(gitDirReal, rawVal);
+    const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+      gitDirReal,
+      rawVal,
+      platform,
+    );
+    if (!resolved.ok) {
+      return fail(
+        isDotDotCollapseRejection(resolved)
+          ? resolved.reason
+          : "Refusing to run Git: external gitdir core.worktree target cannot be resolved.",
+      );
+    }
     let resolvedReal: string;
     try {
-      const real = await fsp.realpath(candidate);
-      if (!(await fsp.stat(real)).isDirectory()) {
+      if (!(await fsp.stat(resolved.resolvedReal)).isDirectory()) {
         return fail(
           "Refusing to run Git: external gitdir core.worktree target is not a directory.",
         );
       }
-      resolvedReal = normalizePlatformPath(real, platform);
+      resolvedReal = resolved.resolvedReal;
     } catch {
       return fail(
         "Refusing to run Git: external gitdir core.worktree target cannot be resolved.",
@@ -342,7 +344,6 @@ export async function readSafeCommonDir(
   gitDirReal: string,
   platform: NodeJS.Platform,
 ): Promise<SafeCommonDirResult> {
-  const pathApi = platformPathApi(platform);
   const commonDirFile = path.join(gitDirReal, "commondir");
   let lst: BigIntStats;
   try {
@@ -369,26 +370,35 @@ export async function readSafeCommonDir(
       "Refusing to run Git: repository commondir pointer is invalid or unsafe.",
     );
   }
-  const target = await readSafePointerText(commonDirFile);
+  const target = await readStrictPathPointerAsync(
+    commonDirFile,
+    MAX_GITDIR_FILE_BYTES,
+  );
   if (target === undefined || isMalformedPathLiteral(target, platform)) {
     return fail(
       "Refusing to run Git: repository commondir pointer is unreadable or malformed.",
     );
   }
-  const resolved = isAbsolutePlatformPath(target, platform)
-    ? target
-    : pathApi.resolve(gitDirReal, target);
+  const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+    gitDirReal,
+    target,
+    platform,
+  );
+  if (!resolved.ok) {
+    return fail(
+      isDotDotCollapseRejection(resolved)
+        ? resolved.reason
+        : "Refusing to run Git: repository commondir target does not exist.",
+    );
+  }
   let commonDirReal: string;
   try {
-    if (!(await fsp.stat(resolved)).isDirectory()) {
+    if (!(await fsp.stat(resolved.resolvedReal)).isDirectory()) {
       return fail(
         "Refusing to run Git: repository commondir target is not a directory.",
       );
     }
-    commonDirReal = normalizePlatformPath(
-      await fsp.realpath(resolved),
-      platform,
-    );
+    commonDirReal = resolved.resolvedReal;
   } catch {
     return fail(
       "Refusing to run Git: repository commondir target does not exist.",
@@ -458,16 +468,34 @@ async function verifyLinkedWorktreeOwnership(
     );
   }
 
-  const backRaw = await readSafePointerText(pathApi.join(gitDirReal, "gitdir"));
+  const backRaw = await readStrictPathPointerAsync(
+    pathApi.join(gitDirReal, "gitdir"),
+    MAX_GITDIR_FILE_BYTES,
+  );
   if (backRaw === undefined || isMalformedPathLiteral(backRaw, platform)) {
     return fail(
       "Refusing to run Git: linked worktree gitdir back-pointer is missing or unsafe.",
     );
   }
-  const backResolved = isAbsolutePlatformPath(backRaw, platform)
-    ? backRaw
-    : pathApi.resolve(gitDirReal, backRaw);
-  const backBase = pathApi.basename(backResolved);
+  const backResolved = await resolvePointerPathNoLexicalCollapseAsync(
+    gitDirReal,
+    backRaw,
+    platform,
+  );
+  if (!backResolved.ok) {
+    return fail(
+      isDotDotCollapseRejection(backResolved)
+        ? backResolved.reason
+        : "Refusing to run Git: linked worktree back-pointer target cannot be resolved.",
+    );
+  }
+  if (backResolved.leafWasSymlink) {
+    return fail(
+      "Refusing to run Git: linked worktree back-pointer must target a non-symlink .git file.",
+    );
+  }
+  const backReal = backResolved.resolvedReal;
+  const backBase = pathApi.basename(backReal);
   if (
     (isCaseInsensitivePlatform(platform)
       ? backBase.toLowerCase()
@@ -475,17 +503,6 @@ async function verifyLinkedWorktreeOwnership(
   ) {
     return fail(
       "Refusing to run Git: linked worktree back-pointer must target a .git file.",
-    );
-  }
-  let backReal: string;
-  try {
-    backReal = normalizePlatformPath(
-      await fsp.realpath(backResolved),
-      platform,
-    );
-  } catch {
-    return fail(
-      "Refusing to run Git: linked worktree back-pointer target cannot be resolved.",
     );
   }
   if (
@@ -557,21 +574,24 @@ async function verifySubmoduleParentBoundaries(
           );
         }
       } else if (parentCommon === "present") {
-        const backRaw = await readSafePointerText(
+        const backRaw = await readStrictPathPointerAsync(
           pathApi.join(parent, "gitdir"),
+          MAX_GITDIR_FILE_BYTES,
         );
         if (!backRaw || isMalformedPathLiteral(backRaw, platform)) {
           return fail(
             "Refusing to run Git: submodule parent linked worktree back-pointer is invalid.",
           );
         }
-        const backResolved = isAbsolutePlatformPath(backRaw, platform)
-          ? backRaw
-          : pathApi.resolve(parent, backRaw);
-        const backDotGitReal = await fsp
-          .realpath(backResolved)
-          .then((r) => normalizePlatformPath(r, platform))
-          .catch(() => "");
+        const backResolved = await resolvePointerPathNoLexicalCollapseAsync(
+          parent,
+          backRaw,
+          platform,
+        );
+        const backDotGitReal =
+          backResolved.ok && !backResolved.leafWasSymlink
+            ? backResolved.resolvedReal
+            : "";
         const parentRoot = backDotGitReal
           ? normalizePlatformPath(pathApi.dirname(backDotGitReal), platform)
           : "";
@@ -782,25 +802,36 @@ async function inspectDotGitEntry(
       "Refusing to run Git: .git must be a directory or a single-link regular gitdir file.",
     );
   }
-  const raw = await readSafePointerText(dotGit);
-  if (!raw?.startsWith("gitdir:")) {
+  const target = await readStrictGitDirPointerAsync(
+    dotGit,
+    MAX_GITDIR_FILE_BYTES,
+  );
+  if (target === undefined) {
     return unsafe("Refusing to run Git: invalid .git gitdir pointer file.");
   }
-  const target = raw.slice("gitdir:".length).trim();
   if (isMalformedPathLiteral(target, platform)) {
     return unsafe("Refusing to run Git: malformed .git gitdir pointer target.");
   }
-  const resolved = isAbsolutePlatformPath(target, platform)
-    ? target
-    : pathApi.resolve(repoRootReal, target);
+  const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+    repoRootReal,
+    target,
+    platform,
+  );
+  if (!resolved.ok) {
+    return unsafe(
+      isDotDotCollapseRejection(resolved)
+        ? resolved.reason
+        : "Refusing to run Git: .git gitdir target cannot be resolved.",
+    );
+  }
   let gitDirReal: string;
   try {
-    if (!(await fsp.stat(resolved)).isDirectory()) {
+    if (!(await fsp.stat(resolved.resolvedReal)).isDirectory()) {
       return unsafe(
         "Refusing to run Git: .git gitdir target is not a directory.",
       );
     }
-    gitDirReal = normalizePlatformPath(await fsp.realpath(resolved), platform);
+    gitDirReal = resolved.resolvedReal;
   } catch {
     return unsafe(
       "Refusing to run Git: .git gitdir target cannot be resolved.",

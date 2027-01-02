@@ -18,22 +18,21 @@ import (
 // failing closed on malformed ranges, unclosed regex delimiters, or extra
 // unparsed colons in `<file>`.
 func extractGitLineRangeFilePath(spec string) (string, bool) {
-	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	if spec == "" || spec != strings.TrimSpace(spec) || strings.ContainsRune(spec, '\x00') {
 		return "", false
 	}
 	// Funcname forms: `:<funcname>:<file>` and `^:<funcname>:<file>`.
-	if trimmed[0] == ':' || strings.HasPrefix(trimmed, "^:") {
+	if spec[0] == ':' || strings.HasPrefix(spec, "^:") {
 		start := 1
-		if trimmed[0] == '^' {
+		if spec[0] == '^' {
 			start = 2
 		}
-		sepIdx, ok := scanGitLineLogDelim(trimmed, start, ':')
-		if !ok || sepIdx <= start || sepIdx+1 >= len(trimmed) {
+		sepIdx, ok := scanGitLineLogDelim(spec, start, ':')
+		if !ok || sepIdx <= start || sepIdx+1 >= len(spec) {
 			return "", false
 		}
-		filePath := trimmed[sepIdx+1:]
-		if strings.ContainsRune(filePath, ':') {
+		filePath := spec[sepIdx+1:]
+		if filePath == "" || filePath != strings.TrimSpace(filePath) || strings.ContainsRune(filePath, ':') {
 			return "", false
 		}
 		return filePath, true
@@ -43,25 +42,25 @@ func extractGitLineRangeFilePath(spec string) (string, bool) {
 	// before `,` (defaulting to line 1), `<end>` may be omitted before `:`, and
 	// `<start>` regexes may carry a leading `^` anchor (`^/<regex>/`).
 	pos := 0
-	if trimmed[0] != ',' {
+	if spec[0] != ',' {
 		var ok bool
-		pos, ok = scanGitLineLogLoc(trimmed, 0, false)
+		pos, ok = scanGitLineLogLoc(spec, 0, false)
 		if !ok {
 			return "", false
 		}
 	}
-	if pos < len(trimmed) && trimmed[pos] == ',' {
+	if pos < len(spec) && spec[pos] == ',' {
 		var ok bool
-		pos, ok = scanGitLineLogLoc(trimmed, pos+1, true)
+		pos, ok = scanGitLineLogLoc(spec, pos+1, true)
 		if !ok {
 			return "", false
 		}
 	}
-	if pos >= len(trimmed) || trimmed[pos] != ':' || pos+1 >= len(trimmed) {
+	if pos >= len(spec) || spec[pos] != ':' || pos+1 >= len(spec) {
 		return "", false
 	}
-	filePath := trimmed[pos+1:]
-	if strings.ContainsRune(filePath, ':') {
+	filePath := spec[pos+1:]
+	if filePath == "" || filePath != strings.TrimSpace(filePath) || strings.ContainsRune(filePath, ':') {
 		return "", false
 	}
 	return filePath, true
@@ -172,16 +171,12 @@ func verifyConfinedGitFollowTarget(
 	if topErr != nil || topCode != 0 || topOut.Truncated() {
 		return false, false, false
 	}
-	topLevel, err := resolveDirectoryInsideRoot(resolvedRoot, strings.TrimSpace(string(topOut.Bytes())))
+	topLevel, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, strings.TrimRight(string(topOut.Bytes()), "\r\n"))
 	if err != nil {
 		return false, false, false
 	}
 
-	effectiveDir := workDir
-	for _, cDir := range inv.globalCDirs {
-		effectiveDir = filepath.Join(effectiveDir, cDir)
-	}
-	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	resolvedEff, err := resolveConfinedGitEffectiveDir(resolvedRoot, workDir, inv.globalCDirs)
 	if err != nil {
 		return false, false, false
 	}
@@ -406,26 +401,27 @@ func verifyGitCommitRevOrRange(
 	env []string,
 	rev string,
 ) (valid, ambiguous, timedOut, canceled bool) {
-	trimmed := strings.TrimSpace(rev)
-	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, ':') {
+	if rev == "" || rev != strings.TrimSpace(rev) || strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, ':') {
 		return false, false, false, false
 	}
-	if strings.HasPrefix(trimmed, "^") {
-		inner := trimmed[1:]
-		if inner == "" || strings.HasPrefix(inner, "^") || strings.Contains(inner, "..") {
+	if strings.HasPrefix(rev, "^") {
+		inner := rev[1:]
+		if inner == "" || inner != strings.TrimSpace(inner) || strings.HasPrefix(inner, "^") || strings.Contains(inner, "..") {
 			return false, false, false, false
 		}
 		return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, inner)
 	}
 	sep := ""
-	if strings.Contains(trimmed, "...") {
+	if strings.Contains(rev, "...") {
 		sep = "..."
-	} else if strings.Contains(trimmed, "..") {
+	} else if strings.Contains(rev, "..") {
 		sep = ".."
 	}
 	if sep != "" {
-		left, right, _ := strings.Cut(trimmed, sep)
-		if (left == "" && right == "") || strings.HasPrefix(right, ".") ||
+		left, right, _ := strings.Cut(rev, sep)
+		if (left == "" && right == "") ||
+			left != strings.TrimSpace(left) || right != strings.TrimSpace(right) ||
+			strings.HasPrefix(right, ".") ||
 			strings.HasPrefix(left, "^") || strings.HasPrefix(right, "^") ||
 			strings.Contains(left, "..") || strings.Contains(right, "..") {
 			return false, false, false, false
@@ -444,7 +440,7 @@ func verifyGitCommitRevOrRange(
 		}
 		return true, false, false, false
 	}
-	return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, trimmed)
+	return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, rev)
 }
 
 func verifyGitSingleCommitRev(

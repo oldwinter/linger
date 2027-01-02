@@ -180,6 +180,11 @@ func localTtsView(record agentruntimestate.LocalTtsRecord, viewerID string, now 
 			} else if model.DefaultVoice != nil && voice.RetiredLocalVoice(model.Id, *model.DefaultVoice) {
 				model.DefaultVoice = nil
 			}
+			if model.Error != nil {
+				errCopy := *model.Error
+				errCopy.Message = sanitizeVoiceModelErrorMessage(errCopy.Message)
+				model.Error = &errCopy
+			}
 			view.Models = append(view.Models, model)
 		}
 	}
@@ -594,6 +599,10 @@ func sanitizeLocalTtsSnapshot(snapshot *teamhubinternal.LocalTtsSnapshot) {
 		model := &snapshot.Models[i]
 		if model.Download != nil && !model.Download.Step.Valid() {
 			model.Download.Step = teamhubinternal.LocalSpeechDownloadStepDownload
+		}
+		if model.Error != nil {
+			model.Error.Code = strings.TrimSpace(model.Error.Code)
+			model.Error.Message = sanitizeVoiceModelErrorMessage(model.Error.Message)
 		}
 	}
 }

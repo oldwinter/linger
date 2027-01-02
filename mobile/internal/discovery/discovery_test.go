@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -327,5 +328,112 @@ func TestParsePairingURIUTF8SafeNameTruncation(t *testing.T) {
 				t.Fatalf("truncated name %q is not a clean rune prefix of input", got.Name)
 			}
 		})
+	}
+}
+
+func TestBrowserRunConnContextCancelUnblocksAndExitsCleanly(t *testing.T) {
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP sink: %v", err)
+	}
+	defer sink.Close()
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP conn: %v", err)
+	}
+
+	b := NewBrowser(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- b.runConn(ctx, conn, sink.LocalAddr().(*net.UDPAddr))
+	}()
+
+	// Wait deterministically for the initial browse query so runConn is active.
+	_ = sink.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var qbuf [512]byte
+	if _, _, err := sink.ReadFromUDP(qbuf[:]); err != nil {
+		cancel()
+		t.Fatalf("expected initial mDNS browse query on sink: %v", err)
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("runConn returned %v after ctx cancel, want nil", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runConn did not unblock promptly on context cancellation")
+	}
+
+	// Verify the UDP socket was closed by runConn teardown.
+	var probe [16]byte
+	if _, _, readErr := conn.ReadFromUDP(probe[:]); !errors.Is(readErr, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed on closed mDNS socket, got %v", readErr)
+	}
+}
+
+func TestBrowserRunConnSocketErrorStopsBackgroundGoroutine(t *testing.T) {
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP sink: %v", err)
+	}
+	defer sink.Close()
+	sinkAddr := sink.LocalAddr().(*net.UDPAddr)
+
+	runOnce := func() {
+		t.Helper()
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP conn: %v", err)
+		}
+		b := NewBrowser(nil)
+		done := make(chan error, 1)
+		// Deliberately pass context.Background() so only runConn's internal runCtx
+		// can terminate the background ticker/prune goroutine on socket error.
+		go func() {
+			done <- b.runConn(context.Background(), conn, sinkAddr)
+		}()
+
+		_ = sink.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var qbuf [512]byte
+		if _, _, err := sink.ReadFromUDP(qbuf[:]); err != nil {
+			_ = conn.Close()
+			t.Fatalf("expected initial browse query: %v", err)
+		}
+
+		// Close conn externally while parent ctx remains uncanceled.
+		_ = conn.Close()
+		select {
+		case runErr := <-done:
+			if runErr == nil {
+				t.Fatal("expected non-nil error when UDP socket fails with uncanceled ctx")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runConn did not return promptly after external socket close")
+		}
+	}
+
+	// Warm up runtime/netpoller, then verify repeated socket errors leak zero goroutines.
+	runOnce()
+	runtime.Gosched()
+	before := runtime.NumGoroutine()
+
+	const iterations = 20
+	for range iterations {
+		runOnce()
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > before+4 && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before+4 {
+		t.Fatalf("goroutine leak on non-ctx socket error: before=%d after=%d across %d runs", before, after, iterations)
 	}
 }

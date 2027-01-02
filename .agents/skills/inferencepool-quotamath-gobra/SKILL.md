@@ -1,6 +1,6 @@
 ---
 name: inferencepool-quotamath-gobra
-description: "Formal Go Gobra verification gate for apps/teamhub/internal/enterprise/inferencepool/quotamath (pure quota arithmetic, int64 overflow immunity, account > role > org_default tier precedence, MaxConcurrency >= 1 floor, persisted-usage budget adjustment, and Commit/Release conservation). Use when editing quotamath.go, quota.go, scheduler.go, proxy.go, inference_pool_service.go, or Gobra specifications."
+description: "Go Gobra formal gate for inferencepool quotamath overflow, tier precedence, and Commit/Release conservation. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Inference Pool Quota Math Verification (Go Gobra)

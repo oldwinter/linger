@@ -458,6 +458,7 @@ func (s *Service) InspectSeriesDefaultAgent(
 		CalendarSeriesID: row.CalendarSeriesID,
 		TemplateID:       row.TemplateID,
 		LengthMode:       LengthMode(row.LengthMode),
+		DefaultFolderID:  row.DefaultFolderID.String,
 		UpdatedAt:        row.UpdatedAt.Time.UTC(),
 	}
 	return &def, nil
@@ -572,6 +573,7 @@ func (s *Service) PutSeriesDefaultAgent(
 				CalendarSeriesID: row.CalendarSeriesID,
 				TemplateID:       row.TemplateID,
 				LengthMode:       LengthMode(row.LengthMode),
+				DefaultFolderID:  row.DefaultFolderID.String,
 				UpdatedAt:        row.UpdatedAt.Time.UTC(),
 			}
 			existing = &d
@@ -588,12 +590,17 @@ func (s *Service) PutSeriesDefaultAgent(
 		if existing != nil && existing.TemplateID == tpl.ID && string(existing.LengthMode) == mode {
 			saved = *existing
 		} else {
+			existingFolderID := ""
+			if existing != nil {
+				existingFolderID = existing.DefaultFolderID
+			}
 			row, err := q.UpsertMeetingSeriesTemplateDefault(ctx, store.UpsertMeetingSeriesTemplateDefaultParams{
 				TenantID:         input.TenantID,
 				OwnerActorID:     input.OwnerActorID,
 				CalendarSeriesID: seriesID,
 				TemplateID:       tpl.ID,
 				LengthMode:       mode,
+				DefaultFolderID:  optionalText(existingFolderID),
 			})
 			if err != nil {
 				return fmt.Errorf("upsert series default: %w", err)
@@ -602,6 +609,7 @@ func (s *Service) PutSeriesDefaultAgent(
 				CalendarSeriesID: row.CalendarSeriesID,
 				TemplateID:       row.TemplateID,
 				LengthMode:       LengthMode(row.LengthMode),
+				DefaultFolderID:  row.DefaultFolderID.String,
 				UpdatedAt:        row.UpdatedAt.Time.UTC(),
 			}
 		}
@@ -711,6 +719,7 @@ func (s *Service) DeleteSeriesDefaultAgent(
 				CalendarSeriesID: row.CalendarSeriesID,
 				TemplateID:       row.TemplateID,
 				LengthMode:       LengthMode(row.LengthMode),
+				DefaultFolderID:  row.DefaultFolderID.String,
 				UpdatedAt:        row.UpdatedAt.Time.UTC(),
 			}
 			existing = &d

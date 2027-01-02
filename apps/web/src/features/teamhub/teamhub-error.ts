@@ -47,6 +47,54 @@ export class TeamHubTransportError extends Error {
   }
 }
 
+type TeamHubErrorDetailItem = NonNullable<
+  TeamHubErrorResponse["error"]["details"]
+>[number];
+
+const asString = (value: unknown) =>
+  typeof value === "string" ? value : undefined;
+
+const asNonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() ? value : undefined;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function normalizeTeamHubErrorDetails(
+  raw: unknown,
+): TeamHubErrorResponse["error"]["details"] {
+  if (!Array.isArray(raw)) return undefined;
+  const normalized: TeamHubErrorDetailItem[] = [];
+  for (const entry of raw) {
+    if (!isPlainRecord(entry)) continue;
+    const { code, field, limit_bytes: rawLimit, reason } = entry;
+    if (
+      (field !== undefined && typeof field !== "string") ||
+      (reason !== undefined && typeof reason !== "string")
+    ) {
+      continue;
+    }
+    const limitBytes =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 0
+        ? rawLimit
+        : undefined;
+    if (reason === undefined && limitBytes === undefined) continue;
+    const item: TeamHubErrorDetailItem = {
+      field: field ?? "",
+      reason: reason ?? "",
+    };
+    if (typeof code === "string") item.code = code;
+    if (limitBytes !== undefined) item.limit_bytes = limitBytes;
+    normalized.push(item);
+  }
+  return normalized;
+}
+
 export async function readTeamHubError(response: Response) {
   let raw: unknown;
 
@@ -56,15 +104,11 @@ export async function readTeamHubError(response: Response) {
     raw = undefined;
   }
 
-  const body =
-    raw && typeof raw === "object" ? (raw as TeamHubErrorResponse) : undefined;
+  const root = isPlainRecord(raw) ? raw : undefined;
+  const bodyError = root && isPlainRecord(root.error) ? root.error : undefined;
   const blockedPayload =
-    response.status === 422 &&
-    raw &&
-    typeof raw === "object" &&
-    "blocked" in raw &&
-    (raw as { blocked?: unknown }).blocked === true
-      ? (raw as {
+    response.status === 422 && root?.blocked === true
+      ? (root as {
           blocked: true;
           code?: string;
           message?: string;
@@ -72,31 +116,36 @@ export async function readTeamHubError(response: Response) {
       : undefined;
 
   const code =
-    body?.error?.code ?? blockedPayload?.code ?? `HTTP_${response.status}`;
-  const serverMessage = body?.error?.message ?? blockedPayload?.message;
-  const details =
-    body?.error?.details ??
-    (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]);
-  const rawDriftedKeys = (body?.error as { drifted_keys?: unknown } | undefined)
-    ?.drifted_keys;
-  const driftedKeys = Array.isArray(rawDriftedKeys)
-    ? rawDriftedKeys.filter((item): item is string => typeof item === "string")
-    : undefined;
+    asNonEmptyString(bodyError?.code) ??
+    asNonEmptyString(blockedPayload?.code) ??
+    `HTTP_${response.status}`;
+  const serverMessage =
+    asString(bodyError?.message) ?? asString(blockedPayload?.message);
+  const blockedMessage = asString(blockedPayload?.message);
+  const rawDrifted = bodyError?.drifted_keys;
+
   return new TeamHubError({
     code,
-    details,
-    driftedKeys,
-    message: blockedPayload?.message
-      ? blockedPayload.message
+    details:
+      (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]) ??
+      normalizeTeamHubErrorDetails(bodyError?.details),
+    driftedKeys: Array.isArray(rawDrifted)
+      ? rawDrifted.filter((item): item is string => typeof item === "string")
+      : undefined,
+    message: blockedMessage
+      ? blockedMessage
       : teamHubErrorText(
           { code, message: serverMessage, status: response.status },
           translate,
         ),
-    requestId: body?.error?.request_id,
+    requestId: asString(bodyError?.request_id),
     retryAfterSeconds: parseRetryAfterSeconds(
       response.headers.get("Retry-After"),
     ),
-    retryable: body?.error?.retryable,
+    retryable:
+      typeof bodyError?.retryable === "boolean"
+        ? bodyError.retryable
+        : undefined,
     serverMessage,
     status: response.status,
   });

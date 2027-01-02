@@ -399,4 +399,18 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
     "Project Context Zone limit reached for this workspace.",
   errWikiRefNotFound:
     "One of the selected Wiki references could not be found or is no longer active.",
+  // 81 Music Minis & 3D Turntable Inspector (Level C)
+  figureBadgeInspectAria: "Inspect {title} in 3D ({figure})",
+  figureInspect3dAction: "3D",
+  figureInspect3dAria: "Open 3D figure inspector for {title}",
+  turntableTitle: "3D Figure Inspector",
+  turntableCloseAria: "Close 3D figure inspector",
+  turntableLoading: "Loading 3D figure…",
+  turntableDragHint: "Drag to rotate",
+  turntableResetAngle: "Reset view",
+  turntableStillPreview: "2D preview",
+  turntableRotateAria: "Rotate {name} with left and right arrow keys",
+  turntableViewInTower: "View in 3D Tower",
+  turntablePickerHeading: "Music Minis (81)",
+  turntablePickPrompt: "Pick a Music Mini to preview in 3D",
 });

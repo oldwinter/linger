@@ -6,6 +6,7 @@ import {
   BubbleChatIcon,
   Cancel01Icon,
   Clock01Icon,
+  CubeIcon,
   MessageMultiple01Icon,
   Route01Icon,
   Task01Icon,
@@ -31,6 +32,8 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { CanvasFigureBadge } from "./canvas-figure-badge";
+import type { CanvasAgentFigureInfo } from "./canvas-figure-sync";
 import { canStartCanvasWire } from "./ops-canvas-handoff-model";
 import {
   isNodeNeedingAttention,
@@ -219,6 +222,8 @@ export interface OpsCanvasNodeCardProps {
   readonly tenantId: string;
   readonly cancellingRuleId: string | null;
   readonly memberZones?: readonly OpsCanvasProjectZone[];
+  readonly agentFigure?: CanvasAgentFigureInfo;
+  readonly onInspectFigure?: (nodeId: string) => void;
   readonly onSelect: (nodeId: string) => void;
   readonly onDragPointerDown: (
     nodeId: string,
@@ -244,6 +249,7 @@ export interface OpsCanvasNodeCardProps {
  * - Tier 3 (single clicked expanded Room): on-demand recent-5-messages preview
  */
 export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
+  agentFigure,
   cancellingRuleId,
   compact,
   geometry,
@@ -253,6 +259,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   onCancelQueueRule,
   onDragPointerDown,
   onHoverChange,
+  onInspectFigure,
   onInspectZoneContext,
   onOpenApproval,
   onPortPointerDown,
@@ -399,6 +406,14 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
           type="button"
         >
           <CalmStatusDot size="sm" tone={statusToCalmTone(node.status)} />
+          {node.kind === "agent" && agentFigure ? (
+            <CanvasFigureBadge
+              compact
+              figureInfo={agentFigure}
+              nodeId={node.id}
+              title={projected.title}
+            />
+          ) : null}
           <span className="min-w-0 flex-1">
             <span className="block truncate text-xs font-semibold text-app-ink">
               {projected.title}
@@ -452,9 +467,18 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-app-ink">
-            <Icon icon={kindIcon(node.kind)} size={14} />
-          </span>
+          {node.kind === "agent" && agentFigure ? (
+            <CanvasFigureBadge
+              figureInfo={agentFigure}
+              nodeId={node.id}
+              onInspect={onInspectFigure}
+              title={projected.title}
+            />
+          ) : (
+            <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-app-ink">
+              <Icon icon={kindIcon(node.kind)} size={14} />
+            </span>
+          )}
           <div className="min-w-0">
             <h3 className="truncate text-sm font-semibold leading-5 text-app-ink">
               {projected.title}
@@ -593,6 +617,23 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
               <span>
                 {isExpandedRoom ? t(m.collapsePreview) : t(m.recentMessages)}
               </span>
+            </button>
+          ) : null}
+
+          {node.kind === "agent" && onInspectFigure && selected ? (
+            <button
+              aria-label={t(m.figureInspect3dAria, { title: projected.title })}
+              className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2.5 text-2xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid={`ops-canvas-inspect-3d-${node.id}`}
+              data-voice-readonly=""
+              onClick={(event) => {
+                event.stopPropagation();
+                onInspectFigure(node.id);
+              }}
+              type="button"
+            >
+              <Icon icon={CubeIcon} size={11} />
+              <span>{t(m.figureInspect3dAction)}</span>
             </button>
           ) : null}
 

@@ -489,3 +489,376 @@ meetingSeriesTemplateDefault:
         }
       "404":
         { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSeriesHistory:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: seriesId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingSeriesHistory
+    summary: List past meetings in a recurring calendar series ordered reverse-chronologically with inherited defaults.
+    parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+    responses:
+      "200":
+        description: Reverse-chronological series meeting history and inherited series defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesHistoryResponse"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingPreBrief:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: generateMeetingPreBrief
+    summary: Synthesize an on-demand or scheduled pre-meeting brief from prior published series summaries, open action items, and read-only Personal Wiki attendee context.
+    description: Strictly enforces tenant/user isolation, zero private memo leakage, post-revocation replay authorization checks, untrusted prompt boundaries, and Air-Gap offline safety (never invokes cloud LLMs or external web search when offline).
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/GenerateMeetingPreBriefRequest"
+    responses:
+      "200":
+        description: Generated or idempotently replayed pre-meeting brief (or skipped status when scheduled with auto_prepare_meeting_briefs=false).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingSeriesLink:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Personal Wiki]
+    operationId: setMeetingSeries
+    summary: Associate or clear calendar_series_id on a meeting and return inherited series defaults.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/SetMeetingSeriesRequest"
+    responses:
+      "200":
+        description: Updated series linkage and inherited defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesLinkResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingResumeCapture:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: resumeMeetingCapture
+    summary: Append a monotonic continuation capture segment to a completed, non-archived meeting (Resume Listening).
+    description: Requires Idempotency-Key header or idempotency_key body field. Rejects archived/hidden meetings (409 MEETING_ARCHIVED), in-progress captures or meetings whose original transcript document has not yet completed (409 MEETING_CAPTURE_IN_PROGRESS), and meetings whose raw audio has been deleted (409 AUDIO_NOT_RETAINED). Preserves every prior audio segment immutably for #1937 WAV+VTT trim compatibility.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ResumeMeetingCaptureRequest"
+    responses:
+      "200":
+        description: Created or finalized continuation capture segment and updated multi-segment timeline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ResumeMeetingCaptureResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingCompleteResumedCapture:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: segmentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: completeResumedMeetingCapture
+    summary: Finalize an active resumed capture segment and merge its immutable audio metadata and transcript chronologically into the same meeting.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/CompleteResumedMeetingCaptureRequest"
+    responses:
+      "200":
+        description: Finalized continuation segment and merged chronological transcript state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ResumeMeetingCaptureResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
+meetingAudioRetentionStatus:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingAudioRetentionStatus
+    summary: Read a meeting's raw audio retention status, policy, and honest deletion failure diagnostics.
+    responses:
+      "200":
+        description: Current meeting audio retention state and failure diagnostics.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingAudioRetentionStatus"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingRetranscribe:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: retranscribeMeeting
+    summary: Re-transcribe a meeting's retained raw audio using current STT settings, custom_vocabulary, and spoken_languages while preserving private memo_markdown untouched.
+    description: Requires confirm_replace_transcript=true and Idempotency-Key (header or body). Returns 409 AUDIO_NOT_RETAINED when raw audio has been deleted or is missing. Respects auto_summarize_meetings to decide whether to trigger a fresh AI summary.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/RetranscribeMeetingRequest"
+    responses:
+      "200":
+        description: Re-transcription completed cleanly with memo_markdown preserved untouched.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/RetranscribeMeetingResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+      "503":
+        {
+          $ref: "../components/common.yaml#/components/responses/ServiceUnavailable",
+        }
+
+meetingAudioExport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: exportMeetingAudioClip
+    summary: Export a multi-segment transcript-trimmed WAV and aligned WebVTT clip without mutating immutable audio segments.
+    description: Maps requested meeting-timeline ranges across disjoint immutable segments (original segment 0 plus Resume Listening continuations), returning derived PCM WAV bytes and aligned WebVTT cues. Returns 409 AUDIO_NOT_RETAINED if any overlapping segment audio was deleted.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ExportMeetingAudioClipRequest"
+    responses:
+      "200":
+        description: Derived trimmed PCM WAV and aligned WebVTT clip.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ExportMeetingAudioClipResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+      "503":
+        {
+          $ref: "../components/common.yaml#/components/responses/ServiceUnavailable",
+        }

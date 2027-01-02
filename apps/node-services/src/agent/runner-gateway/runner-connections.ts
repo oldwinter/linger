@@ -1063,7 +1063,12 @@ export class RunnerConnections {
         connection.mcpToolsBaselineSupported =
           envelope.mcp_tools_baseline_supported;
       }
-      observeHostHeartbeat(this.owners, connection.runnerId, envelope);
+      observeHostHeartbeat(
+        this.owners,
+        connection.runnerId,
+        envelope,
+        connection.hello.platform,
+      );
       if (connection.operationReconciled) {
         const now = Date.now();
         try {

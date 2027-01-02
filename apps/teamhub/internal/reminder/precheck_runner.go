@@ -115,8 +115,7 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 }
 
 func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout time.Duration, hostVars []string, confinedWorkDir string) (PrecheckResult, error) {
-	trimmedWorkDir := strings.TrimSpace(confinedWorkDir)
-	if confinedWorkDir != "" && trimmedWorkDir == "" {
+	if confinedWorkDir != "" && strings.TrimSpace(confinedWorkDir) == "" {
 		return PrecheckResult{
 			Passed:           false,
 			ExitCode:         -1,
@@ -126,9 +125,9 @@ func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout 
 	}
 	procVars, workDir := buildPrecheckProcessVars(hostVars)
 	if clauses, err := parsePrecheckClauses(command); err == nil {
-		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir, trimmedWorkDir)
+		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir, confinedWorkDir)
 	}
-	if trimmedWorkDir != "" {
+	if confinedWorkDir != "" {
 		return PrecheckResult{
 			Passed:           false,
 			ExitCode:         -1,

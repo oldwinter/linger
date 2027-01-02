@@ -9,6 +9,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import {
   buildMeshPeerCandidateUrl,
   type DesktopTailscaleMeshBridge,
@@ -127,8 +130,9 @@ function makeBridge(initial: DesktopTailscaleMeshState) {
 }
 
 describe("DesktopTailscaleMeshSection", () => {
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    await setLanguage("en");
   });
 
   it("enables Hub mode, supports LAN endpoint selection & allowLan toggle, creates/revokes an invite, and joins a peer", async () => {
@@ -267,7 +271,11 @@ describe("DesktopTailscaleMeshSection", () => {
       run: vi.fn(async () => makeState()),
     };
     render(<DesktopTailscaleMeshSection bridge={failingBridge} />);
-    expect(await screen.findByText("IPC timeout")).toBeTruthy();
+    const loadAlert = await screen.findByRole("alert");
+    expect(loadAlert).toHaveTextContent(
+      "Could not load multi-device network status.",
+    );
+    expect(loadAlert.textContent).not.toContain("IPC timeout");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
   });
@@ -472,14 +480,20 @@ describe("DesktopTailscaleMeshSection", () => {
     });
     expect(run).toHaveBeenCalledTimes(2);
     rejectSecond(new Error("invite backend failed"));
-    expect(await screen.findByText("invite backend failed")).toBeTruthy();
+    const secondAlert = await screen.findByRole("alert");
+    expect(secondAlert).toHaveTextContent(
+      "Multi-device network action failed.",
+    );
+    expect(secondAlert.textContent).not.toContain("invite backend failed");
     await waitFor(() => {
       expect(inviteButton).toBeEnabled();
     });
 
     // Third call throws synchronously -> lock still releases in finally.
     fireEvent.click(inviteButton);
-    expect(await screen.findByText("sync bridge failure")).toBeTruthy();
+    const thirdAlert = await screen.findByRole("alert");
+    expect(thirdAlert).toHaveTextContent("Multi-device network action failed.");
+    expect(thirdAlert.textContent).not.toContain("sync bridge failure");
     await waitFor(() => {
       expect(inviteButton).toBeEnabled();
     });
@@ -570,7 +584,11 @@ describe("DesktopTailscaleMeshSection", () => {
     };
 
     render(<DesktopTailscaleMeshSection bridge={bridge} />);
-    expect(await screen.findByText("initial IPC failure")).toBeTruthy();
+    const initialAlert = await screen.findByRole("alert");
+    expect(initialAlert).toHaveTextContent(
+      "Could not load multi-device network status.",
+    );
+    expect(initialAlert.textContent).not.toContain("initial IPC failure");
 
     const retryButton = screen.getByRole("button", { name: "Retry" });
     act(() => {
@@ -580,11 +598,154 @@ describe("DesktopTailscaleMeshSection", () => {
     expect(getState).toHaveBeenCalledTimes(2);
 
     rejectRetry(new Error("retry IPC failure"));
-    expect(await screen.findByText("retry IPC failure")).toBeTruthy();
     await waitFor(() => expect(retryButton).toBeEnabled());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Could not load multi-device network status.",
+    );
+    expect(screen.getByRole("alert").textContent).not.toContain(
+      "retry IPC failure",
+    );
 
     fireEvent.click(retryButton);
     expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
     expect(getState).toHaveBeenCalledTimes(3);
+  });
+
+  it("redacts raw Electron IPC paths, loopback URLs, and Bearer tokens in en and zh-CN (#3664 P1-4)", async () => {
+    const rawLeakyMessage =
+      "Error invoking remote method 'desktop.tailscale-mesh.run': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123";
+    const leakyBridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => {
+        throw Object.assign(new Error(rawLeakyMessage), { code: "toString" });
+      }),
+      onState: () => () => undefined,
+      run: vi.fn(async () => {
+        throw new Error(rawLeakyMessage);
+      }),
+    };
+
+    const { unmount } = render(
+      <DesktopTailscaleMeshSection bridge={leakyBridge} />,
+    );
+    const enLoadAlert = await screen.findByRole("alert");
+    expect(enLoadAlert).toHaveTextContent(
+      "Could not load multi-device network status.",
+    );
+    expect(enLoadAlert.textContent).not.toMatch(
+      /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123|Error invoking remote method/,
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      zhCN.tailscaleMesh.loadFailed,
+    );
+    expect(screen.getByRole("alert").textContent).not.toMatch(
+      /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123/,
+    );
+    unmount();
+
+    const actionBridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () =>
+        makeState({
+          hubRunning: true,
+          hubError: rawLeakyMessage,
+          config: { enabled: true, port: 48220, allowLan: true },
+        }),
+      ),
+      onState: () => () => undefined,
+      run: vi.fn(async () => {
+        throw new Error(rawLeakyMessage);
+      }),
+    };
+
+    render(<DesktopTailscaleMeshSection bridge={actionBridge} />);
+    const zhAlerts = await screen.findAllByRole("alert");
+    expect(zhAlerts[0]).toHaveTextContent(zhCN.tailscaleMesh.actionFailed);
+    expect(zhAlerts[0]?.textContent).not.toMatch(
+      /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123/,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.tailscaleMesh.refresh }),
+    );
+    await waitFor(() => {
+      const alerts = screen.getAllByRole("alert");
+      expect(alerts.length).toBeGreaterThanOrEqual(2);
+      for (const alert of alerts) {
+        expect(alert).toHaveTextContent(zhCN.tailscaleMesh.actionFailed);
+        expect(alert.textContent).not.toMatch(
+          /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123|Error invoking remote method/,
+        );
+      }
+    });
+
+    await act(async () => {
+      await setLanguage("en");
+    });
+    for (const alert of screen.getAllByRole("alert")) {
+      expect(alert).toHaveTextContent("Multi-device network action failed.");
+      expect(alert.textContent).not.toMatch(
+        /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123/,
+      );
+    }
+  });
+
+  it("handles synchronous getState/onState throws and non-function unsubscribes without crashing (#3689 P1-4)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const rawLeakyMessage =
+      "Error invoking remote method 'desktop.tailscale-mesh.getState': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123";
+
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("unsubscribe boom");
+      },
+    ]) {
+      let attempt = 0;
+      const bridge: DesktopTailscaleMeshBridge = {
+        getState: vi.fn(() => {
+          attempt += 1;
+          if (attempt === 1) {
+            throw new Error(rawLeakyMessage);
+          }
+          return Promise.resolve(makeState());
+        }),
+        onState: vi.fn(() => offReturn as () => void),
+        run: vi.fn(async () => makeState()),
+      };
+
+      const { unmount } = render(
+        <DesktopTailscaleMeshSection bridge={bridge} />,
+      );
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Could not load multi-device network status.",
+      );
+      expect(alert.textContent).not.toMatch(
+        /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123/,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    const throwingOnStateBridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => makeState()),
+      onState: vi.fn(() => {
+        throw new Error("sync onState boom");
+      }),
+      run: vi.fn(async () => makeState()),
+    };
+    const { unmount } = render(
+      <DesktopTailscaleMeshSection bridge={throwingOnStateBridge} />,
+    );
+    expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });

@@ -122,23 +122,33 @@ func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string, led
 }
 
 func relayDialerForLinkWithOptions(ctx context.Context, opts relayDialOptions) (*websocket.Dialer, error) {
-	parsedPins, err := parseRelaySPKIPins(opts.spkiPins)
-	if err != nil {
-		return nil, err
-	}
-	if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(opts.endpoint), "wss://") {
-		return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, opts.endpoint)
-	}
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    opts.rootCAs,
-	}
-	if len(parsedPins) > 0 {
-		// InsecureSkipVerify disables default CA chain validation so IP-SAN or
-		// self-signed Relay certificates can be authenticated directly against
-		// constant-time leaf SPKI pins on fresh and resumed TLS sessions.
-		tlsCfg.InsecureSkipVerify = true
-		tlsCfg.VerifyConnection = verifyRelaySPKIPins(parsedPins)
+	var tlsCfg *tls.Config
+	if strings.TrimSpace(opts.certPinSHA256) != "" ||
+		(len(opts.spkiPins) == 0 && strings.HasPrefix(strings.ToLower(opts.endpoint), "wss://") && IsBareIPHost(hostFromURL(opts.endpoint))) {
+		var tlsErr error
+		tlsCfg, tlsErr = NewRelayTLSConfig(opts.endpoint, opts.certPinSHA256, opts.spkiPins, opts.rootCAs)
+		if tlsErr != nil {
+			return nil, tlsErr
+		}
+	} else {
+		parsedPins, err := parseRelaySPKIPins(opts.spkiPins)
+		if err != nil {
+			return nil, err
+		}
+		if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(opts.endpoint), "wss://") {
+			return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, opts.endpoint)
+		}
+		tlsCfg = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    opts.rootCAs,
+		}
+		if len(parsedPins) > 0 {
+			// InsecureSkipVerify disables default CA chain validation so IP-SAN or
+			// self-signed Relay certificates can be authenticated directly against
+			// constant-time leaf SPKI pins on fresh and resumed TLS sessions.
+			tlsCfg.InsecureSkipVerify = true
+			tlsCfg.VerifyConnection = verifyRelaySPKIPins(parsedPins)
+		}
 	}
 
 	airgapBlocked := func() bool {

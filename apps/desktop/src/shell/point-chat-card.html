@@ -2005,7 +2005,12 @@
 
       const validObjectList = (items) =>
         Array.isArray(items)
-          ? items.filter((item) => item !== null && typeof item === "object")
+          ? items.filter(
+              (item) =>
+                item !== null &&
+                typeof item === "object" &&
+                !Array.isArray(item),
+            )
           : [];
 
       const validAgents = () => validObjectList(cardState.agents);
@@ -3432,17 +3437,21 @@
       const renderAgentIdentity = () => {
         const { agent, missingTarget, loadingCatalog } =
           resolveEffectiveTarget();
+        const agentName =
+          agent && typeof agent.displayName === "string"
+            ? agent.displayName.trim()
+            : "";
         const name = loadingCatalog
           ? t("agentsLoadingLabel")
-          : agent
-            ? agent.displayName
+          : agentName
+            ? agentName
             : missingTarget
               ? t("agentUnavailableLabel")
               : t("agentLabel");
         const initial = loadingCatalog
           ? "…"
-          : agent
-            ? name.trim().charAt(0).toUpperCase() || "A"
+          : agentName
+            ? agentName.charAt(0).toUpperCase() || "A"
             : missingTarget
               ? "!"
               : "A";
@@ -3754,11 +3763,17 @@
           chip.setAttribute("aria-label", labelText);
 
           if (isLocalCopy) {
+            const copyText =
+              typeof cap?.selectedText === "string"
+                ? cap.selectedText
+                : typeof cap?.text === "string"
+                  ? cap.text
+                  : "";
             const hasCopyable = Boolean(
               cap &&
               !cap.isSecure &&
               cap.privacyExclusionPolicy !== "block_all" &&
-              ((cap.selectedText || cap.text || "").trim() ||
+              (copyText.trim() ||
                 (cap.screenshotDataUrl &&
                   cap.privacyExclusionPolicy !== "no_screenshot")),
             );
@@ -4914,22 +4929,7 @@
       };
 
       const applyLanguagePayload = (payload) => {
-        if (!payload || typeof payload !== "object" || !payload.messages)
-          return;
-        MESSAGES.language = payload.language || MESSAGES.language;
-        MESSAGES.messages = payload.messages;
-        document.documentElement.lang = MESSAGES.language;
-        for (const el of document.querySelectorAll("[data-t]")) {
-          el.textContent = t(el.dataset.t);
-        }
-        for (const attribute of ["title", "aria-label", "placeholder", "alt"]) {
-          for (const el of document.querySelectorAll(`[data-t-${attribute}]`)) {
-            el.setAttribute(
-              attribute,
-              t(el.getAttribute(`data-t-${attribute}`)),
-            );
-          }
-        }
+        if (!renderStaticMessages(payload)) return;
         rebuildRepointButton();
         renderAll();
       };

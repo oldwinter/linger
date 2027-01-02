@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
@@ -184,6 +185,8 @@ func newAirlockCore(cfg AirlockConfig) *airlockCore {
 	maxBytes := cfg.MaxPayloadBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxPayloadBytes
+	} else if maxBytes == math.MaxInt64 {
+		maxBytes = math.MaxInt64 - 1
 	}
 	clock := cfg.Clock
 	if clock == nil {
@@ -382,7 +385,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			"invalid_json",
 		)
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
+	rawBody, err := readBoundedRequestBody3668(r.Body, r.ContentLength, c.maxPayloadBytes)
 	if r.Context().Value(http.ServerContextKey) == nil {
 		_ = r.Body.Close()
 	}
@@ -438,7 +441,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		if slot.structuredOnly {
 			findings = c.detector.detectStructuredOnly(text)
 		} else {
-			res := c.detector.Detect(ctx, text)
+			res := c.detector.detectWithMask3668(ctx, text, slot.mask)
 			if res.ClassifierUsed {
 				classifierUsed = true
 			}
@@ -855,7 +858,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 
 	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
-		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, t.core.maxPayloadBytes+1))
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, boundedPayloadReadLimit3668(t.core.maxPayloadBytes)))
 		if readErr != nil {
 			_ = resp.Body.Close()
 			t.core.emitAudit(inspected, 0, 0)

@@ -8,6 +8,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { myRulesMessages as m } from "./my-rules.messages";
 import {
@@ -61,9 +62,7 @@ export function RuleNextPage() {
       promotedRuleIdsRef.current.add(rule.id);
       queryClient.setQueryData(myRulesQueryKey(tenantId), next);
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : t(m.ruleNextCouldNotDecide),
-      );
+      setError(formatSafeUiError(cause, t(m.ruleNextCouldNotDecide)));
     } finally {
       submittingRef.current = false;
       setPending(false);
@@ -85,9 +84,7 @@ export function RuleNextPage() {
       ) : rules.isError ? (
         <div className="flex flex-col items-start gap-3" role="alert">
           <p className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]">
-            {rules.error instanceof Error && rules.error.message
-              ? rules.error.message
-              : t(m.ruleNextLoadFailed)}
+            {formatSafeUiError(rules.error, t(m.ruleNextLoadFailed))}
           </p>
           <Button
             disabled={rules.isFetching}

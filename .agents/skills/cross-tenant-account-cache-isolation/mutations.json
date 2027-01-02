@@ -4,7 +4,7 @@
   "mutations": [
     {
       "id": "lkg-cross-account-fallback-bypass",
-      "description": "Drop AccountKeyHash equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:173) so Account B hits Account A's cached model catalog",
+      "description": "Drop AccountKeyHash equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:393) so Account B hits Account A's cached model catalog",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "defaultCounterexample": true,
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
@@ -17,7 +17,7 @@
     },
     {
       "id": "lkg-cross-executable-fallback-bypass",
-      "description": "Drop CanonicalExecutable equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:163) so binary e2 hits binary e1's cached model catalog",
+      "description": "Drop CanonicalExecutable equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:390) so binary e2 hits binary e1's cached model catalog",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
       "replacements": [
@@ -29,7 +29,7 @@
     },
     {
       "id": "lkg-expired-fallback-bypass",
-      "description": "Drop TTL expiration check in LkgLookupBeginFor (antigravity_lkg_cache.go:179) so an expired >24h LKG entry still hits",
+      "description": "Drop TTL expiration check in LkgLookupBeginFor (antigravity_lkg_cache.go:394,456) so an expired >24h LKG entry still hits",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": [
         "LkgSaveReady",
@@ -45,7 +45,7 @@
     },
     {
       "id": "lkg-conflict-memory-purge-drop",
-      "description": "Skip deleting conflicting LKG entry from memory on mismatch in LkgLookupBeginFor (antigravity_lkg_cache.go:174)",
+      "description": "Skip deleting conflicting LKG entry from memory on mismatch in LkgLookupBeginFor (antigravity_lkg_cache.go:395)",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
       "replacements": [
@@ -57,7 +57,7 @@
     },
     {
       "id": "lkg-failed-diagnostic-overwrites-lkg",
-      "description": "Allow failed/degraded diagnostic in LkgSaveRejectedFor to wipe valid LKG (violating antigravity_lkg_cache.go:114-120)",
+      "description": "Allow failed/degraded diagnostic in LkgSaveRejectedFor to wipe valid LKG (violating antigravity_lkg_cache.go:215-225)",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgSaveRejected"],
       "replacements": [
@@ -69,7 +69,7 @@
     },
     {
       "id": "lkg-reload-expired-disk-bypass",
-      "description": "Drop ExpiresAt check in loadFromDisk via LkgRestartReloadFor (antigravity_lkg_cache.go:328) so daemon restart reloads expired disk LKG",
+      "description": "Drop ExpiresAt check in loadFromDisk via LkgRestartReloadFor (antigravity_lkg_cache.go:786) so daemon restart reloads expired disk LKG",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": [
         "LkgSaveReady",
@@ -85,19 +85,19 @@
     },
     {
       "id": "lkg-invalidate-disk-purge-drop",
-      "description": "Drop persistLocked() disk purge in LkgInvalidate (antigravity_lkg_cache.go:199) so live disk LKG survives authentication_required or credential change",
+      "description": "Drop persistLocked() disk purge in LkgInvalidate (antigravity_lkg_cache.go:513) so live disk LKG survives authentication_required or credential change",
       "expectedViolation": "LkgMemoryDiskCoherence",
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgInvalidate"],
       "replacements": [
         {
-          "find": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n",
-          "replace": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ UNCHANGED lkgDiskVars\n"
+          "find": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ ~lkgLookupActive /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n",
+          "replace": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ ~lkgLookupActive /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ UNCHANGED lkgDiskVars\n"
         }
       ]
     },
     {
       "id": "lkg-conflict-disk-purge-drop",
-      "description": "Drop persistLocked() disk purge on conflict/expiry in LkgLookupBeginFor (antigravity_lkg_cache.go:175) so conflicting entry persists on disk",
+      "description": "Drop persistLocked() disk purge on conflict/expiry in LkgLookupBeginFor (antigravity_lkg_cache.go:396) so conflicting entry persists on disk",
       "expectedViolation": "LkgMemoryDiskCoherence",
       "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
       "replacements": [
@@ -108,19 +108,34 @@
       ]
     },
     {
-      "id": "lkg-post-invalidation-claims-current",
-      "description": "Falsely classify post-Lookup superseded/invalidated fallback completion as served_current (proving non-atomic ApplyFallback window reachability at antigravity_lkg_cache.go:237-256)",
+      "id": "lkg-apply-fallback-invalidate-race-bypass",
+      "description": "Drop c.mu lock-exclusion guard (~lkgLookupActive) in LkgInvalidate so concurrent Invalidate/authentication_required interleaves inside ApplyFallback (antigravity_lkg_cache.go:426-468,617-633)",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": [
         "LkgSaveReady",
         "LkgLookupBegin",
-        "LkgSaveReady",
-        "LkgApplyFallbackComplete"
+        "LkgInvalidate"
       ],
       "replacements": [
         {
-          "find": "       IF lkgMemAcct = lkgFbAcct /\\ lkgMemExec = lkgFbExec /\\ ~lkgMemExpired\n       THEN \"served_current\"\n       ELSE \"served_post_invalidation\"\n",
-          "replace": "       \"served_current\"\n"
+          "find": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ ~lkgLookupActive /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n",
+          "replace": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-apply-fallback-save-race-bypass",
+      "description": "Drop c.mu lock-exclusion guard (~lkgLookupActive) in LkgSaveReadyFor so concurrent SaveFromDiagnostic interleaves inside ApplyFallback (antigravity_lkg_cache.go:426-468,617-633)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "LkgSaveReady",
+        "LkgLookupBegin",
+        "LkgSaveReady"
+      ],
+      "replacements": [
+        {
+          "find": "LkgSaveReadyFor(acct, exec) ==\n  /\\ opCount < MaxOps /\\ ~lkgLookupActive /\\ acct \\in Accounts /\\ exec \\in Execs\n",
+          "replace": "LkgSaveReadyFor(acct, exec) ==\n  /\\ opCount < MaxOps /\\ acct \\in Accounts /\\ exec \\in Execs\n"
         }
       ]
     },

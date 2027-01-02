@@ -1194,7 +1194,7 @@ describe("setup page two-step welcome", () => {
     expect($("location-row").dataset.warn).toBe("true");
     expect($("location-change").hidden).toBe(false);
     expect($("location-sub").textContent).toBe(
-      "Not enough free space on this drive.",
+      "LingerX can't write to this folder. Choose another one.",
     );
     expect($("location-reset").hidden).toBe(false);
     $("location-reset").click();
@@ -1316,7 +1316,7 @@ describe("setup page subscription runtimes", () => {
       }),
     );
     expect(inRow("codex", "[data-runtime-sub]").textContent).toBe(
-      "npm exited 1",
+      "Couldn't connect",
     );
     expect(inRow("codex", "[data-runtime-sub]").dataset.warn).toBe("true");
     expect(inRow("codex", "[data-runtime-install]").textContent).toBe(
@@ -1512,7 +1512,7 @@ describe("setup page subscription runtimes", () => {
     );
     expect(inRow("claude", "[data-runtime-sub]").dataset.warn).toBe("true");
     expect(inRow("codex", "[data-runtime-sub]").textContent).toBe(
-      "Custom failure detail",
+      "Authorization didn't finish.",
     );
     push(
       welcome(small, {
@@ -1610,6 +1610,33 @@ describe("setup page BYOK", () => {
     );
   const ops = (run: ReturnType<typeof vi.fn>) =>
     run.mock.calls.map(([command]) => (command as SetupCommand).op);
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps BYOK answer.message details out of the rendered error (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val`;
+      const { run } = await openPage(welcome(small), "welcome", language);
+      open("byok");
+      type("byok-url", "https://api.example.com");
+      type("byok-key", "sk-test");
+      type("byok-model", "model");
+      answering(run, welcome(small), async () => ({
+        state: "failed",
+        message: leak,
+      }));
+      $("local-install").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(
+          language === "zh-CN"
+            ? zhCN.setup.noAnswer
+            : "LingerX did not answer.",
+        ),
+      );
+      expect(document.body.textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val/,
+      );
+    },
+  );
 
   it("asks only for an address, a key and a model, and tests them quietly on Install", async () => {
     const { run } = await openPage(welcome(capable), "welcome");
@@ -1711,9 +1738,7 @@ describe("setup page BYOK", () => {
       },
     });
     await vi.waitFor(() => expect($("byok-status").hidden).toBe(false));
-    expect($("byok-status").textContent).toBe(
-      "Nothing answered at https://llm.example.com/v1 (HTTP 404).",
-    );
+    expect($("byok-status").textContent).toBe("LingerX did not answer.");
     expect($("byok-status").getAttribute("role")).toBe("alert");
     expect(installed(run)).toEqual([]);
     expect($("local-install-label").textContent).toBe("Set up workspace");
@@ -1756,8 +1781,8 @@ describe("setup page BYOK", () => {
       ["BYOK_AUTH_FAILED", "This API key was refused."],
       ["BYOK_NOT_FOUND", "This model wasn't found at this URL."],
       ["BYOK_UPSTREAM_REJECTED", "The endpoint refused the test request."],
-      // Anything else keeps the check's own words.
-      ["BYOK_INVALID_CONFIG", "An HTTPS endpoint needs an API key."],
+      // Anything else uses the generic localized fallback.
+      ["BYOK_INVALID_CONFIG", "LingerX did not answer."],
     ]) {
       answering(run, welcome(small), async () => ({
         state: "failed",
@@ -1977,7 +2002,7 @@ describe("setup page leaving the local model's wait", () => {
     document.querySelector<HTMLButtonElement>('[data-leave="choose"]')!.click();
     await vi.waitFor(() =>
       expect($("leave-error").textContent).toBe(
-        "The installer stopped answering.",
+        "Couldn't reconnect to the installation.",
       ),
     );
     expect(
@@ -2297,7 +2322,9 @@ describe("setup page installing", () => {
     );
     expect($("installing-title").textContent).toBe("Setup stopped");
     expect($("installing-lead").hidden).toBe(true);
-    expect($("installing-error").textContent).toBe("Services did not start");
+    expect($("installing-error").textContent).toBe(
+      "Couldn't reconnect to the installation.",
+    );
     expect($("installing-actions").hidden).toBe(false);
     const section = document.querySelector('[data-step="installing"]')!;
     const shown = [...section.querySelectorAll<HTMLButtonElement>("button")]
@@ -2596,4 +2623,449 @@ describe("setup page installing", () => {
       expect($("installing-error").textContent).toBe(want);
     }
   });
+});
+
+describe("#3600 setup error boundary contract", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "sanitizes local, install, diagnostics, and sign-in errors and ignores malformed state (%s)",
+    async (language) => {
+      const leak = String.raw`127.0.0.1:18789 [::1]:18789 ws://127.0.0.1 http://0.0.0.0 http://10.0.0.5:8080 file:///home/demo/x /opt/secret/bin sk_live_synthetic token=secret_val api_key=secret_val SQLITE_CORRUPT DAEMON_UNREACHABLE C:\Users\demo\AppData\daemon.sock at ipc.js:142 Bearer sk_synthetic_placeholder`;
+      const mounted = await openPage(
+        state("installing"),
+        "installing",
+        language,
+      );
+      const malformed = [null, { bad: true }];
+      for (const next of malformed) {
+        expect(() =>
+          (mounted.push as unknown as (value: unknown) => void)(next),
+        ).not.toThrow();
+      }
+      const failedInstall = state("installing");
+      mounted.push({
+        ...failedInstall,
+        localServer: {
+          ...failedInstall.localServer,
+          phase: "failed",
+          failure: "INTERNAL_ERROR" as never,
+          message: leak,
+        },
+      });
+      expect($("installing-error").textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      mounted.push({
+        ...failedInstall,
+        diagnostics: {
+          file: "report.zip",
+          error: leak,
+        },
+      });
+      expect($("diagnostics-note").textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val/,
+      );
+      const sendState = state("installing");
+      mounted.push({
+        ...sendState,
+        diagnosticsSend: {
+          phase: "failed",
+          retry: false,
+          code: "INTERNAL_ERROR",
+          message: leak,
+        },
+      } as unknown as SetupState);
+      mounted.run.mockRejectedValueOnce(new Error(leak));
+      $("send-primary").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect($("send-error").textContent).toBe("");
+      expect($("send-error").textContent).not.toMatch(
+        /127\.0\.0\.1:18789|\[::1\]:18789|ws:\/\/127\.0\.0\.1|http:\/\/0\.0\.0\.0|10\.0\.0\.5:8080|file:\/\/\/home\/demo|\/opt\/secret\/bin|sk_live_synthetic|token=secret_val|api_key=secret_val|SQLITE_CORRUPT|DAEMON_UNREACHABLE|C:\\Users|file:\/\/\/etc|ipc\.js|Bearer|sk_synthetic_placeholder/,
+      );
+      const signInState = state("installing");
+      mounted.push({
+        ...signInState,
+        localServer: {
+          ...signInState.localServer,
+          step: "signin",
+          signIn: {
+            runtime: "claude",
+            state: "failed",
+            reason: "UNKNOWN_REASON",
+          },
+        },
+      } as unknown as SetupState);
+      expect($("runtime-signin-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      mounted.push({
+        ...signInState,
+        localServer: {
+          ...signInState.localServer,
+          step: "signin",
+          signIn: {
+            runtime: "claude",
+            state: "failed",
+            reason: "toString",
+            message: leak,
+          },
+        },
+      } as unknown as SetupState);
+      expect($("runtime-signin-error").textContent).not.toMatch(
+        /\/run\/mock-host|daemon\.sock|ENOENT|Bearer|sk_synthetic_placeholder|ipc\.js/,
+      );
+      expect(() => $("runtime-signin-start").click()).not.toThrow();
+    },
+  );
+});
+
+describe("#3672 nested malformed setup state and diagnosticsSend hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects incomplete localServer states before mutating state and guards missing diagnosticsSend.files (%s)",
+    async (language) => {
+      const mounted = await openPage(state("idle"), "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+
+      const incompletePayloads = [
+        { localServer: {} },
+        { localServer: { localModels: null, steps: [], location: {} } },
+        { localServer: { localModels: {}, steps: "bad", location: {} } },
+        { localServer: { localModels: {}, steps: [], location: null } },
+      ];
+      for (const bad of incompletePayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Clicking Continue on welcome must still advance cleanly to settings.
+      expect(() => $("source-continue").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("settings");
+
+      // A run() resolution returning an incomplete state must not pollute state.
+      mounted.run.mockResolvedValueOnce({
+        localServer: {},
+      } as unknown as SetupState);
+      $("location-reset").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("choose");
+
+      // Missing diagnosticsSend.files must render confirm modal cleanly with #send-files hidden.
+      const installingWithIncompleteSend = {
+        ...state("installing"),
+        diagnosticsSend: {
+          phase: "confirm",
+          host: "h.local",
+          bytes: 100,
+        },
+      } as unknown as SetupState;
+      expect(() => mounted.push(installingWithIncompleteSend)).not.toThrow();
+      expect($("send-modal").hidden).toBe(false);
+      expect($("send-title").textContent).toContain("h.local");
+      expect($("send-lead").textContent).toContain("1 KB");
+      expect($("send-files").hidden).toBe(true);
+      expect($("send-files").children.length).toBe(0);
+      expect($("send-primary").hidden).toBe(false);
+      expect($("send-close").hidden).toBe(false);
+
+      // Empty or non-string-only diagnosticsSend.files must keep #send-files hidden.
+      for (const badFiles of [[], [123, null, { bad: true }]]) {
+        mounted.push({
+          ...state("installing"),
+          diagnosticsSend: {
+            phase: "confirm",
+            host: "h.local",
+            files: badFiles,
+            bytes: 100,
+          },
+        } as unknown as SetupState);
+        expect($("send-files").hidden).toBe(true);
+        expect($("send-files").children.length).toBe(0);
+      }
+
+      // Valid string filenames show #send-files and drop any non-string entries.
+      mounted.push({
+        ...state("installing"),
+        diagnosticsSend: {
+          phase: "confirm",
+          host: "h.local",
+          files: ["desktop.log", 42, "daemon.log", null],
+          bytes: 2048,
+        },
+      } as unknown as SetupState);
+      expect($("send-files").hidden).toBe(false);
+      expect(
+        [...$("send-files").querySelectorAll("li")].map((li) => li.textContent),
+      ).toEqual(["desktop.log", "daemon.log"]);
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards byokAsk against malformed probe and model-list IPC responses without corrupting state (%s)",
+    async (language) => {
+      const mounted = await openPage(welcome(small), "welcome", language);
+      open("byok");
+      const setField = (id: string, value: string) => {
+        const input = $(id) as HTMLInputElement;
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      setField("byok-url", "https://api.example.com");
+      setField("byok-key", "sk-test");
+      setField("byok-model", "demo-model");
+
+      const expectedNoAnswer =
+        language === "zh-CN" ? zhCN.setup.noAnswer : "LingerX did not answer.";
+
+      // Malformed { localServer: {} } from byok probe must not overwrite global state.
+      mounted.run.mockResolvedValueOnce({
+        localServer: {},
+      } as unknown as SetupState);
+      $("byok-test").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(expectedNoAnswer),
+      );
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+
+      // Non-object response from byok model list must also degrade safely without locking renders.
+      open("byok");
+      mounted.run.mockResolvedValueOnce(null as unknown as SetupState);
+      $("byok-list").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(expectedNoAnswer),
+      );
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+    },
+  );
+});
+
+describe("#3710 deep nested setup state validation and defensive consumers", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects all 8 malformed nested setup payloads before mutating global state (%s)",
+    async (language) => {
+      const initial = welcome(capable, {
+        location: { path: "~/.lingerx", custom: false },
+      });
+      const mounted = await openPage(initial, "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+      const base = welcome(capable, {
+        location: { path: "~/.lingerx", custom: false },
+      });
+
+      const missingFolders = { ...base } as Record<string, unknown>;
+      delete missingFolders.folders;
+
+      const malformedNestedPayloads: unknown[] = [
+        // 1. location: {}
+        {
+          ...base,
+          localServer: { ...base.localServer, location: {} },
+        },
+        // 2. location: { path: 12345 }
+        {
+          ...base,
+          localServer: { ...base.localServer, location: { path: 12345 } },
+        },
+        // 3. localServer.steps: [] (and unrecognized steps)
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            phase: "installing",
+            steps: [],
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            phase: "installing",
+            steps: ["not-a-step"],
+          },
+        },
+        // 4. missing state.folders
+        missingFolders,
+        // 5. state.folders: [null] / non-string label
+        { ...base, folders: [null] },
+        { ...base, folders: [{ grantId: "g1", label: 42, path: "/tmp" }] },
+        // 6. localModels.reasons malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              reasons: "bad",
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              reasons: [null],
+            },
+          },
+        },
+        // 7. localModels.models malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: true,
+              models: "bad",
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: true,
+              models: [null],
+            },
+          },
+        },
+        // 8. localModels.runtimes malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              runtimes: [null],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              runtimes: "bad",
+            },
+          },
+        },
+      ];
+
+      for (const bad of malformedNestedPayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Global state remains intact: Local model stays eligible and Continue advances to settings.
+      expect(card("local").disabled).toBe(false);
+      expect(() => $("source-continue").click()).not.toThrow();
+      expect(stage()).toBe("settings");
+      expect($("local-model-name").textContent).toBe("qwen3-8b");
+      expect($("location-path").textContent).toBe("~/.lingerx");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards simpleByok fetchModels when local.byok.models returns ready without a valid models array (%s)",
+    async (language) => {
+      const base = welcome(small);
+      const mounted = await openPage(base, "welcome", language);
+      open("byok");
+      const setField = (id: string, value: string) => {
+        const input = $(id) as HTMLInputElement;
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      setField("byok-url", "https://api.example.com");
+      setField("byok-key", "sk-test");
+
+      const expectedNoAnswer =
+        language === "zh-CN" ? zhCN.setup.noAnswer : "LingerX did not answer.";
+
+      for (const badByokModels of [
+        { state: "ready" },
+        { state: "ready", models: "bad" },
+        { state: "ready", models: [null] },
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [{ id: "gpt-4o", name: 123 }],
+        },
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [{ id: "gpt-4o", name: null }],
+        },
+      ]) {
+        mounted.run.mockResolvedValueOnce({
+          ...base,
+          localServer: {
+            ...base.localServer,
+            byokModels: badByokModels,
+          },
+        } as unknown as SetupState);
+        $("byok-list").click();
+        await vi.waitFor(() =>
+          expect($("byok-model-note").textContent).toBe(expectedNoAnswer),
+        );
+        expect($("byok-model-toggle").hidden).toBe(true);
+        // Typing into the model filter input must never throw item.name.toLowerCase TypeError.
+        expect(() => setField("byok-model", "gpt")).not.toThrow();
+      }
+
+      // Reject non-string byokModels entry name in live pushed state too, then accept valid models & filter cleanly.
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+      expect(() =>
+        pushRaw({
+          ...base,
+          localServer: {
+            ...base.localServer,
+            byokModels: {
+              state: "ready",
+              url: "https://api.example.com/v1/models",
+              models: [{ id: "gpt-4o", name: 123 }],
+            },
+          },
+        }),
+      ).not.toThrow();
+      expect(() => setField("byok-model", "gpt-4")).not.toThrow();
+
+      mounted.run.mockResolvedValueOnce({
+        ...base,
+        localServer: {
+          ...base.localServer,
+          byokModels: {
+            state: "ready",
+            url: "https://api.example.com/v1/models",
+            models: [{ id: "gpt-4o", name: "GPT-4o" }, { id: "claude-sonnet" }],
+          },
+        },
+      });
+      $("byok-list").click();
+      await vi.waitFor(() => expect($("byok-model-toggle").hidden).toBe(false));
+      expect(() => setField("byok-model", "gpt")).not.toThrow();
+      const options = [
+        ...document.querySelectorAll('#byok-model-menu [role="option"]'),
+      ].map((el) => el.textContent?.trim());
+      expect(options).toEqual(["gpt-4o"]);
+
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+    },
+  );
 });

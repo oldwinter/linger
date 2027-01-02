@@ -614,7 +614,7 @@ func publicOCRError(err error) (status int, code, message string) {
 
 func (s *Service) resolveDefaultOCRModelID(ctx context.Context) (string, error) {
 	cfg := s.Config()
-	all, probeErr := s.listModelsForID(ctx, "")
+	all, probeErr := s.listModelsForResolution(ctx, "")
 	if probeErr != nil {
 		return "", normalizeOCRProbeError(ctx, probeErr)
 	}

@@ -52,6 +52,7 @@ func resolveCliDaemonCandidates(executable string, deps cliValidationDeps) ([]st
 
 func executeCliDaemon(daemonExe string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	cmdArgs := append([]string{"cli"}, slices.Clone(args)...)
+	// #nosec G702 -- daemonExe is resolved inside the validated installDir with reparse-point containment and invoked directly without a shell; args are forwarded verbatim to linger-computer-daemon cli.
 	cmd := exec.Command(daemonExe, cmdArgs...)
 	process.PrepareForeground(cmd)
 	cmd.Stdin = stdin

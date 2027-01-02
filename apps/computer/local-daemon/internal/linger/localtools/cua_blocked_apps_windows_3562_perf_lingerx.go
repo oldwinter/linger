@@ -275,6 +275,7 @@ func extractPowerShellCommandParensLinear(raw string) []string {
 type posixCmdSubFrame struct {
 	start    int
 	isCmdSub bool
+	inArith  bool
 	inSingle bool
 	inDouble bool
 }
@@ -325,14 +326,16 @@ func extractPosixCommandSubstitutionsLinear(raw string) []string {
 			cur.inSingle = true
 			continue
 		}
-		isProcSub := !cur.inDouble && (ch == '<' || ch == '>')
+		isProcSub := !cur.inDouble && !cur.inArith && (ch == '<' || ch == '>')
 		if (ch == '$' || isProcSub) && i+1 < n && raw[i+1] == '(' {
-			stack = append(stack, posixCmdSubFrame{start: i + 2, isCmdSub: true})
+			isArith := ch == '$' && i+2 < n && raw[i+2] == '('
+			stack = append(stack, posixCmdSubFrame{start: i + 2, isCmdSub: true, inArith: isArith})
 			i++
 			continue
 		}
 		if !cur.inDouble && ch == '(' {
-			stack = append(stack, posixCmdSubFrame{start: i + 1, isCmdSub: false})
+			isArith := cur.inArith || (i+1 < n && raw[i+1] == '(')
+			stack = append(stack, posixCmdSubFrame{start: i + 1, isCmdSub: false, inArith: isArith})
 			continue
 		}
 		if !cur.inDouble && ch == ')' && len(stack) > 1 {
@@ -630,7 +633,7 @@ func isPowerShellAddCommandComplexTarget(folded string) bool {
 			base == "forfiles" || base == "git" || base == "mshta" || base == "rundll32" {
 			return true
 		}
-		return isPosixScriptInterpreter(base) || isPosixExternalWrapper(base)
+		return isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) || isPosixExecTool3603(base)
 	}
 	if isDynamicWindowsCmdExecutableHead(folded) {
 		return true
@@ -642,7 +645,7 @@ func isPowerShellAddCommandComplexTarget(folded string) bool {
 			base == "forfiles" || base == "git" || base == "mshta" || base == "rundll32" {
 			return true
 		}
-		if isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) {
+		if isPosixScriptInterpreter(base) || isPosixExternalWrapper(base) || isPosixExecTool3603(base) {
 			return true
 		}
 	}

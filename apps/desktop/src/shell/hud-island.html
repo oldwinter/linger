@@ -2688,7 +2688,7 @@
         /Mac/i.test(navigator.platform || navigator.userAgent);
 
       const initialsFor = (label) => {
-        const trimmed = (label || "A").trim();
+        const trimmed = typeof label === "string" ? label.trim() : "";
         return (trimmed[0] || "A").toUpperCase();
       };
 
@@ -2776,10 +2776,13 @@
       };
 
       const renderRadioPillLine = (radio) => {
-        const city = (radio.city || "").trim();
-        const time = (radio.localTime || "").trim();
+        const city = typeof radio.city === "string" ? radio.city.trim() : "";
+        const time =
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "";
         const station =
-          (radio.stationName || "").trim() ||
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : t("radioBuffering"));
@@ -2837,6 +2840,44 @@
         break_timer_complete: "radioRecallReasonBreakTimerComplete",
       };
 
+      const HUD_ERROR_CODE_KEYS = {
+        DECISION_CONFLICT: "decisionConflict",
+        NOT_CONNECTED: "notConnected",
+        NOT_SIGNED_IN: "notSignedIn",
+        SESSION_ENDED: "sessionEnded",
+        DROP_TOO_LARGE: "dropTooLarge",
+        DROP_TOO_MANY: "dropTooMany",
+        DROP_UNSAFE_PATH: "dropUnsafePath",
+      };
+
+      const extractHudErrorCode = (value, seen = new Set()) => {
+        if (typeof value === "string") {
+          const code = value.trim();
+          return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "";
+        }
+        if (value == null || typeof value !== "object" || Array.isArray(value))
+          return "";
+        if (seen.has(value)) return "";
+        seen.add(value);
+        for (const key of ["code", "errorCode"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        for (const key of ["error", "detail", "reason", "message"]) {
+          const code = extractHudErrorCode(value[key], seen);
+          if (code) return code;
+        }
+        return "";
+      };
+
+      const safeHudError = (result, fallbackKey) => {
+        const code = extractHudErrorCode(result);
+        return code &&
+          Object.prototype.hasOwnProperty.call(HUD_ERROR_CODE_KEYS, code)
+          ? t(HUD_ERROR_CODE_KEYS[code])
+          : t(fallbackKey);
+      };
+
       const RADIO_WEATHER_WORD_KEYS = {
         clear: "radioWeatherClear",
         cloudy: "radioWeatherCloudy",
@@ -2850,8 +2891,13 @@
       const formatRadioRecallReason = (raw) => {
         const trimmed = typeof raw === "string" ? raw.trim() : "";
         if (!trimmed) return "";
-        const key = RADIO_RECALL_REASON_KEYS[trimmed];
-        return key ? t(key) : trimmed;
+        const key = Object.prototype.hasOwnProperty.call(
+          RADIO_RECALL_REASON_KEYS,
+          trimmed,
+        )
+          ? RADIO_RECALL_REASON_KEYS[trimmed]
+          : "";
+        return key ? t(key) : t("radioRecallReasonNeedsYou");
       };
 
       const formatRadioWeatherLabel = (raw) => {
@@ -2883,15 +2929,22 @@
           radio.sourceMode,
         );
         const cityText =
-          (radio.city || "").trim() ||
+          (typeof radio.city === "string" ? radio.city.trim() : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : "");
+        const stationText =
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
+          (radio.buffering
+            ? t("radioBuffering")
+            : t("radioSourceLocalAmbient"));
         radioCardCity.textContent = cityText;
-        radioCardCity.hidden = !cityText;
+        radioCardCity.hidden = !cityText || cityText === stationText;
 
         const clockWeather = [
-          (radio.localTime || "").trim(),
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "",
           formatRadioWeatherLabel(radio.weatherLabel),
         ]
           .filter(Boolean)
@@ -2899,11 +2952,7 @@
         radioCardClockWeather.textContent = clockWeather;
         radioCardClockWeather.hidden = !clockWeather;
 
-        radioCardStation.textContent =
-          (radio.stationName || "").trim() ||
-          (radio.buffering
-            ? t("radioBuffering")
-            : t("radioSourceLocalAmbient"));
+        radioCardStation.textContent = stationText;
         applyRadioWaveState(radioCardWave, radio);
 
         const icy =
@@ -3019,10 +3068,16 @@
       };
 
       const syncDropTargets = () => {
-        const targets = validObjectList(snapshot.dropTargets).slice(
-          0,
-          MAX_DROP_TARGET_PILLS,
-        );
+        const targets = validObjectList(snapshot.dropTargets)
+          .slice(0, MAX_DROP_TARGET_PILLS)
+          .map((target) => ({
+            ...target,
+            roomId: typeof target.roomId === "string" ? target.roomId : "",
+            label:
+              typeof target.label === "string" && target.label.trim()
+                ? target.label.trim()
+                : "Another Me",
+          }));
         const list =
           targets.length > 0
             ? targets
@@ -3787,7 +3842,7 @@
             }, DECISION_CONFIRM_MS);
             return;
           }
-          setDecisionFeedback(result?.message || t("decisionFailed"), "error");
+          setDecisionFeedback(safeHudError(result, "decisionFailed"), "error");
         } catch {
           setDecisionFeedback(t("decisionFailed"), "error");
         } finally {
@@ -3832,7 +3887,7 @@
             }, DROP_CONFIRM_MS);
             return;
           }
-          setDropFeedback(result?.message || t("dropFailed"), "error");
+          setDropFeedback(safeHudError(result, "dropFailed"), "error");
           armDropErrorCollapse();
         } catch {
           setDropFeedback(t("dropFailed"), "error");
@@ -4350,18 +4405,7 @@
 
       window.lingerHudIsland?.onStateChanged?.(applySnapshot);
       window.lingerHudIsland?.onLanguageChanged?.((payload) => {
-        if (!payload || !payload.messages) return;
-        MESSAGES.language = payload.language;
-        MESSAGES.messages = payload.messages;
-        document.documentElement.lang = payload.language;
-        for (const el of document.querySelectorAll("[data-t]"))
-          el.textContent = t(el.dataset.t);
-        for (const attribute of ["title", "aria-label", "placeholder", "alt"])
-          for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
-            el.setAttribute(
-              attribute,
-              t(el.getAttribute(`data-t-${attribute}`)),
-            );
+        if (!renderStaticMessages(payload)) return;
         render();
       });
 

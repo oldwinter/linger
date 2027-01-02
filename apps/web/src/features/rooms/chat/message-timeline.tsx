@@ -114,6 +114,21 @@ import {
   type AnchoredTerminalRunNotice,
 } from "./terminal-run-anchoring";
 
+function useTimelineEntries<T>(items: T[], empty: T[]): T[];
+function useTimelineEntries<T>(
+  items: readonly T[],
+  empty: readonly T[],
+): readonly T[];
+function useTimelineEntries<T>(
+  items: readonly T[],
+  empty: readonly T[],
+): readonly T[] {
+  return useMemo(() => {
+    if (!Array.isArray(items)) return empty;
+    return items.every(Boolean) ? items : items.filter(Boolean);
+  }, [items, empty]);
+}
+
 const EMPTY_LABELS: Readonly<Record<string, string>> = {};
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
@@ -356,41 +371,15 @@ export function MessageTimeline({
     }),
     [documentMetadata, documentTitles],
   );
-  const safeMessages = useMemo(
-    () =>
-      Array.isArray(messages)
-        ? messages.every(Boolean)
-          ? messages
-          : messages.filter(Boolean)
-        : EMPTY_MESSAGES,
-    [messages],
+  const safeMessages = useTimelineEntries(messages, EMPTY_MESSAGES);
+  const safePendingMessages = useTimelineEntries(
+    pendingMessages,
+    EMPTY_PENDING_MESSAGES,
   );
-  const safePendingMessages = useMemo(
-    () =>
-      Array.isArray(pendingMessages)
-        ? pendingMessages.every(Boolean)
-          ? pendingMessages
-          : pendingMessages.filter(Boolean)
-        : EMPTY_PENDING_MESSAGES,
-    [pendingMessages],
-  );
-  const safeRunStatuses = useMemo(
-    () =>
-      Array.isArray(runStatuses)
-        ? runStatuses.every(Boolean)
-          ? runStatuses
-          : runStatuses.filter(Boolean)
-        : EMPTY_RUN_STATUSES,
-    [runStatuses],
-  );
-  const safeVoiceLiveReplies = useMemo(
-    () =>
-      Array.isArray(voiceLiveReplies)
-        ? voiceLiveReplies.every(Boolean)
-          ? voiceLiveReplies
-          : voiceLiveReplies.filter(Boolean)
-        : EMPTY_VOICE_LIVE_REPLIES,
-    [voiceLiveReplies],
+  const safeRunStatuses = useTimelineEntries(runStatuses, EMPTY_RUN_STATUSES);
+  const safeVoiceLiveReplies = useTimelineEntries(
+    voiceLiveReplies,
+    EMPTY_VOICE_LIVE_REPLIES,
   );
   const safePresentations = presentations ?? EMPTY_PRESENTATIONS;
   const { candidateMessages, openedAtNewest, startsOwnGroup } =
@@ -759,12 +748,19 @@ export function MessageTimeline({
     const before = repliesBefore.get(message.id);
     const previousAuthor =
       previous && !isRoomNotice(previous) ? previous.author.id : undefined;
+    const isRecentMessage = index >= candidateMessages.length - 1;
+    const offscreenVirtualize =
+      index < candidateMessages.length - 12 &&
+      message.id !== focusedMessageId &&
+      !selectedContextMessageIds.has(message.id);
     return (
       <MessageRow
         entering={
           message.created_at > openedAtNewest &&
           !settledLiveReplyMessageIds.has(message.id)
         }
+        isRecentMessage={isRecentMessage}
+        offscreenVirtualize={offscreenVirtualize}
         showAuthor={
           options?.forceShowAuthor ||
           Boolean(options?.startsConversation) ||
@@ -950,6 +946,7 @@ export function MessageTimeline({
                     leadingSupplemental.entries,
                     false,
                   )}
+                  tenantId={tenantId}
                 />
               ) : null;
               const activityBlock = activityGroupLayout.starts.get(index);
@@ -983,6 +980,7 @@ export function MessageTimeline({
                           activityBlock.entries,
                           isLatestTimelineBlock && roomWorking,
                         )}
+                        tenantId={tenantId}
                       />
                     ) : (
                       <AgentActivitySingleRow
@@ -1122,6 +1120,7 @@ export function MessageTimeline({
                   activityGroupLayout.trailing.entries,
                   roomWorking,
                 )}
+                tenantId={tenantId}
               />
             ) : null}
             {safePendingMessages.map((message, index) => {

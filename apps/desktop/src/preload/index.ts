@@ -53,6 +53,7 @@ import {
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
 import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
+import { createRelayChainPreloadApi } from "../shared/relay-chain-lingerx.js";
 import { createLocalModelsUxPreloadApi } from "../shared/local-models-ux-api.js";
 import { REARVIEW_IPC } from "../shared/rearview-lingerx.js";
 
@@ -150,6 +151,11 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.optionalPacksInstall, { packId, confirmed }),
     cancel: (packId) => ipcRenderer.invoke(IPC.optionalPacksCancel, packId),
   },
+  intranetTunnel: {
+    get: () => ipcRenderer.invoke(IPC.intranetTunnelGet),
+    set: (settings) => ipcRenderer.invoke(IPC.intranetTunnelSet, settings),
+  },
+  relayChain: createRelayChainPreloadApi(ipcRenderer),
   localServer: {
     owned: () => ipcRenderer.invoke(IPC.localServerOwned),
   },

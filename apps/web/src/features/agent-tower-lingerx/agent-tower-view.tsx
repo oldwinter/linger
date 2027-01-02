@@ -25,12 +25,12 @@ import {
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
-import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import {
+  buildCanvasHash,
   buildStudioUrl,
   buildTowerHash,
   isUnmodifiedPrimaryClick,
@@ -41,7 +41,11 @@ import {
   type StudioSelectionStore,
 } from "../live-studio/studio-hash";
 import { usePrefersReducedMotion } from "../live-studio/queries";
-import { AgentTowerStageController, nextApprovalKey } from "./stage-controller";
+import { useStudioStageKeepalive } from "../live-studio/studio-stage-keepalive";
+import {
+  nextApprovalKey,
+  type AgentTowerStageController,
+} from "./stage-controller";
 import type { LoadingProgress } from "./crew-director";
 import { overview, type Focus } from "./camera";
 import {
@@ -53,7 +57,7 @@ import {
   type Season,
 } from "./environment";
 import { perks, type Perk } from "./fx";
-import { homeId, type Layout, type Slot, type State, type Suite } from "./plan";
+import { homeId, type Layout, type Slot, type Suite } from "./plan";
 import {
   readCharacterMode,
   readFigureOverrides,
@@ -63,6 +67,7 @@ import {
   saveOutfits,
   readStowed,
   saveStowed,
+  subscribeFigureOverrides,
   type CharacterMode,
 } from "./preferences";
 import { TowerAppearancePanel } from "./appearance-panel";
@@ -86,21 +91,16 @@ import type { Outfit } from "./wardrobe";
 import { statusColor } from "./tower-builder";
 import { m } from "./tower.messages";
 import { useTower } from "./use-tower";
-
-const STATE_MESSAGES: Readonly<Record<State, Message<string>>> = {
-  needs_you: m.needs_you,
-  error: m.error,
-  working: m.working,
-  waiting_quota: m.waiting_quota,
-  done: m.done,
-  conference: m.conference,
-  look_around: m.look_around,
-  idle: m.idle,
-};
-
-function stateMessage(state: State): Message<string> {
-  return Object.hasOwn(STATE_MESSAGES, state) ? STATE_MESSAGES[state] : m.idle;
-}
+import {
+  isUnidentifiedPreviewSlot,
+  makeHandoffKey,
+  mountOrClaimTowerStage,
+  releaseTowerStage,
+  roomOf,
+  roomPath,
+  soloist,
+  stateMessage,
+} from "./use-tower-stage";
 
 const glass =
   "rounded-2xl border border-border bg-app-surface/75 text-app-ink shadow-lg backdrop-blur-md";
@@ -139,21 +139,6 @@ interface TowerPosition {
   zoom?: boolean;
   visit?: Visit;
 }
-function isUnidentifiedPreviewSlot(slot: Slot | undefined): boolean {
-  return Boolean(slot && !slot.work && !slot.task && !slot.decision);
-}
-function roomOf(slot: Slot) {
-  return { floor: slot.floor, room: slot.room };
-}
-function soloist(id?: string) {
-  return id === "band_01" || id === "note_01" ? id : "beat_12";
-}
-const roomPath = (tenant: string, id: string) =>
-  "/t/" +
-  encodeURIComponent(tenant) +
-  "/rooms/" +
-  encodeURIComponent(id) +
-  "/chat";
 function useTime(enabled: boolean) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -163,16 +148,6 @@ function useTime(enabled: boolean) {
     return () => clearInterval(id);
   }, [enabled]);
   return now;
-}
-function makeHandoffKey(
-  locationKey: string,
-  navigationType: string,
-  actorId?: string | null,
-  roomId?: string | null,
-  cleared?: boolean,
-  studioGen?: number,
-) {
-  return `${locationKey}\0${navigationType}\0${actorId ?? ""}\0${roomId ?? ""}\0${cleared ? "1" : "0"}\0${studioGen ?? ""}`;
 }
 interface StudioProps {
   StudioApprovalDrawer: typeof ApprovalDrawer;
@@ -203,6 +178,13 @@ function Headquarters({
   );
   const [figureOverrides, setFigureOverrides] = useState(() =>
     readFigureOverrides(tenant),
+  );
+  useEffect(
+    () =>
+      subscribeFigureOverrides(() =>
+        setFigureOverrides(readFigureOverrides(tenant)),
+      ),
+    [tenant],
   );
   const [appearanceTab, setAppearanceTab] = useState<"minis" | "outfits">(() =>
     readCharacterMode(tenant) === "minis" ? "minis" : "outfits",
@@ -1229,31 +1211,36 @@ function Headquarters({
     );
     button?.focus({ preventScroll: true });
   }, [destination, modal]);
+  const keepalive = useStudioStageKeepalive();
   useLayoutEffect(() => {
     if (!host.current) return;
     const fail = () => setFallback(true);
     try {
-      const events = {
-        focus: (next: Focus) => onFocus(next),
-        select: (key: string | null) => onSelect(key),
-        pocket: (target: Destination) => onPocket(target),
-        loading: (progress: LoadingProgress) => setLoading(progress),
-        overflow: (count: number) => setHiddenPins(count),
-        fail,
-      };
-      const controller = new AgentTowerStageController(host.current, events);
+      const controller = mountOrClaimTowerStage(
+        keepalive,
+        tenant,
+        host.current,
+        {
+          focus: onFocus,
+          select: onSelect,
+          pocket: onPocket,
+          loading: setLoading,
+          overflow: setHiddenPins,
+          fail,
+        },
+      );
       stage.current = controller;
       pins.current.forEach((el, key) => controller.bind(key, el));
       return () => {
         stage.current = null;
-        controller.dispose();
+        releaseTowerStage(keepalive, tenant, controller);
       };
     } catch {
       fail();
     }
-  }, []);
+  }, [keepalive, tenant]);
   useLayoutEffect(() => {
-    const scene = {
+    stage.current?.updateScene({
       plan: building,
       theme,
       day: daylight,
@@ -1265,14 +1252,13 @@ function Headquarters({
       focus: { floor: current.floor, room: current.room },
       characterMode,
       stowed,
+      reduce,
+      selected,
       controls: Array.from(
         surface.current?.querySelectorAll("[data-tower-overlay]") ?? [],
       ),
-      reduce,
-      selected,
       pocket: { figure, closeup, suspended: modal || fallback || checking },
-    };
-    stage.current?.updateScene(scene);
+    });
   }, [
     building,
     theme,
@@ -1467,11 +1453,27 @@ function Headquarters({
   const metric = metrics?.inference;
   const activeCard =
     actor && !closeDesk && !approveOpen && (!panel || panel === "outfit");
+  const activeTowerSelection: StudioSelectionHandoff = owner
+    ? { actorId: owner.id, roomId: owner.room }
+    : activeDesk && !actorMissingFromSnapshot
+      ? { actorId: activeDesk.id, roomId: activeDesk.room }
+      : explicitRoomSelection.current && current.room
+        ? { actorId: null, roomId: current.room }
+        : { actorId: null, roomId: null };
   const deskButtons = (
     <DeskButtons
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
       zoomDisabled={!closeDesk && isSuspendedDesk}
+      onOpenCanvas={
+        actor
+          ? () => {
+              const handoff = { actorId: actor.id, roomId: actor.room };
+              syncSelection(handoff);
+              void navigate(buildStudioUrl(location, buildCanvasHash(handoff)));
+            }
+          : undefined
+      }
       zoom={() => (closeDesk ? exitCloseDesk() : travel("desk"))}
       toggle={toggleStowed}
       visit={() => travel("cafe")}
@@ -1544,20 +1546,7 @@ function Headquarters({
             <span className={choice(true)}>3D</span>
             <Link
               className={pill}
-              onClick={() => {
-                // Only publish active selection (live actor, route-owned
-                // validated desk preserved through a temporary activity
-                // failure, or explicitly chosen room) — never republish
-                // retained camera focus or a disowned desk after navigation.
-                const nextSelection: StudioSelectionHandoff = owner
-                  ? { actorId: owner.id, roomId: owner.room }
-                  : activeDesk && !actorMissingFromSnapshot
-                    ? { actorId: activeDesk.id, roomId: activeDesk.room }
-                    : explicitRoomSelection.current && current.room
-                      ? { actorId: null, roomId: current.room }
-                      : { actorId: null, roomId: null };
-                syncSelection(nextSelection);
-              }}
+              onClick={() => syncSelection(activeTowerSelection)}
               to={buildStudioUrl(location, "")}
             >
               2D
@@ -1565,9 +1554,14 @@ function Headquarters({
             <Link
               className={pill}
               onClick={(event) => {
-                if (isUnmodifiedPrimaryClick(event)) {
-                  selectionStore?.set({ actorId: null, roomId: null });
-                }
+                if (isUnmodifiedPrimaryClick(event))
+                  syncSelection(activeTowerSelection);
+              }}
+              state={{
+                studioGen: selectionStore?.currentGen() ?? 0,
+                studioPreserveSelection: Boolean(
+                  activeTowerSelection.actorId || activeTowerSelection.roomId,
+                ),
               }}
               to={buildStudioUrl(location, "#canvas")}
             >

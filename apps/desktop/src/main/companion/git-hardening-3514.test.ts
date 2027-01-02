@@ -15,6 +15,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -892,7 +893,7 @@ describe("Issue #3514 P1-1/P1-2/P1-3: .git/worktrees symlinks, alternates/sub-en
       "protocol.file.allow=always",
       "submodule",
       "add",
-      subSrc,
+      pathToFileURL(subSrc).href,
       "vendor/sub",
     ]);
     runSetupGit(superRepo, ["commit", "-m", "add submodule"]);

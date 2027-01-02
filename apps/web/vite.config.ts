@@ -19,6 +19,12 @@ const roomSurfaceEntrySuffixes = [
   "/src/features/rooms/room-shell.tsx",
   "/src/features/rooms/room-surface.tsx",
 ];
+const liveStudioEntrySuffixes = [
+  "/src/features/live-studio/live-studio-page.tsx",
+  "/src/features/live-studio/studio-cards-view.tsx",
+  "/src/features/agent-tower-lingerx/agent-tower-view.tsx",
+  "/src/features/agent-ops-canvas-lingerx/ops-canvas-view.tsx",
+];
 
 interface ModuleGraphContext {
   getModuleInfo(moduleId: string): {
@@ -260,6 +266,9 @@ export default defineConfig(({ command, mode }) => {
   const roomTaskSidebarReachability = createEntryReachabilityChecker([
     roomTaskSidebarEntrySuffix,
   ]);
+  const liveStudioReachability = createEntryReachabilityChecker(
+    liveStudioEntrySuffixes,
+  );
 
   return {
     build: {
@@ -413,14 +422,42 @@ export default defineConfig(({ command, mode }) => {
                     : null,
                 priority: 72,
               },
+              // Coalesce room-chat UI primitives together with lightweight
+              // modules shared between Live Studio and Room Chat in ONE single
+              // chunk so Live Studio never pulls room-chat-core/rooms/deps or
+              // markdown-vendor while Room Chat stays under its Brotli budget.
               {
+                includeDependenciesRecursively: false,
                 minSize: 0,
-                name: (moduleId, ctx) =>
-                  /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/.test(
-                    moduleId,
-                  ) && roomChatReachability.isInClosure(moduleId, ctx)
-                    ? "room-chat-ui"
-                    : null,
+                name: (moduleId, ctx) => {
+                  if (!roomChatReachability.isInClosure(moduleId, ctx)) {
+                    return null;
+                  }
+                  if (
+                    /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/.test(
+                      moduleId,
+                    )
+                  ) {
+                    return "room-chat-ui";
+                  }
+                  const normalized = normalizeModuleId(moduleId);
+                  if (
+                    normalized.includes("/packages/") &&
+                    !normalized.includes("/packages/document-files/")
+                  ) {
+                    return "room-chat-ui";
+                  }
+                  if (
+                    normalized.includes("/src/") &&
+                    !normalized.endsWith(roomChatEntrySuffix) &&
+                    !normalized.includes("/src/features/rooms/chat/") &&
+                    !/\.messages\.ts$/.test(normalized) &&
+                    liveStudioReachability.isInClosure(moduleId, ctx)
+                  ) {
+                    return "room-chat-ui";
+                  }
+                  return null;
+                },
                 priority: 71,
               },
               {
@@ -434,9 +471,7 @@ export default defineConfig(({ command, mode }) => {
                   ) {
                     return null;
                   }
-                  return normalized.includes("/src/features/rooms/")
-                    ? "room-chat-rooms"
-                    : "room-chat-deps";
+                  return "room-chat-rooms";
                 },
                 priority: 70,
               },
@@ -451,6 +486,35 @@ export default defineConfig(({ command, mode }) => {
                   return "room-chat-core";
                 },
                 priority: 69,
+              },
+              // Extract lightweight modules shared between Live Studio and
+              // room-shell/room-surface (excluding room-chat) so Live Studio
+              // never pulls the 573 kB room-surface-core bundle.
+              {
+                includeDependenciesRecursively: false,
+                minSize: 0,
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (
+                    !normalized.includes("/src/") ||
+                    /\.messages\.ts$/.test(normalized) ||
+                    roomSurfaceEntrySuffixes.some((suffix) =>
+                      normalized.endsWith(suffix),
+                    )
+                  ) {
+                    return null;
+                  }
+                  if (
+                    !liveStudioReachability.isInClosure(moduleId, ctx) ||
+                    !roomSurfaceReachability.isInClosure(moduleId, ctx) ||
+                    roomChatReachability.isInClosure(moduleId, ctx) ||
+                    roomChatDynamicTargetReachability.isInClosure(moduleId, ctx)
+                  ) {
+                    return null;
+                  }
+                  return "studio-surface-shared";
+                },
+                priority: 67,
               },
               // Consolidate lazy room-shell/room-surface modules into one
               // cacheable chunk so cold Room startup and immediate sidebar
@@ -632,6 +696,7 @@ export default defineConfig(({ command, mode }) => {
           roomChatDynamicTargetReachability.reset();
           roomSurfaceReachability.reset();
           roomTaskSidebarReachability.reset();
+          liveStudioReachability.reset();
         },
         name: "reset-code-splitting-cache",
       },

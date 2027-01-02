@@ -571,13 +571,14 @@ func (g *Gateway) dialRelayEndpoint(ctx context.Context, link *relayLink, endpoi
 	}()
 
 	opts := relayDialOptions{
-		publicOnly:  link.publicOnly,
-		spkiPins:    link.spkiPins,
-		endpoint:    endpoint,
-		ledger:      g.activityLedger,
-		kind:        kind,
-		isAirGapped: g.IsAirGapped,
-		onAirGapped: g.onAirGapped,
+		publicOnly:    link.publicOnly,
+		spkiPins:      link.spkiPins,
+		certPinSHA256: link.certPinSHA256,
+		endpoint:      endpoint,
+		ledger:        g.activityLedger,
+		kind:          kind,
+		isAirGapped:   g.IsAirGapped,
+		onAirGapped:   g.onAirGapped,
 		trackGuardedConn: func(c *airgapGuardedConn) {
 			guardedMu.Lock()
 			guarded = append(guarded, c)

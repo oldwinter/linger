@@ -24,6 +24,7 @@ import { EnterprisePolicyLockCard } from "@/features/enterprise/enterprise-polic
 import { LocalCredentialVaultSection } from "@/features/credential-vault/local-credential-vault-section";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { systemModelsMessages } from "@/features/settings/system-models.messages";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
@@ -39,6 +40,7 @@ import {
 } from "@/features/autoreview/queries";
 import {
   createPrivacyRouterClient,
+  normalizeSavingsCockpitSnapshot,
   sanitizeGlossaryEntries,
   sanitizePendingAirlockDecisions,
   type DecisionChoice,
@@ -211,6 +213,7 @@ export function PrivacyRouterPage({
   const pricingModels = Array.isArray(overview?.pricing_models)
     ? overview.pricing_models
     : [];
+  const savingsSnapshot = normalizeSavingsCockpitSnapshot(overview?.savings);
   const glossaryEntries = sanitizeGlossaryEntries(overview?.glossary);
 
   const routeTenantId = useParams().tenantId;
@@ -805,15 +808,21 @@ export function PrivacyRouterPage({
                     </Link>
                   </div>
                 ) : null}
-                <SavingsCockpitCard
-                  isUpdatingReferenceModel={
-                    activeScopeUi.referenceModelInFlight
-                  }
-                  key={`savings:${scopeKey}`}
-                  onSelectReferenceModel={handleSelectReferenceModel}
-                  pricingModels={pricingModels}
-                  snapshot={overview.savings}
-                />
+                {savingsSnapshot ? (
+                  <SavingsCockpitCard
+                    isUpdatingReferenceModel={
+                      activeScopeUi.referenceModelInFlight
+                    }
+                    key={`savings:${scopeKey}`}
+                    onSelectReferenceModel={handleSelectReferenceModel}
+                    pricingModels={pricingModels}
+                    snapshot={savingsSnapshot}
+                  />
+                ) : (
+                  <div className="rounded-2xl bg-muted/30 px-4 py-3 text-xs text-muted-foreground shadow-outline">
+                    {t(systemModelsMessages.savingsUnavailableHint)}
+                  </div>
+                )}
               </div>
             </>
           ) : null}

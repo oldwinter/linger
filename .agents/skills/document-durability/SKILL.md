@@ -1,6 +1,6 @@
 ---
 name: document-durability
-description: "Formal TLA+ model check for native Room Document online body durability and server-change coherence in apps/node-services/src/document/. Use when editing realtime-session.ts, realtime-durability.ts, realtime-durability-batches.ts, realtime-preflight.ts, document-changes.ts, bodies.ts, connection-disconnects.ts, or realtime.ts, or when changing how client edits, durability flushes, session opens/closes, and TeamHub server changes share document_bodies."
+description: "TLA+ gate for Room Document online durability and server-change coherence in apps/node-services/src/document/. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Document Durability Verification

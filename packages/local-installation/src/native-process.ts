@@ -484,7 +484,7 @@ export async function inspectNativeListeners(
     }),
   );
 }
-interface NativeConfiguration {
+export interface NativeConfiguration {
   executable: string;
   args: string[];
   cwd: string;
@@ -651,6 +651,11 @@ export async function startNativeProcess(
      * record rollback targets strictly for processes launched in this run.
      */
     onStarted?: () => void;
+    /**
+     * Invoked immediately before stopping an existing process for a
+     * configuration change, supervisor drift, or orphaned lease cleanup.
+     */
+    onBeforeRestart?: () => Promise<void>;
   },
 ): Promise<NativeProcessState> {
   options.signal?.throwIfAborted();
@@ -677,12 +682,16 @@ export async function startNativeProcess(
           ? { releaseVersion: existing.releaseVersion }
           : {}),
       };
+    await options.onBeforeRestart?.();
+    options.signal?.throwIfAborted();
     await stopNativeProcess(options.root, options.name);
   } else if (existing && process.platform === "win32") {
     // The lease names the supervisor on its command line, so whatever is
     // still on it, such as a supervisor that outlived its service, is this
     // service's own to end. A recorded PID alone proves nothing on Windows,
     // which reuses PIDs quickly.
+    await options.onBeforeRestart?.();
+    options.signal?.throwIfAborted();
     await stopNativeProcess(options.root, options.name);
   } else if (existing) {
     // A supervisor killed with the app (a forced quit, a crash) leaves its
@@ -690,9 +699,14 @@ export async function startNativeProcess(
     // environment proves those processes are this service's own, so they
     // are ended the way a stop ends them; a PID or group without the lease
     // proves nothing and is never signalled.
-    if ((await nativeLeaseProcesses(existing.lease)).length)
+    if ((await nativeLeaseProcesses(existing.lease)).length) {
+      await options.onBeforeRestart?.();
+      options.signal?.throwIfAborted();
       await stopNativeProcess(options.root, options.name);
-    else if ((await stillLive(existing.pid)) || (await groupLive(existing.pid)))
+    } else if (
+      (await stillLive(existing.pid)) ||
+      (await groupLive(existing.pid))
+    )
       throw new Error(
         `Native ${options.name} process identity cannot be verified; refusing to replace it.`,
       );

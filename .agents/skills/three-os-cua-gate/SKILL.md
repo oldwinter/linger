@@ -1,11 +1,6 @@
 ---
 name: three-os-cua-gate
-description: >-
-  Run the reusable 5-stage concurrent 3-OS Computer-Use & Browser-Use release
-  gate workflow via `run_workflow`: parallel macOS, Windows 11, Linux 117
-  regression + cleanup, dedicated 6-leg Browser-Use Pipeline Gate, and
-  repository PR gates with dual Codex/Claude adversarial code review,
-  aggregated into one Go/No-Go summary table.
+description: "Run 5-stage concurrent 3-OS (macOS/Win11/Linux) Computer-Use & Browser-Use release gate + dual adversarial review via `run_workflow`."
 ---
 
 # 3-OS CUA & Browser-Use Release Gate Workflow

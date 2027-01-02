@@ -126,8 +126,9 @@ func TestDSHFiveProbeRuntimeHealthGreenWithBridge(t *testing.T) {
 }
 
 func TestDSHReadOnlySweepExecutorSealsBridgeAndSuppressesUserExtensions(t *testing.T) {
+	dshPath := filepath.Join(t.TempDir(), "dsh")
 	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
-		BinaryPath:           "/bin/dsh",
+		BinaryPath:           dshPath,
 		BridgeVersion:        "1.0.0",
 		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
 		ReadOnlySweep:        true,
@@ -182,12 +183,12 @@ func TestDSHReadOnlySweepExecutorSealsBridgeAndSuppressesUserExtensions(t *testi
 	execution, err := execInst.Start(context.Background(), OperationSpec{
 		OperationKind:    "run.start",
 		Provider:         "dsh",
-		ExecutablePath:   "/bin/dsh",
+		ExecutablePath:   dshPath,
 		WorkingDirectory: workDir,
 		Prompt:           "inspect workspace",
 		Environment: map[string]string{
 			"HOME":                   hostHome,
-			"PATH":                   "/usr/bin:/bin",
+			"PATH":                   filepath.Dir(dshPath),
 			"DEEPSEEK_API_KEY":       "sk-test-only",
 			permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
 		},
@@ -729,7 +730,8 @@ func TestDSHRound5TargetScopedBlankPathRejectedAndDefaultResolution(t *testing.T
 	dirB := t.TempDir()
 	binName := "dsh"
 	if runtime.GOOS == "windows" {
-		binName = "dsh.exe"
+		t.Setenv("PATHEXT", ".EXE")
+		binName = "dsh.EXE"
 	}
 	pathA := filepath.Join(dirA, binName)
 	pathB := filepath.Join(dirB, binName)
