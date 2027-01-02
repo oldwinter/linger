@@ -37,6 +37,12 @@ describe("generated TeamHub personal Wiki projection client", () => {
       tenantId: "tenant/one",
       documentVersionId: "version/four",
     });
+    await fetchTeamHubSession({
+      ...common,
+      tenantId: "tenant/one",
+      documentVersionId: "version/four",
+      subjectActorId: "actor/one",
+    });
     await postTeamHubMemoryWikiRefresh({
       ...common,
       actorId: "actor/one",
@@ -65,6 +71,7 @@ describe("generated TeamHub personal Wiki projection client", () => {
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/document-revision",
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/document-revisions/revision%20two/documents/document%2Fthree/versions/version%20four/content",
       "https://teamhub.example/base/v0/memory/fetch_session/tenants/tenant%2Fone/document-versions/version%2Ffour",
+      "https://teamhub.example/base/v0/memory/fetch_session/tenants/tenant%2Fone/document-versions/version%2Ffour?subject_actor_id=actor%2Fone",
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/memory-refresh",
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/lint-warnings",
     ]);
@@ -76,12 +83,13 @@ describe("generated TeamHub personal Wiki projection client", () => {
       "Bearer memory-token",
       "Bearer memory-token",
       "Bearer memory-token",
+      "Bearer memory-token",
     ]);
-    await expect(requests[3]?.json()).resolves.toEqual({
+    await expect(requests[4]?.json()).resolves.toEqual({
       date: "2026-09-01",
       tenant_id: "tenant_1",
     });
-    await expect(requests[4]?.json()).resolves.toEqual({
+    await expect(requests[5]?.json()).resolves.toEqual({
       wiki_revision_id: "rev_1",
       updates: [
         {

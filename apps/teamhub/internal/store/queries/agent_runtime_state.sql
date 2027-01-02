@@ -157,12 +157,77 @@ ON CONFLICT DO NOTHING;
 -- name: ListAgentPerRoomMetaContextCandidates :many
 SELECT registration.tenant_id,registration.actor_id AS agent_actor_id,
        registration.agent_management_id,membership.room_id,
-       membership.membership_epoch_id
+       membership.membership_epoch_id,
+       context.context_key AS existing_context_key,
+       context.tenant_id AS existing_tenant_id,
+       context.agent_actor_id AS existing_agent_actor_id,
+       context.agent_management_id AS existing_agent_management_id,
+       context.context_kind AS existing_context_kind,
+       context.task_id AS existing_task_id,
+       context.room_id AS existing_room_id,
+       context.membership_epoch_id AS existing_membership_epoch_id
 FROM agent_registrations registration
 JOIN active_room_members membership
   ON membership.actor_id=registration.actor_id
  AND membership.tenant_id=registration.tenant_id
+LEFT JOIN agent_execution_contexts context
+  ON context.agent_actor_id=registration.actor_id
+ AND context.room_id=membership.room_id
+ AND context.context_kind='meta'
+ AND context.room_id IS NOT NULL
 WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
+  AND registration.agent_management_id IS NOT NULL
+  AND registration.status='active'
+  AND room_actor_participating(membership.room_id, membership.actor_id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.room_members owner_member
+      JOIN public.room_member_states owner_state
+        ON owner_state.room_id = owner_member.room_id
+       AND owner_state.actor_id = owner_member.actor_id
+       AND owner_state.participation_epoch_id = owner_member.membership_epoch_id
+       AND owner_state.left_at IS NOT NULL
+      WHERE registration.agent_type = 'anotherme'
+        AND owner_member.room_id = membership.room_id
+        AND owner_member.tenant_id = membership.tenant_id
+        AND owner_member.actor_id = registration.represented_human_actor_id
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM work_item_room_links work_link
+      JOIN work_items task
+        ON task.id=work_link.work_item_id
+       AND task.tenant_id=work_link.tenant_id
+       AND task.kind='task'
+      WHERE work_link.room_id=membership.room_id
+        AND work_link.tenant_id=membership.tenant_id
+        AND work_link.link_type='work'
+  )
+ORDER BY membership.room_id;
+
+-- name: ListAgentPerRoomMetaContextCandidatesForRooms :many
+SELECT registration.tenant_id,registration.actor_id AS agent_actor_id,
+       registration.agent_management_id,membership.room_id,
+       membership.membership_epoch_id,
+       context.context_key AS existing_context_key,
+       context.tenant_id AS existing_tenant_id,
+       context.agent_actor_id AS existing_agent_actor_id,
+       context.agent_management_id AS existing_agent_management_id,
+       context.context_kind AS existing_context_kind,
+       context.task_id AS existing_task_id,
+       context.room_id AS existing_room_id,
+       context.membership_epoch_id AS existing_membership_epoch_id
+FROM agent_registrations registration
+JOIN active_room_members membership
+  ON membership.actor_id=registration.actor_id
+ AND membership.tenant_id=registration.tenant_id
+LEFT JOIN agent_execution_contexts context
+  ON context.agent_actor_id=registration.actor_id
+ AND context.room_id=membership.room_id
+ AND context.context_kind='meta'
+ AND context.room_id IS NOT NULL
+WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
+  AND membership.room_id=ANY(sqlc.arg(room_ids)::text[])
   AND registration.agent_management_id IS NOT NULL
   AND registration.status='active'
   AND room_actor_participating(membership.room_id, membership.actor_id)
