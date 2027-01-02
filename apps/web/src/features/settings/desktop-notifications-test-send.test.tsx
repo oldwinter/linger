@@ -21,7 +21,10 @@ import {
   clearDesktopNotificationPause,
   setDesktopNotificationPause,
 } from "@/features/rooms/desktop-notification-pause";
+import { voiceRiskyTarget } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
+import { globalPinnedAndNotifTestMessages } from "@/features/rooms/sidebar-organization/global-pinned-and-notif-test.messages";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import k3bZhCnShard from "@/i18n/locales/lingerx/global-pinned-and-notif-test.zh-CN.json";
 
 import {
   sendTestDesktopNotification,
@@ -197,8 +200,9 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
     ).not.toBeInTheDocument();
 
     const sendBtn1 = screen.getByTestId("desktop-notifications-test-button");
-    expect(sendBtn1).toHaveTextContent("\u53d1\u9001\u6d4b\u8bd5\u901a\u77e5");
+    expect(sendBtn1).toHaveTextContent("\u6d4b\u8bd5\u901a\u77e5");
     expect(sendBtn1).not.toHaveAttribute("data-voice-risk", "never");
+    expect(voiceRiskyTarget(sendBtn1, sendBtn1.textContent ?? "")).toBe(false);
 
     fireEvent.click(sendBtn1);
     const resultSent = await screen.findByTestId(
@@ -232,7 +236,10 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
     expect(resultPaused).toHaveAttribute("role", "status");
     expect(resultPaused).toHaveAttribute("aria-live", "polite");
     const resumeBtn = screen.getByTestId("desktop-notifications-test-resume");
-    expect(resumeBtn).toHaveTextContent("\u7acb\u5373\u6062\u590d");
+    expect(resumeBtn).toHaveTextContent("\u7ed3\u675f\u6682\u505c");
+    expect(voiceRiskyTarget(resumeBtn, resumeBtn.textContent ?? "")).toBe(
+      false,
+    );
     fireEvent.click(resumeBtn);
     expect(
       screen.getByTestId("desktop-notifications-test-result"),
@@ -286,6 +293,9 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
       "desktop-notifications-test-retry-permission",
     );
     expect(retryPermBtn).toHaveTextContent("\u91cd\u8bd5\u8bf7\u6c42");
+    expect(voiceRiskyTarget(retryPermBtn, retryPermBtn.textContent ?? "")).toBe(
+      false,
+    );
 
     promptAnswer = "granted";
     fireEvent.click(retryPermBtn);
@@ -317,6 +327,9 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
     const recheckBtn = screen.getByTestId("desktop-notifications-test-recheck");
     expect(recheckBtn).toHaveTextContent(
       "\u91cd\u65b0\u68c0\u6d4b\u6743\u9650",
+    );
+    expect(voiceRiskyTarget(recheckBtn, recheckBtn.textContent ?? "")).toBe(
+      false,
     );
     fireEvent.click(recheckBtn);
     expect(
@@ -374,6 +387,8 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
     expect(
       screen.getByTestId("desktop-notifications-test-retry"),
     ).toHaveTextContent("\u91cd\u8bd5");
+    const retryBtn = screen.getByTestId("desktop-notifications-test-retry");
+    expect(voiceRiskyTarget(retryBtn, retryBtn.textContent ?? "")).toBe(false);
     unmount5();
 
     // 6. unsupported (Notification undefined).
@@ -498,5 +513,92 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
       );
       vi.advanceTimersByTime(1_000);
     });
+  });
+
+  it("keeps EN and zh-CN non-destructive K3b interactive labels out of voiceRiskyTarget()", async () => {
+    const nonDestructiveKeys = [
+      "pinSectionToTop",
+      "unpinSectionFromTop",
+      "pinnedSectionExpand",
+      "pinnedSectionCollapse",
+      "sendTestNotification",
+      "testResultResumeNow",
+      "testResultRetryPermission",
+      "testResultRecheckPermission",
+      "testResultRetry",
+    ] as const;
+
+    const zhShard = k3bZhCnShard.globalPinnedAndNotifTestLingerx;
+    for (const key of nonDestructiveKeys) {
+      const enLabel = globalPinnedAndNotifTestMessages[key].source.replace(
+        "{name}",
+        "Core Ops",
+      );
+      const zhLabel = zhShard[key].replace("{name}", "Core Ops");
+      const probe = document.createElement("button");
+      probe.textContent = enLabel;
+      expect(
+        voiceRiskyTarget(probe, enLabel),
+        `EN label for ${key} ("${enLabel}") should not trigger voiceRiskyTarget`,
+      ).toBe(false);
+      probe.textContent = zhLabel;
+      expect(
+        voiceRiskyTarget(probe, zhLabel),
+        `zh-CN label for ${key} should not trigger voiceRiskyTarget`,
+      ).toBe(false);
+    }
+
+    // Verify rendered English button controls directly against voiceRiskyTarget().
+    await setLanguage("en");
+    installFakeNotification({ permission: "granted" });
+    setDesktopNotificationPause(
+      "acct-en-voice",
+      new Date(Date.now() + 3_600_000),
+    );
+    const { unmount: unmountEn } = render(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-en-voice" />
+      </StrictMode>,
+    );
+    const enTestBtn = screen.getByTestId("desktop-notifications-test-button");
+    expect(enTestBtn).toHaveTextContent("Test notification");
+    expect(voiceRiskyTarget(enTestBtn, enTestBtn.textContent ?? "")).toBe(
+      false,
+    );
+    fireEvent.click(enTestBtn);
+    const enResumeBtn = await screen.findByTestId(
+      "desktop-notifications-test-resume",
+    );
+    expect(enResumeBtn).toHaveTextContent("Resume now");
+    expect(voiceRiskyTarget(enResumeBtn, enResumeBtn.textContent ?? "")).toBe(
+      false,
+    );
+    unmountEn();
+
+    // Verify rendered zh-CN button controls directly against voiceRiskyTarget().
+    await setLanguage("zh-CN");
+    setDesktopNotificationPause(
+      "acct-zh-voice",
+      new Date(Date.now() + 3_600_000),
+    );
+    const { unmount: unmountZh } = render(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-zh-voice" />
+      </StrictMode>,
+    );
+    const zhTestBtn = screen.getByTestId("desktop-notifications-test-button");
+    expect(zhTestBtn).toHaveTextContent("\u6d4b\u8bd5\u901a\u77e5");
+    expect(voiceRiskyTarget(zhTestBtn, zhTestBtn.textContent ?? "")).toBe(
+      false,
+    );
+    fireEvent.click(zhTestBtn);
+    const zhResumeBtn = await screen.findByTestId(
+      "desktop-notifications-test-resume",
+    );
+    expect(zhResumeBtn).toHaveTextContent("\u7ed3\u675f\u6682\u505c");
+    expect(voiceRiskyTarget(zhResumeBtn, zhResumeBtn.textContent ?? "")).toBe(
+      false,
+    );
+    unmountZh();
   });
 });
