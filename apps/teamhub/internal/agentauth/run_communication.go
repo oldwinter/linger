@@ -2,6 +2,7 @@ package agentauth
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -18,7 +19,9 @@ type RunInbox struct {
 }
 
 // ResolveRunInbox is called again under the Run lock in the writing transaction.
-// A steer or a batch with ambiguous provenance invalidates the initial binding.
+// Same-inbox mid-run steers keep the binding anchored to the single initial
+// input; cross-inbox steers, multi-initial batches, or invalid/withdrawn
+// sources fail closed.
 func ResolveRunInbox(ctx context.Context, q *store.Queries, p *agentcredential.Principal) (RunInbox, error) {
 	if p == nil || p.RunToken == nil {
 		return RunInbox{}, ErrForbidden
@@ -53,11 +56,10 @@ func ResolveRunInbox(ctx context.Context, q *store.Queries, p *agentcredential.P
 	if err != nil {
 		return RunInbox{}, err
 	}
-	if len(inputs) != 1 || inputs[0].SourceKind != "inbox" || inputs[0].RunRelation != "initial" || inputs[0].ContextKey != key ||
-		inputs[0].SourceMessageID.String == "" {
-		return RunInbox{}, ErrForbidden
+	inbox, source, sourceIDs, err := resolveRunInboxInputs(key, inputs)
+	if err != nil {
+		return RunInbox{}, err
 	}
-	inbox := inputs[0].SourceInboxID.String
 	kind, room, ok := strings.Cut(inbox, ":")
 	if !ok || room == "" || !run.StatusRoomID.Valid || run.StatusRoomID.String != room {
 		return RunInbox{}, ErrForbidden
@@ -80,12 +82,62 @@ func ResolveRunInbox(ctx context.Context, q *store.Queries, p *agentcredential.P
 	default:
 		return RunInbox{}, ErrForbidden
 	}
-	source := inputs[0].SourceMessageID.String
-	if err := messagecreation.ValidateAgentReplySource(ctx, q, c.TenantID, room, c.AgentActorID, source); err != nil {
-		return RunInbox{}, err
+	for _, sourceID := range sourceIDs {
+		if err := messagecreation.ValidateAgentReplySource(ctx, q, c.TenantID, room, c.AgentActorID, sourceID); err != nil {
+			if errors.Is(err, messagecreation.ErrInvalidReference) {
+				return RunInbox{}, ErrForbidden
+			}
+			return RunInbox{}, err
+		}
 	}
 	return RunInbox{ContextKey: key, RunID: c.RunID, TenantID: c.TenantID, ActorID: c.AgentActorID,
 		RoomID: room, InboxID: inbox, SourceID: source}, nil
+}
+
+func resolveRunInboxInputs(key string, inputs []store.ListAgentLocalRunInputsRow) (inboxID, initialSourceID string, sourceMessageIDs []string, err error) {
+	if len(inputs) == 0 {
+		return "", "", nil, ErrForbidden
+	}
+	var (
+		hasInitial bool
+		initial    store.ListAgentLocalRunInputsRow
+	)
+	for _, input := range inputs {
+		if input.SourceKind != "inbox" || input.ContextKey != key ||
+			!input.SourceInboxID.Valid || input.SourceInboxID.String == "" ||
+			!input.SourceMessageID.Valid || input.SourceMessageID.String == "" {
+			return "", "", nil, ErrForbidden
+		}
+		switch input.RunRelation {
+		case "initial":
+			if hasInitial {
+				return "", "", nil, ErrForbidden
+			}
+			initial = input
+			hasInitial = true
+		case "steer":
+		default:
+			return "", "", nil, ErrForbidden
+		}
+	}
+	if !hasInitial {
+		return "", "", nil, ErrForbidden
+	}
+	inboxID = initial.SourceInboxID.String
+	initialSourceID = initial.SourceMessageID.String
+	sourceMessageIDs = make([]string, 0, len(inputs))
+	seen := make(map[string]struct{}, len(inputs))
+	for _, input := range inputs {
+		if input.SourceInboxID.String != inboxID {
+			return "", "", nil, ErrForbidden
+		}
+		msgID := input.SourceMessageID.String
+		if _, dup := seen[msgID]; !dup {
+			seen[msgID] = struct{}{}
+			sourceMessageIDs = append(sourceMessageIDs, msgID)
+		}
+	}
+	return inboxID, initialSourceID, sourceMessageIDs, nil
 }
 
 // Invocation returns one durable slot per action. A different call ID after a restart cannot turn
