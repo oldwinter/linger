@@ -81,11 +81,13 @@ import {
 } from "./region.js";
 import { prepareNativeDatabase } from "./native-database.js";
 import {
+  createInfrastructureStopDrain,
   createNativeDrainState,
   drainBeforeDatabasePreparation,
   drainBeforeMigrateAndLiveKit,
   drainRunningBackendServices,
   shouldTrackServiceRollback,
+  type NativeServiceConfiguration,
 } from "./native-source-drain.js";
 import { diskFullOutcome, isDiskFullError } from "./postgres-space.js";
 import {
@@ -2503,7 +2505,10 @@ async function runNativeSource(
                 .slice(0, 16),
             })
           : settings;
-        const resolveServiceLaunch = (
+        // Builds the exact `NativeServiceConfiguration` (`executable`, `args`,
+        // `cwd`, `settings` — never `env`, matching `configurationHash` in
+        // `native-process.ts`) alongside the launch `env` and `releaseVersion`.
+        const buildServiceLaunch = (
           name: "teamhub" | "node-services" | "web",
           baseServiceEnv?: NodeJS.ProcessEnv,
         ) => {
@@ -2549,7 +2554,7 @@ async function runNativeSource(
                     current.source?.repo,
                   )
                 : undefined;
-            return {
+            const config: NativeServiceConfiguration = {
               root: current.root,
               name,
               executable,
@@ -2558,9 +2563,6 @@ async function runNativeSource(
                   ? [webHost.script]
                   : [...planned.args],
               cwd: name === "web" && webHost ? webHost.cwd : planned.cwd,
-              env: baseServiceEnv
-                ? { ...baseServiceEnv, ...planned.env }
-                : undefined,
               settings: JSON.stringify({
                 base: baseSettings,
                 release: activeBundleRelease.appVersion,
@@ -2570,10 +2572,16 @@ async function runNativeSource(
                     : activeBundleRelease.modules.backend.artifactId,
                 nodeDeps: activeBundleRelease.infra.nodeDeps,
               }),
+            };
+            return {
+              config,
+              env: baseServiceEnv
+                ? { ...baseServiceEnv, ...planned.env }
+                : planned.env,
               releaseVersion: activeBundleRelease.appVersion,
             };
           }
-          return {
+          const config: NativeServiceConfiguration = {
             root: current.root,
             name,
             executable: process.execPath,
@@ -2582,11 +2590,17 @@ async function runNativeSource(
               name,
             ],
             cwd: current.source!.repo,
-            env: baseServiceEnv,
             settings: baseSettings,
+          };
+          return {
+            config,
+            env: baseServiceEnv ?? {},
             releaseVersion: activeBundleRelease?.appVersion ?? "baseline",
           };
         };
+        const resolveServiceConfiguration = (
+          name: "teamhub" | "node-services" | "web",
+        ): NativeServiceConfiguration => buildServiceLaunch(name).config;
         const storedBefore = await loadInstance({ name: current.name, home });
         const switchingCheckout = Boolean(
           storedBefore?.source &&
@@ -2622,6 +2636,13 @@ async function runNativeSource(
         const recordStarted = (name: NativeService) => {
           if (!started.includes(name)) started.push(name);
         };
+        const drainForInfrastructureStop = createInfrastructureStopDrain({
+          root: current.root,
+          signal,
+          state: drainState,
+          running: runningServices,
+          webConfiguration: () => resolveServiceConfiguration("web"),
+        });
         // Drain running node-services -> teamhub before PostgreSQL restarts
         // for a configuration or supervisor change so clients never observe
         // SQLSTATE 57P01 connection termination during in-app upgrades.
@@ -2633,7 +2654,7 @@ async function runNativeSource(
           signal,
           state: drainState,
           running: runningServices,
-          webConfiguration: () => resolveServiceLaunch("web"),
+          webConfiguration: () => resolveServiceConfiguration("web"),
         });
         // Record PostgreSQL for rollback strictly if startNativeProcess
         // actually launches a brand-new lease in this run, never based on a
@@ -2650,6 +2671,7 @@ async function runNativeSource(
               signal,
               onOutput: (chunk) => output.write(chunk),
               onPostgresStarted: () => recordStarted("postgres"),
+              onBeforePostgresStop: drainForInfrastructureStop,
             }),
         );
         if (legacyBackup)
@@ -2681,11 +2703,14 @@ async function runNativeSource(
               settings: liveKit,
               signal,
               onStarted: () => recordStarted("livekit"),
+              onBeforeRestart: drainForInfrastructureStop,
             });
           } else if (
             (await inspectNativeProcess(current.root, "livekit")).running
-          )
+          ) {
+            await drainForInfrastructureStop();
             await stopNativeProcess(current.root, "livekit");
+          }
         };
         const bindRustXNG = async () => {
           const rustXNG =
@@ -2824,10 +2849,15 @@ async function runNativeSource(
                         : {}),
                     }
                   : { ...env, ...webControlEnv };
-            const launch = resolveServiceLaunch(name, baseServiceEnv);
+            const {
+              config,
+              env: launchEnv,
+              releaseVersion,
+            } = buildServiceLaunch(name, baseServiceEnv);
             return {
-              ...launch,
-              env: launch.env ?? baseServiceEnv,
+              ...config,
+              env: launchEnv,
+              releaseVersion,
               signal,
               redactions: secrets,
               restartOnConfigurationChange: true,
@@ -2843,14 +2873,16 @@ async function runNativeSource(
             runningServices.teamhub &&
             !drainState.teamhubPreStopped &&
             teamhubSettingsCheckedBeforeServices !== teamhubSettings &&
-            (await nativeConfigurationChanged(resolveServiceLaunch("teamhub")))
+            (await nativeConfigurationChanged(
+              resolveServiceConfiguration("teamhub"),
+            ))
           ) {
             await drainRunningBackendServices({
               root: current.root,
               signal,
               state: drainState,
               running: runningServices,
-              webConfiguration: () => resolveServiceLaunch("web"),
+              webConfiguration: () => resolveServiceConfiguration("web"),
             });
           }
           await finalizeServiceRegion();
@@ -3170,9 +3202,9 @@ async function runNativeSource(
             state: "running",
             message: "Applying database migrations…",
           });
-          // Drain still-running node-services -> teamhub strictly before
-          // schema migrations and LiveKit restart/stop so old backend services
-          // never race migrations or drop active LiveKit connections.
+          // Drain still-running services strictly before schema migrations and
+          // LiveKit restart/stop so old services never race migrations or drop
+          // active LiveKit connections.
           await drainBeforeMigrateAndLiveKit({
             root: current.root,
             signal,
@@ -3181,10 +3213,10 @@ async function runNativeSource(
             switchingCheckout,
             voiceDeferred,
             ...(voice ? { livekitExecutable: voice.livekit } : {}),
-            teamhubConfiguration: () => resolveServiceLaunch("teamhub"),
+            teamhubConfiguration: () => resolveServiceConfiguration("teamhub"),
             nodeServicesConfiguration: () =>
-              resolveServiceLaunch("node-services"),
-            webConfiguration: () => resolveServiceLaunch("web"),
+              resolveServiceConfiguration("node-services"),
+            webConfiguration: () => resolveServiceConfiguration("web"),
           });
           teamhubSettingsCheckedBeforeServices = teamhubSettings;
           await migrate("services");

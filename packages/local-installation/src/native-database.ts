@@ -13,6 +13,7 @@ import {
   SERVICE_RESTART_POLICY,
   startNativeProcess,
   stopNativeProcess,
+  type NativeConfiguration,
 } from "./native-process.js";
 import {
   parseWarmDatabaseProbe,
@@ -36,14 +37,17 @@ export function postgresProgram(
 }
 
 /**
- * Stable process configuration used both to start native PostgreSQL and to
- * detect whether an already-running PostgreSQL cluster will restart.
+ * Stable `NativeConfiguration` used both to start native PostgreSQL and to
+ * detect whether an already-running PostgreSQL cluster will restart for a
+ * configuration or supervisor change (`nativeConfigurationChanged` hashes only
+ * `executable`/`configurationExecutable`, `args`, `cwd`, `settings` — never
+ * `env` — and checks supervisor identity).
  */
 export function nativeDatabaseProcessConfiguration(options: {
   instance: Instance;
   postgresBin: string;
   postgresConfigurationExecutable?: string;
-}) {
+}): NativeConfiguration & { root: string; name: "postgres" } {
   if (!options.instance.source || options.instance.mode !== "source-native")
     throw new Error("Native database needs a native source instance");
   const data = path.join(options.instance.root, "native/postgres-data");
@@ -130,6 +134,8 @@ export async function prepareNativeDatabase(options: {
   onOutput: (chunk: string) => void;
   /** Invoked only if `startNativeProcess` launches a new PostgreSQL lease. */
   onPostgresStarted?: () => void;
+  /** Invoked immediately before stopping a running PostgreSQL cluster. */
+  onBeforePostgresStop?: () => Promise<void>;
 }): Promise<{ legacyBackup?: string }> {
   const { instance, postgresBin, signal } = options;
   if (process.getuid?.() === 0)
@@ -261,6 +267,9 @@ export async function prepareNativeDatabase(options: {
       restartOnConfigurationChange: true,
       ...(options.onPostgresStarted
         ? { onStarted: options.onPostgresStarted }
+        : {}),
+      ...(options.onBeforePostgresStop
+        ? { onBeforeRestart: options.onBeforePostgresStop }
         : {}),
     });
     // Share one monotonic 120s readiness deadline (immune to wall-clock step
@@ -635,6 +644,7 @@ export async function prepareNativeDatabase(options: {
       ])
     ).stdout;
   if (probeState !== "legacy" && !(await preLingerSchema(query))) return {};
+  await options.onBeforePostgresStop?.();
   await stopNativeProcess(instance.root, "postgres");
   const legacyBackup = await setAsideLegacyData(instance.root, signal);
   await privateDirectory(data);

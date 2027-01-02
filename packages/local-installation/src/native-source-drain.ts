@@ -8,18 +8,19 @@ import {
   nativeConfigurationChanged,
   stopNativeProcess,
   stopNativeProcesses,
+  type NativeConfiguration,
   type NativeService,
 } from "./native-process.js";
 
-export interface NativeServiceConfiguration {
+/**
+ * Exact process configuration subset compared by `nativeConfigurationChanged`
+ * and `startNativeProcess` (`executable`/`configurationExecutable`, `args`,
+ * `cwd`, `settings` — never `env` — plus supervisor identity checks).
+ */
+export type NativeServiceConfiguration = NativeConfiguration & {
   readonly root: string;
   readonly name: NativeService;
-  readonly executable: string;
-  readonly args: string[];
-  readonly cwd: string;
-  readonly configurationExecutable?: string;
-  readonly settings?: string;
-}
+};
 
 export interface NativeDrainState {
   teamhubPreStopped: boolean;
@@ -63,15 +64,23 @@ export interface DrainBackendServicesOptions {
     "teamhub" | "nodeServices" | "web"
   >;
   readonly webConfiguration: () => NativeServiceConfiguration;
+  /**
+   * Stops a running `web` service even when its own configuration did not
+   * change (used when `web` is the only running application service ahead of
+   * a disruptive migration or infrastructure restart).
+   */
+  readonly forceStopWeb?: boolean;
 }
 
 /**
- * Gracefully drains running backend application services before a disruptive
+ * Gracefully drains running application services before a disruptive
  * infrastructure restart or schema migration:
  * 1. Stops `node-services` first (concurrently with `web` when `web`'s
- *    configuration also changed) so in-flight runs requeue while old `teamhub`
- *    is still online.
- * 2. Stops `teamhub` strictly after `node-services` exits.
+ *    configuration/supervisor also changed) so in-flight runs requeue while
+ *    old `teamhub` is still online. When only `web` is running and a stop is
+ *    needed, stops `web` cleanly.
+ * 2. Stops `teamhub` strictly after `node-services` (and any pre-stopped
+ *    `web`) exit.
  *
  * Idempotent via `state`; already-drained services are never stopped twice and
  * remain recorded so `shouldTrackServiceRollback` keeps pre-existing services
@@ -84,42 +93,43 @@ export async function drainRunningBackendServices(
   const stopNodeServices =
     running.nodeServices && !state.nodeServicesPreStopped;
   const stopTeamhub = running.teamhub && !state.teamhubPreStopped;
-  if (!stopNodeServices && !stopTeamhub) return;
+  const webStillRunning = running.web && !state.webPreStopped;
+  if (!stopNodeServices && !stopTeamhub && !webStillRunning) return;
 
   signal.throwIfAborted();
   const stopWeb =
-    stopNodeServices &&
-    running.web &&
-    !state.webPreStopped &&
-    (await nativeConfigurationChanged(options.webConfiguration()));
+    webStillRunning &&
+    (Boolean(options.forceStopWeb) ||
+      (await nativeConfigurationChanged(options.webConfiguration())));
   signal.throwIfAborted();
 
-  if (stopNodeServices) {
-    if (stopWeb) {
-      if (process.platform === "win32") {
-        await stopNativeProcesses(root, ["node-services", "web"]);
-        state.nodeServicesPreStopped = true;
-        state.webPreStopped = true;
-      } else {
-        const stopped = await Promise.allSettled([
-          stopNativeProcess(root, "node-services"),
-          stopNativeProcess(root, "web"),
-        ]);
-        if (stopped[0]?.status === "fulfilled") {
-          state.nodeServicesPreStopped = true;
-        }
-        if (stopped[1]?.status === "fulfilled") {
-          state.webPreStopped = true;
-        }
-        const stopFailed = stopped.find(
-          (result) => result.status === "rejected",
-        );
-        if (stopFailed) throw stopFailed.reason;
-      }
-    } else {
-      await stopNativeProcess(root, "node-services");
+  if (!stopNodeServices && !stopTeamhub && !stopWeb) return;
+
+  if (stopNodeServices && stopWeb) {
+    if (process.platform === "win32") {
+      await stopNativeProcesses(root, ["node-services", "web"]);
       state.nodeServicesPreStopped = true;
+      state.webPreStopped = true;
+    } else {
+      const stopped = await Promise.allSettled([
+        stopNativeProcess(root, "node-services"),
+        stopNativeProcess(root, "web"),
+      ]);
+      if (stopped[0]?.status === "fulfilled") {
+        state.nodeServicesPreStopped = true;
+      }
+      if (stopped[1]?.status === "fulfilled") {
+        state.webPreStopped = true;
+      }
+      const stopFailed = stopped.find((result) => result.status === "rejected");
+      if (stopFailed) throw stopFailed.reason;
     }
+  } else if (stopNodeServices) {
+    await stopNativeProcess(root, "node-services");
+    state.nodeServicesPreStopped = true;
+  } else if (stopWeb) {
+    await stopNativeProcess(root, "web");
+    state.webPreStopped = true;
   }
 
   if (stopTeamhub) {
@@ -130,7 +140,7 @@ export async function drainRunningBackendServices(
 }
 
 /**
- * Drains running backend services before `prepareNativeDatabase` when an
+ * Drains running application services before `prepareNativeDatabase` when an
  * already-running PostgreSQL cluster will restart for a configuration or
  * supervisor change (preventing `SQLSTATE 57P01` connection termination).
  */
@@ -147,7 +157,14 @@ export async function drainBeforeDatabasePreparation(options: {
   const hasRunningBackend =
     (running.teamhub && !state.teamhubPreStopped) ||
     (running.nodeServices && !state.nodeServicesPreStopped);
-  if (!hasRunningBackend || !running.postgres) return false;
+  const webStillRunning = running.web && !state.webPreStopped;
+  const webOnlyRunning =
+    !running.teamhub && !running.nodeServices && running.web;
+  if (
+    (!hasRunningBackend && !(webOnlyRunning && webStillRunning)) ||
+    !running.postgres
+  )
+    return false;
   const postgresChanged = await nativeConfigurationChanged(
     nativeDatabaseProcessConfiguration({
       instance,
@@ -167,6 +184,7 @@ export async function drainBeforeDatabasePreparation(options: {
     state,
     running,
     webConfiguration: options.webConfiguration,
+    forceStopWeb: webOnlyRunning,
   });
   return true;
 }
@@ -193,12 +211,13 @@ async function willLiveKitDisrupt(options: {
 }
 
 /**
- * Drains any still-running backend services before `migrate` and `bindLiveKit`
- * when a checkout switch, TeamHub/node-services configuration change, or
- * LiveKit restart/stop would otherwise disrupt live traffic.
+ * Drains any still-running application services before `migrate` and
+ * `bindLiveKit` when a checkout switch, TeamHub/node-services/web
+ * configuration or supervisor change, or LiveKit restart/stop would otherwise
+ * disrupt live traffic.
  *
- * Normal same-version no-op resumes (no config changes and no checkout switch)
- * return `false` without stopping healthy running services.
+ * Normal same-version no-op resumes (no config/supervisor drift and no
+ * checkout switch) return `false` without stopping healthy running services.
  */
 export async function drainBeforeMigrateAndLiveKit(options: {
   readonly root: string;
@@ -216,7 +235,11 @@ export async function drainBeforeMigrateAndLiveKit(options: {
   const teamhubStillRunning = running.teamhub && !state.teamhubPreStopped;
   const nodeServicesStillRunning =
     running.nodeServices && !state.nodeServicesPreStopped;
-  if (!teamhubStillRunning && !nodeServicesStillRunning) return false;
+  const webStillRunning = running.web && !state.webPreStopped;
+  const hasRunningBackend = teamhubStillRunning || nodeServicesStillRunning;
+  const webOnlyRunning =
+    !running.teamhub && !running.nodeServices && running.web;
+  if (!hasRunningBackend && !(webOnlyRunning && webStillRunning)) return false;
 
   let shouldDrain = options.switchingCheckout;
   if (!shouldDrain && teamhubStillRunning) {
@@ -239,8 +262,38 @@ export async function drainBeforeMigrateAndLiveKit(options: {
         : {}),
     });
   }
+  if (!shouldDrain && webOnlyRunning && webStillRunning) {
+    shouldDrain = await nativeConfigurationChanged(options.webConfiguration());
+  }
   if (!shouldDrain) return false;
 
-  await drainRunningBackendServices(options);
+  await drainRunningBackendServices({
+    ...options,
+    forceStopWeb: webOnlyRunning,
+  });
   return true;
+}
+
+/**
+ * Returns an idempotent callback suitable for `onBeforeRestart` /
+ * `onBeforePostgresStop` hooks so no infrastructure stop can bypass draining.
+ */
+export function createInfrastructureStopDrain(options: {
+  readonly root: string;
+  readonly signal: AbortSignal;
+  readonly state: NativeDrainState;
+  readonly running: Pick<
+    RunningNativeServices,
+    "teamhub" | "nodeServices" | "web"
+  >;
+  readonly webConfiguration: () => NativeServiceConfiguration;
+}): () => Promise<void> {
+  return () =>
+    drainRunningBackendServices({
+      ...options,
+      forceStopWeb:
+        !options.running.teamhub &&
+        !options.running.nodeServices &&
+        options.running.web,
+    });
 }

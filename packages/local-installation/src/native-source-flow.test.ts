@@ -7931,3 +7931,155 @@ test("dedicated preview port revalidation after Gate 1 pre-stop does not stop te
     /^127\.0\.0\.1:\d+$/,
   );
 });
+
+test("prepareNativeDatabase onBeforePostgresStop drains node-services then teamhub even when Gate 1 saw unchanged Postgres (#3556)", async () => {
+  const f = await fixture();
+  for (const name of ["postgres", "teamhub", "node-services", "web"])
+    f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(nativeConfigurationChanged).mockResolvedValue(false);
+
+  const order: string[] = [];
+  const baseStop = vi.mocked(stopNativeProcess).getMockImplementation()!;
+  vi.mocked(stopNativeProcess).mockImplementation(async (root, name) => {
+    order.push(`stop:${name}`);
+    return baseStop(root, name);
+  });
+  const baseDb = vi.mocked(prepareNativeDatabase).getMockImplementation()!;
+  vi.mocked(prepareNativeDatabase).mockImplementationOnce(async (options) => {
+    expect(options.onBeforePostgresStop).toBeTypeOf("function");
+    await options.onBeforePostgresStop?.();
+    expect(f.running.has("node-services")).toBe(false);
+    expect(f.running.has("teamhub")).toBe(false);
+    order.push("postgres:stop-and-restart");
+    return baseDb(options);
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-postgres-hook",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  expect(order).toEqual([
+    "stop:node-services",
+    "stop:teamhub",
+    "postgres:stop-and-restart",
+  ]);
+});
+
+test("web-only running instance drains web strictly before migrate and LiveKit restart and preserves rollback tracking (#3556)", async () => {
+  const f = await fixture();
+  for (const name of ["postgres", "livekit", "web"]) f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  const actualLiveKit = await vi.importActual<
+    typeof import("./native-livekit.js")
+  >("./native-livekit.js");
+  vi.mocked(readLiveKitSettings).mockImplementation(
+    actualLiveKit.readLiveKitSettings,
+  );
+  vi.mocked(prepareNativeVoiceTools).mockResolvedValue({
+    bin: path.join(f.home, "voice"),
+    livekit: path.join(f.home, "voice", "livekit-server"),
+  });
+  vi.mocked(nativeConfigurationChanged).mockImplementation(
+    async (options) => options.name === "livekit",
+  );
+
+  const order: string[] = [];
+  const baseStop = vi.mocked(stopNativeProcess).getMockImplementation()!;
+  vi.mocked(stopNativeProcess).mockImplementation(async (root, name) => {
+    order.push(`stop:${name}`);
+    return baseStop(root, name);
+  });
+  const baseRun = vi.mocked(runProcess).getMockImplementation()!;
+  vi.mocked(runProcess).mockImplementation(async (command, args, options) => {
+    if (args.includes("migrate")) {
+      expect(f.running.has("web")).toBe(false);
+      order.push("migrate");
+    }
+    return baseRun(command, args, options);
+  });
+  vi.mocked(startNativeLiveKit).mockImplementationOnce(async () => {
+    expect(f.running.has("web")).toBe(false);
+    order.push("livekit:restart");
+    f.running.add("livekit");
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-web-only-livekit",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  expect(order).toEqual(["stop:web", "migrate", "livekit:restart"]);
+});
+
+test("resolveServiceConfiguration passes identical NativeConfiguration fields without env to nativeConfigurationChanged on no-op resume (#3556)", async () => {
+  const f = await fixture();
+  for (const name of ["postgres", "teamhub", "node-services", "web"])
+    f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(nativeConfigurationChanged).mockResolvedValue(false);
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-config-parity",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  expect(stopNativeProcess).not.toHaveBeenCalled();
+
+  const teamhubChecked = vi
+    .mocked(nativeConfigurationChanged)
+    .mock.calls.map(([options]) => options)
+    .find((options) => options.name === "teamhub");
+  const teamhubStarted = vi
+    .mocked(startNativeProcess)
+    .mock.calls.map(([options]) => options)
+    .find((options) => options.name === "teamhub");
+
+  expect(teamhubChecked).toBeDefined();
+  expect(teamhubStarted).toBeDefined();
+  expect("env" in teamhubChecked!).toBe(false);
+  expect(teamhubStarted!.env.TEAMHUB_LOCAL_IDENTITY_KEY).toBeTruthy();
+  expect({
+    root: teamhubChecked!.root,
+    name: teamhubChecked!.name,
+    executable: teamhubChecked!.executable,
+    args: teamhubChecked!.args,
+    cwd: teamhubChecked!.cwd,
+    settings: teamhubChecked!.settings,
+  }).toEqual({
+    root: teamhubStarted!.root,
+    name: teamhubStarted!.name,
+    executable: teamhubStarted!.executable,
+    args: teamhubStarted!.args,
+    cwd: teamhubStarted!.cwd,
+    settings: teamhubStarted!.settings,
+  });
+});

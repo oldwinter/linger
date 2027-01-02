@@ -7,6 +7,7 @@ import {
   stopNativeProcesses,
 } from "./native-process.js";
 import {
+  createInfrastructureStopDrain,
   createNativeDrainState,
   drainBeforeDatabasePreparation,
   drainBeforeMigrateAndLiveKit,
@@ -299,6 +300,181 @@ describe("native-source-drain", () => {
         webConfiguration: () => stubConfig("web"),
       }),
     ).toBe(true);
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["node-services", "teamhub"]);
+  });
+
+  test("drains web when teamhub and web are running without node-services and web config changed", async () => {
+    const state = createNativeDrainState();
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === "web",
+    );
+
+    await drainRunningBackendServices({
+      root: stubInstance.root,
+      signal: new AbortController().signal,
+      state,
+      running: { teamhub: true, nodeServices: false, web: true },
+      webConfiguration: () => stubConfig("web"),
+    });
+
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["web", "teamhub"]);
+    expect(state).toEqual({
+      teamhubPreStopped: true,
+      nodeServicesPreStopped: false,
+      webPreStopped: true,
+    });
+    expect(shouldTrackServiceRollback(state, "web")).toBe(false);
+    expect(shouldTrackServiceRollback(state, "teamhub")).toBe(false);
+    expect(shouldTrackServiceRollback(state, "node-services")).toBe(true);
+  });
+
+  test("drainBeforeMigrateAndLiveKit drains web-only instances on disruptive changes but skips no-op resumes", async () => {
+    vi.mocked(readLiveKitSettings).mockResolvedValue({
+      httpPort: 7880,
+      rtcPort: 7881,
+      apiKey: "key",
+      apiSecret: "secret",
+    });
+    vi.mocked(nativeConfigurationChanged).mockResolvedValue(false);
+
+    const webOnlyRunning: RunningNativeServices = {
+      teamhub: false,
+      nodeServices: false,
+      web: true,
+      postgres: true,
+      livekit: true,
+    };
+
+    // Unchanged web-only resume -> returns false, zero stops.
+    const noopState = createNativeDrainState();
+    expect(
+      await drainBeforeMigrateAndLiveKit({
+        root: stubInstance.root,
+        signal: new AbortController().signal,
+        state: noopState,
+        running: webOnlyRunning,
+        switchingCheckout: false,
+        voiceDeferred: false,
+        livekitExecutable: "/voice/livekit-server",
+        teamhubConfiguration: () => stubConfig("teamhub"),
+        nodeServicesConfiguration: () => stubConfig("node-services"),
+        webConfiguration: () => stubConfig("web"),
+      }),
+    ).toBe(false);
+    expect(stopNativeProcess).not.toHaveBeenCalled();
+
+    // Disruptive checkout switch with only web running -> drains web.
+    const switchState = createNativeDrainState();
+    expect(
+      await drainBeforeMigrateAndLiveKit({
+        root: stubInstance.root,
+        signal: new AbortController().signal,
+        state: switchState,
+        running: webOnlyRunning,
+        switchingCheckout: true,
+        voiceDeferred: false,
+        livekitExecutable: "/voice/livekit-server",
+        teamhubConfiguration: () => stubConfig("teamhub"),
+        nodeServicesConfiguration: () => stubConfig("node-services"),
+        webConfiguration: () => stubConfig("web"),
+      }),
+    ).toBe(true);
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["web"]);
+    expect(shouldTrackServiceRollback(switchState, "web")).toBe(false);
+
+    // Disruptive LiveKit restart with only web running -> drains web.
+    vi.mocked(stopNativeProcess).mockClear();
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === "livekit",
+    );
+    const livekitState = createNativeDrainState();
+    expect(
+      await drainBeforeMigrateAndLiveKit({
+        root: stubInstance.root,
+        signal: new AbortController().signal,
+        state: livekitState,
+        running: webOnlyRunning,
+        switchingCheckout: false,
+        voiceDeferred: false,
+        livekitExecutable: "/voice/livekit-server",
+        teamhubConfiguration: () => stubConfig("teamhub"),
+        nodeServicesConfiguration: () => stubConfig("node-services"),
+        webConfiguration: () => stubConfig("web"),
+      }),
+    ).toBe(true);
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["web"]);
+
+    // Web-only config/supervisor change -> drains web.
+    vi.mocked(stopNativeProcess).mockClear();
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === "web",
+    );
+    const webChangedState = createNativeDrainState();
+    expect(
+      await drainBeforeMigrateAndLiveKit({
+        root: stubInstance.root,
+        signal: new AbortController().signal,
+        state: webChangedState,
+        running: webOnlyRunning,
+        switchingCheckout: false,
+        voiceDeferred: false,
+        livekitExecutable: "/voice/livekit-server",
+        teamhubConfiguration: () => stubConfig("teamhub"),
+        nodeServicesConfiguration: () => stubConfig("node-services"),
+        webConfiguration: () => stubConfig("web"),
+      }),
+    ).toBe(true);
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["web"]);
+  });
+
+  test("drainBeforeDatabasePreparation drains web-only running instance on Postgres restart", async () => {
+    const state = createNativeDrainState();
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === "postgres",
+    );
+    expect(
+      await drainBeforeDatabasePreparation({
+        instance: stubInstance,
+        postgresBin: "/pg/bin",
+        signal: new AbortController().signal,
+        state,
+        running: {
+          teamhub: false,
+          nodeServices: false,
+          web: true,
+          postgres: true,
+          livekit: false,
+        },
+        webConfiguration: () => stubConfig("web"),
+      }),
+    ).toBe(true);
+    expect(
+      vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+    ).toEqual(["web"]);
+    expect(shouldTrackServiceRollback(state, "web")).toBe(false);
+  });
+
+  test("createInfrastructureStopDrain drains running services idempotently", async () => {
+    const state = createNativeDrainState();
+    const drain = createInfrastructureStopDrain({
+      root: stubInstance.root,
+      signal: new AbortController().signal,
+      state,
+      running: allRunning,
+      webConfiguration: () => stubConfig("web"),
+    });
+    await drain();
+    await drain();
     expect(
       vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
     ).toEqual(["node-services", "teamhub"]);

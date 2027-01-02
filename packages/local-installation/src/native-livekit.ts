@@ -9,6 +9,7 @@ import {
   inspectNativeProcess,
   SERVICE_RESTART_POLICY,
   startNativeProcess,
+  type NativeConfiguration,
 } from "./native-process.js";
 
 // The LiveKit server Native voice runs, as docker-compose.yml runs it for
@@ -195,14 +196,15 @@ export async function liveKitReady(
   }
 }
 /**
- * Stable process configuration used both to start native LiveKit and to detect
- * whether an already-running LiveKit server will restart.
+ * Stable `NativeConfiguration` used both to start native LiveKit and to detect
+ * whether an already-running LiveKit server will restart for a configuration or
+ * supervisor change.
  */
 export function nativeLiveKitProcessConfiguration(options: {
   root: string;
   executable: string;
   settings: LiveKitSettings;
-}) {
+}): NativeConfiguration & { root: string; name: "livekit" } {
   return {
     root: options.root,
     name: "livekit" as const,
@@ -219,6 +221,8 @@ export async function startNativeLiveKit(options: {
   signal: AbortSignal;
   timeoutMs?: number;
   onStarted?: () => void;
+  /** Invoked immediately before stopping an existing LiveKit server. */
+  onBeforeRestart?: () => Promise<void>;
 }) {
   const { settings } = options;
   await startNativeProcess({
@@ -236,6 +240,9 @@ export async function startNativeLiveKit(options: {
     restartOnExit: SERVICE_RESTART_POLICY,
     restartOnConfigurationChange: true,
     ...(options.onStarted ? { onStarted: options.onStarted } : {}),
+    ...(options.onBeforeRestart
+      ? { onBeforeRestart: options.onBeforeRestart }
+      : {}),
   });
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
   for (;;) {
