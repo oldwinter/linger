@@ -619,18 +619,6 @@ export function ComposerPrivacyShield({
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const [open, setOpen] = useState(false);
-  useImperativeHandle(
-    ref,
-    () => ({
-      toggleOpen: () => {
-        if (!open && document.activeElement instanceof HTMLElement) {
-          previousFocusRef.current = document.activeElement;
-        }
-        setOpen(!open);
-      },
-    }),
-    [open],
-  );
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
     undefined,
   );
@@ -742,6 +730,19 @@ export function ComposerPrivacyShield({
   );
 
   const overview = overviewQuery.data;
+  useImperativeHandle(
+    ref,
+    () => ({
+      toggleOpen: () => {
+        if (!computerId || !overview) return;
+        if (!open && document.activeElement instanceof HTMLElement) {
+          previousFocusRef.current = document.activeElement;
+        }
+        setOpen(!open);
+      },
+    }),
+    [computerId, open, overview],
+  );
   useEffect(() => {
     onOverviewSync?.(overview);
   }, [onOverviewSync, overview]);

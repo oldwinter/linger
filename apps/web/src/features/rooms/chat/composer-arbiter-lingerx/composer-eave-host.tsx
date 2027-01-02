@@ -435,19 +435,27 @@ export function buildComposerActiveChipsNode(input: {
             onOpen: input.onOpenPrivacy,
             tone: "warning",
           }
-        : privacyStatus.isPaused
+        : privacyStatus.hasDraftRedaction
           ? {
-              label: t(composerArbiterMessages.privacyChipPaused),
+              label:
+                privacyStatus.labelText ??
+                t(composerArbiterMessages.privacyChipStrict),
               onOpen: input.onOpenPrivacy,
-              tone: "warning",
+              tone: "success",
             }
-          : privacyStatus.isStrict
+          : privacyStatus.isPaused
             ? {
-                label: t(composerArbiterMessages.privacyChipStrict),
+                label: t(composerArbiterMessages.privacyChipPaused),
                 onOpen: input.onOpenPrivacy,
-                tone: "success",
+                tone: "warning",
               }
-            : undefined;
+            : privacyStatus.isStrict
+              ? {
+                  label: t(composerArbiterMessages.privacyChipStrict),
+                  onOpen: input.onOpenPrivacy,
+                  tone: "success",
+                }
+              : undefined;
 
   const targetComputer: ComposerActiveSelectionChipsProps["targetComputer"] =
     input.computerId

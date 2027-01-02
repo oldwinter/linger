@@ -74,6 +74,7 @@ export function MeetingRoutine({
   const isEditingRoutine = Boolean(editing);
   useEffect(() => {
     onEditingChange?.(isEditingRoutine);
+    return () => onEditingChange?.(false);
   }, [isEditingRoutine, onEditingChange]);
   const [savedId, setSavedId] = useState(() =>
     readStoredMeetingRoutineId(accountId, tenantId, roomId),
@@ -103,7 +104,7 @@ export function MeetingRoutine({
   return (
     <div
       data-testid="automation-offer"
-      className="room-readable mb-1 flex min-w-0 items-center gap-2 text-xs text-app-muted"
+      className="room-readable flex min-w-0 items-center gap-2 text-xs text-app-muted"
     >
       {routine && (
         <span className="truncate" title={summary}>

@@ -73,9 +73,11 @@ export function computeComposerPrivacyShieldStatus(input: {
       : t(m.shieldDraftBlocked, { count: draftPreview.blockedCount })
     : directWarning
       ? t(m.shieldTriggerDirectWarn, { count: draftPreview.totalMasked })
-      : paused
-        ? t(m.shieldTriggerOff)
-        : null;
+      : hasDraftRedaction
+        ? t(m.shieldTriggerMasked, { count: draftPreview.totalMasked })
+        : paused
+          ? t(m.shieldTriggerOff)
+          : null;
   return {
     available: true,
     attention: danger || directWarning,

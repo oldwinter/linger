@@ -1457,7 +1457,7 @@ function RoomHeader({
           },
         ]
       : []),
-    ...(!simple && pinnedCount > 0
+    ...(!simple && compact && pinnedCount > 0
       ? [
           {
             icon: <Icon icon={PinIcon} size={14} />,
@@ -1856,7 +1856,7 @@ function RoomHeader({
         {!simple ? (
           <PinnedMessagesControl
             externalOpenNonce={pinsOpenNonce}
-            hideTrigger
+            hideTrigger={compact || pinnedCount === 0}
             onJump={onJumpToPinnedMessage}
             onPinnedCountChange={setPinnedCount}
             roomId={roomId}

@@ -370,6 +370,7 @@ export function ComposerActiveSelectionChips({
 
       {privacyChip ? (
         <button
+          aria-haspopup="dialog"
           aria-label={t(m.openPrivacyShieldChip)}
           className={cn(
             "inline-flex h-6 max-w-full items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",

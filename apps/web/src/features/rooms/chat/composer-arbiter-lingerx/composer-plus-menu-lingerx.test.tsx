@@ -21,8 +21,14 @@ import {
 } from "../composer-plus-menu-lingerx";
 import { useState } from "react";
 
+import {
+  computeComposerPrivacyShieldStatus,
+  INITIAL_PRIVACY_SHIELD_STATUS,
+} from "@/features/local-jury/composer-privacy-shield-status";
+import { translate } from "@/i18n/language";
 import { RoomChatComposerNotices } from "../room-chat-composer-notices";
 import { arbitrateComposerEave } from "./composer-eave-arbiter";
+import { buildComposerActiveChipsNode } from "./composer-eave-host";
 import { ComposerEaveStrip } from "./composer-eave-strip";
 import { ShellTopBannerHost } from "./shell-banner-host";
 
@@ -157,7 +163,13 @@ describe("ComposerActiveSelectionChips", () => {
     );
 
     expect(screen.getByTestId("composer-active-computer-chip")).toBeVisible();
-    expect(screen.getByTestId("composer-active-privacy-chip")).toBeVisible();
+    const privacyChip = screen.getByRole("button", {
+      name: "Privacy protection status and controls",
+    });
+    expect(privacyChip).toBe(
+      screen.getByTestId("composer-active-privacy-chip"),
+    );
+    expect(privacyChip).toBeVisible();
     expect(
       screen.getByTestId("composer-active-undo-optimize-chip"),
     ).toBeVisible();
@@ -165,11 +177,150 @@ describe("ComposerActiveSelectionChips", () => {
     fireEvent.click(screen.getByTestId("composer-active-computer-chip-clear"));
     expect(onClearComputer).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByTestId("composer-active-privacy-chip"));
+    fireEvent.click(privacyChip);
     expect(onOpenPrivacy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByTestId("composer-active-undo-optimize-chip"));
     expect(onUndoOptimize).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays silent on idle standard drafts and surfaces the Privacy protection status and controls chip on direct and protected draft matches", () => {
+    const onOpenPrivacy = vi.fn();
+    const overview = {
+      computer_id: "comp-1",
+      glossary: [],
+      pending_decisions: [],
+      policy: {
+        block_categories: [],
+        local_classifier_enabled: false,
+        max_high_risk_before_block: 0,
+        mode: "standard" as const,
+      },
+      pricing_models: [],
+      recent_events: [],
+      savings: {
+        local_offload_ratio_pct: 0,
+        monthKey: "2026-11",
+        month_cloud_spent_usd: 0,
+        month_saved_usd: 0,
+        per_task: [],
+        referenceModelId: "gpt-5",
+        total_cloud_calls: 0,
+        total_escalated_calls: 0,
+        total_local_calls: 0,
+        total_saved_tokens: 0,
+        updated_at: "2026-11-01T00:00:00Z",
+      },
+      session_audit: {
+        allowed_count: 0,
+        blocked_count: 0,
+        entity_counts: {},
+        last_activity: "",
+        pseudonymized_count: 0,
+        session_id: "",
+        total_masked: 0,
+        total_rehydrated: 0,
+        total_requests: 0,
+      },
+    };
+    const emptyPreview = {
+      blockedCount: 0,
+      entityCounts: {},
+      policyMode: "standard" as const,
+      redactedText: "",
+      segments: [],
+      totalMasked: 0,
+      truncatedScan: false,
+    };
+    const matchedPreview = {
+      ...emptyPreview,
+      entityCounts: { EMAIL: 1 },
+      redactedText: "Reach [EMAIL_1] for details",
+      totalMasked: 1,
+    };
+
+    const idleStatus = computeComposerPrivacyShieldStatus({
+      channel: { kind: "direct", runtimeLabel: "Codex" },
+      draftPreview: emptyPreview,
+      overview,
+      t: translate,
+    });
+    expect(
+      buildComposerActiveChipsNode({
+        computerBlocked: false,
+        computerCopyLabel: "Computer",
+        onClearComputer: vi.fn(),
+        onOpenPrivacy,
+        privacyStatus: idleStatus,
+        t: translate,
+      }),
+    ).toBeUndefined();
+
+    const directStatus = computeComposerPrivacyShieldStatus({
+      channel: { kind: "direct", runtimeLabel: "Codex" },
+      draftPreview: matchedPreview,
+      overview,
+      t: translate,
+    });
+    const { rerender } = render(
+      <>
+        {buildComposerActiveChipsNode({
+          computerBlocked: false,
+          computerCopyLabel: "Computer",
+          onClearComputer: vi.fn(),
+          onOpenPrivacy,
+          privacyStatus: directStatus,
+          t: translate,
+        })}
+      </>,
+    );
+    const directChip = screen.getByRole("button", {
+      name: "Privacy protection status and controls",
+    });
+    expect(directChip).toBeVisible();
+    expect(directChip).toHaveTextContent("Direct · 1 found");
+
+    const protectedStatus = computeComposerPrivacyShieldStatus({
+      channel: { kind: "protected", via: "gateway" },
+      draftPreview: matchedPreview,
+      overview,
+      t: translate,
+    });
+    rerender(
+      <>
+        {buildComposerActiveChipsNode({
+          computerBlocked: false,
+          computerCopyLabel: "Computer",
+          onClearComputer: vi.fn(),
+          onOpenPrivacy,
+          privacyStatus: protectedStatus,
+          t: translate,
+        })}
+      </>,
+    );
+    const protectedChip = screen.getByRole("button", {
+      name: "Privacy protection status and controls",
+    });
+    expect(protectedChip).toBeVisible();
+    expect(protectedChip).toHaveTextContent("1 protected");
+
+    rerender(
+      <>
+        {buildComposerActiveChipsNode({
+          computerBlocked: false,
+          computerCopyLabel: "Computer",
+          onClearComputer: vi.fn(),
+          onOpenPrivacy,
+          privacyStatus: INITIAL_PRIVACY_SHIELD_STATUS,
+          t: translate,
+        })}
+      </>,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Privacy protection status and controls",
+      }),
+    ).toBeNull();
   });
 });
 

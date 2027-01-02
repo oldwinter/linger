@@ -31,7 +31,7 @@ export const composerArbiterMessages = defineMessages(
     // Active non-default selection chips (top strip inside composer)
     activeSelectionsRegion: "Active message options",
     clearTargetComputer: "Reset target computer to automatic",
-    openPrivacyShieldChip: "Open Privacy Shield settings",
+    openPrivacyShieldChip: "Privacy protection status and controls",
     privacyChipStrict: "Privacy: Strict",
     privacyChipPaused: "Privacy: Paused",
     privacyChipReview: "Privacy review",

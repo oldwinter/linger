@@ -5,6 +5,7 @@ import { roomListMessages } from "./room-list.messages";
 // before their assertions; production E2E covers delayed panel code loading.
 import "./task-sidebar/room-task-sidebar";
 import {
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -2538,6 +2539,89 @@ describe("RoomSurface command availability", () => {
     } finally {
       sideView.unmount();
       sideRouter.dispose();
+    }
+  });
+
+  it("keeps Pinned messages hidden when empty, surfaces the header trigger on desktop when pins exist, and folds it into More on compact headers", async () => {
+    const pinnedMessage: TeamHubMessage = {
+      attachments: [],
+      author: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human",
+        tenant_id: "tenant-northstar",
+      },
+      created_at: "2026-10-10T08:00:00.000Z",
+      id: "msg-pinned-1",
+      message_kind: "conversation",
+      raw_message: "Release checklist is pinned.",
+      room_id: "room-all",
+      room_seq: 1,
+      segments: [{ content: "Release checklist is pinned.", type: "text" }],
+      tenant_id: "tenant-northstar",
+    };
+
+    const desktopGeometry = mockRoomHeaderWidth(900);
+    try {
+      const runtime = surfaceRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/pins", () => ({
+        items: [
+          {
+            message: pinnedMessage,
+            pinned_at: "2026-10-10T08:00:00.000Z",
+            pinned_by_actor_id: "actor-jenny",
+          },
+        ],
+      }));
+      await renderRoomSurface("room-all", "", runtime);
+      expect(
+        await screen.findByTestId("pinned-messages-count"),
+      ).toHaveTextContent("1");
+      expect(
+        screen.getByRole("button", { name: "Pinned messages" }),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        screen.queryByRole("menuitem", { name: "Pinned messages (1)" }),
+      ).toBeNull();
+    } finally {
+      desktopGeometry.mockRestore();
+    }
+
+    cleanup();
+    const compactGeometry = mockRoomHeaderWidth(320);
+    try {
+      const runtime = surfaceRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/pins", () => ({
+        items: [
+          {
+            message: pinnedMessage,
+            pinned_at: "2026-10-10T08:00:00.000Z",
+            pinned_by_actor_id: "actor-jenny",
+          },
+        ],
+      }));
+      await renderRoomSurface("room-all", "", runtime);
+      const header = await screen.findByRole("banner");
+      await waitFor(() => {
+        expect(
+          within(header).queryByRole("button", { name: "Pinned messages" }),
+        ).toBeNull();
+      });
+      fireEvent.click(
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        await screen.findByRole("menuitem", { name: "Pinned messages (1)" }),
+      ).toBeVisible();
+    } finally {
+      compactGeometry.mockRestore();
     }
   });
 });
