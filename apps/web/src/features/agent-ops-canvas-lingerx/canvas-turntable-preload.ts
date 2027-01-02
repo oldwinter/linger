@@ -6,13 +6,24 @@
  */
 const DEFAULT_PRELOAD_DELAY_MS = 150;
 let chunksPreloaded = false;
+let chunksPreloadInFlight: Promise<void> | null = null;
 
 export function preloadTurntableForFigure(figureId: string): void {
   if (typeof window === "undefined") return;
-  if (!chunksPreloaded) {
-    chunksPreloaded = true;
-    void import("./canvas-turntable-popover").catch(() => {});
-    void import("./canvas-turntable-stage").catch(() => {});
+  if (!chunksPreloaded && !chunksPreloadInFlight) {
+    chunksPreloadInFlight = Promise.all([
+      import("./canvas-turntable-popover"),
+      import("./canvas-turntable-stage"),
+    ])
+      .then(() => {
+        chunksPreloaded = true;
+      })
+      .catch(() => {
+        // Allow future hover/focus attempts to retry after transient failures.
+      })
+      .finally(() => {
+        chunksPreloadInFlight = null;
+      });
   }
   void import("@/features/agent-tower-lingerx/pocket/figure-model")
     .then((mod) => mod.preloadFigureAndDecoder(figureId))

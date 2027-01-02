@@ -178,6 +178,7 @@ interface Person {
   channel: number;
   badge: T.Group;
   posedOnce: boolean;
+  lastAction?: Action;
   lastPoseTime: number;
   lastPosX: number;
   lastPosY: number;
@@ -288,6 +289,7 @@ export class Crew {
       pause: 0,
       channel: 0,
       posedOnce: false,
+      lastAction: undefined,
       lastPoseTime: -Infinity,
       lastPosX: s.x,
       lastPosY: elevation(s.floor),
@@ -568,6 +570,7 @@ export class Crew {
           person.baseScale = body.pivot.scale.x;
           person.reveal = 0;
           person.posedOnce = false;
+          person.lastAction = undefined;
           person.lastPoseTime = -Infinity;
           person.fallback.visible = false;
           person.settledOutfit = true;
@@ -607,6 +610,7 @@ export class Crew {
       onlyKey?: string | null;
       frustum?: T.Frustum;
       floorVisible?: (floor: number) => boolean;
+      isBowing?: (key: string) => boolean;
       cameraPosition?: T.Vector3;
     },
   ) {
@@ -703,21 +707,38 @@ export class Crew {
           p.pause -= dt;
         }
       } else {
-        group.rotation.y = T.MathUtils.lerp(
-          group.rotation.y,
-          s.state === "conference" ? Math.sign(-s.x) * 0.47 : 0.08,
-          reduce ? 1 : Math.min(1, dt * 7),
-        );
+        const targetYaw =
+          s.state === "conference" ? Math.sign(-s.x) * 0.47 : 0.08;
+        if (Math.abs(group.rotation.y - targetYaw) > 0.002) {
+          group.rotation.y = T.MathUtils.lerp(
+            group.rotation.y,
+            targetYaw,
+            reduce ? 1 : Math.min(1, dt * 7),
+          );
+          if (Math.abs(group.rotation.y - targetYaw) <= 0.002) {
+            group.rotation.y = targetYaw;
+          } else {
+            moving = true;
+          }
+        }
         if (treat === "coffee") action = "sip";
         if (treat === "confetti") action = "done";
         if (treat === "whip" || treat === "boss") action = "working";
       }
       const seatOut = !!p.path || action === "done" || action === "sip";
-      chair.rotation.y = T.MathUtils.lerp(
-        chair.rotation.y,
-        seatOut ? 1.18 : 0,
-        reduce ? 1 : Math.min(1, dt * 7),
-      );
+      const targetChairYaw = seatOut ? 1.18 : 0;
+      if (Math.abs(chair.rotation.y - targetChairYaw) > 0.002) {
+        chair.rotation.y = T.MathUtils.lerp(
+          chair.rotation.y,
+          targetChairYaw,
+          reduce ? 1 : Math.min(1, dt * 7),
+        );
+        if (Math.abs(chair.rotation.y - targetChairYaw) <= 0.002) {
+          chair.rotation.y = targetChairYaw;
+        } else {
+          moving = true;
+        }
+      }
       chair.position.x = s.x + chair.rotation.y * 0.53;
       chair.sync();
 
@@ -817,20 +838,30 @@ export class Crew {
             Math.abs(pos.z - p.lastPosZ) > 0.0005 ||
             Math.abs(group.rotation.y - p.lastRotY) > 0.0005 ||
             beat > 0;
+          const actionChanged = action !== p.lastAction;
+          const isBowing = Boolean(options?.isBowing?.(s.key));
           const highPriority =
             detail ||
             s.key === selected ||
             !!p.path ||
             s.state === "needs_you" ||
+            isBowing ||
+            actionChanged ||
             !!treat ||
             !p.posedOnce;
           const shouldAnimate = reduce
-            ? !p.posedOnce || movedRoot
+            ? !p.posedOnce || movedRoot || actionChanged
             : highPriority || t - p.lastPoseTime >= 0.066;
           if (shouldAnimate) {
-            p.body.animate(action, t, p.phase, dt);
+            const poseDt = reduce
+              ? 10
+              : p.posedOnce
+                ? Math.min(0.1, Math.max(dt, t - p.lastPoseTime))
+                : dt;
+            p.body.animate(action, t, p.phase, poseDt);
             p.body.pivot.position.y += beat;
             p.posedOnce = true;
+            p.lastAction = action;
             p.lastPoseTime = t;
           } else if (movedRoot) {
             p.body.markDirty?.();

@@ -16,6 +16,7 @@ export interface TurntableOptions {
 
 interface TurntableGpuRig {
   readonly canvas: HTMLCanvasElement;
+  readonly ownedCanvas: boolean;
   readonly gl: WebGL2RenderingContext;
   readonly renderer: T.WebGLRenderer;
   readonly scene: T.Scene;
@@ -28,17 +29,21 @@ const POOLED_IDLE_DISPOSE_MS = 180_000;
 let pooledRig: TurntableGpuRig | undefined;
 let pooledInUse = false;
 let pooledIdleTimer: number | undefined;
+let activePooledDetach: (() => void) | undefined;
 let pagehideRegistered = false;
 
-function detachAndClearCanvas(canvas: HTMLCanvasElement) {
+function detachAndClearCanvas(canvas: HTMLCanvasElement, ownedCanvas: boolean) {
   canvas.width = 0;
   canvas.height = 0;
-  if (typeof canvas.remove === "function") {
+  if (ownedCanvas && typeof canvas.remove === "function") {
     canvas.remove();
   }
 }
 
-function createGpuRig(canvas: HTMLCanvasElement): TurntableGpuRig {
+function createGpuRig(
+  canvas: HTMLCanvasElement,
+  ownedCanvas: boolean,
+): TurntableGpuRig {
   const context = canvas.getContext("webgl2", { alpha: true, antialias: true });
   if (!context) throw Error("WebGL unavailable");
   const renderer = new T.WebGLRenderer({
@@ -99,7 +104,15 @@ function createGpuRig(canvas: HTMLCanvasElement): TurntableGpuRig {
     environment.dispose();
     pmrem.dispose();
   }
-  return { canvas, gl: context, renderer, scene, camera, lightMap };
+  return {
+    canvas,
+    ownedCanvas,
+    gl: context,
+    renderer,
+    scene,
+    camera,
+    lightMap,
+  };
 }
 
 function destroyGpuRig(rig: TurntableGpuRig) {
@@ -107,7 +120,7 @@ function destroyGpuRig(rig: TurntableGpuRig) {
   rig.lightMap.dispose();
   rig.renderer.dispose();
   if (!rig.gl.isContextLost()) rig.renderer.forceContextLoss();
-  detachAndClearCanvas(rig.canvas);
+  detachAndClearCanvas(rig.canvas, rig.ownedCanvas);
 }
 
 /**
@@ -124,6 +137,9 @@ export function disposePooledTurntable(): void {
     }
     pooledIdleTimer = undefined;
   }
+  const detach = activePooledDetach;
+  activePooledDetach = undefined;
+  detach?.();
   pooledInUse = false;
   if (!pooledRig) return;
   const rig = pooledRig;
@@ -187,8 +203,26 @@ export function createTurntable(
     rig?.renderer.renderLists.dispose();
   }
 
+  const detachActiveInstance = () => {
+    if (rig) {
+      rig.canvas.removeEventListener("webglcontextlost", handleContextLost);
+    }
+    clear();
+  };
+
+  const detachPooledOnTeardown = () => {
+    detachActiveInstance();
+    rig = undefined;
+  };
+
   const handleContextLost = () => {
+    // Always detach any mounted shared FigureCache instance BEFORE tearing down
+    // the pooled scene so shared BufferGeometries/Materials are never disposed.
+    detachActiveInstance();
     if (usePooled) {
+      if (activePooledDetach === detachPooledOnTeardown) {
+        activePooledDetach = undefined;
+      }
       disposePooledTurntable();
       rig = undefined;
     }
@@ -201,11 +235,14 @@ export function createTurntable(
     showSeq += 1;
     resize?.disconnect();
     resize = undefined;
+    if (activePooledDetach === detachPooledOnTeardown) {
+      activePooledDetach = undefined;
+    }
     if (rig) {
       rig.canvas.removeEventListener("webglcontextlost", handleContextLost);
     }
     clear();
-    if (usePooled && rig) {
+    if (usePooled && rig && rig === pooledRig) {
       // Detach the pooled canvas from the closing popover DOM tree and shrink
       // its framebuffer while preserving the warm WebGL2 context + PMREM.
       if (!rig.gl.isContextLost()) {
@@ -248,10 +285,11 @@ export function createTurntable(
         const doc = target.ownerDocument ?? document;
         const pooledCanvas = doc.createElement("canvas");
         pooledCanvas.className = "pointer-events-none block size-full";
-        pooledRig = createGpuRig(pooledCanvas);
+        pooledRig = createGpuRig(pooledCanvas, true);
         ensurePagehideCleanup();
       }
       pooledInUse = true;
+      activePooledDetach = detachPooledOnTeardown;
       rig = pooledRig;
       hostEl = target;
       hostEl.append(rig.canvas);
@@ -264,7 +302,7 @@ export function createTurntable(
         target.append(canvas);
         hostEl = target;
       }
-      rig = createGpuRig(canvas);
+      rig = createGpuRig(canvas, isHostContainer);
     }
 
     const activeRig = rig;

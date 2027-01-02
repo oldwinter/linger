@@ -72,10 +72,14 @@ export function mountOrClaimTowerStage(
   events: TowerStageCallbacks,
 ): AgentTowerStageController {
   const claimed = keepalive?.claim<AgentTowerStageController>(tenant);
-  if (claimed && typeof claimed.attach === "function") {
-    claimed.attach(host, events);
+  if (
+    claimed &&
+    typeof claimed.attach === "function" &&
+    claimed.attach(host, events)
+  ) {
     return claimed;
   }
+  claimed?.dispose();
   return new AgentTowerStageController(host, events);
 }
 
@@ -84,7 +88,11 @@ export function releaseTowerStage(
   tenant: string,
   controller: AgentTowerStageController,
 ): void {
-  if (keepalive && typeof controller.park === "function") {
+  if (
+    keepalive &&
+    typeof controller.park === "function" &&
+    (typeof controller.canPark !== "function" || controller.canPark())
+  ) {
     keepalive.park(tenant, controller);
   } else {
     controller.dispose();

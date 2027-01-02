@@ -128,11 +128,15 @@ export function nextApprovalKey(e: KeyboardEvent) {
 function litWindows(day: Day) {
   return day === "night" || day === "dusk";
 }
-function slotStateSignature(plan: Plan): string {
+function planVisualSignature(plan: Plan): string {
   let out = "";
   for (let i = 0; i < plan.slots.length; i++) {
     const s = plan.slots[i]!;
-    out += `${s.key}:${s.state}:${s.decision ?? ""}:${s.figure ?? ""}|`;
+    out += `${s.key}:${s.state}:${s.decision ?? ""}:${s.figure ?? ""}:${s.outfit}|`;
+  }
+  for (let i = 0; i < plan.suites.length; i++) {
+    const suite = plan.suites[i]!;
+    out += `r:${suite.id}:${suite.title}:${suite.state}|`;
   }
   return out;
 }
@@ -205,12 +209,14 @@ export class AgentTowerStageController {
   private scratchProjScreen = new T.Matrix4();
   private crewFloorVisible = (f: number) =>
     !!this.world?.tower.floors[f]?.visible;
+  private crewIsBowing = (key: string) => this.cues.hasBow(key);
   private scratchCrewOptions = {
     hover: null as string | null,
     detail: false,
     onlyKey: null as string | null,
     frustum: this.scratchFrustum,
     floorVisible: this.crewFloorVisible,
+    isBowing: this.crewIsBowing,
     cameraPosition: undefined as T.Vector3 | undefined,
   };
 
@@ -327,11 +333,6 @@ export class AgentTowerStageController {
       if (this.closed || this.parked || this.lost || !this.renderer) return;
       this.shadersWarmed = true;
       this.backdrop.warmup(this.renderer, this.scene, this.camera.current);
-      if (typeof this.renderer.compileAsync === "function") {
-        void this.renderer
-          .compileAsync(this.scene, this.camera.current)
-          .catch(() => {});
-      }
     };
     if (typeof window.requestIdleCallback === "function") {
       this.warmupUsesIdle = true;
@@ -415,7 +416,7 @@ export class AgentTowerStageController {
       // Cache HTML measurements on resize, never force layout in the render loop.
       this.measureControls();
       this.pinOverlay.recordResize(entries);
-      this.power.invalidate();
+      this.power.wake();
     });
     this.resize.observe(host);
     if (typeof IntersectionObserver !== "undefined") {
@@ -429,6 +430,14 @@ export class AgentTowerStageController {
   }
 
   /**
+   * Whether this stage holds a healthy WebGL2 context eligible to park across
+   * in-studio view switches. Closed or context-lost controllers must be disposed.
+   */
+  canPark(): boolean {
+    return !this.closed && !this.lost;
+  }
+
+  /**
    * Suspend the live 3D stage at 0 FPS when switching to 2D views inside
    * `/studio` while keeping the WebGL2 context, PMREM, shaders, and Crew warm.
    */
@@ -436,6 +445,8 @@ export class AgentTowerStageController {
     if (this.closed || this.parked) return;
     this.parked = true;
     this.cancelWarmup();
+    window.clearTimeout(this.recovery);
+    this.recovery = undefined;
     this.cancelDrag();
     this.power.show(false);
     this.abort.abort();
@@ -455,10 +466,11 @@ export class AgentTowerStageController {
 
   /**
    * Reattach a parked 3D stage onto a newly mounted Tower host with zero
-   * WebGL context recreation or shader recompilation.
+   * WebGL context recreation or shader recompilation. Returns `false` if the
+   * stage was disposed or lost its WebGL context so callers create a fresh one.
    */
-  attach(newHost: HTMLDivElement, newEvents: Events) {
-    if (this.closed) return;
+  attach(newHost: HTMLDivElement, newEvents: Events): boolean {
+    if (this.closed || this.lost) return false;
     this.parked = false;
     this.host = newHost;
     this.events = newEvents;
@@ -468,6 +480,8 @@ export class AgentTowerStageController {
     this.bindDom();
     this.power.interact();
     this.scheduleWarmup();
+    newEvents.loading?.(this.world?.crew.progress() ?? { loaded: 0, total: 0 });
+    return true;
   }
 
   private cancelDrag() {
@@ -534,7 +548,8 @@ export class AgentTowerStageController {
     };
     this.renderer!.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
     this.renderer!.setSize(w, h, false);
-    this.power.invalidate();
+    // setSize() clears the WebGL drawing buffer; always repaint even from still.
+    this.power.wake();
   };
   private measureControls() {
     if (!this.state?.controls?.length) {
@@ -597,7 +612,7 @@ export class AgentTowerStageController {
       this.camera.reset(input.focus);
       this.shadowDirty = true;
     }
-    const nextSlotSig = slotStateSignature(input.plan);
+    const nextSlotSig = planVisualSignature(input.plan);
     const slotStateChanged =
       old !== undefined && nextSlotSig !== this.lastSlotSig;
     this.lastSlotSig = nextSlotSig;
@@ -613,14 +628,20 @@ export class AgentTowerStageController {
       modeChanged ||
       stowedChanged ||
       old?.selected !== input.selected ||
+      old?.online !== input.online ||
+      old?.perspective !== input.perspective ||
       old?.pocket?.closeup !== input.pocket?.closeup ||
+      old?.pocket?.figure !== input.pocket?.figure ||
       old?.day !== input.day ||
       old?.quota !== input.quota;
     this.power.invalidate(input.reduce);
-    if (urgentVisualChange && !input.reduce) {
-      this.power.wake();
-    } else if (visualRebuild && input.reduce) {
-      this.power.wake();
+    if (urgentVisualChange) {
+      if (slotStateChanged && !input.reduce) {
+        // Keep the loop live briefly so pose slerps and chair turns converge.
+        this.power.interact(1200);
+      } else {
+        this.power.wake();
+      }
     }
     if (modeChanged || stowedChanged || visualRebuild) this.shadowDirty = true;
     this.pendingData ||= old?.plan !== input.plan || modeChanged;
@@ -689,9 +710,24 @@ export class AgentTowerStageController {
     const weather = environment(outside, plan, theme, season, night);
     const invalidate = () => {
       this.shadowDirty = true;
-      this.power.invalidate();
+      this.power.wake();
     };
     const tower = buildTower(shell, plan, theme, simple, w.screens, invalidate);
+    const activeFloor =
+      input.pocket?.closeup === "cabinet"
+        ? 1
+        : input.pocket?.closeup === "desk"
+          ? (w.crew.people.get(input.selected ?? "")?.slot.floor ??
+            input.focus.floor)
+          : input.focus.floor;
+    if (activeFloor !== null) {
+      tower.floors.forEach((g, i) => {
+        if (i > activeFloor) {
+          g.scale.y = 0;
+          g.visible = false;
+        }
+      });
+    }
     w.outside = outside;
     w.shell = shell;
     w.weather = weather;
@@ -721,7 +757,7 @@ export class AgentTowerStageController {
     const weather = environment(outside, plan, theme, season, night);
     const invalidate = () => {
       this.shadowDirty = true;
-      this.power.invalidate();
+      this.power.wake();
     };
     const tower = buildTower(shell, plan, theme, simple, screens, invalidate);
     const figureCache = (this.figureCache ??= acquireSharedFigureCache());
@@ -732,7 +768,7 @@ export class AgentTowerStageController {
       screens,
       plan,
       invalidate,
-      this.events.loading,
+      (progress) => this.events.loading?.(progress),
       figureCache,
       input.characterMode ?? "bots",
     );
@@ -747,7 +783,7 @@ export class AgentTowerStageController {
       floorFigurines: new FloorDeskFigurines(figureCache, invalidate),
       outside,
       screens,
-      effects: new Effects(root, () => this.power.invalidate()),
+      effects: new Effects(root, () => this.power.wake()),
       structureSignature: plan.structureSignature,
       simple,
       theme,
@@ -1095,8 +1131,15 @@ export class AgentTowerStageController {
       // Pull plaques back towards the lintel as the camera tilts into a suite.
       const z =
         focus.floor === null ? plan.depth / 2 + 0.36 : -plan.depth / 2 + 0.5;
-      sign.position.z +=
-        (z - sign.position.z) * (reduce ? 1 : 1 - Math.exp(-dt * 11));
+      if (Math.abs(z - sign.position.z) > 0.004) {
+        sign.position.z +=
+          (z - sign.position.z) * (reduce ? 1 : 1 - Math.exp(-dt * 11));
+        if (Math.abs(z - sign.position.z) <= 0.004) {
+          sign.position.z = z;
+        } else {
+          peeling = true;
+        }
+      }
       sign.scale.setScalar(id === focus.room ? 1.08 : 1);
     }
     world.weather.value = t;
@@ -1153,7 +1196,14 @@ export class AgentTowerStageController {
       !!effects.current ||
       this.cues.active ||
       skyDelta > 0.005;
-    this.power.setBusy(busy);
+    let hasActiveAlerts = false;
+    for (let i = 0; i < plan.slots.length; i++) {
+      if (plan.slots[i]!.state === "needs_you") {
+        hasActiveAlerts = true;
+        break;
+      }
+    }
+    this.power.setBusy(busy, !hasActiveAlerts);
     this.tether(detail ? null : (this.hover ?? selected));
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
@@ -1194,8 +1244,7 @@ export class AgentTowerStageController {
   highlight(key: string | null) {
     if (key === this.hover) return;
     this.hover = key;
-    this.power.invalidate();
-    if (!this.state?.reduce) this.power.wake();
+    this.power.wake();
   }
   interact() {
     this.power.interact();

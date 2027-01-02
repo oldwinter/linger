@@ -427,6 +427,9 @@ export function StudioMicroOffice({
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(scheduleMeasure);
       observer.observe(container);
+      for (const node of cardNodesRef.current.values()) {
+        observer.observe(node);
+      }
     }
     window.addEventListener("resize", scheduleMeasure);
     return () => {
