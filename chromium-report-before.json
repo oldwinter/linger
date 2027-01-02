@@ -1,0 +1,438 @@
+{
+  "phase": "before",
+  "gitRef": "oldwinter/main",
+  "externalRequests": 0,
+  "externalUrls": [],
+  "totalPageErrors": 76,
+  "matrixRuns": 16,
+  "results": [
+    {
+      "caseId": "P1-1",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object"
+      ],
+      "details": {
+        "maximizeTitle": "restore",
+        "maximizeAria": "restore",
+        "isRestoreIcon": true,
+        "langAttr": "   "
+      },
+      "screenshots": [
+        "p1-1-titlebar-before-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: host.includes is not a function"
+      ],
+      "details": {
+        "addressesText": "https://mac.tailnet.ts.net:48210 · https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "482 910",
+        "pinRowHidden": false,
+        "copyPinHidden": false,
+        "copyPinDisabled": false,
+        "customHostValue": "mac.tailnet.ts.net",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": [
+        "p1-2-mobile-companion-before-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'state')",
+        "TypeError: Cannot read properties of null (reading 'state')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')"
+      ],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "Step 1 of 3",
+          "settingsHidden": true
+        },
+        "byok": {
+          "byokStatus": "",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "Send diagnostics to h.local?",
+          "sendLead": "",
+          "sendFilesHidden": false,
+          "sendFilesHeight": 18,
+          "sendPrimary": "",
+          "sendClose": ""
+        }
+      },
+      "screenshots": [
+        "p1-3-setup-wizard-before-en-light.png",
+        "p1-3-setup-send-before-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: (label || \"A\").trim is not a function",
+        "TypeError: (radio.city || \"\").trim is not a function"
+      ],
+      "details": {
+        "drop": {
+          "titles": [],
+          "names": [],
+          "avatars": [],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "Drop to hand off",
+          "radioCardHidden": true,
+          "radioCity": "",
+          "radioCityHidden": false,
+          "radioStation": ""
+        }
+      },
+      "screenshots": [
+        "p1-4-hud-island-drop-before-en-light.png",
+        "p1-4-hud-island-before-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object"
+      ],
+      "details": {
+        "maximizeTitle": "restore",
+        "maximizeAria": "restore",
+        "isRestoreIcon": true,
+        "langAttr": "   "
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: host.includes is not a function"
+      ],
+      "details": {
+        "addressesText": "https://mac.tailnet.ts.net:48210 · https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "482 910",
+        "pinRowHidden": false,
+        "copyPinHidden": false,
+        "copyPinDisabled": false,
+        "customHostValue": "mac.tailnet.ts.net",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'state')",
+        "TypeError: Cannot read properties of null (reading 'state')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')"
+      ],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "Step 1 of 3",
+          "settingsHidden": true
+        },
+        "byok": {
+          "byokStatus": "",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "Send diagnostics to h.local?",
+          "sendLead": "",
+          "sendFilesHidden": false,
+          "sendFilesHeight": 18,
+          "sendPrimary": "",
+          "sendClose": ""
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: (label || \"A\").trim is not a function",
+        "TypeError: (radio.city || \"\").trim is not a function"
+      ],
+      "details": {
+        "drop": {
+          "titles": [],
+          "names": [],
+          "avatars": [],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "Drop to hand off",
+          "radioCardHidden": true,
+          "radioCity": "",
+          "radioCityHidden": false,
+          "radioStation": ""
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object"
+      ],
+      "details": {
+        "maximizeTitle": "restore",
+        "maximizeAria": "restore",
+        "isRestoreIcon": true,
+        "langAttr": "   "
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: host.includes is not a function"
+      ],
+      "details": {
+        "addressesText": "https://mac.tailnet.ts.net:48210 · https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "482 910",
+        "pinRowHidden": false,
+        "copyPinHidden": false,
+        "copyPinDisabled": false,
+        "customHostValue": "mac.tailnet.ts.net",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'state')",
+        "TypeError: Cannot read properties of null (reading 'state')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')"
+      ],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "第 1 步，共 3 步",
+          "settingsHidden": true
+        },
+        "byok": {
+          "byokStatus": "",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "将诊断信息发送到 h.local？",
+          "sendLead": "",
+          "sendFilesHidden": false,
+          "sendFilesHeight": 18,
+          "sendPrimary": "",
+          "sendClose": ""
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [
+        "TypeError: (label || \"A\").trim is not a function",
+        "TypeError: (radio.city || \"\").trim is not a function"
+      ],
+      "details": {
+        "drop": {
+          "titles": [],
+          "names": [],
+          "avatars": [],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "松手即可交给 Agent",
+          "radioCardHidden": true,
+          "radioCity": "",
+          "radioCityHidden": false,
+          "radioStation": ""
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object",
+        "TypeError: Cannot convert undefined or null to object"
+      ],
+      "details": {
+        "maximizeTitle": "restore",
+        "maximizeAria": "restore",
+        "isRestoreIcon": true,
+        "langAttr": "   "
+      },
+      "screenshots": [
+        "p1-1-titlebar-before-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: host.includes is not a function"
+      ],
+      "details": {
+        "addressesText": "https://mac.tailnet.ts.net:48210 · https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "482 910",
+        "pinRowHidden": false,
+        "copyPinHidden": false,
+        "copyPinDisabled": false,
+        "customHostValue": "mac.tailnet.ts.net",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": [
+        "p1-2-mobile-companion-before-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'state')",
+        "TypeError: Cannot read properties of null (reading 'state')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading 'length')"
+      ],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "第 1 步，共 3 步",
+          "settingsHidden": true
+        },
+        "byok": {
+          "byokStatus": "",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "将诊断信息发送到 h.local？",
+          "sendLead": "",
+          "sendFilesHidden": false,
+          "sendFilesHeight": 18,
+          "sendPrimary": "",
+          "sendClose": ""
+        }
+      },
+      "screenshots": [
+        "p1-3-setup-wizard-before-zh-CN-dark.png",
+        "p1-3-setup-send-before-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [
+        "TypeError: (label || \"A\").trim is not a function",
+        "TypeError: (radio.city || \"\").trim is not a function"
+      ],
+      "details": {
+        "drop": {
+          "titles": [],
+          "names": [],
+          "avatars": [],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "松手即可交给 Agent",
+          "radioCardHidden": true,
+          "radioCity": "",
+          "radioCityHidden": false,
+          "radioStation": ""
+        }
+      },
+      "screenshots": [
+        "p1-4-hud-island-drop-before-zh-CN-dark.png",
+        "p1-4-hud-island-before-zh-CN-dark.png"
+      ]
+    }
+  ]
+}

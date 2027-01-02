@@ -1,0 +1,394 @@
+{
+  "phase": "after",
+  "gitRef": "WORKING_TREE",
+  "externalRequests": 0,
+  "externalUrls": [],
+  "totalPageErrors": 0,
+  "matrixRuns": 16,
+  "results": [
+    {
+      "caseId": "P1-1",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "maximizeTitle": "Restore",
+        "maximizeAria": "Restore",
+        "isRestoreIcon": true,
+        "langAttr": "en"
+      },
+      "screenshots": [
+        "p1-1-titlebar-after-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "addressesText": "https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "",
+        "pinRowHidden": true,
+        "copyPinHidden": true,
+        "copyPinDisabled": true,
+        "customHostValue": "",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": [
+        "p1-2-mobile-companion-after-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "Step 2 of 3",
+          "settingsHidden": false
+        },
+        "byok": {
+          "byokStatus": "LingerX did not answer.",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "Send diagnostics to h.local?",
+          "sendLead": "0 files, 1 KB: logs and settings of this app and of LingerX on this computer. Passwords, tokens, keys and your home folder path are removed first; credential files and your data are never included. Only the people who run h.local can read the report.",
+          "sendFilesHidden": true,
+          "sendFilesHeight": 0,
+          "sendPrimary": "Send",
+          "sendClose": "Cancel"
+        }
+      },
+      "screenshots": [
+        "p1-3-setup-wizard-after-en-light.png",
+        "p1-3-setup-send-after-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "en",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "drop": {
+          "titles": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "names": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "avatars": [
+            "A",
+            "A",
+            "S"
+          ],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "Local Ambient",
+          "radioCardHidden": false,
+          "radioCity": "Local Ambient",
+          "radioCityHidden": true,
+          "radioStation": "Local Ambient"
+        }
+      },
+      "screenshots": [
+        "p1-4-hud-island-drop-after-en-light.png",
+        "p1-4-hud-island-after-en-light.png"
+      ]
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "maximizeTitle": "Restore",
+        "maximizeAria": "Restore",
+        "isRestoreIcon": true,
+        "langAttr": "en"
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "addressesText": "https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "",
+        "pinRowHidden": true,
+        "copyPinHidden": true,
+        "copyPinDisabled": true,
+        "customHostValue": "",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "Step 2 of 3",
+          "settingsHidden": false
+        },
+        "byok": {
+          "byokStatus": "LingerX did not answer.",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "Send diagnostics to h.local?",
+          "sendLead": "0 files, 1 KB: logs and settings of this app and of LingerX on this computer. Passwords, tokens, keys and your home folder path are removed first; credential files and your data are never included. Only the people who run h.local can read the report.",
+          "sendFilesHidden": true,
+          "sendFilesHeight": 0,
+          "sendPrimary": "Send",
+          "sendClose": "Cancel"
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "en",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "drop": {
+          "titles": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "names": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "avatars": [
+            "A",
+            "A",
+            "S"
+          ],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "Local Ambient",
+          "radioCardHidden": false,
+          "radioCity": "Local Ambient",
+          "radioCityHidden": true,
+          "radioStation": "Local Ambient"
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "maximizeTitle": "还原",
+        "maximizeAria": "还原",
+        "isRestoreIcon": true,
+        "langAttr": "zh-CN"
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "addressesText": "https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "",
+        "pinRowHidden": true,
+        "copyPinHidden": true,
+        "copyPinDisabled": true,
+        "customHostValue": "",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "第 2 步，共 3 步",
+          "settingsHidden": false
+        },
+        "byok": {
+          "byokStatus": "LingerX 没有响应。",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "将诊断信息发送到 h.local？",
+          "sendLead": "0 个文件，共 1 KB：这个应用和这台电脑上 LingerX 的日志与设置。密码、令牌、密钥和你的主文件夹路径会先被移除；凭据文件和你的数据永远不会包含在内。只有运营 h.local 的人员能读取这份报告。",
+          "sendFilesHidden": true,
+          "sendFilesHeight": 0,
+          "sendPrimary": "发送",
+          "sendClose": "取消"
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "zh-CN",
+      "theme": "light",
+      "pageErrors": [],
+      "details": {
+        "drop": {
+          "titles": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "names": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "avatars": [
+            "A",
+            "A",
+            "S"
+          ],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "本地氛围声景",
+          "radioCardHidden": false,
+          "radioCity": "本地氛围声景",
+          "radioCityHidden": true,
+          "radioStation": "本地氛围声景"
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "caseId": "P1-1",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "maximizeTitle": "还原",
+        "maximizeAria": "还原",
+        "isRestoreIcon": true,
+        "langAttr": "zh-CN"
+      },
+      "screenshots": [
+        "p1-1-titlebar-after-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-2",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "addressesText": "https://192.168.1.42:48210 · https://100.64.12.8:48210",
+        "pinText": "",
+        "pinRowHidden": true,
+        "copyPinHidden": true,
+        "copyPinDisabled": true,
+        "customHostValue": "",
+        "toggleDisabled": false,
+        "refreshDisabled": false
+      },
+      "screenshots": [
+        "p1-2-mobile-companion-after-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-3",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "wizard": {
+          "stage": "settings",
+          "stepLabel": "第 2 步，共 3 步",
+          "settingsHidden": false
+        },
+        "byok": {
+          "byokStatus": "LingerX 没有响应。",
+          "canGoBack": true
+        },
+        "sendModal": {
+          "sendModalHidden": false,
+          "sendTitle": "将诊断信息发送到 h.local？",
+          "sendLead": "0 个文件，共 1 KB：这个应用和这台电脑上 LingerX 的日志与设置。密码、令牌、密钥和你的主文件夹路径会先被移除；凭据文件和你的数据永远不会包含在内。只有运营 h.local 的人员能读取这份报告。",
+          "sendFilesHidden": true,
+          "sendFilesHeight": 0,
+          "sendPrimary": "发送",
+          "sendClose": "取消"
+        }
+      },
+      "screenshots": [
+        "p1-3-setup-wizard-after-zh-CN-dark.png",
+        "p1-3-setup-send-after-zh-CN-dark.png"
+      ]
+    },
+    {
+      "caseId": "P1-4",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "pageErrors": [],
+      "details": {
+        "drop": {
+          "titles": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "names": [
+            "Another Me",
+            "Another Me",
+            "Studio"
+          ],
+          "avatars": [
+            "A",
+            "A",
+            "S"
+          ],
+          "dropPanelHidden": false
+        },
+        "radio": {
+          "pillPrimary": "本地氛围声景",
+          "radioCardHidden": false,
+          "radioCity": "本地氛围声景",
+          "radioCityHidden": true,
+          "radioStation": "本地氛围声景"
+        }
+      },
+      "screenshots": [
+        "p1-4-hud-island-drop-after-zh-CN-dark.png",
+        "p1-4-hud-island-after-zh-CN-dark.png"
+      ]
+    }
+  ]
+}
