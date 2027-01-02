@@ -89,25 +89,54 @@ script in front of the page's own, with the messages in a JSON block. -->
     return true;
   };
   const cloneMessageCatalog = (messages) => {
-    const clean = Object.create(null);
-    for (const key of Object.keys(messages)) {
-      if (FORBIDDEN_CATALOG_KEYS.has(key)) continue;
-      const entry = messages[key];
-      const language = canonicalBcp47Tag(entry[0]);
-      const source = entry[1];
-      if (typeof source === "string") {
-        clean[key] = [language, source];
-      } else {
-        const pluralClean = Object.create(null);
-        for (const form of Object.keys(source)) {
-          if (!FORBIDDEN_CATALOG_KEYS.has(form)) {
-            pluralClean[form] = source[form];
-          }
+    if (!isPlainMessageObject(messages)) return null;
+    try {
+      for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+          return null;
         }
-        clean[key] = [language, pluralClean];
       }
+      const keys = Object.keys(messages);
+      if (keys.length === 0) return null;
+      const clean = Object.create(null);
+      for (const key of keys) {
+        if (FORBIDDEN_CATALOG_KEYS.has(key)) return null;
+        const entry = messages[key];
+        if (!Array.isArray(entry) || entry.length < 2) return null;
+        const language = canonicalBcp47Tag(entry[0]);
+        if (!language) return null;
+        const source = entry[1];
+        if (typeof source === "string") {
+          clean[key] = [language, source];
+        } else if (isPlainMessageObject(source)) {
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+              return null;
+            }
+          }
+          const forms = Object.keys(source);
+          if (forms.length === 0) return null;
+          const pluralClean = Object.create(null);
+          for (const form of forms) {
+            if (FORBIDDEN_CATALOG_KEYS.has(form)) return null;
+            const text = source[form];
+            if (typeof text !== "string") return null;
+            pluralClean[form] = text;
+          }
+          clean[key] = [language, pluralClean];
+        } else {
+          return null;
+        }
+      }
+      for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(clean, requiredKey)) {
+          return null;
+        }
+      }
+      return clean;
+    } catch {
+      return null;
     }
-    return clean;
   };
   // A message's text in the language it resolved to, its plural form picked
   // by `count`.
@@ -203,16 +232,25 @@ script in front of the page's own, with the messages in a JSON block. -->
         el.setAttribute(attribute, t(el.getAttribute(`data-t-${attribute}`)));
   };
   const renderStaticMessages = (payload) => {
-    if (
-      !isPlainMessageObject(payload) ||
-      !isValidBcp47Tag(payload.language) ||
-      !isValidMessageCatalog(payload.messages)
-    ) {
+    if (!isPlainMessageObject(payload)) {
       return false;
     }
-    const language = canonicalBcp47Tag(payload.language);
+    let language;
+    let cleanMessages;
+    try {
+      language = canonicalBcp47Tag(payload.language);
+      if (!language || !isValidMessageCatalog(payload.messages)) {
+        return false;
+      }
+      cleanMessages = cloneMessageCatalog(payload.messages);
+    } catch {
+      return false;
+    }
+    if (!cleanMessages) {
+      return false;
+    }
     MESSAGES.language = language;
-    MESSAGES.messages = cloneMessageCatalog(payload.messages);
+    MESSAGES.messages = cleanMessages;
     document.documentElement.lang = language;
     applyStaticDomMessages();
     return true;

@@ -512,25 +512,54 @@
           return true;
         };
         const cloneMessageCatalog = (messages) => {
-          const clean = Object.create(null);
-          for (const key of Object.keys(messages)) {
-            if (FORBIDDEN_CATALOG_KEYS.has(key)) continue;
-            const entry = messages[key];
-            const language = canonicalBcp47Tag(entry[0]);
-            const source = entry[1];
-            if (typeof source === "string") {
-              clean[key] = [language, source];
-            } else {
-              const pluralClean = Object.create(null);
-              for (const form of Object.keys(source)) {
-                if (!FORBIDDEN_CATALOG_KEYS.has(form)) {
-                  pluralClean[form] = source[form];
-                }
+          if (!isPlainObject(messages)) return null;
+          try {
+            for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+              if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+                return null;
               }
-              clean[key] = [language, pluralClean];
             }
+            const keys = Object.keys(messages);
+            if (keys.length === 0) return null;
+            const clean = Object.create(null);
+            for (const key of keys) {
+              if (FORBIDDEN_CATALOG_KEYS.has(key)) return null;
+              const entry = messages[key];
+              if (!Array.isArray(entry) || entry.length < 2) return null;
+              const language = canonicalBcp47Tag(entry[0]);
+              if (!language) return null;
+              const source = entry[1];
+              if (typeof source === "string") {
+                clean[key] = [language, source];
+              } else if (isPlainObject(source)) {
+                for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+                  if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+                    return null;
+                  }
+                }
+                const forms = Object.keys(source);
+                if (forms.length === 0) return null;
+                const pluralClean = Object.create(null);
+                for (const form of forms) {
+                  if (FORBIDDEN_CATALOG_KEYS.has(form)) return null;
+                  const text = source[form];
+                  if (typeof text !== "string") return null;
+                  pluralClean[form] = text;
+                }
+                clean[key] = [language, pluralClean];
+              } else {
+                return null;
+              }
+            }
+            for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+              if (!Object.prototype.hasOwnProperty.call(clean, requiredKey)) {
+                return null;
+              }
+            }
+            return clean;
+          } catch {
+            return null;
           }
-          return clean;
         };
 
         const fillFallback = (template, values, language = "en") => {
@@ -568,14 +597,15 @@
               return fillFallback(source, values, entryLanguage);
             }
             if (isPlainObject(source)) {
+              const countValue = hasOwnKey(values, "count")
+                ? values.count
+                : undefined;
               let plural = "other";
               try {
-                plural = new Intl.PluralRules(entryLanguage).select(
-                  values?.count,
-                );
+                plural = new Intl.PluralRules(entryLanguage).select(countValue);
               } catch {
                 try {
-                  plural = new Intl.PluralRules("en").select(values?.count);
+                  plural = new Intl.PluralRules("en").select(countValue);
                 } catch {
                   plural = "other";
                 }
@@ -822,17 +852,23 @@
             }
             return;
           }
-          if (
-            !isPlainObject(payload) ||
-            !isValidMessageCatalog(payload.messages)
-          ) {
+          if (!isPlainObject(payload)) {
             return;
           }
-          const language = canonicalBcp47Tag(payload.language);
-          if (!language) {
+          let language;
+          let cleanMessages;
+          try {
+            language = canonicalBcp47Tag(payload.language);
+            if (!language || !isValidMessageCatalog(payload.messages)) {
+              return;
+            }
+            cleanMessages = cloneMessageCatalog(payload.messages);
+          } catch {
             return;
           }
-          const cleanMessages = cloneMessageCatalog(payload.messages);
+          if (!cleanMessages) {
+            return;
+          }
           if (messagesState) {
             messagesState.language = language;
             messagesState.messages = cleanMessages;

@@ -728,6 +728,23 @@ describe("#3710 global dictation capsule BCP-47 and non-empty catalog hardening"
       ).not.toThrow();
     }
 
+    // Hostile TOCTOU getter on messages (passes validation read, throws on clone read)
+    // leaves standalone language and DOM completely unchanged.
+    page.pushState(samplePayload({ expanded: false }));
+    let getterReads = 0;
+    const throwingPayload: Record<string, unknown> = { language: "zh-CN" };
+    Object.defineProperty(throwingPayload, "messages", {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        if (getterReads === 1) return validZh;
+        throw new Error("boom");
+      },
+    });
+    expect(() => page.pushRawLanguage(throwingPayload)).not.toThrow();
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+
     // Valid full catalogs switch cleanly in both directions.
     page.pushState(samplePayload({ expanded: false }));
     page.pushRawLanguage({ language: "zh-CN", messages: validZh });

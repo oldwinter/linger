@@ -3011,6 +3011,19 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
           url: "https://api.example.com/v1/models",
           models: [{ id: "gpt-4o", name: null }],
         },
+        // Malformed contextWindow values on byokModels entries must also be rejected cleanly.
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [
+            { id: "gpt-4o", contextWindow: { toString: null, valueOf: null } },
+          ],
+        },
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [{ id: "gpt-4o", contextWindow: Number.POSITIVE_INFINITY }],
+        },
       ]) {
         mounted.run.mockResolvedValueOnce({
           ...base,
@@ -3024,9 +3037,23 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
           expect($("byok-model-note").textContent).toBe(expectedNoAnswer),
         );
         expect($("byok-model-toggle").hidden).toBe(true);
+        expect(document.body.textContent).not.toContain("InfinityM");
         // Typing into the model filter input must never throw item.name.toLowerCase TypeError.
         expect(() => setField("byok-model", "gpt")).not.toThrow();
       }
+
+      // Non-terminal byokCheck ({ state: "checking" }) in welcome simpleByok unlocks #byok-test cleanly.
+      setField("byok-model", "gpt-4o");
+      mounted.run.mockResolvedValueOnce({
+        ...base,
+        localServer: {
+          ...base.localServer,
+          byokCheck: { state: "checking" },
+        },
+      } as unknown as SetupState);
+      button("byok-test").click();
+      await vi.waitFor(() => expect(button("byok-test").disabled).toBe(false));
+      expect($("byok-status").textContent).toContain(expectedNoAnswer);
 
       // Reject non-string byokModels entry name in live pushed state too, then accept valid models & filter cleanly.
       const pushRaw = mounted.push as unknown as (value: unknown) => void;
@@ -3198,6 +3225,93 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
             },
           },
         },
+        // Hostile quantFidelity object & non-finite / hostile numeric fields & reasons.
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: "Qwen 3",
+                  quant: "Q4",
+                  quantFidelity: { toString: null, valueOf: null },
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: true,
+                },
+              ],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: "Qwen 3",
+                  quant: "Q4",
+                  downloadBytes: { toString: null, valueOf: null },
+                  memoryBytes: 12 * GB,
+                  fits: true,
+                },
+              ],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: "Qwen 3",
+                  quant: "Q4",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: Infinity,
+                  diskBytes: { toString: null, valueOf: null },
+                  quality: Number.NaN,
+                  decodeTokS: { toString: null, valueOf: null },
+                  contextTokens: Infinity,
+                  needsMemoryBytes: { toString: null, valueOf: null },
+                  hostRamBytes: { toString: null, valueOf: null },
+                  baselineComparison: {
+                    referenceQuant: "Q4_K_M",
+                    downloadSavedBytes: { toString: null, valueOf: null },
+                    memorySavedBytes: 1 * GB,
+                    contextDeltaTokens: 0,
+                  },
+                  fits: true,
+                },
+              ],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...held,
+              reasons: [
+                {
+                  code: "free-memory-required",
+                  freeBytes: { toString: null, valueOf: null },
+                  requiredBytes: 12 * GB,
+                },
+              ],
+            },
+          },
+        },
       ];
 
       for (const bad of badLocalModelPayloads) {
@@ -3215,47 +3329,124 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
       expect(stage()).toBe("settings");
       expect($("local-model-name").textContent).toBe("qwen3-8b");
 
-      // Direct unit check on defensive helpers in setup.html against hostile coercion objects.
-      const scriptMatch = /<script>([\s\S]*?)<\/script>/u.exec(rawPage);
-      expect(scriptMatch).not.toBeNull();
-      const safeCoercionProbe = new Function(`
-        const safeString = (value) => {
-          if (typeof value === "string") return value;
-          if (value === null || value === undefined || typeof value === "symbol")
-            return String(value);
-          try {
-            return String(value);
-          } catch {
-            return "";
-          }
-        };
-        const esc = (value) =>
-          safeString(value).replace(
-            /[&<>"]/g,
-            (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
-          );
-        return { safeString, esc };
-      `)() as {
-        safeString: (value: unknown) => string;
-        esc: (value: unknown) => string;
-      };
-      for (const hostile of [
-        { toString: null },
+      // Valid string prototype-key quantFidelity / family / sourceOrg plus HTML special characters
+      // flow through real quantFidelityText, resolveModelLogo, and esc() in mounted setup.html.
+      const xssText = '<img src=x onerror="alert(1)">';
+      expect(() =>
+        pushRaw({
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              model: {
+                name: xssText,
+                library: "custom-model:q4",
+                downloadBytes: 6 * GB,
+                diskBytes: 8 * GB,
+                memoryBytes: 12 * GB,
+              },
+              models: [
+                {
+                  library: "custom-model:q4",
+                  name: xssText,
+                  displayName: xssText,
+                  publisher: xssText,
+                  quant: "Q4",
+                  quantFidelity: "constructor",
+                  family: "constructor",
+                  sourceOrg: "__proto__",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: true,
+                  recommended: true,
+                },
+                {
+                  library: "custom-model:q8",
+                  name: "Custom Model Q8",
+                  quant: "Q8",
+                  quantFidelity: "toString",
+                  family: "toString",
+                  sourceOrg: "constructor",
+                  downloadBytes: 8 * GB,
+                  memoryBytes: 14 * GB,
+                  fits: true,
+                },
+              ],
+            },
+          },
+        }),
+      ).not.toThrow();
+      expect($("local-model-name").textContent).toBe(xssText);
+      expect($("local-model-icon").dataset.brand).toBe("default");
+      expect(document.querySelectorAll("img[onerror]").length).toBe(0);
+
+      // TOCTOU getters that pass initial validation and yield hostile coercion objects on render
+      // drive real safeString / esc / resolveModelLogo / quantFidelityText / size paths cleanly.
+      const hostileCoercionValues: unknown[] = [
         { toString: null, valueOf: null },
         Object.create(null),
-        Symbol("setup"),
-      ]) {
-        expect(() => safeCoercionProbe.esc(hostile)).not.toThrow();
+      ];
+      for (const hostile of hostileCoercionValues) {
+        let libraryReads = 0;
+        let fidelityReads = 0;
+        let downloadReads = 0;
+        const toctouOption: Record<string, unknown> = {
+          name: "Hostile Coercion Model",
+          quant: "Q4",
+          memoryBytes: 12 * GB,
+          fits: true,
+          recommended: true,
+        };
+        Object.defineProperty(toctouOption, "library", {
+          enumerable: true,
+          get() {
+            libraryReads += 1;
+            return libraryReads === 1 ? "qwen3:8b" : hostile;
+          },
+        });
+        Object.defineProperty(toctouOption, "quantFidelity", {
+          enumerable: true,
+          get() {
+            fidelityReads += 1;
+            return fidelityReads === 1 ? "balanced" : hostile;
+          },
+        });
+        Object.defineProperty(toctouOption, "downloadBytes", {
+          enumerable: true,
+          get() {
+            downloadReads += 1;
+            return downloadReads === 1 ? 6 * GB : hostile;
+          },
+        });
+        expect(() =>
+          pushRaw({
+            ...base,
+            localServer: {
+              ...base.localServer,
+              localModels: {
+                ...capable,
+                model: {
+                  name: "Hostile Coercion Model",
+                  library: "qwen3:8b",
+                  downloadBytes: 6 * GB,
+                  diskBytes: 8 * GB,
+                  memoryBytes: 12 * GB,
+                },
+                models: [toctouOption],
+              },
+            },
+          }),
+        ).not.toThrow();
+        expect(libraryReads).toBeGreaterThan(1);
+        expect(fidelityReads).toBeGreaterThan(1);
+        expect(downloadReads).toBeGreaterThan(1);
       }
-      expect(rawPage).toContain("const isValidLocalModelEntry");
-      expect(rawPage).toContain("const safeString =");
-      expect(rawPage).toContain("safeString(option.library");
-      expect(rawPage).toContain("safeString(value).replace");
     },
   );
 
   it.each(["en", "zh-CN"] as const)(
-    "guards malformed localServer.byokCheck without throwing on click or interval ticks or leaving an empty toast (%s)",
+    "sanitizes malformed localServer.byokCheck without stalling install or reopening, rejects non-terminal checking, and guards non-finite byokModels contextWindow (%s)",
     async (language) => {
       vi.useFakeTimers();
       try {
@@ -3267,8 +3458,46 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
             signIn: { runtime: "codex", state: "required" },
           },
         };
-        const mounted = await openPage(signInBase, "installing", language);
+        // Reopening setup with a malformed byokCheck (Infinity contextWindow) must still show() and render cleanly.
+        const mounted = await openPage(
+          {
+            ...signInBase,
+            localServer: {
+              ...signInBase.localServer,
+              byokCheck: {
+                state: "ready",
+                protocol: "anthropic",
+                modelId: "claude-sonnet-4-6",
+                contextWindow: Number.POSITIVE_INFINITY,
+                url: "https://api.anthropic.com/v1/messages",
+              },
+            },
+          } as unknown as SetupState,
+          "installing",
+          language,
+        );
         const pushRaw = mounted.push as unknown as (value: unknown) => void;
+        expect(
+          document.querySelector('section[data-step="installing"].active'),
+        ).not.toBeNull();
+
+        // Live pushed SetupState with malformed byokCheck must strip only byokCheck and STILL advance install progress.
+        expect(() =>
+          pushRaw({
+            ...signInBase,
+            localServer: {
+              ...signInBase.localServer,
+              progress: 0.75,
+              byokCheck: {
+                state: "ready",
+                modelId: "claude-sonnet-4-6",
+                contextWindow: Number.POSITIVE_INFINITY,
+                url: "https://api.anthropic.com/v1/messages",
+              },
+            },
+          }),
+        ).not.toThrow();
+        expect($("installing-bar").getAttribute("aria-valuenow")).toBe("75");
 
         $("runtime-signin-byok-toggle").click();
         const byokRoot = $("runtime-signin-byok");
@@ -3283,6 +3512,7 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
         setField("signin-byok-model", "claude-sonnet-4-6");
 
         const testBtn = button("signin-byok-test");
+        const listBtn = button("signin-byok-list");
         const toastEl = $("signin-byok-toast");
         const expectedNoAnswer =
           language === "zh-CN"
@@ -3292,8 +3522,20 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
           language === "zh-CN"
             ? zhCN.setup.couldNotConnect
             : "Couldn't connect";
+        const expectedTestLabel =
+          language === "zh-CN" ? zhCN.setup.test : "Test";
 
         const badByokChecks: unknown[] = [
+          // Non-terminal checking state must not leave Test button permanently stuck on "Testing…".
+          { state: "checking" },
+          // Non-finite contextWindow
+          {
+            state: "ready",
+            protocol: "anthropic",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: Number.POSITIVE_INFINITY,
+            url: "https://api.anthropic.com/v1/messages",
+          },
           // Missing protocol
           {
             state: "ready",
@@ -3334,18 +3576,7 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
         ];
 
         for (const badCheck of badByokChecks) {
-          // Live pushed malformed byokCheck must be rejected before mutating state.
-          expect(() =>
-            pushRaw({
-              ...signInBase,
-              localServer: {
-                ...signInBase.localServer,
-                byokCheck: badCheck,
-              },
-            }),
-          ).not.toThrow();
-
-          // Clicking Test when local.byok.check returns malformed byokCheck must never throw or show an empty toast.
+          // Clicking Test when local.byok.check returns invalid/non-terminal byokCheck unlocks button & shows error toast.
           mounted.run.mockResolvedValueOnce({
             ...signInBase,
             localServer: {
@@ -3358,11 +3589,44 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
           // Advance past the 1s installing setInterval to confirm zero periodic exceptions.
           await vi.advanceTimersByTimeAsync(1500);
 
+          expect(testBtn.disabled).toBe(false);
+          expect(testBtn.textContent).toBe(expectedTestLabel);
           expect(toastEl.hidden).toBe(false);
           expect(toastEl.dataset.tone).toBe("err");
           expect(toastEl.textContent?.trim()).not.toBe("");
           expect(toastEl.textContent).toContain(expectedCouldNotConnect);
           expect(toastEl.textContent).toContain(expectedNoAnswer);
+        }
+
+        // Malformed byokModels contextWindow (hostile object or Infinity) is rejected and never renders InfinityM.
+        for (const badContextWindow of [
+          { toString: null, valueOf: null },
+          Number.POSITIVE_INFINITY,
+          0,
+          -1024,
+        ]) {
+          mounted.run.mockResolvedValueOnce({
+            ...signInBase,
+            localServer: {
+              ...signInBase.localServer,
+              byokModels: {
+                state: "ready",
+                url: "https://api.anthropic.com/v1/models",
+                models: [
+                  {
+                    id: "gpt-4o",
+                    contextWindow: badContextWindow,
+                  },
+                ],
+              },
+            },
+          } as unknown as SetupState);
+          listBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          expect($("signin-byok-status").textContent).toContain(
+            expectedNoAnswer,
+          );
+          expect(document.body.textContent).not.toContain("InfinityM");
         }
 
         // Valid byokCheck still renders the connected toast cleanly.

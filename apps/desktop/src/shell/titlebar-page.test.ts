@@ -488,6 +488,80 @@ describe("titlebar.html malformed state handling", () => {
           ),
         ).not.toThrow();
       }
+
+      // Hostile TOCTOU getters that pass first read and throw or mutate on second read
+      // must leave MESSAGES.language, MESSAGES.messages, and <html lang> completely unchanged.
+      const prevLanguage = harness.MESSAGES.language;
+      const prevMessages = harness.MESSAGES.messages;
+      const prevDocLang = document.documentElement.lang;
+      const targetLanguage = prevLanguage === "zh-CN" ? "en" : "zh-CN";
+      const targetCatalog = resolvePageMessages(
+        titlebarMessages,
+        targetLanguage,
+      ).messages;
+
+      let payloadMessagesReads = 0;
+      const throwingPayload: Record<string, unknown> = {
+        language: targetLanguage,
+      };
+      Object.defineProperty(throwingPayload, "messages", {
+        enumerable: true,
+        get() {
+          payloadMessagesReads += 1;
+          if (payloadMessagesReads === 1) return targetCatalog;
+          throw new Error("getter exploded on clone");
+        },
+      });
+      expect(harness.renderStaticMessages(throwingPayload)).toBe(false);
+      expect(harness.MESSAGES.language).toBe(prevLanguage);
+      expect(harness.MESSAGES.messages).toBe(prevMessages);
+      expect(document.documentElement.lang).toBe(prevDocLang);
+
+      let entryReads = 0;
+      const throwingEntryCatalog = { ...targetCatalog } as Record<
+        string,
+        unknown
+      >;
+      Object.defineProperty(throwingEntryCatalog, "restore", {
+        enumerable: true,
+        get() {
+          entryReads += 1;
+          if (entryReads <= 2) return targetCatalog.restore;
+          throw new Error("entry getter exploded on clone");
+        },
+      });
+      expect(
+        harness.renderStaticMessages({
+          language: targetLanguage,
+          messages: throwingEntryCatalog,
+        }),
+      ).toBe(false);
+      expect(harness.MESSAGES.language).toBe(prevLanguage);
+      expect(harness.MESSAGES.messages).toBe(prevMessages);
+      expect(document.documentElement.lang).toBe(prevDocLang);
+
+      let mutatingEntryReads = 0;
+      const mutatingEntryCatalog = { ...targetCatalog } as Record<
+        string,
+        unknown
+      >;
+      Object.defineProperty(mutatingEntryCatalog, "restore", {
+        enumerable: true,
+        get() {
+          mutatingEntryReads += 1;
+          if (mutatingEntryReads <= 2) return targetCatalog.restore;
+          return [targetLanguage, 12345];
+        },
+      });
+      expect(
+        harness.renderStaticMessages({
+          language: targetLanguage,
+          messages: mutatingEntryCatalog,
+        }),
+      ).toBe(false);
+      expect(harness.MESSAGES.language).toBe(prevLanguage);
+      expect(harness.MESSAGES.messages).toBe(prevMessages);
+      expect(document.documentElement.lang).toBe(prevDocLang);
     },
   );
 });
