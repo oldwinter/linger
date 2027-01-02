@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha1" //nolint:gosec // RFC 6455 test server handshake
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,6 +19,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -703,4 +707,552 @@ func computeTestSPKIFingerprint(spki []byte) string {
 	// Match api.VerifySPKIPin / discovery.ComputeSPKIFingerprint.
 	h := sha256.Sum256(spki)
 	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+func upgradeInternalTestWS(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, bool) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+	_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+	accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, nil, false
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, false
+	}
+	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, nil, false
+	}
+	return conn, rw, true
+}
+
+func writeInternalTestWSFrame(w io.Writer, opcode byte, payload []byte) {
+	hdr := [2]byte{0x80 | opcode, byte(len(payload))}
+	_, _ = w.Write(hdr[:])
+	_, _ = w.Write(payload)
+}
+
+func TestAttachClientConnectCancelBeforeCommit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancel_before_polling_commit_aborts_cleanly", func(t *testing.T) {
+		t.Parallel()
+		var pollHits atomic.Int32
+		pollHitCh := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/terminal/read") {
+				pollHits.Add(1)
+				select {
+				case pollHitCh <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"text":"polled-output","complete":true}`))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		cl, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			AllowPlainHTTP: true,
+			ComputerID:     "comp_1",
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		var modeMu sync.Mutex
+		var modes []AttachMode
+		outputCh := make(chan string, 2)
+		att := cl.NewAttachClient("t1", AttachOptions{
+			Cols:         80,
+			Rows:         24,
+			PollInterval: 10 * time.Millisecond,
+		}, AttachCallbacks{
+			OnModeChanged: func(mode AttachMode) {
+				modeMu.Lock()
+				modes = append(modes, mode)
+				modeMu.Unlock()
+			},
+			OnOutput: func(out AttachOutput) {
+				select {
+				case outputCh <- out.Text:
+				default:
+				}
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var hookCalls atomic.Int32
+		var hookMode atomic.Value
+		att.beforeCommitHook = func(mode AttachMode) {
+			hookCalls.Add(1)
+			hookMode.Store(mode)
+			cancel()
+		}
+
+		err = att.Connect(ctx)
+		if !errors.Is(err, context.Canceled) {
+			// Observe leaked poll hit if Connect erroneously committed polling, then clean up.
+			select {
+			case <-pollHitCh:
+			case <-time.After(150 * time.Millisecond):
+			}
+			leakedMode := att.Mode()
+			leakedHits := pollHits.Load()
+			_ = att.Close()
+			t.Fatalf("Connect err = %v, want context.Canceled (mode=%s, pollHits=%d)", err, leakedMode, leakedHits)
+		}
+		if calls := hookCalls.Load(); calls != 1 {
+			t.Fatalf("beforeCommitHook calls = %d, want 1", calls)
+		}
+		if got, _ := hookMode.Load().(AttachMode); got != AttachModePolling {
+			t.Fatalf("beforeCommitHook mode = %q, want %q", got, AttachModePolling)
+		}
+		if mode := att.Mode(); mode != AttachModeDisconnected {
+			_ = att.Close()
+			t.Fatalf("Mode() = %q, want %q", mode, AttachModeDisconnected)
+		}
+		modeMu.Lock()
+		gotModes := append([]AttachMode(nil), modes...)
+		modeMu.Unlock()
+		if len(gotModes) != 0 {
+			_ = att.Close()
+			t.Fatalf("OnModeChanged emitted %v on canceled Connect, want none", gotModes)
+		}
+
+		// Verify no session loop or handle was leaked without needing Close().
+		att.mu.Lock()
+		leakedDone := att.done != nil
+		leakedCancel := att.cancel != nil
+		leakedWS := att.ws != nil
+		wasClosed := att.closed
+		att.mu.Unlock()
+		if leakedDone || leakedCancel || leakedWS || wasClosed {
+			_ = att.Close()
+			t.Fatalf("dirty state after canceled Connect: done!=nil:%v cancel!=nil:%v ws!=nil:%v closed:%v",
+				leakedDone, leakedCancel, leakedWS, wasClosed)
+		}
+		if hits := pollHits.Load(); hits != 0 {
+			_ = att.Close()
+			t.Fatalf("canceled Connect leaked %d /terminal/read request(s)", hits)
+		}
+
+		// A fresh Connect on the same AttachClient must work cleanly without a prior Close().
+		att.beforeCommitHook = nil
+		if err := att.Connect(context.Background()); err != nil {
+			t.Fatalf("retry Connect after canceled Connect: %v", err)
+		}
+		defer func() { _ = att.Close() }()
+		if mode := att.Mode(); mode != AttachModePolling {
+			t.Fatalf("retry Mode() = %q, want %q", mode, AttachModePolling)
+		}
+		select {
+		case got := <-outputCh:
+			if got != "polled-output" {
+				t.Fatalf("retry OnOutput = %q, want polled-output", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for polled output after retry Connect")
+		}
+		if err := att.Close(); err != nil {
+			t.Fatalf("Close after retry Connect: %v", err)
+		}
+		if mode := att.Mode(); mode != AttachModeDisconnected {
+			t.Fatalf("Mode() after Close = %q, want %q", mode, AttachModeDisconnected)
+		}
+
+		// Close directly after a canceled Connect (without retry) must also return cleanly.
+		var directModes []AttachMode
+		att2 := cl.NewAttachClient("t1", AttachOptions{
+			Cols:         80,
+			Rows:         24,
+			PollInterval: 10 * time.Millisecond,
+		}, AttachCallbacks{
+			OnModeChanged: func(mode AttachMode) {
+				directModes = append(directModes, mode)
+			},
+		})
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		att2.beforeCommitHook = func(AttachMode) { cancel2() }
+		if err := att2.Connect(ctx2); !errors.Is(err, context.Canceled) {
+			_ = att2.Close()
+			t.Fatalf("att2.Connect err = %v, want context.Canceled", err)
+		}
+		if err := att2.Close(); err != nil {
+			t.Fatalf("att2.Close after canceled Connect: %v", err)
+		}
+		if len(directModes) != 0 {
+			t.Fatalf("att2 OnModeChanged emitted %v, want none", directModes)
+		}
+	})
+
+	t.Run("cancel_before_websocket_commit_closes_ws_and_aborts_cleanly", func(t *testing.T) {
+		t.Parallel()
+		serverConnClosed := make(chan struct{}, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, rw, ok := upgradeInternalTestWS(w, r)
+			if !ok {
+				return
+			}
+			defer func() {
+				_ = conn.Close()
+				select {
+				case serverConnClosed <- struct{}{}:
+				default:
+				}
+			}()
+			writeInternalTestWSFrame(rw, wsOpText, []byte(`{"type":"attached","cols":80,"rows":24,"observe":false}`))
+			_ = rw.Flush()
+			_, _ = io.Copy(io.Discard, rw)
+		}))
+		defer srv.Close()
+
+		cl, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			AllowPlainHTTP: true,
+			ComputerID:     "comp_1",
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		var modeMu sync.Mutex
+		var modes []AttachMode
+		att := cl.NewAttachClient("t1", AttachOptions{Cols: 80, Rows: 24}, AttachCallbacks{
+			OnModeChanged: func(mode AttachMode) {
+				modeMu.Lock()
+				modes = append(modes, mode)
+				modeMu.Unlock()
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var hookCalls atomic.Int32
+		var hookMode atomic.Value
+		att.beforeCommitHook = func(mode AttachMode) {
+			hookCalls.Add(1)
+			hookMode.Store(mode)
+			cancel()
+		}
+
+		err = att.Connect(ctx)
+		if !errors.Is(err, context.Canceled) {
+			_ = att.Close()
+			t.Fatalf("Connect err = %v, want context.Canceled (mode=%s)", err, att.Mode())
+		}
+		if calls := hookCalls.Load(); calls != 1 {
+			t.Fatalf("beforeCommitHook calls = %d, want 1", calls)
+		}
+		if got, _ := hookMode.Load().(AttachMode); got != AttachModeWebSocket {
+			t.Fatalf("beforeCommitHook mode = %q, want %q", got, AttachModeWebSocket)
+		}
+		if mode := att.Mode(); mode != AttachModeDisconnected {
+			_ = att.Close()
+			t.Fatalf("Mode() = %q, want %q", mode, AttachModeDisconnected)
+		}
+		modeMu.Lock()
+		gotModes := append([]AttachMode(nil), modes...)
+		modeMu.Unlock()
+		if len(gotModes) != 0 {
+			_ = att.Close()
+			t.Fatalf("OnModeChanged emitted %v on canceled WS Connect, want none", gotModes)
+		}
+
+		att.mu.Lock()
+		leakedDone := att.done != nil
+		leakedCancel := att.cancel != nil
+		leakedWS := att.ws != nil
+		wasClosed := att.closed
+		att.mu.Unlock()
+		if leakedDone || leakedCancel || leakedWS || wasClosed {
+			_ = att.Close()
+			t.Fatalf("dirty state after canceled WS Connect: done!=nil:%v cancel!=nil:%v ws!=nil:%v closed:%v",
+				leakedDone, leakedCancel, leakedWS, wasClosed)
+		}
+
+		select {
+		case <-serverConnClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("dialed WebSocket connection was not closed after canceled Connect")
+		}
+
+		// Subsequent Connect and Close must succeed cleanly.
+		att.beforeCommitHook = nil
+		if err := att.Connect(context.Background()); err != nil {
+			t.Fatalf("retry Connect after canceled WS Connect: %v", err)
+		}
+		if mode := att.Mode(); mode != AttachModeWebSocket {
+			_ = att.Close()
+			t.Fatalf("retry Mode() = %q, want %q", mode, AttachModeWebSocket)
+		}
+		if err := att.Close(); err != nil {
+			t.Fatalf("Close after retry WS Connect: %v", err)
+		}
+	})
+
+	t.Run("cancel_after_commit_preserves_established_session", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("polling", func(t *testing.T) {
+			t.Parallel()
+			allowRead := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/terminal/read") {
+					select {
+					case <-allowRead:
+					case <-r.Context().Done():
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"text":"poll-still-alive","complete":true}`))
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+
+			cl, err := NewClient(ClientConfig{
+				BaseURL:        srv.URL,
+				Mode:           api.AuthModeCompanion,
+				Token:          "tok",
+				AllowPlainHTTP: true,
+				ComputerID:     "comp_1",
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			outputCh := make(chan string, 1)
+			att := cl.NewAttachClient("t1", AttachOptions{
+				Cols:         80,
+				Rows:         24,
+				PollInterval: 15 * time.Millisecond,
+			}, AttachCallbacks{
+				OnOutput: func(out AttachOutput) {
+					select {
+					case outputCh <- out.Text:
+					default:
+					}
+				},
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			if err := att.Connect(ctx); err != nil {
+				cancel()
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() { _ = att.Close() }()
+
+			// Canceling Connect's ctx after Connect returns must not tear down the polling session.
+			cancel()
+			close(allowRead)
+
+			select {
+			case got := <-outputCh:
+				if got != "poll-still-alive" {
+					t.Fatalf("OnOutput = %q, want poll-still-alive", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("polling session stopped after Connect ctx was canceled post-commit")
+			}
+			if mode := att.Mode(); mode != AttachModePolling {
+				t.Fatalf("Mode() = %q, want %q", mode, AttachModePolling)
+			}
+		})
+
+		t.Run("websocket", func(t *testing.T) {
+			t.Parallel()
+			allowFrame := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, rw, ok := upgradeInternalTestWS(w, r)
+				if !ok {
+					return
+				}
+				defer conn.Close()
+				writeInternalTestWSFrame(rw, wsOpText, []byte(`{"type":"attached","cols":80,"rows":24,"observe":false}`))
+				_ = rw.Flush()
+				<-allowFrame
+				writeInternalTestWSFrame(rw, wsOpText, []byte(`{"type":"output","text":"ws-still-alive"}`))
+				_ = rw.Flush()
+				_, _ = io.Copy(io.Discard, rw)
+			}))
+			defer srv.Close()
+
+			cl, err := NewClient(ClientConfig{
+				BaseURL:        srv.URL,
+				Mode:           api.AuthModeCompanion,
+				Token:          "tok",
+				AllowPlainHTTP: true,
+				ComputerID:     "comp_1",
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			outputCh := make(chan string, 1)
+			att := cl.NewAttachClient("t1", AttachOptions{Cols: 80, Rows: 24}, AttachCallbacks{
+				OnOutput: func(out AttachOutput) {
+					select {
+					case outputCh <- out.Text:
+					default:
+					}
+				},
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			if err := att.Connect(ctx); err != nil {
+				cancel()
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() { _ = att.Close() }()
+
+			// Canceling Connect's ctx after Connect returns must not tear down the WS session.
+			cancel()
+			close(allowFrame)
+
+			select {
+			case got := <-outputCh:
+				if got != "ws-still-alive" {
+					t.Fatalf("OnOutput = %q, want ws-still-alive", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("WebSocket session stopped after Connect ctx was canceled post-commit")
+			}
+			if mode := att.Mode(); mode != AttachModeWebSocket {
+				t.Fatalf("Mode() = %q, want %q", mode, AttachModeWebSocket)
+			}
+		})
+	})
+
+	t.Run("close_concurrent_with_cancel_at_commit_point", func(t *testing.T) {
+		t.Parallel()
+		for _, wsOK := range []bool{false, true} {
+			name := "polling"
+			if wsOK {
+				name = "websocket"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				var pollHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/terminal/read") {
+						pollHits.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"text":"leaked","complete":true}`))
+						return
+					}
+					if !wsOK {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					conn, rw, ok := upgradeInternalTestWS(w, r)
+					if !ok {
+						return
+					}
+					defer conn.Close()
+					writeInternalTestWSFrame(rw, wsOpText, []byte(`{"type":"attached","cols":80,"rows":24,"observe":false}`))
+					_ = rw.Flush()
+					_, _ = io.Copy(io.Discard, rw)
+				}))
+				defer srv.Close()
+
+				cl, err := NewClient(ClientConfig{
+					BaseURL:        srv.URL,
+					Mode:           api.AuthModeCompanion,
+					Token:          "tok",
+					AllowPlainHTTP: true,
+					ComputerID:     "comp_1",
+				})
+				if err != nil {
+					t.Fatalf("NewClient: %v", err)
+				}
+
+				for i := range 10 {
+					var modeMu sync.Mutex
+					var modes []AttachMode
+					att := cl.NewAttachClient("t1", AttachOptions{
+						Cols:         80,
+						Rows:         24,
+						PollInterval: 10 * time.Millisecond,
+					}, AttachCallbacks{
+						OnModeChanged: func(mode AttachMode) {
+							modeMu.Lock()
+							modes = append(modes, mode)
+							modeMu.Unlock()
+						},
+					})
+
+					ctx, cancel := context.WithCancel(context.Background())
+					closeDone := make(chan error, 1)
+					waitForClosed := i == 0
+					att.beforeCommitHook = func(AttachMode) {
+						go func() {
+							closeDone <- att.Close()
+						}()
+						if waitForClosed {
+							for {
+								att.mu.Lock()
+								closed := att.closed
+								att.mu.Unlock()
+								if closed {
+									break
+								}
+								runtime.Gosched()
+							}
+						}
+						cancel()
+					}
+
+					connErr := att.Connect(ctx)
+					if connErr != nil && !errors.Is(connErr, context.Canceled) {
+						t.Fatalf("Connect err = %v, want nil or context.Canceled", connErr)
+					}
+					select {
+					case closeErr := <-closeDone:
+						if closeErr != nil {
+							t.Fatalf("Close err = %v, want nil", closeErr)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("Close hung while racing with canceled Connect at commit point")
+					}
+					if mode := att.Mode(); mode != AttachModeDisconnected {
+						t.Fatalf("Mode() = %q, want %q", mode, AttachModeDisconnected)
+					}
+					modeMu.Lock()
+					gotModes := append([]AttachMode(nil), modes...)
+					modeMu.Unlock()
+					if len(gotModes) != 0 {
+						t.Fatalf("OnModeChanged emitted %v when Close raced canceled Connect", gotModes)
+					}
+					att.mu.Lock()
+					isClosed := att.closed
+					leakedWS := att.ws != nil
+					leakedCancel := att.cancel != nil
+					att.mu.Unlock()
+					if !isClosed || leakedWS || leakedCancel {
+						t.Fatalf("unexpected post-close state: closed=%v ws!=nil:%v cancel!=nil:%v",
+							isClosed, leakedWS, leakedCancel)
+					}
+				}
+				if hits := pollHits.Load(); hits != 0 {
+					t.Fatalf("Close+cancel race leaked %d /terminal/read request(s)", hits)
+				}
+			})
+		}
+	})
 }
