@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -1083,6 +1085,11 @@ func documentPageMeta(cursor string, hasMore bool) httpapi.PageMeta {
 	return meta
 }
 
+func isDocumentSerializationConflict(err error) bool {
+	pgErr, ok := safeErrorAs[*pgconn.PgError](err)
+	return ok && (pgErr.Code == pgutil.CodeSerializationFailure || pgErr.Code == pgutil.CodeDeadlockDetected)
+}
+
 func (a *App) writeUnifiedDocumentError(c *gin.Context, action string, err error) bool {
 	if err == nil {
 		return false
@@ -1102,7 +1109,7 @@ func (a *App) writeUnifiedDocumentError(c *gin.Context, action string, err error
 		a.writeError(c, http.StatusConflict, "DOCUMENT_FOLDER_NAME_TAKEN", "A folder with this name already exists here")
 	case errors.Is(err, document.ErrTrashSnapshotChanged):
 		a.writeError(c, http.StatusConflict, "LIBRARY_TRASH_CHANGED", "Trash changed since you opened it; refresh and confirm again")
-	case errors.Is(err, document.ErrConflict):
+	case errors.Is(err, document.ErrConflict), isDocumentSerializationConflict(err):
 		a.writeError(c, http.StatusConflict, "DOCUMENT_TREE_CONFLICT", "Document tree changed concurrently")
 	case errors.Is(err, document.ErrLatestProjectionNotReady):
 		writeLatestContentCacheHeaders(c)

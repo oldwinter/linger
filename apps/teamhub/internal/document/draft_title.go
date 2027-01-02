@@ -25,6 +25,22 @@ func (s *Service) UpdateDraftTitle(ctx context.Context, input UpdateDraftTitleIn
 	if input.AccountID == "" || input.DocumentID == "" || !ValidDocumentTitle(input.Title) {
 		return UpdateDraftTitleResult{}, ErrInvalidInput
 	}
+	var out UpdateDraftTitleResult
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		res, txErr := s.updateDraftTitleOnce(ctx, input)
+		if txErr != nil {
+			return txErr
+		}
+		out = res
+		return nil
+	}))
+	if err != nil {
+		return UpdateDraftTitleResult{}, err
+	}
+	return out, nil
+}
+
+func (s *Service) updateDraftTitleOnce(ctx context.Context, input UpdateDraftTitleInput) (UpdateDraftTitleResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return UpdateDraftTitleResult{}, err

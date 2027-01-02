@@ -78,6 +78,7 @@ type Service struct {
 	review        *ReviewInvite
 	now           func() time.Time
 	sessionPolicy SessionLifetimePolicy
+	accessChecker AccountAccessChecker
 }
 
 // New builds the Service with standard single-use pairing invites only.
@@ -219,6 +220,9 @@ func (s *Service) Pair(ctx context.Context, request mobilegateway.PairRequest) (
 		}
 		accountID = invite.AccountID
 	}
+	if err := s.checkAccountAccess(ctx, accountID); err != nil {
+		return mobilegateway.Phone{}, err
+	}
 	code := confirmationCode()
 	phoneID, err := q.CreatePendingPairedPhone(ctx, store.CreatePendingPairedPhoneParams{
 		ID: idgen.New("phone"), AccountID: accountID, PublicKey: request.PublicKey,
@@ -235,7 +239,7 @@ func (s *Service) Pair(ctx context.Context, request mobilegateway.PairRequest) (
 		return mobilegateway.Phone{}, fmt.Errorf("record pending phone: %w", err)
 	}
 	if isReview {
-		sessionID, digest, err := s.createSession(ctx, q, accountID)
+		sessionID, digest, expiresAt, err := s.createSession(ctx, q, accountID)
 		if err != nil {
 			return mobilegateway.Phone{}, err
 		}
@@ -248,12 +252,18 @@ func (s *Service) Pair(ctx context.Context, request mobilegateway.PairRequest) (
 		if err := tx.Commit(ctx); err != nil {
 			return mobilegateway.Phone{}, fmt.Errorf("commit review pairing: %w", err)
 		}
-		return mobilegateway.Phone{ID: phoneID, SessionDigest: digest}, nil
+		return mobilegateway.Phone{
+			ID:               phoneID,
+			SessionDigest:    digest,
+			AccountID:        accountID,
+			SessionID:        sessionID,
+			SessionExpiresAt: expiresAt,
+		}, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return mobilegateway.Phone{}, fmt.Errorf("commit pairing: %w", err)
 	}
-	return mobilegateway.Phone{ID: phoneID, Pending: true, ConfirmationCode: code}, nil
+	return mobilegateway.Phone{ID: phoneID, Pending: true, ConfirmationCode: code, AccountID: accountID}, nil
 }
 
 // confirmationCode is six random decimal digits.
@@ -299,13 +309,21 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 			}
 			return mobilegateway.Phone{}, mobilegateway.ErrPairingExpired
 		}
-		return mobilegateway.Phone{ID: row.ID, Pending: true, ConfirmationCode: row.ConfirmationCode}, nil
+		return mobilegateway.Phone{ID: row.ID, Pending: true, ConfirmationCode: row.ConfirmationCode, AccountID: row.AccountID}, nil
+	}
+	if err := s.checkAccountAccess(ctx, row.AccountID); err != nil {
+		return mobilegateway.Phone{}, err
 	}
 	maxLifetime, capped, err := s.resolveEnterpriseMaxLifetime(ctx, row.AccountID)
 	if err != nil {
 		return mobilegateway.Phone{}, fmt.Errorf("resolve enterprise session lifetime: %w", err)
 	}
 	digest := row.SessionTokenHash
+	sessionID := row.SessionID.String
+	var sessionExpiresAt time.Time
+	if row.SessionExpiresAt.Valid {
+		sessionExpiresAt = row.SessionExpiresAt.Time.UTC()
+	}
 	if capped {
 		now := s.now().UTC()
 		if !row.SessionID.Valid || row.SessionRevokedAt.Valid || !row.SessionCreatedAt.Valid || !row.SessionExpiresAt.Valid {
@@ -320,6 +338,7 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 			}); err != nil {
 				return mobilegateway.Phone{}, fmt.Errorf("clamp device session: %w", err)
 			}
+			sessionExpiresAt = effectiveCap
 		}
 		if !row.SessionExpiresAt.Time.UTC().After(now) || !effectiveCap.After(now) {
 			if needsClamp {
@@ -335,7 +354,13 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 		if err := tx.Commit(ctx); err != nil {
 			return mobilegateway.Phone{}, fmt.Errorf("commit resume: %w", err)
 		}
-		return mobilegateway.Phone{ID: row.ID, SessionDigest: digest}, nil
+		return mobilegateway.Phone{
+			ID:               row.ID,
+			SessionDigest:    digest,
+			AccountID:        row.AccountID,
+			SessionID:        sessionID,
+			SessionExpiresAt: sessionExpiresAt,
+		}, nil
 	}
 	if !row.SessionID.Valid || row.SessionRevokedAt.Valid || time.Until(row.SessionExpiresAt.Time) < sessionRefresh {
 		if row.SessionID.Valid {
@@ -343,8 +368,7 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 				return mobilegateway.Phone{}, fmt.Errorf("retire device session: %w", err)
 			}
 		}
-		var sessionID string
-		sessionID, digest, err = s.createSession(ctx, q, row.AccountID)
+		sessionID, digest, sessionExpiresAt, err = s.createSession(ctx, q, row.AccountID)
 		if err != nil {
 			return mobilegateway.Phone{}, err
 		}
@@ -359,61 +383,49 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 	if err := tx.Commit(ctx); err != nil {
 		return mobilegateway.Phone{}, fmt.Errorf("commit resume: %w", err)
 	}
-	return mobilegateway.Phone{ID: row.ID, SessionDigest: digest}, nil
+	return mobilegateway.Phone{
+		ID:               row.ID,
+		SessionDigest:    digest,
+		AccountID:        row.AccountID,
+		SessionID:        sessionID,
+		SessionExpiresAt: sessionExpiresAt,
+	}, nil
 }
 
 // Approve confirms a pending phone the Human recognized by its code and
 // creates its device Session. It reports ErrNotFound for a phone that is not
 // pending any more.
 func (s *Service) Approve(ctx context.Context, accountID, phoneID string) ([]byte, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("begin approval: %w", err)
-	}
-	defer tx.Rollback(ctx)
-	q := store.New(tx)
-	sessionID, digest, err := s.createSession(ctx, q, accountID)
+	approved, err := s.ApproveWithSession(ctx, accountID, phoneID)
 	if err != nil {
 		return nil, err
 	}
-	_, err = q.ApprovePairedPhone(ctx, store.ApprovePairedPhoneParams{
-		ID: phoneID, AccountID: accountID, SessionID: pgtype.Text{String: sessionID, Valid: true},
-		PendingLifetime: interval(PendingLifetime),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("approve paired phone: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit approval: %w", err)
-	}
-	return digest, nil
+	return approved.SessionDigest, nil
 }
 
 // createSession inserts a device Session capped by the account's strictest
 // enterprise max_session_ttl_hours when an enterprise policy applies. Its token
 // hash is random, not the hash of any token, so the Session is reachable only
 // through the Gateway.
-func (s *Service) createSession(ctx context.Context, q *store.Queries, accountID string) (string, []byte, error) {
+func (s *Service) createSession(ctx context.Context, q *store.Queries, accountID string) (string, []byte, time.Time, error) {
 	lifetime := sessionLifetime
 	maxLifetime, capped, err := s.resolveEnterpriseMaxLifetime(ctx, accountID)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve enterprise session lifetime: %w", err)
+		return "", nil, time.Time{}, fmt.Errorf("resolve enterprise session lifetime: %w", err)
 	}
 	if capped && maxLifetime < lifetime {
 		lifetime = maxLifetime
 	}
+	expiresAt := s.now().UTC().Add(lifetime)
 	digest := make([]byte, 32)
 	_, _ = rand.Read(digest)
 	id, err := q.CreatePhoneSession(ctx, store.CreatePhoneSessionParams{
 		ID: idgen.New("session"), AccountID: accountID, TokenHash: digest, Lifetime: interval(lifetime),
 	})
 	if err != nil {
-		return "", nil, fmt.Errorf("create device session: %w", err)
+		return "", nil, time.Time{}, fmt.Errorf("create device session: %w", err)
 	}
-	return id, digest, nil
+	return id, digest, expiresAt, nil
 }
 
 // Phone is one row of the Paired Phones list.

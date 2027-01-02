@@ -107,6 +107,8 @@ type session struct {
 	closing      bool
 	streamWG     sync.WaitGroup
 	pendingTimer *time.Timer
+	expiryTimer  *time.Timer
+	expiresAt    time.Time
 }
 
 // serve runs the handshake on a fresh socket and then the session until the
@@ -210,7 +212,20 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 		s.wire.Close(closeRefused, "SESSION_EXPIRED")
 		return
 	case err == nil && phone.Pending && !latest.Pending:
-		s.approve(latest.SessionDigest)
+		s.approveWithSession(latest.SessionDigest, latest.AccountID, latest.SessionID, latest.SessionExpiresAt)
+	case err == nil && !latest.Pending:
+		if s.updateSessionMetadata(latest.AccountID, latest.SessionID, latest.SessionExpiresAt) {
+			s.expireNow(ErrSessionExpired, "SESSION_EXPIRED")
+			return
+		}
+	case err != nil && !phone.Pending:
+		if s.updateSessionMetadata(phone.AccountID, phone.SessionID, phone.SessionExpiresAt) {
+			s.expireNow(ErrSessionExpired, "SESSION_EXPIRED")
+			return
+		}
+	}
+	if s.isClosing() {
+		return
 	}
 	s.logger.Info("mobile.session_opened", "pending", s.pending())
 	s.run()
@@ -301,7 +316,7 @@ func (s *session) onPendingDeadline() {
 		cancel()
 		switch {
 		case err == nil && !latest.Pending:
-			s.approve(latest.SessionDigest)
+			s.approveWithSession(latest.SessionDigest, latest.AccountID, latest.SessionID, latest.SessionExpiresAt)
 			return
 		case errors.Is(err, ErrPhoneRevoked) || errors.Is(err, ErrUnknownPhone):
 			s.wire.Close(closeRefused, "PHONE_REMOVED")
@@ -326,6 +341,8 @@ func (s *session) shutdown(cause error) {
 	s.closing = true
 	timer := s.pendingTimer
 	s.pendingTimer = nil
+	expiryTimer := s.expiryTimer
+	s.expiryTimer = nil
 	streams := make([]*stream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
@@ -334,8 +351,14 @@ func (s *session) shutdown(cause error) {
 	if timer != nil {
 		timer.Stop()
 	}
+	if expiryTimer != nil {
+		expiryTimer.Stop()
+	}
 	if cause == nil {
 		cause = io.EOF
+	}
+	if s.gateway != nil && s.gateway.tunnels != nil {
+		s.gateway.tunnels.stopSession(s)
 	}
 	s.cancel(cause)
 	s.outbound.close()
@@ -583,37 +606,10 @@ func (s *session) currentPhone() Phone {
 	return s.phone
 }
 
-// approve turns a pending session into a working one. Enqueuing is
-// non-blocking so a stalled pending session with a full urgent queue cannot
-// block desktop approval; that session is closed instead and reconnects as
-// already approved.
+// approve turns a pending session into a working one without updating account
+// metadata or session expiry timers.
 func (s *session) approve(digest []byte) {
-	encoded, err := json.Marshal(controlMessage{Type: "approved"})
-	if err != nil {
-		return
-	}
-	s.mu.Lock()
-	if !s.phone.Pending || s.closing {
-		s.mu.Unlock()
-		return
-	}
-	if !s.tryControl(encoded) {
-		s.mu.Unlock()
-		if s.logger != nil {
-			s.logger.Warn("mobile.approve_queue_full")
-		}
-		s.shutdown(errControlQueueFull)
-		return
-	}
-	s.phone.Pending = false
-	s.phone.ConfirmationCode = ""
-	s.phone.SessionDigest = append([]byte(nil), digest...)
-	timer := s.pendingTimer
-	s.pendingTimer = nil
-	s.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
+	s.approveWithSession(digest, "", "", time.Time{})
 }
 
 func (s *session) lookup(id uint32) *stream {

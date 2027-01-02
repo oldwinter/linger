@@ -194,6 +194,21 @@ func (m *tunnelManager) stop(id string) {
 	m.stopLocked(id)
 }
 
+func (m *tunnelManager) stopSession(s *session) {
+	if m == nil || s == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.devices {
+		for st, cancel := range d.streams {
+			if st.session == s {
+				cancel()
+			}
+		}
+	}
+}
+
 func (m *tunnelManager) admit(id string, st *stream, cancel context.CancelFunc) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
