@@ -20,6 +20,10 @@ import {
   verifyConfinedLinkedWorktreeAdmin,
 } from "./git-hardening-includes.js";
 import {
+  parseStrictGitDirPointerString,
+  parseStrictSingleLinePointerBytes,
+} from "./git-hardening-metadata.js";
+import {
   DANGEROUS_CONFIG_PROBE_REGEX,
   GIT_CONFIG_PROBE_MAX_BUFFER,
   GIT_CONFIG_PROBE_TIMEOUT_MS,
@@ -48,6 +52,7 @@ import {
 import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
+  readConfinedRegularFileAsync,
 } from "./workspace-path-guard.js";
 
 export {
@@ -416,10 +421,17 @@ export async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
     ) {
       return false;
     }
-    const raw = (await fsp.readFile(dotGit, "utf8")).trim();
-    if (!raw.startsWith("gitdir:")) return false;
-    const target = raw.slice("gitdir:".length).trim();
-    if (!target) return true;
+    const readRes = await readConfinedRegularFileAsync(
+      dotGit,
+      MAX_GITDIR_FILE_BYTES,
+    );
+    if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
+      return false;
+    }
+    const line = parseStrictSingleLinePointerBytes(readRes.bytes);
+    if (line === undefined || !line.startsWith("gitdir:")) return false;
+    const target = parseStrictGitDirPointerString(line);
+    if (target === undefined) return false;
     const resolved = path.isAbsolute(target)
       ? target
       : path.resolve(cwd, target);
@@ -659,6 +671,7 @@ export async function buildHardenedGitSubprocessEnv(
   }
 
   const env = hardenedGitEnv(options?.env);
+  env.GIT_PAGER = "cat";
   const allPairs: readonly GitConfigPair[] = [
     ...staticHardenedGitConfigPairs(platform),
     ...dynamic.pairs,

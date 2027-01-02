@@ -1,9 +1,6 @@
 import fs, {
-  closeSync,
   constants as fsConstants,
   lstatSync,
-  readFileSync,
-  readSync,
   type BigIntStats,
 } from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -29,11 +26,16 @@ import {
   isMalformedInternalLiteral,
   isStrictDescendant,
   pathApiFor,
-  readTrimmedPointer,
   sameCanon,
   type GitInternalsCheckResult,
   type GitInternalsFailure,
 } from "./git-hardening-internals.js";
+import {
+  readStrictGitDirPointerAsync,
+  readStrictGitDirPointerSync,
+  readStrictPathPointerAsync,
+  readStrictPathPointerSync,
+} from "./git-hardening-metadata.js";
 import {
   CONFIG_AFFECTING_ENV_KEYS,
   STRICT_UTF8_DECODER,
@@ -503,7 +505,10 @@ export async function verifyConfinedLinkedWorktreeAdmin(
     if (!gitdirCheck.ok) return gitdirCheck;
     if (!gitdirCheck.present) continue;
 
-    const rawGitdir = await readTrimmedPointer(gitdirCheck.fileReal);
+    const rawGitdir = await readStrictPathPointerAsync(
+      gitdirCheck.fileReal,
+      MAX_INTERNAL_POINTER_BYTES,
+    );
     if (
       rawGitdir === undefined ||
       isMalformedInternalLiteral(rawGitdir, platform)
@@ -542,7 +547,10 @@ export async function verifyConfinedLinkedWorktreeAdmin(
         "Refusing to access worktree: worktree admin commondir is missing or unsafe.",
       );
     }
-    const rawCommon = await readTrimmedPointer(commondirCheck.fileReal);
+    const rawCommon = await readStrictPathPointerAsync(
+      commondirCheck.fileReal,
+      MAX_INTERNAL_POINTER_BYTES,
+    );
     if (
       rawCommon === undefined ||
       isMalformedInternalLiteral(rawCommon, platform)
@@ -616,13 +624,15 @@ export async function verifyConfinedLinkedWorktreeAdmin(
       "Refusing to access worktree: target worktree .git must be a regular single-link non-symlink file.",
     );
   }
-  const backRaw = await readTrimmedPointer(targetDotGit);
-  if (!backRaw?.startsWith("gitdir:")) {
+  const backTarget = await readStrictGitDirPointerAsync(
+    targetDotGit,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (backTarget === undefined) {
     return failInternal(
       "Refusing to access worktree: target worktree .git pointer is invalid.",
     );
   }
-  const backTarget = backRaw.slice("gitdir:".length).trim();
   if (isMalformedInternalLiteral(backTarget, platform)) {
     return failInternal(
       "Refusing to access worktree: target worktree .git pointer target is malformed.",
@@ -673,36 +683,34 @@ export function isRegisteredLinkedWorktreeSync(
       const s = lstatSync(fp);
       return !s.isSymbolicLink() && s.isDirectory();
     }) ?? false;
-  const read = (fp: string) =>
-    safe(() => {
-      const s = lstatSync(fp, { bigint: true });
-      return !s.isSymbolicLink() &&
-        s.isFile() &&
-        s.nlink === 1n &&
-        s.size > 0n &&
-        s.size <= 4096n
-        ? readFileSync(fp, "utf8").replace(/[\r\n]+$/u, "")
-        : "";
-    }) ?? "";
-  const commonOf = (gd: string) =>
-    p.resolve(gd, read(p.join(gd, "commondir")) || ".");
+  const commonOf = (gd: string) => {
+    const commonFile = p.join(gd, "commondir");
+    try {
+      lstatSync(commonFile);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return gd;
+      return "";
+    }
+    const rawCommon = readStrictPathPointerSync(commonFile);
+    return rawCommon ? p.resolve(gd, rawCommon) : "";
+  };
+  const isReftableDir = (cd: string) =>
+    isDir(p.join(cd, "reftable")) &&
+    (safe(() => {
+      const s = lstatSync(p.join(cd, "reftable", "tables.list"), {
+        bigint: true,
+      });
+      return !s.isSymbolicLink() && s.isFile() && s.nlink === 1n;
+    }) ??
+      false);
   const isGitDir = (gd: string) => {
-    const hp = p.join(gd, "HEAD");
-    const ok = safe(() => {
-      const s = lstatSync(hp);
-      if (s.isSymbolicLink()) return fs.readlinkSync(hp).startsWith("refs/");
-      if (!s.isFile()) return false;
-      const fd = fs.openSync(hp, "r");
-      try {
-        const b = Buffer.alloc(255);
-        const n = readSync(fd, b, 0, 255, 0);
-        return GIT_HEAD_REF_RE.test(b.toString("latin1", 0, n));
-      } finally {
-        closeSync(fd);
-      }
-    });
+    const head = readStrictPathPointerSync(p.join(gd, "HEAD"), 255);
+    const ok = head !== undefined && GIT_HEAD_REF_RE.test(head);
     const cd = ok ? commonOf(gd) : "";
-    return cd && ["objects", "refs"].every((n) => isDir(p.join(cd, n)))
+    return cd &&
+      isDir(p.join(cd, "objects")) &&
+      (isDir(p.join(cd, "refs")) || isReftableDir(cd))
       ? cd
       : "";
   };
@@ -716,8 +724,8 @@ export function isRegisteredLinkedWorktreeSync(
         if (safe(() => lstatSync(p.join(dg, "commondir")))) break;
         common = isGitDir(dg);
       } else if (s.isFile()) {
-        const m = /^gitdir:\s*(.+)$/u.exec(read(dg).trim());
-        if (m?.[1]) common = commonOf(p.resolve(d, m[1]));
+        const gitdirTarget = readStrictGitDirPointerSync(dg);
+        if (gitdirTarget) common = isGitDir(p.resolve(d, gitdirTarget));
       }
       if (common || !s.isDirectory()) break;
     }
@@ -729,7 +737,7 @@ export function isRegisteredLinkedWorktreeSync(
   for (const e of safe(() => fs.readdirSync(wtDir, { withFileTypes: true })) ??
     []) {
     if (e.isSymbolicLink() || !e.isDirectory()) continue;
-    const raw = read(p.join(wtDir, e.name, "gitdir"));
+    const raw = readStrictPathPointerSync(p.join(wtDir, e.name, "gitdir"));
     const f = raw ? p.resolve(wtDir, e.name, raw) : "";
     if (p.basename(f) !== ".git") continue;
     const dir = safe(() => tryNativeRealpathSync(p.dirname(f)));

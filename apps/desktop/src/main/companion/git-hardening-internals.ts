@@ -1,4 +1,4 @@
-import type { BigIntStats, Dirent } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import path from "node:path";
 
@@ -11,7 +11,20 @@ import {
 } from "../local-models-storage.js";
 import { normalizeWorkspacePath } from "../workspace-grants.js";
 import { CONTROL_CHAR_RE } from "./git-hardening-config-parse.js";
-import { UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE } from "./git-hardening-policy.js";
+import {
+  STRICT_UTF8_DECODER,
+  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+} from "./git-hardening-policy.js";
+import {
+  MAX_LOOSE_OBJECTS_SCAN_ENTRIES,
+  isNotFoundCode,
+  isUnsafeRegularFileStat,
+  readStrictPathPointerAsync,
+  validateContainedSubtreeFiles,
+  validateDirectoryDirectEntries,
+  validateObjectsSubtree,
+  validateReftableTablesList,
+} from "./git-hardening-metadata.js";
 import {
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
@@ -27,10 +40,8 @@ const MAX_PACK_SCAN_DEPTH = 2;
 const MAX_PACK_SCAN_ENTRIES = 4096;
 const MAX_REFTABLE_SCAN_DEPTH = 0;
 const MAX_REFTABLE_SCAN_ENTRIES = 4096;
-const MAX_LOOSE_OBJECTS_SCAN_DEPTH = 2;
-export const MAX_LOOSE_OBJECTS_SCAN_ENTRIES = 65_536;
+export { MAX_LOOSE_OBJECTS_SCAN_ENTRIES };
 export const MAX_WORKTREES_SCAN_ENTRIES = 1024;
-const LOOSE_OBJECT_FANOUT_RE = /^[0-9a-fA-F]{2}$/u;
 
 export interface GitInternalsFailure {
   readonly ok: false;
@@ -137,23 +148,6 @@ export function failInternal(reason: string): GitInternalsFailure {
   return { ok: false, reason };
 }
 
-function isUnsafeRegularFileStat(lst: BigIntStats): boolean {
-  return (
-    lst.isFIFO() ||
-    lst.isSocket() ||
-    lst.isBlockDevice() ||
-    lst.isCharacterDevice() ||
-    !lst.isFile() ||
-    isHardlinkedRegularFile(lst) ||
-    !isValidPreOpenRegularFileIdentity(lst)
-  );
-}
-
-function isNotFoundCode(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
-}
-
 export function dedupeDirs(
   dirs: readonly (string | undefined)[],
   platform: NodeJS.Platform,
@@ -167,22 +161,6 @@ export function dedupeDirs(
     }
   }
   return out;
-}
-
-export async function readTrimmedPointer(
-  filePath: string,
-): Promise<string | undefined> {
-  const readRes = await readConfinedRegularFileAsync(
-    filePath,
-    MAX_INTERNAL_POINTER_BYTES,
-  );
-  if (!readRes.ok || readRes.sizeBytes > MAX_INTERNAL_POINTER_BYTES) {
-    return undefined;
-  }
-  return readRes.bytes
-    .toString("utf8")
-    .replace(/\r?\n$/u, "")
-    .trim();
 }
 
 /**
@@ -328,80 +306,6 @@ export async function checkContainedOptionalRegularFile(
   return { ok: true, present: true, fileReal };
 }
 
-async function validateContainedSubtreeFiles(
-  baseReal: string,
-  dirReal: string,
-  label: string,
-  platform: NodeJS.Platform,
-  maxDepth: number,
-  maxEntries: number,
-  counter?: { visited: number },
-): Promise<GitInternalsCheckResult> {
-  const pathApi = pathApiFor(platform);
-  const stack: { readonly dir: string; readonly depth: number }[] = [
-    { dir: dirReal, depth: 0 },
-  ];
-  const state = counter ?? { visited: 0 };
-
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    let entries;
-    try {
-      entries = await fsp.readdir(current.dir, { withFileTypes: true });
-    } catch (error) {
-      if (isNotFoundCode(error)) continue;
-      return failInternal(`Refusing to run Git: unable to scan ${label}.`);
-    }
-    for (const entry of entries) {
-      state.visited += 1;
-      if (state.visited > maxEntries) {
-        return failInternal(
-          `Refusing to run Git: ${label} exceeded safe inspection entry limit.`,
-        );
-      }
-      const childPath = pathApi.join(current.dir, entry.name);
-      let lst: BigIntStats;
-      try {
-        lst = await fsp.lstat(childPath, { bigint: true });
-      } catch (error) {
-        if (isNotFoundCode(error)) continue;
-        return failInternal(
-          `Refusing to run Git: unable to inspect ${label} entry.`,
-        );
-      }
-      if (lst.isSymbolicLink()) {
-        return failInternal(
-          `Refusing to run Git: symlink entry inside ${label} is not permitted.`,
-        );
-      }
-      if (lst.isDirectory()) {
-        if (current.depth + 1 > maxDepth) {
-          return failInternal(
-            `Refusing to run Git: ${label} exceeded safe directory depth limit.`,
-          );
-        }
-        const childReal = normalizePlatformPath(
-          await fsp.realpath(childPath).catch(() => ""),
-          platform,
-        );
-        if (!childReal || !isStrictDescendant(baseReal, childReal, platform)) {
-          return failInternal(
-            `Refusing to run Git: directory inside ${label} escapes git directory.`,
-          );
-        }
-        stack.push({ dir: childReal, depth: current.depth + 1 });
-        continue;
-      }
-      if (isUnsafeRegularFileStat(lst)) {
-        return failInternal(
-          `Refusing to run Git: ${label} contains a hardlinked or non-regular file.`,
-        );
-      }
-    }
-  }
-  return { ok: true };
-}
-
 async function validateRefsHeadsEntry(
   dirReal: string,
   refsDirReal: string,
@@ -449,90 +353,6 @@ async function validateRefsHeadsEntry(
     return failInternal(
       "Refusing to run Git: git refs/heads reftable placeholder exceeds safe size limit.",
     );
-  }
-  return { ok: true };
-}
-
-async function validateObjectsSubtree(
-  dirReal: string,
-  objectsDirReal: string,
-  platform: NodeJS.Platform,
-  maxLooseEntries: number,
-): Promise<GitInternalsCheckResult> {
-  const pathApi = pathApiFor(platform);
-  let objEntries: Dirent[];
-  try {
-    objEntries = await fsp.readdir(objectsDirReal, { withFileTypes: true });
-  } catch (error) {
-    if (isNotFoundCode(error)) return { ok: true };
-    return failInternal("Refusing to run Git: unable to scan git objects.");
-  }
-  if (objEntries.length > 512) {
-    return failInternal(
-      "Refusing to run Git: git objects top-level exceeded safe entry limit.",
-    );
-  }
-  const looseCounter = { visited: 0 };
-  for (const entry of objEntries) {
-    const childPath = pathApi.join(objectsDirReal, entry.name);
-    let lst: BigIntStats;
-    try {
-      lst = await fsp.lstat(childPath, { bigint: true });
-    } catch (error) {
-      if (isNotFoundCode(error)) continue;
-      return failInternal(
-        "Refusing to run Git: unable to inspect git objects entry.",
-      );
-    }
-    if (lst.isSymbolicLink()) {
-      return failInternal(
-        "Refusing to run Git: symlink entry inside git objects is not permitted.",
-      );
-    }
-    if (lst.isDirectory()) {
-      const folded = isCaseInsensitivePlatform(platform)
-        ? entry.name.toLowerCase()
-        : entry.name;
-      if (folded === "pack" || folded === "info") continue;
-      const childReal = normalizePlatformPath(
-        await fsp.realpath(childPath).catch(() => ""),
-        platform,
-      );
-      if (
-        !childReal ||
-        !isStrictDescendant(objectsDirReal, childReal, platform) ||
-        !isStrictDescendant(dirReal, childReal, platform)
-      ) {
-        return failInternal(
-          "Refusing to run Git: directory inside git objects escapes git directory.",
-        );
-      }
-      const maxDepth = LOOSE_OBJECT_FANOUT_RE.test(entry.name)
-        ? 0
-        : MAX_LOOSE_OBJECTS_SCAN_DEPTH;
-      const walked = await validateContainedSubtreeFiles(
-        dirReal,
-        childReal,
-        "git objects",
-        platform,
-        maxDepth,
-        maxLooseEntries,
-        looseCounter,
-      );
-      if (!walked.ok) return walked;
-      continue;
-    }
-    looseCounter.visited += 1;
-    if (looseCounter.visited > maxLooseEntries) {
-      return failInternal(
-        "Refusing to run Git: git objects exceeded safe inspection entry limit.",
-      );
-    }
-    if (isUnsafeRegularFileStat(lst)) {
-      return failInternal(
-        "Refusing to run Git: git objects contains a hardlinked or non-regular file.",
-      );
-    }
   }
   return { ok: true };
 }
@@ -623,10 +443,16 @@ async function validateWorktreesSubdir(
         [file],
         `git worktree ${file}`,
         platform,
+        file === "config.worktree"
+          ? UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE
+          : undefined,
       );
       if (!checked.ok) return checked;
       if (checked.present && file === "commondir") {
-        const rawCommon = await readTrimmedPointer(checked.fileReal);
+        const rawCommon = await readStrictPathPointerAsync(
+          checked.fileReal,
+          MAX_INTERNAL_POINTER_BYTES,
+        );
         if (
           rawCommon === undefined ||
           isMalformedInternalLiteral(rawCommon, platform)
@@ -656,7 +482,10 @@ async function validateWorktreesSubdir(
         }
       }
       if (checked.present && file === "gitdir") {
-        const rawGitdir = await readTrimmedPointer(checked.fileReal);
+        const rawGitdir = await readStrictPathPointerAsync(
+          checked.fileReal,
+          MAX_INTERNAL_POINTER_BYTES,
+        );
         if (
           rawGitdir === undefined ||
           isMalformedInternalLiteral(rawGitdir, platform)
@@ -666,6 +495,31 @@ async function validateWorktreesSubdir(
           );
         }
       }
+    }
+
+    const wtAdminEntries = await validateDirectoryDirectEntries(
+      adminReal,
+      adminReal,
+      "git worktree admin",
+      platform,
+    );
+    if (!wtAdminEntries.ok) return wtAdminEntries;
+
+    const wtInfoCheck = await checkContainedOptionalDirectory(
+      adminReal,
+      ["info"],
+      "git worktree info",
+      platform,
+    );
+    if (!wtInfoCheck.ok) return wtInfoCheck;
+    if (wtInfoCheck.present) {
+      const wtInfoEntries = await validateDirectoryDirectEntries(
+        adminReal,
+        wtInfoCheck.dirReal,
+        "git worktree info",
+        platform,
+      );
+      if (!wtInfoEntries.ok) return wtInfoEntries;
     }
 
     for (const sub of ["logs", "refs", "reftable"] as const) {
@@ -696,6 +550,11 @@ async function validateWorktreesSubdir(
           MAX_REFTABLE_SCAN_ENTRIES,
         );
         if (!walked.ok) return walked;
+        const tablesCheck = await validateReftableTablesList(
+          subCheck.dirReal,
+          platform,
+        );
+        if (!tablesCheck.ok) return tablesCheck;
       }
     }
   }
@@ -726,21 +585,28 @@ async function validateAlternatesFiles(
         "Refusing to run Git: unable to verify git objects/info/alternates.",
       );
     }
-    if (readRes.bytes.includes(0)) {
+    if (readRes.bytes.includes(0) || readRes.bytes.includes(13)) {
       return failInternal(
-        "Refusing to run Git: git objects/info/alternates contains NUL bytes.",
+        "Refusing to run Git: git objects/info/alternates contains disallowed control bytes.",
       );
     }
     const objectsDirReal = normalizePlatformPath(
       pathApi.join(dirReal, "objects"),
       platform,
     );
-    const text = readRes.bytes.toString("utf8");
-    for (const rawLine of text.split("\n")) {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    let text: string;
+    try {
+      text = STRICT_UTF8_DECODER.decode(readRes.bytes);
+    } catch {
+      return failInternal(
+        "Refusing to run Git: git objects/info/alternates is not valid UTF-8.",
+      );
+    }
+    for (const line of text.split("\n")) {
       if (line.length === 0 || line.startsWith("#")) continue;
       if (
         line.startsWith('"') ||
+        line !== line.trim() ||
         isMalformedInternalLiteral(line, platform) ||
         line.includes("\uFFFD")
       ) {
@@ -798,9 +664,20 @@ async function validateAlternatesFiles(
         "Refusing to run Git: unable to verify git objects/info/http-alternates.",
       );
     }
-    const text = readRes.bytes.toString("utf8");
-    for (const rawLine of text.split("\n")) {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (readRes.bytes.includes(0) || readRes.bytes.includes(13)) {
+      return failInternal(
+        "Refusing to run Git: git objects/info/http-alternates contains disallowed control bytes.",
+      );
+    }
+    let text: string;
+    try {
+      text = STRICT_UTF8_DECODER.decode(readRes.bytes);
+    } catch {
+      return failInternal(
+        "Refusing to run Git: git objects/info/http-alternates is not valid UTF-8.",
+      );
+    }
+    for (const line of text.split("\n")) {
       if (line.length === 0 || line.startsWith("#")) continue;
       return failInternal(
         "Refusing to run Git: git objects/info/http-alternates is not permitted.",
@@ -840,6 +717,7 @@ export async function validateGitDirInternals(
     let refsDirReal: string | undefined;
     let packDirReal: string | undefined;
     let reftableDirReal: string | undefined;
+    let infoDirReal: string | undefined;
 
     for (const segs of INTERNAL_OPTIONAL_DIRS) {
       const label = `git ${segs.join("/")}`;
@@ -857,6 +735,8 @@ export async function validateGitDirInternals(
           refsDirReal = checked.dirReal;
         } else if (segs.length === 1 && segs[0] === "reftable") {
           reftableDirReal = checked.dirReal;
+        } else if (segs.length === 1 && segs[0] === "info") {
+          infoDirReal = checked.dirReal;
         } else if (
           segs.length === 2 &&
           segs[0] === "objects" &&
@@ -908,6 +788,24 @@ export async function validateGitDirInternals(
       if (!checked.ok) return checked;
     }
 
+    const dirEntriesCheck = await validateDirectoryDirectEntries(
+      dir,
+      dir,
+      "git directory",
+      platform,
+    );
+    if (!dirEntriesCheck.ok) return dirEntriesCheck;
+
+    if (infoDirReal) {
+      const infoEntriesCheck = await validateDirectoryDirectEntries(
+        dir,
+        infoDirReal,
+        "git info",
+        platform,
+      );
+      if (!infoEntriesCheck.ok) return infoEntriesCheck;
+    }
+
     if (refsDirReal) {
       const refsWalk = await validateContainedSubtreeFiles(
         dir,
@@ -930,6 +828,11 @@ export async function validateGitDirInternals(
         MAX_REFTABLE_SCAN_ENTRIES,
       );
       if (!reftableWalk.ok) return reftableWalk;
+      const tablesCheck = await validateReftableTablesList(
+        reftableDirReal,
+        platform,
+      );
+      if (!tablesCheck.ok) return tablesCheck;
     }
 
     if (packDirReal) {
