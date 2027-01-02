@@ -1329,10 +1329,19 @@ describe("unified run-ratchets.mjs orchestrator & live repository checks", () =>
     const healthBaseline = loadCodeHealthBaseline(CODE_HEALTH_BASELINE_PATH);
     expect(Object.keys(healthBaseline.metrics)).toEqual([...METRIC_NAMES]);
 
-    // Real CLI spawn against the live repository.
+    // Real CLI spawn against the live repository using portable HEAD..HEAD
+    // (works in CI with origin/*, local forks with oldwinter/*, and shallow clones).
     const cli = spawnSync(
       process.execPath,
-      [RUN_RATCHETS_CLI, "--check", "--base", "oldwinter/main", "--json"],
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        "HEAD",
+        "--head",
+        "HEAD",
+        "--json",
+      ],
       {
         cwd: DEFAULT_REPO_ROOT,
         encoding: "utf8",
