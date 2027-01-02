@@ -31,9 +31,10 @@ function sameConcurrencyRange(
 /**
  * Bounded per-endpoint AdaptiveLimit, endpoint descriptor, and pause-flag
  * registry for ModelQueue. Keeps `limits`, `endpoints`, and `lastUsedAt`
- * strictly 1:1, never evicts protected (active/waiting/gated) keys, drops
- * disconnected endpoints immediately, and retains a small TTL-bounded cache
- * of adapted limits across brief reconnects without exposing dead lanes.
+ * strictly 1:1, never evicts protected (active/waiting/gated) or connected
+ * paused keys, drops disconnected endpoints immediately, and retains a small
+ * TTL-bounded cache of adapted limits across brief reconnects without
+ * exposing dead lanes.
  */
 export class ModelQueueLimitCache<TEndpoint extends ModelEndpointView> {
   readonly limits = new Map<string, AdaptiveLimit>();
@@ -137,7 +138,8 @@ export class ModelQueueLimitCache<TEndpoint extends ModelEndpointView> {
     keepKey?: string,
   ): void {
     const needsTtlSweep = now >= this.#nextIdleExpiryAt;
-    const maxTotal = protectedUpperBound + MAX_IDLE_MODEL_QUEUE_LIMITS;
+    const maxTotal =
+      protectedUpperBound + this.paused.size + MAX_IDLE_MODEL_QUEUE_LIMITS;
     if (!needsTtlSweep && this.limits.size <= maxTotal) return;
 
     if (needsTtlSweep) {
@@ -148,7 +150,7 @@ export class ModelQueueLimitCache<TEndpoint extends ModelEndpointView> {
           if (expiresAt < nextExpiry) nextExpiry = expiresAt;
           continue;
         }
-        if (isProtected(key)) continue;
+        if (isProtected(key) || this.paused.has(key)) continue;
         const expiresAt = lastUsed + IDLE_MODEL_QUEUE_LIMIT_TTL_MS;
         if (now >= expiresAt) {
           this.#deleteEntry(key);
@@ -163,7 +165,9 @@ export class ModelQueueLimitCache<TEndpoint extends ModelEndpointView> {
       let excess = this.limits.size - maxTotal;
       for (const key of [...this.limits.keys()]) {
         if (excess <= 0) break;
-        if (key === keepKey || isProtected(key)) continue;
+        if (key === keepKey || isProtected(key) || this.paused.has(key)) {
+          continue;
+        }
         this.#deleteEntry(key);
         excess -= 1;
       }

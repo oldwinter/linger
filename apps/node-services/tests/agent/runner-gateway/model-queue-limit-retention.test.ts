@@ -264,4 +264,88 @@ describe("ModelQueue & AdaptiveLimit bounded retention (#3751)", () => {
     expect(limit.hasBatchBaseline("workload-0")).toBe(false);
     expect(limit.hasBatchBaseline("workload-499")).toBe(true);
   });
+
+  it("keeps an idle user-paused lane sticky across 300 LRU churns and 31m TTL until resumed or disconnected", async () => {
+    let now = 1_000;
+    const queue = new ModelQueue(
+      () => ({ initial: 1, max: 4 }),
+      () => now,
+    );
+    const signal = new AbortController().signal;
+
+    const pausedEp: ModelEndpoint = {
+      computerId: "paused-host",
+      runtimeType: "pi",
+      model: "localmodels-lib-sticky/qwen",
+    };
+    expect(queue.pause(pausedEp)).toBe(true);
+
+    // Churn 300 other connected models (> 256 idle LRU cap).
+    for (let i = 0; i < 300; i += 1) {
+      const ep: ModelEndpoint = {
+        computerId: "churn-host",
+        runtimeType: "pi",
+        model: `localmodels-lib-churn-${i}/demo`,
+      };
+      const lease = await queue.acquire(
+        ep,
+        { kind: "chat", priority: INTERACTIVE_PRIORITY, key: `churn-${i}` },
+        signal,
+      );
+      now += 1;
+      lease.release(done);
+    }
+
+    // Advance past the 30-minute idle TTL and trigger a sweep via another connected model.
+    now += 31 * 60_000;
+    const triggerEp: ModelEndpoint = {
+      computerId: "churn-host",
+      runtimeType: "pi",
+      model: "localmodels-lib-trigger/demo",
+    };
+    const triggerLease = await queue.acquire(
+      triggerEp,
+      { kind: "chat", priority: INTERACTIVE_PRIORITY, key: "trigger" },
+      signal,
+    );
+    triggerLease.release(done);
+
+    // The idle paused lane must remain paused: acquire blocks and health reports user_paused.
+    const blocked = track(
+      queue.acquire(
+        pausedEp,
+        { kind: "chat", priority: INTERACTIVE_PRIORITY, key: "blocked-chat" },
+        signal,
+      ),
+    );
+    await flush();
+    expect(blocked.value).toBeUndefined();
+    expect(blocked.error).toBeUndefined();
+    expect(queue.healthSummary("paused-host").lanes[0]).toMatchObject({
+      model: pausedEp.model,
+      paused: true,
+      queue_depth: 1,
+      admission_block: { reason: "user_paused" },
+    });
+
+    // Explicit resume returns true and admits the waiting acquire.
+    expect(queue.resume(pausedEp)).toBe(true);
+    await flush();
+    expect(blocked.value).toBeDefined();
+    blocked.value!.release(done);
+
+    // Re-pause while idle, then disconnect -> pause and limit entry are cleared cleanly.
+    expect(queue.pause(pausedEp)).toBe(true);
+    queue.rejectWaiters(pausedEp.computerId, new Error("offline"));
+    expect(queue.healthSummary("paused-host").lanes).toHaveLength(0);
+    expect(queue.resume(pausedEp)).toBe(false);
+
+    // Subsequent acquire on reconnect is not stuck paused.
+    const afterReconnect = await queue.acquire(
+      pausedEp,
+      { kind: "chat", priority: INTERACTIVE_PRIORITY, key: "reconnected" },
+      signal,
+    );
+    afterReconnect.release(done);
+  });
 });
