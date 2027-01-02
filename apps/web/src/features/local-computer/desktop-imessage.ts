@@ -68,10 +68,20 @@ export interface DesktopIMessageApi {
 }
 
 function desktopIMessageApi(): DesktopIMessageApi | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { imessage?: DesktopIMessageApi } })
-        .lingerDesktop?.imessage;
+  if (typeof window === "undefined") return undefined;
+  const candidate: unknown = (
+    window as { lingerDesktop?: { imessage?: unknown } }
+  ).lingerDesktop?.imessage;
+  if (
+    !isPlainRecord(candidate) ||
+    typeof candidate.getStatus !== "function" ||
+    typeof candidate.onStatus !== "function" ||
+    typeof candidate.set !== "function" ||
+    typeof candidate.act !== "function"
+  ) {
+    return undefined;
+  }
+  return candidate as unknown as DesktopIMessageApi;
 }
 
 export interface DesktopIMessage {
@@ -168,6 +178,15 @@ export function normalizeDesktopIMessageStatus(
   raw: unknown,
 ): DesktopIMessageStatus | null {
   if (!isPlainRecord(raw)) return null;
+  if (raw.ok === false) return null;
+  if (typeof raw.enabled !== "boolean") return null;
+  const hasKnownRuntime =
+    typeof raw.runtime === "string" &&
+    VALID_RUNTIMES.has(raw.runtime as DesktopIMessageStatus["runtime"]);
+  const hasKnownBridge =
+    typeof raw.bridge === "string" &&
+    VALID_BRIDGES.has(raw.bridge as DesktopIMessageStatus["bridge"]);
+  if (!hasKnownRuntime && !hasKnownBridge) return null;
   const handles = Array.isArray(raw.handles)
     ? raw.handles.filter(
         (handle): handle is string => typeof handle === "string",
@@ -236,18 +255,32 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       if (active && normalized) setStatus(normalized);
     };
     const refresh = (): void => {
-      void api
-        .getStatus()
-        .then(applyStatus)
-        .catch(() => undefined);
+      try {
+        void Promise.resolve(api.getStatus())
+          .then(applyStatus)
+          .catch(() => undefined);
+      } catch {
+        // Fail closed when the preload bridge throws synchronously.
+      }
     };
     refresh();
-    const off = api.onStatus(applyStatus);
+    let off: unknown;
+    try {
+      off = api.onStatus(applyStatus);
+    } catch {
+      off = undefined;
+    }
     window.addEventListener("focus", refresh);
     return () => {
       active = false;
-      off();
       window.removeEventListener("focus", refresh);
+      if (typeof off === "function") {
+        try {
+          off();
+        } catch {
+          // Ignore disposer errors during unmount.
+        }
+      }
     };
   }, [api]);
 
@@ -264,7 +297,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
         setError(undefined);
       }
       try {
-        const result: unknown = await api.set(patch);
+        const result: unknown = await Promise.resolve(api.set(patch));
         if (!isPlainRecord(result) || result.ok !== true) {
           const rawCode = isPlainRecord(result) ? result.code : undefined;
           if (mountedRef.current) {
@@ -298,8 +331,14 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       const existing = inFlightActions.current.get(action);
       if (existing) return existing;
       if (mountedRef.current) setError(undefined);
-      const promise = api
-        .act(action)
+      let call: Promise<unknown>;
+      try {
+        call = Promise.resolve(api.act(action));
+      } catch {
+        if (mountedRef.current) setError("failed");
+        return Promise.resolve();
+      }
+      const promise = call
         .then((next: unknown) => {
           if (!mountedRef.current) return;
           if (isPlainRecord(next) && next.ok === false) {
@@ -307,7 +346,11 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
             return;
           }
           const normalized = normalizeDesktopIMessageStatus(next);
-          if (normalized) setStatus(normalized);
+          if (!normalized) {
+            setError("failed");
+            return;
+          }
+          setStatus(normalized);
         })
         .catch(() => {
           if (mountedRef.current) setError("failed");

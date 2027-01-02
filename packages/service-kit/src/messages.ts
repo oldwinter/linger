@@ -133,11 +133,23 @@ function selectText(
 ): ResolvedText {
   const resolved = resolveMessage(message, language, catalog);
   const rules = rulesFor(resolved.language);
+  if (typeof resolved.text === "string") {
+    return { rules, text: resolved.text };
+  }
+  const rawCount: unknown =
+    values &&
+    typeof values === "object" &&
+    Object.prototype.hasOwnProperty.call(values, "count")
+      ? values.count
+      : undefined;
+  const count =
+    typeof rawCount === "number"
+      ? rawCount
+      : typeof rawCount === "string"
+        ? Number(rawCount)
+        : Number.NaN;
   const text =
-    typeof resolved.text === "string"
-      ? resolved.text
-      : (resolved.text[rules.plurals.select(Number(values.count))] ??
-        resolved.text.other);
+    resolved.text[rules.plurals.select(count)] ?? resolved.text.other;
   return { rules, text };
 }
 
@@ -146,9 +158,18 @@ function interpolate(
   values: Readonly<Record<string, string | number>>,
 ) {
   return text.replace(/\{(\w+)\}/gu, (placeholder, name: string) => {
-    const value = values[name];
+    if (
+      !values ||
+      typeof values !== "object" ||
+      !Object.prototype.hasOwnProperty.call(values, name)
+    ) {
+      return placeholder;
+    }
+    const value: unknown = values[name];
     if (value === undefined) return placeholder;
-    return typeof value === "number" ? rules.numbers.format(value) : value;
+    if (typeof value === "number") return rules.numbers.format(value);
+    if (typeof value === "string") return value;
+    return "";
   });
 }
 

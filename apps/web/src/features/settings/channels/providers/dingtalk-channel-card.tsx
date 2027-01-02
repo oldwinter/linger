@@ -1,6 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useEffect, useState, type ReactNode } from "react";
 
+import { normalizeTrimmedString } from "../channel-payload-guards";
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import {
   dingtalkBindingErrorHint,
@@ -36,7 +37,7 @@ export function DingTalkChannelCard({
       // The public binding exposes the safe bot identifier, while the secret
       // remains write-only. Keep the optional card template in local state so
       // entering edit mode with a blank secret cannot clear it on save.
-      setClientId(binding.bot_username || "");
+      setClientId(normalizeTrimmedString(binding.bot_username));
     }
   }, [binding?.bot_username, binding?.id]);
   const copy: TokenPairingCardCopy = {
@@ -53,7 +54,9 @@ export function DingTalkChannelCard({
     testConnection: t(sm.testConnection),
     testingConnection: t(sm.testingConnection),
     formatTestSuccess: (res) =>
-      t(sm.testSuccess, { label: res.display_label || t(sm.name) }),
+      t(sm.testSuccess, {
+        label: normalizeTrimmedString(res?.display_label) || t(sm.name),
+      }),
     saveAndGenerateCode: t(sm.saveAndGenerateCode),
     savingConfig: t(sm.savingConfig),
     cancelUpdateToken: t(sm.cancelUpdateToken),

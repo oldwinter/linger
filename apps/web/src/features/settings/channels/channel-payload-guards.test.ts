@@ -6,9 +6,22 @@ import {
   normalizeChannelBindings,
   normalizeChannelPlugins,
   normalizeSupportedProviders,
+  normalizeTrimmedString,
 } from "./channel-payload-guards";
 
 describe("channel-payload-guards", () => {
+  it("normalizes arbitrary wire values to trimmed strings safely", () => {
+    expect(normalizeTrimmedString("  bot_user  ")).toBe("bot_user");
+    expect(normalizeTrimmedString("   ")).toBe("");
+    expect(normalizeTrimmedString("")).toBe("");
+    expect(normalizeTrimmedString(null)).toBe("");
+    expect(normalizeTrimmedString(undefined)).toBe("");
+    expect(normalizeTrimmedString(42)).toBe("");
+    expect(normalizeTrimmedString({ bad: 1 })).toBe("");
+    expect(normalizeTrimmedString({ toString: null })).toBe("");
+    expect(normalizeTrimmedString(Object.create(null))).toBe("");
+  });
+
   it("normalizes capabilities only from arrays of non-empty strings", () => {
     expect(normalizeCapabilities(["text", "", null, 42, "image"])).toEqual([
       "text",
