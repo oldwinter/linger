@@ -137,21 +137,22 @@ func applyRoomParticipationChangeTx(
 			return err
 		}
 	}
-	if !nextLeft {
-		childThreads, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
-			TenantID:      room.TenantID,
-			ParentRoomIds: allScopeRoomIDs,
-		})
-		if threadErr != nil {
-			return threadErr
-		}
-		lockDeliveryIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(allScopeRoomIDs), childThreads...))))
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: room.TenantID,
-			RoomIds:  lockDeliveryIDs,
-		}); err != nil {
-			return err
-		}
+	// Acquire delivery Room row locks unconditionally before Document locks so
+	// both leave and rejoin paths preserve canonical lock order
+	// (rooms FOR NO KEY UPDATE -> documents -> lock_document_event_scopes).
+	childThreads, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		TenantID:      room.TenantID,
+		ParentRoomIds: allScopeRoomIDs,
+	})
+	if threadErr != nil {
+		return threadErr
+	}
+	lockDeliveryIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(allScopeRoomIDs), childThreads...))))
+	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: room.TenantID,
+		RoomIds:  lockDeliveryIDs,
+	}); err != nil {
+		return err
 	}
 	if err := document.LockRoomScopeBoundDocuments(ctx, tx, room.TenantID, allScopeRoomIDs); err != nil {
 		return err

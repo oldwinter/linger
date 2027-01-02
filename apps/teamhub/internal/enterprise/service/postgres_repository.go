@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
@@ -560,6 +561,15 @@ func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, params Upda
 				return Member{}, mapPGError(rtErr)
 			}
 		}
+		initiatedByAccountID := ""
+		if params.Audit != nil {
+			initiatedByAccountID = params.Audit.Actor.AccountID
+		}
+		if err := document.RevokeEnterpriseMemberDocumentAccessTx(
+			ctx, tx, params.TenantID, current.AccountID, current.ActorID.String, initiatedByAccountID,
+		); err != nil {
+			return Member{}, mapPGError(err)
+		}
 		if params.RevokedSessionTokenHashes != nil {
 			*params.RevokedSessionTokenHashes = suspendedTokenHashes
 		}
@@ -771,6 +781,15 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 			return OffboardResult{}, mapPGError(err)
 		}
 		revokedInvitations = invTag.RowsAffected()
+	}
+
+	// 6c. Atomically invalidate Document collaboration credentials and enqueue
+	// Hocuspocus runtime disconnects for all active Documents accessible to the
+	// offboarded member and their Agents.
+	if err := document.RevokeEnterpriseMemberDocumentAccessTx(
+		ctx, tx, params.TenantID, target.AccountID, target.ActorID.String, params.ActorAccountID,
+	); err != nil {
+		return OffboardResult{}, mapPGError(err)
 	}
 
 	// 7. Write member.offboarded audit event into the tamper-evident hash chain inside the same transaction.

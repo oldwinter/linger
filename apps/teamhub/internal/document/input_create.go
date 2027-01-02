@@ -70,8 +70,10 @@ func CreateForMention(ctx context.Context, tx pgx.Tx, input MentionInput) error 
 		 AND (
 		   EXISTS (
 		     SELECT 1 FROM active_room_members agent
-		     WHERE agent.room_id=binding.room_id AND agent.tenant_id=binding.tenant_id
+		     WHERE agent.room_id=collaboration_membership_room_id(binding.room_id)
+		       AND agent.tenant_id=binding.tenant_id
 		       AND agent.actor_id=$4
+		       AND room_actor_participating(binding.room_id, $4)
 		   )
 		   OR document_comment_agent_readable(document.tenant_id,document.id,$4)
 		 )`,

@@ -159,15 +159,68 @@ func validPublicationText(value string, maximum int) bool {
 	return value != "" && len(value) <= maximum && utf8.ValidString(value) && !containsASCIIControl(value)
 }
 
-// lockPublicationRoom revalidates the Agent's credential and Room membership
-// and holds them for the transaction.
+// lockPublicationRoom revalidates the Agent's credential, active Room
+// participation, and AnotherMe owning-Human participation and holds them for
+// the transaction.
 func lockPublicationRoom(ctx context.Context, tx pgx.Tx, p agentcredential.Principal, roomID string) (string, error) {
 	if agentcredential.RevalidateInTx(ctx, tx, p) != nil {
 		return "", ErrNotFound
 	}
-	err := tx.QueryRow(ctx, `SELECT room.id FROM rooms room JOIN room_members member
-		ON member.room_id=room.id AND member.tenant_id=room.tenant_id AND member.actor_id=$3
-		WHERE room.id=$1 AND room.tenant_id=$2 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+	err := tx.QueryRow(ctx, `SELECT room.id
+		FROM rooms room
+		JOIN rooms access_room
+		  ON access_room.id=COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id=room.tenant_id
+		 AND access_room.parent_room_id IS NULL
+		 AND access_room.deleted_at IS NULL
+		 AND access_room.deletion_started_at IS NULL
+		JOIN room_members member
+		  ON member.room_id=access_room.id
+		 AND member.tenant_id=room.tenant_id
+		 AND member.actor_id=$3
+		JOIN agent_registrations reg
+		  ON reg.actor_id=$3
+		 AND reg.tenant_id=$2
+		 AND reg.status='active'
+		WHERE room.id=$1
+		  AND room.tenant_id=$2
+		  AND room.deleted_at IS NULL
+		  AND room.deletion_started_at IS NULL
+		  AND room_actor_participating(access_room.id, $3)
+		  AND (
+		      room.side_chat_kind <> 'btw'
+		      OR (
+		          member.room_id = room.id
+		          AND (reg.agent_type <> 'anotherme' OR room.owner_human_actor_id = reg.represented_human_actor_id)
+		      )
+		  )
+		  AND (
+		      access_room.side_chat_kind <> 'btw'
+		      OR reg.agent_type <> 'anotherme'
+		      OR access_room.owner_human_actor_id = reg.represented_human_actor_id
+		  )
+		  AND (
+		      reg.agent_type <> 'anotherme'
+		      OR (
+		          reg.represented_human_actor_id IS NOT NULL
+		          AND EXISTS (
+		              SELECT 1
+		              FROM active_room_members owner_member
+		              WHERE owner_member.room_id=access_room.id
+		                AND owner_member.tenant_id=$2
+		                AND owner_member.actor_id=reg.represented_human_actor_id
+		          )
+		          AND room_actor_participating(access_room.id, reg.represented_human_actor_id)
+		      )
+		  )
+		  AND (
+		      reg.visibility_scope <> 'sponsor'
+		      OR COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) IS NULL
+		      OR room_actor_participating(
+		          access_room.id,
+		          COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id)
+		      )
+		  )
 		FOR SHARE OF room,member`, roomID, p.TenantID, p.AgentActorID).Scan(&roomID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound

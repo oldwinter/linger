@@ -786,21 +786,46 @@ func currentActorAccess(
 }
 
 // invalidateBindingAccess invalidates the access of every Actor that a changed
-// Binding may grant or take away.
+// Binding may grant or take away. For Room bindings, contextID may be a root
+// Room, a child Thread, or a deeper nested Thread; the recursive room_chain
+// resolves the effective membership root Room so non-owner root-Room members
+// always receive permission invalidation and runtime disconnect jobs.
 func invalidateBindingAccess(
 	ctx context.Context,
 	tx pgx.Tx,
 	tenantID, documentID, bindingKind, contextID string,
 ) error {
-	rows, err := tx.Query(ctx, `WITH sources AS (
+	rows, err := tx.Query(ctx, `WITH RECURSIVE room_chain AS (
+		SELECT r.id, r.tenant_id, r.parent_room_id, r.deletion_started_at, 0 AS depth, ARRAY[r.id] AS visited
+		FROM rooms r
+		WHERE $4='room' AND r.id=$3 AND r.tenant_id=$2
+		UNION ALL
+		SELECT parent.id, parent.tenant_id, parent.parent_room_id, parent.deletion_started_at, c.depth+1, c.visited || parent.id
+		FROM room_chain c
+		JOIN rooms parent
+		  ON parent.id=c.parent_room_id
+		 AND parent.tenant_id=c.tenant_id
+		 AND parent.deleted_at IS NULL
+		WHERE c.parent_room_id IS NOT NULL
+		  AND c.depth < 16
+		  AND NOT (parent.id = ANY(c.visited))
+	),
+	membership_room AS (
+		SELECT id AS room_id, tenant_id
+		FROM room_chain
+		WHERE parent_room_id IS NULL
+		  AND deletion_started_at IS NULL
+		LIMIT 1
+	),
+	sources AS (
 		SELECT owner_actor_id AS actor_id
 		FROM documents WHERE id=$1 AND tenant_id=$2
 		UNION
 		SELECT member.actor_id
-		FROM active_room_members member
-		JOIN rooms room ON room.id=member.room_id AND room.tenant_id=member.tenant_id
-		WHERE $4='room' AND member.room_id=$3 AND member.tenant_id=$2
-		 AND room.deletion_started_at IS NULL
+		FROM membership_room mr
+		JOIN active_room_members member
+		  ON member.room_id=mr.room_id
+		 AND member.tenant_id=mr.tenant_id
 		UNION
 		SELECT item.created_by_actor_id
 		FROM work_items item
