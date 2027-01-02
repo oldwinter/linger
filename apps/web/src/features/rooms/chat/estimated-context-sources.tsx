@@ -11,6 +11,7 @@ import type { TeamHubRoomContextEstimatedBreakdown } from "@/features/teamhub/te
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { normalizeEstimatedContextBreakdown } from "../context-telemetry-normalizer";
 import { composerMessages as m } from "./composer.messages";
 
 export interface EstimatedContextSourcesSectionProps {
@@ -35,7 +36,8 @@ export function EstimatedContextSourcesSection({
   const [open, setOpen] = useState(defaultOpen);
   const panelId = useId();
 
-  if (breakdown.total_estimated_tokens <= 0) {
+  const safeBreakdown = normalizeEstimatedContextBreakdown(breakdown);
+  if (!safeBreakdown || safeBreakdown.total_estimated_tokens <= 0) {
     return null;
   }
 
@@ -43,37 +45,41 @@ export function EstimatedContextSourcesSection({
     {
       id: "system",
       label: t(m.contextEstimatedSourceSystem),
-      value: breakdown.system_instructions_tokens,
+      value: safeBreakdown.system_instructions_tokens,
       color: "var(--telemetry-wired)",
-      formattedValue: formatCompactTokens(breakdown.system_instructions_tokens),
+      formattedValue: formatCompactTokens(
+        safeBreakdown.system_instructions_tokens,
+      ),
     },
     {
       id: "memory",
       label: t(m.contextEstimatedSourceMemory),
-      value: breakdown.memory_tokens,
+      value: safeBreakdown.memory_tokens,
       color: "var(--telemetry-weights)",
-      formattedValue: formatCompactTokens(breakdown.memory_tokens),
+      formattedValue: formatCompactTokens(safeBreakdown.memory_tokens),
     },
     {
       id: "skills",
       label: t(m.contextEstimatedSourceSkills),
-      value: breakdown.skills_tokens,
+      value: safeBreakdown.skills_tokens,
       color: "var(--telemetry-compressed)",
-      formattedValue: formatCompactTokens(breakdown.skills_tokens),
+      formattedValue: formatCompactTokens(safeBreakdown.skills_tokens),
     },
     {
       id: "mcp-tools",
       label: t(m.contextEstimatedSourceMcpTools),
-      value: breakdown.mcp_tools_tokens,
+      value: safeBreakdown.mcp_tools_tokens,
       color: "var(--telemetry-compute)",
-      formattedValue: formatCompactTokens(breakdown.mcp_tools_tokens),
+      formattedValue: formatCompactTokens(safeBreakdown.mcp_tools_tokens),
     },
     {
       id: "history-inbox",
       label: t(m.contextEstimatedSourceHistoryInbox),
-      value: breakdown.history_and_inbox_tokens,
+      value: safeBreakdown.history_and_inbox_tokens,
       color: "var(--telemetry-kv)",
-      formattedValue: formatCompactTokens(breakdown.history_and_inbox_tokens),
+      formattedValue: formatCompactTokens(
+        safeBreakdown.history_and_inbox_tokens,
+      ),
     },
   ].filter((segment) => segment.value > 0);
 
@@ -124,7 +130,9 @@ export function EstimatedContextSourcesSection({
           {!compact ? (
             <span className="font-mono text-[10.5px] text-muted-foreground">
               {t(m.contextEstimatedTotalValue, {
-                tokens: formatCompactTokens(breakdown.total_estimated_tokens),
+                tokens: formatCompactTokens(
+                  safeBreakdown.total_estimated_tokens,
+                ),
               })}
             </span>
           ) : null}
@@ -143,13 +151,15 @@ export function EstimatedContextSourcesSection({
             height="sm"
             segments={segments}
             showLegend
-            total={breakdown.total_estimated_tokens}
+            total={safeBreakdown.total_estimated_tokens}
           />
           <p className="text-[10.5px] leading-relaxed text-muted-foreground">
             {compact ? (
               <span className="mr-1 font-mono text-foreground tabular-nums">
                 {t(m.contextEstimatedTotalValue, {
-                  tokens: formatCompactTokens(breakdown.total_estimated_tokens),
+                  tokens: formatCompactTokens(
+                    safeBreakdown.total_estimated_tokens,
+                  ),
                 })}
                 {" · "}
               </span>
