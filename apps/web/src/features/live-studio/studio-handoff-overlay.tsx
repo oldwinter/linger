@@ -11,6 +11,10 @@ import { Link } from "react-router";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  routeHandoffLaneAroundCards,
+  type HandoffObstacleRect,
+} from "./handoff-lane-routing";
+import {
   computeHandoffHeat,
   computeHandoffLaneGeometry,
   evalQuadBezier,
@@ -33,7 +37,6 @@ function computeFlightPhase(visualIdx: number, lag = 0): number {
 
 function buildQuadBezierKeyframes(
   geo: HandoffLaneGeometry,
-  scale = 1,
   rotate = true,
 ): Keyframe[] {
   const steps = 16;
@@ -46,9 +49,8 @@ function buildQuadBezierKeyframes(
         Math.PI
       : 0;
     const rot = rotate ? ` rotate(${deg.toFixed(1)}deg)` : "";
-    const scl = scale !== 1 ? ` scale(${scale})` : "";
     frames.push({
-      transform: `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -50%)${rot}${scl}`,
+      transform: `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -50%)${rot}`,
     });
   }
   return frames;
@@ -70,7 +72,6 @@ function CompositedFlightElement({
   initialPhase,
   paused,
   rotate,
-  scale = 1,
   speedHz,
   style,
   testId,
@@ -81,7 +82,6 @@ function CompositedFlightElement({
   readonly initialPhase: number;
   readonly paused: boolean;
   readonly rotate: boolean;
-  readonly scale?: number;
   readonly speedHz: number;
   readonly style?: CSSProperties;
   readonly testId?: string;
@@ -92,7 +92,7 @@ function CompositedFlightElement({
   useEffect(() => {
     const el = ref.current;
     if (!el || typeof el.animate !== "function") return;
-    const anim = el.animate(buildQuadBezierKeyframes(geo, scale, rotate), {
+    const anim = el.animate(buildQuadBezierKeyframes(geo, rotate), {
       delay: -(initialPhase * 1000),
       duration: 1000,
       easing: "linear",
@@ -103,7 +103,7 @@ function CompositedFlightElement({
       anim.cancel();
       animRef.current = null;
     };
-  }, [geo, initialPhase, rotate, scale]);
+  }, [geo, initialPhase, rotate]);
 
   useEffect(() => {
     const anim = animRef.current;
@@ -114,14 +114,14 @@ function CompositedFlightElement({
     } else {
       anim.playbackRate = nextRate;
     }
-  }, [geo, initialPhase, rotate, scale, speedHz]);
+  }, [geo, initialPhase, rotate, speedHz]);
 
   useEffect(() => {
     const anim = animRef.current;
     if (!anim) return;
     if (paused) anim.pause();
     else anim.play();
-  }, [geo, initialPhase, paused, rotate, scale]);
+  }, [geo, initialPhase, paused, rotate]);
 
   return (
     <div className={className} data-testid={testId} ref={ref} style={style}>
@@ -365,7 +365,7 @@ export function StudioHandoffOverlay({
       const { aerialLift, end, lateralOffset, start } =
         resolvePerimeterEndpoints(from, to);
 
-      const geo = computeHandoffLaneGeometry(start, end, {
+      const baseGeo = computeHandoffLaneGeometry(start, end, {
         aerialLift,
         anchorOffsetY: 0,
         lateralOffset,
@@ -373,6 +373,28 @@ export function StudioHandoffOverlay({
         minControlY: -14,
         parallelIndex,
       });
+
+      const otherCardRects: HandoffObstacleRect[] = [];
+      for (const [actorId, anchor] of anchorsByActor) {
+        if (
+          actorId === edge.from_actor_id ||
+          actorId === edge.to_actor_id ||
+          !anchor.bounds
+        ) {
+          continue;
+        }
+        otherCardRects.push(anchor.bounds);
+      }
+
+      const geo = routeHandoffLaneAroundCards(
+        baseGeo,
+        from.bounds,
+        to.bounds,
+        otherCardRects,
+        safeWidth,
+        safeHeight,
+        { parallelIndex },
+      );
 
       // Stagger reciprocal pairs (A->B vs B->A) and crossing-diagonal lanes along
       // their curves so 36x36px midpoint buttons & X-Ray tags never overlap.
@@ -429,7 +451,7 @@ export function StudioHandoffOverlay({
     });
 
     return list;
-  }, [anchorsByActor, edges, laneMode, safeHeight]);
+  }, [anchorsByActor, edges, laneMode, safeHeight, safeWidth]);
 
   const resolvedLanes = useMemo<ResolvedLane[]>(
     () =>
@@ -663,7 +685,6 @@ export function StudioHandoffOverlay({
                   initialPhase={planePhase}
                   paused={animationsPaused}
                   rotate
-                  scale={isSelected ? 1.2 : 1}
                   speedHz={speedHz}
                   testId="handoff-paper-plane"
                 >
@@ -671,6 +692,10 @@ export function StudioHandoffOverlay({
                     aria-hidden="true"
                     className="overflow-visible"
                     height="14"
+                    style={{
+                      transform: isSelected ? "scale(1.2)" : undefined,
+                      transition: "transform 160ms var(--ease-town)",
+                    }}
                     viewBox="-9.5 -7 19 14"
                     width="19"
                   >

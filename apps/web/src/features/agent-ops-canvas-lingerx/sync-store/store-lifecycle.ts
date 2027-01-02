@@ -188,6 +188,7 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
       this.confirmedViewport = null;
       this.confirmedLens = null;
       this.nodeGen.clear();
+      this.manuallyMovedNodeIds.clear();
       this.nodeIdToMemberKey.clear();
       this.onIdleEvict?.();
     }, 0);

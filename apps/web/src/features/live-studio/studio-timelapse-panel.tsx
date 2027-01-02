@@ -182,6 +182,15 @@ export function StudioTimelapsePanel({
   );
   const tokensProcessed = effectiveData?.summary?.tokens_processed ?? 0;
   const localSavingsUsd = effectiveData?.summary?.local_savings_usd ?? 0;
+  const pillMetrics = useMemo(
+    () =>
+      metrics.filter(
+        (metric) =>
+          !(metric.id === "tokens_processed" && tokensProcessed > 0) &&
+          !(metric.id === "local_savings_usd" && localSavingsUsd > 0),
+      ),
+    [localSavingsUsd, metrics, tokensProcessed],
+  );
 
   const overflowCount = useMemo(
     () =>
@@ -691,14 +700,18 @@ export function StudioTimelapsePanel({
         </div>
       ) : effectiveData ? (
         <div className="mt-4 space-y-4">
-          {/* Deep warm cinema frame viewport (prevents white-paper washout in Town Light) */}
-          <div className="live-studio-timelapse-stage flex justify-center">
+          {/* Adaptive Town Light / Town Dark timelapse frame viewport */}
+          <div
+            className={`mx-auto flex w-full justify-center rounded-2xl border border-border bg-app-surface-soft p-2 shadow-sm ${
+              aspectRatio === "9:16" ? "max-w-md" : "max-w-4xl"
+            }`}
+          >
             <canvas
               aria-label={t(m.timelapseCanvasAria)}
-              className={`live-studio-timelapse-canvas block ${
+              className={`block rounded-xl border border-border shadow-sm ${
                 aspectRatio === "9:16"
                   ? "max-h-[480px] w-auto max-w-full"
-                  : "h-auto w-full max-w-[780px]"
+                  : "h-auto w-full"
               }`}
               data-aspect-ratio={aspectRatio}
               data-redacted={redact ? "true" : "false"}
@@ -820,13 +833,13 @@ export function StudioTimelapsePanel({
             ) : null}
           </div>
 
-          {/* Zero-value-safe summary achievement watermark bar */}
-          {metrics.length > 0 ? (
+          {/* Zero-value-safe achievement pill bar (deduplicated against KPI cards above) */}
+          {pillMetrics.length > 0 ? (
             <div
               className="flex flex-wrap items-center gap-2"
               data-testid="timelapse-metrics-bar"
             >
-              {metrics.map((metric) => (
+              {pillMetrics.map((metric) => (
                 <StatusPill key={metric.id} tone="neutral">
                   <span className="tabular-nums">{metric.text}</span>
                 </StatusPill>

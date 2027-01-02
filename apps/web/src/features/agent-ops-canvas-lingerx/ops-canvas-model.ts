@@ -2,6 +2,10 @@ import { safeTitle } from "@/features/agent-tower-lingerx/tower-data-adapter";
 import type { Input as TowerAdaptedInput } from "@/features/agent-tower-lingerx/plan";
 import type { CalmStatusTone } from "@/features/rooms/calm-status-lingerx/calm-status-model";
 
+import {
+  deoverlapApprovalGeometries,
+  type MergeNodeGeometriesOptions,
+} from "./ops-canvas-layout-clearance";
 import type {
   OpsCanvasConflict,
   OpsCanvasEdge,
@@ -376,6 +380,7 @@ export function mergeNodeGeometries(
   conflicts: readonly OpsCanvasConflict[],
   persistedNodes: Record<string, OpsCanvasNodeGeometry> | null | undefined,
   lens: OpsCanvasLens,
+  options?: MergeNodeGeometriesOptions,
 ): Map<string, OpsCanvasNodeGeometry> {
   const auto = computeAutoLayout(nodes, edges, conflicts, lens);
   const persistedMap = new Map<string, OpsCanvasNodeGeometry>();
@@ -405,6 +410,8 @@ export function mergeNodeGeometries(
       );
     }
   }
+
+  deoverlapApprovalGeometries(nodes, edges, merged, persistedMap, options);
   return merged;
 }
 

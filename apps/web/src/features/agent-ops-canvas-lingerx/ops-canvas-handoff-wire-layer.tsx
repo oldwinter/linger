@@ -29,6 +29,9 @@ import type {
   OpsCanvasWorldRect,
 } from "./ops-canvas-types";
 import {
+  OPS_CANVAS_FRAME_HEADER_HEIGHT,
+  OPS_CANVAS_FRAME_HEADER_PAD_TOP,
+  OPS_CANVAS_FRAME_HEADER_PAD_X,
   OPS_CANVAS_RESIZE_HANDLE_INSET,
   OPS_CANVAS_RESIZE_HANDLE_SIZE,
 } from "./ops-canvas-viewport";
@@ -533,21 +536,29 @@ export const OpsCanvasHandoffWireLayer = memo(
           top: geom.y,
         });
       }
-      // P2-11 / R4-20: Avoid live 20x20 group/zone corner resize handles using
-      // the exact shared inset/size constants rendered by OpsCanvasGroupResizeOverlay.
-      if (!readOnly && Array.isArray(groups)) {
+      // P2-11 / R4-20: Avoid live 20x20 group/zone corner resize handles AND
+      // zone/group top header bands so handoff pills never collide with frames.
+      if (Array.isArray(groups)) {
         for (const group of groups) {
           if (!group || typeof group !== "object") continue;
-          const handleLeft =
-            group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
-          const handleTop =
-            group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
           obstacleRects.push({
-            bottom: handleTop + OPS_CANVAS_RESIZE_HANDLE_SIZE,
-            left: handleLeft,
-            right: handleLeft + OPS_CANVAS_RESIZE_HANDLE_SIZE,
-            top: handleTop,
+            bottom: group.y + OPS_CANVAS_FRAME_HEADER_HEIGHT,
+            left: group.x - OPS_CANVAS_FRAME_HEADER_PAD_X,
+            right: group.x + group.width + OPS_CANVAS_FRAME_HEADER_PAD_X,
+            top: group.y - OPS_CANVAS_FRAME_HEADER_PAD_TOP,
           });
+          if (!readOnly) {
+            const handleLeft =
+              group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
+            const handleTop =
+              group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
+            obstacleRects.push({
+              bottom: handleTop + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+              left: handleLeft,
+              right: handleLeft + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+              top: handleTop,
+            });
+          }
         }
       }
 

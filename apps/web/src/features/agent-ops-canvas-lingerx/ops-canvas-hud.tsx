@@ -10,13 +10,14 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { memo } from "react";
-import { Link, useLocation } from "react-router";
+import { useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
   buildStudioUrl,
   type StudioHistoryState,
 } from "@/features/live-studio/studio-hash";
+import { StudioViewSwitcher } from "@/features/live-studio/studio-view-switcher";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -99,30 +100,21 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
     <>
       <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-between gap-1.5 px-3 py-2.5 sm:px-4 sm:py-3">
         <div className="flex min-w-0 items-center gap-1.5 xl:gap-2">
-          <nav
-            aria-label={t(m.switchViewAria)}
-            className={SURFACE_BAR}
-            data-testid="ops-canvas-view-switcher"
-          >
-            <Link
-              className={PILL_IDLE}
-              onClick={onBeforeNavigateStudio}
-              to={listHref ?? buildStudioUrl(location, "")}
-            >
-              {t(m.view2d)}
-            </Link>
-            <span aria-current="page" className={PILL_ACTIVE}>
-              {t(cm.canvasViewTab)}
-            </span>
-            <Link
-              className={PILL_IDLE}
-              onClick={onBeforeNavigateStudio}
-              state={towerState}
-              to={towerHref ?? buildStudioUrl(location, "#tower")}
-            >
-              {t(m.view3d)}
-            </Link>
-          </nav>
+          <StudioViewSwitcher
+            activeView="canvas"
+            ariaLabel={t(cm.switchViewAria)}
+            canvasHref={buildStudioUrl(location, "#canvas")}
+            canvasLabel={t(cm.canvasViewTab)}
+            cardsHref={listHref ?? buildStudioUrl(location, "")}
+            onBeforeSelectCards={onBeforeNavigateStudio}
+            onBeforeSelectTower={onBeforeNavigateStudio}
+            testId="ops-canvas-view-switcher"
+            towerHref={towerHref ?? buildStudioUrl(location, "#tower")}
+            towerState={towerState}
+            variant="surface"
+            view2dLabel={t(cm.view2d)}
+            view3dLabel={t(cm.view3d)}
+          />
 
           <div
             aria-label={t(m.lensGroupAria)}

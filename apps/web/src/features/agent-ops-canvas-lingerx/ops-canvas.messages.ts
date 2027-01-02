@@ -3,9 +3,6 @@ import { defineMessages } from "@/i18n/messages";
 export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   everydayTitle: "Task Canvas",
   engineeringTitle: "Ops Canvas",
-  switchViewAria: "Switch studio view",
-  view2d: "2D",
-  view3d: "3D",
   lensGroupAria: "Canvas lens",
   lensTopology: "Topology",
   lensLanes: "Lanes",

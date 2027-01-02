@@ -124,6 +124,8 @@ export abstract class SyncStoreCore {
 
   // Field-level unconfirmed local deltas (R18 [P2-04]: independent x/y & width/height)
   protected nodePos = new Map<string, AxisPairDelta>();
+  // Nodes explicitly placed by the user in this session (exempt from auto de-overlap)
+  protected manuallyMovedNodeIds = new Set<string>();
   protected groupPos = new Map<string, AxisPairDelta>();
   protected groupSize = new Map<string, SizePairDelta>();
   protected groupLabel = new Map<string, FieldDelta<string>>();

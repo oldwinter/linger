@@ -351,7 +351,9 @@ export function useCanvasFigureController(params: {
     [location, selectedStudioHandoff],
   );
   const hudTowerState = useMemo<StudioHistoryState>(
-    () => ({ studioGen: selectionStore?.currentGen() ?? 0 }),
+    () => ({
+      studioGen: selectionStore?.currentGen() ?? 0,
+    }),
     [selectionStore],
   );
   const handleBeforeNavigateStudio = useCallback(() => {
@@ -382,6 +384,9 @@ export function useCanvasFigureController(params: {
               selectionHandoffForCanvasNode(inspectingProjected.node),
             ),
           ),
+          towerState: {
+            studioGen: selectionStore?.currentGen() ?? 0,
+          } satisfies StudioHistoryState,
         }
       : null;
 

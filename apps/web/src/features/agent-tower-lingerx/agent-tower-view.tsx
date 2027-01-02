@@ -24,7 +24,6 @@ import {
 } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
-import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
@@ -42,6 +41,7 @@ import {
 } from "../live-studio/studio-hash";
 import { usePrefersReducedMotion } from "../live-studio/queries";
 import { useStudioStageKeepalive } from "../live-studio/studio-stage-keepalive";
+import { StudioViewSwitcher } from "../live-studio/studio-view-switcher";
 import {
   nextApprovalKey,
   type AgentTowerStageController,
@@ -1541,32 +1541,27 @@ function Headquarters({
             className={
               glass + " pointer-events-auto flex items-center gap-1 p-1"
             }
-            aria-label={t(m.switchView)}
           >
-            <span className={choice(true)}>3D</span>
-            <Link
-              className={pill}
-              onClick={() => syncSelection(activeTowerSelection)}
-              to={buildStudioUrl(location, "")}
-            >
-              2D
-            </Link>
-            <Link
-              className={pill}
-              onClick={(event) => {
-                if (isUnmodifiedPrimaryClick(event))
-                  syncSelection(activeTowerSelection);
-              }}
-              state={{
+            <StudioViewSwitcher
+              activeView="tower"
+              ariaLabel={t(m.switchView)}
+              canvasHref={buildStudioUrl(location, "#canvas")}
+              canvasState={{
                 studioGen: selectionStore?.currentGen() ?? 0,
                 studioPreserveSelection: Boolean(
                   activeTowerSelection.actorId || activeTowerSelection.roomId,
                 ),
               }}
-              to={buildStudioUrl(location, "#canvas")}
-            >
-              {t(cm.canvasViewTab)}
-            </Link>
+              cardsHref={buildStudioUrl(location, "")}
+              onBeforeSelectCanvas={(event) => {
+                if (isUnmodifiedPrimaryClick(event))
+                  syncSelection(activeTowerSelection);
+              }}
+              onBeforeSelectCards={() => syncSelection(activeTowerSelection)}
+              testId="tower-view-switcher"
+              towerHref={buildStudioUrl(location, "#tower")}
+              variant="inline"
+            />
             <div className="hidden items-center border-l border-border pl-1 xl:flex">
               {(["auto", "loft", "tower"] as const).map((k) => (
                 <button

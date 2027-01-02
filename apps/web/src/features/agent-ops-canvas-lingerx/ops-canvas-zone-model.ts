@@ -2,6 +2,7 @@ import {
   countCodePoints,
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
+import { resolveAutoZoneHeaderGeometry } from "./ops-canvas-layout-clearance";
 import { safeIdString, truncateCodePoints } from "./ops-canvas-model";
 import type {
   OpsCanvasGroupGeometry,
@@ -54,7 +55,7 @@ export const OPS_CANVAS_MOBILE_MAX_ITEMS_PER_ZONE = 25;
 export const OPS_CANVAS_MOBILE_MAX_ACTIVE_ITEMS = 50;
 
 const ZONE_FRAME_PAD_X = 44;
-const ZONE_FRAME_PAD_TOP = 68;
+const ZONE_FRAME_PAD_TOP = 60;
 const ZONE_FRAME_PAD_BOTTOM = 36;
 const ZONE_FRAME_MIN_WIDTH = 460;
 const ZONE_FRAME_MIN_HEIGHT = 320;
@@ -457,6 +458,15 @@ export function reconcileZoneCanvasFrames(
       savedById.set(group.id, group);
       continue;
     }
+    if (group.id.startsWith("zone:") && zonesById.has(group.id.slice(5))) {
+      // Preserve legacy `zone:<zoneId>` frame geometry when no canonical
+      // `<zoneId>` entry exists, without duplicating it as an ordinary group.
+      const canonicalId = group.id.slice(5);
+      if (!savedById.has(canonicalId)) {
+        savedById.set(group.id, group);
+      }
+      continue;
+    }
     if (isProjectZoneGroupId(group.id)) {
       // Archived or deleted Project Zone frame: auto-hide cleanly.
       continue;
@@ -474,7 +484,8 @@ export function reconcileZoneCanvasFrames(
   const zoneFrames: OpsCanvasGroupGeometry[] = [];
   for (const zone of activeZones) {
     const memberNodeIds = resolveZoneMemberNodeIds(zone, nodes);
-    const saved = savedById.get(zone.zoneId);
+    const saved =
+      savedById.get(zone.zoneId) ?? savedById.get(`zone:${zone.zoneId}`);
     const color = normalizeZoneColor(zone.color);
 
     if (saved) {
@@ -516,16 +527,24 @@ export function reconcileZoneCanvasFrames(
         ZONE_FRAME_MIN_HEIGHT,
         maxY - minY + ZONE_FRAME_PAD_TOP + ZONE_FRAME_PAD_BOTTOM,
       );
+      const resolved = resolveAutoZoneHeaderGeometry(
+        x,
+        y,
+        width,
+        height,
+        ZONE_FRAME_MIN_HEIGHT,
+        zoneFrames,
+      );
       zoneFrames.push(
         clampGroupGeometry({
           color,
-          height,
+          height: resolved.height,
           id: zone.zoneId,
           label: zone.title,
           nodeIds: memberNodeIds,
           width,
           x,
-          y,
+          y: resolved.y,
         }),
       );
       continue;
