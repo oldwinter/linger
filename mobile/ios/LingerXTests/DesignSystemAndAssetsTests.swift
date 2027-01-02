@@ -206,6 +206,9 @@ final class DesignSystemAndAssetsTests: XCTestCase {
         let botsOverflow = TownBottomTabPresentation.resolve(isBotsTab: true, isActivityTab: false, waitingBots: 120, unreadCount: 0)
         XCTAssertEqual(botsOverflow.tone, .attention)
         XCTAssertEqual(botsOverflow.displayCount, "99+")
+        XCTAssertEqual(TownBottomTabPresentation.formatCompactBadgeCount(99), "99")
+        XCTAssertEqual(TownBottomTabPresentation.formatCompactBadgeCount(100), "99+")
+        XCTAssertEqual(TownBottomTabPresentation.formatCompactBadgeCount(250), "99+")
 
         let activityActive = TownBottomTabPresentation.resolve(isBotsTab: false, isActivityTab: true, waitingBots: 2, unreadCount: 3)
         XCTAssertEqual(activityActive.tone, .neutral)

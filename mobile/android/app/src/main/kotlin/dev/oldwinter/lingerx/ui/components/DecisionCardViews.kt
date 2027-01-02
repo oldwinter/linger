@@ -1843,8 +1843,16 @@ private fun CliActionConfirmationBody(
     )
 
     val fontScale = LocalDensity.current.fontScale
+    val cliActionState = resolveDecisionActionState(
+        isPending = pending && canDecideOwner,
+        isRenderable = decoded.renderable,
+        isSubmitting = busy,
+        isArmedTwoStep = armedTwoStep != null,
+    )
+    if (cliActionState == DecisionActionState.RESOLVED_READ_ONLY) return
+    val isSubmitting = cliActionState == DecisionActionState.SUBMITTING
 
-    if (armedTwoStep != null) {
+    if (cliActionState == DecisionActionState.ARMED_CONFIRMATION && armedTwoStep != null) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1868,7 +1876,7 @@ private fun CliActionConfirmationBody(
                     ) {
                         TownSecondaryButton(
                             label = stringResource(R.string.decisions_cancel),
-                            enabled = !busy,
+                            enabled = !isSubmitting,
                             onClick = onCancelTwoStep,
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -1876,8 +1884,8 @@ private fun CliActionConfirmationBody(
                         )
                         TownSolidDestructiveButton(
                             label = stringResource(R.string.decisions_cli_arm_confirm_btn),
-                            enabled = !busy,
-                            loading = busyAction == armedTwoStep.actionKey,
+                            enabled = !isSubmitting,
+                            loading = isSubmitting && busyAction == armedTwoStep.actionKey,
                             onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -1891,15 +1899,15 @@ private fun CliActionConfirmationBody(
                     ) {
                         TownSecondaryButton(
                             label = stringResource(R.string.decisions_cancel),
-                            enabled = !busy,
+                            enabled = !isSubmitting,
                             onClick = onCancelTwoStep,
                             horizontalPadding = 10.dp,
                             maxLines = 2,
                         )
                         TownSolidDestructiveButton(
                             label = stringResource(R.string.decisions_cli_arm_confirm_btn),
-                            enabled = !busy,
-                            loading = busyAction == armedTwoStep.actionKey,
+                            enabled = !isSubmitting,
+                            loading = isSubmitting && busyAction == armedTwoStep.actionKey,
                             onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -2172,16 +2180,56 @@ internal fun ApproveDenyActionBar(
     onDispatch: (String, DecisionSubmission) -> Unit,
     approvingLabel: String = stringResource(R.string.decisions_approving),
     denyingLabel: String = stringResource(R.string.decisions_denying),
+    armedTwoStepTitle: String? = null,
+    onCancelTwoStep: (() -> Unit)? = null,
+    onConfirmTwoStep: (() -> Unit)? = null,
 ) {
     val actionState = resolveDecisionActionState(
         isPending = pending,
         isRenderable = true,
         isSubmitting = busy,
-        isArmedTwoStep = false,
+        isArmedTwoStep = armedTwoStepTitle != null && onConfirmTwoStep != null,
     )
     if (actionState == DecisionActionState.RESOLVED_READ_ONLY) return
     val isSubmitting = actionState == DecisionActionState.SUBMITTING
     val colors = TownTheme.colors
+    if (actionState == DecisionActionState.ARMED_CONFIRMATION && armedTwoStepTitle != null && onConfirmTwoStep != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.dangerSoft)
+                .border(1.dp, colors.danger.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                .padding(11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.decisions_cli_arm_confirm_note, armedTwoStepTitle),
+                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (onCancelTwoStep != null) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.decisions_cancel),
+                        enabled = !isSubmitting,
+                        onClick = onCancelTwoStep,
+                    )
+                }
+                TownSolidDestructiveButton(
+                    label = stringResource(R.string.decisions_cli_arm_confirm_btn),
+                    enabled = !isSubmitting,
+                    loading = isSubmitting,
+                    onClick = onConfirmTwoStep,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        return
+    }
     var denyExpanded by remember(card.decisionId) { mutableStateOf(false) }
     var denyReason by remember(card.decisionId) { mutableStateOf("") }
     var denyReasonErr by remember(card.decisionId) { mutableStateOf(false) }

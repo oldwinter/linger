@@ -128,7 +128,7 @@ internal fun ActivityHeading(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = count.toString(),
+                        text = formatCompactBadgeCount(count),
                         color = colors.needsYouInk,
                         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,

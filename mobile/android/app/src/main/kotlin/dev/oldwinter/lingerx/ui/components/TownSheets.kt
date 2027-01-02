@@ -462,7 +462,13 @@ fun TownDestructiveButton(
 }
 
 internal fun solidDestructiveButtonColors(colors: TownColors): Pair<Color, Color> =
-    colors.danger to colors.onPrimary
+    if (colors.isDark) {
+        // #FF8585 background with #07080A ink (~8.2:1 WCAG AAA contrast)
+        colors.danger to colors.onPrimary
+    } else {
+        // #B8320A background with #FFFFFF ink (~6.3:1 WCAG AA+ contrast)
+        colors.danger to colors.onFill
+    }
 
 /**
  * High-contrast solid destructive action button (44dp min height, 10dp radius, tactile confirm).

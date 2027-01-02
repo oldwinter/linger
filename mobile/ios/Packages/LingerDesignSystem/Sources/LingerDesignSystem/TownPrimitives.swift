@@ -141,7 +141,7 @@ public struct TownNeedsYouPill: View {
     }
 
     public var body: some View {
-        let labelText = Text(count.formatted())
+        let labelText = Text(TownBottomTabPresentation.formatCompactBadgeCount(count))
             .font(TownTypography.badge.weight(.semibold))
             .monospacedDigit()
             .foregroundStyle(colors.needsYouInk)

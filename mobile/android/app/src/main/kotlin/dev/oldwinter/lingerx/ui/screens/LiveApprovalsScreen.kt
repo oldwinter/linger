@@ -215,6 +215,7 @@ fun LiveApprovalsScreen(
     var stopTaskTarget by remember { mutableStateOf<TenantRunningTaskDto?>(null) }
     var destructiveTerminalConfirm by remember { mutableStateOf<PendingTerminalKeyConfirm?>(null) }
     var sendingTerminals by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var resumingRunIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var snoozedExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(scope.blockedTerminals) {
@@ -235,8 +236,22 @@ fun LiveApprovalsScreen(
     val unsnoozedToast = stringResource(R.string.runwatch_unsnoozed_toast)
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
     val taskStoppedToast = stringResource(R.string.runwatch_live_task_stopped_toast)
+    val resumedRunToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val resumeRunFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
     fun report(okMessage: String): (ActionResponseDto) -> Unit = { resp ->
         if (resp.ok) onShowToast(okMessage) else resp.message?.takeIf { it.isNotBlank() }?.let(onShowToast)
+    }
+    fun handleResumeRun(run: RoomRunStatusDto) {
+        if (run.runId in resumingRunIds) return
+        resumingRunIds = resumingRunIds + run.runId
+        ops.resumeRun(run.roomId, run.runId) { resp ->
+            resumingRunIds = resumingRunIds - run.runId
+            if (resp.ok) {
+                onShowToast(resumedRunToast)
+            } else {
+                onShowToast(resp.message?.takeIf { it.isNotBlank() } ?: resumeRunFailedToast)
+            }
+        }
     }
 
     val triggerRefresh: () -> Unit = {
@@ -468,7 +483,9 @@ fun LiveApprovalsScreen(
                 LiveOverview(
                     scope, roomNames, onReview = onReview, onTaskSource = onTaskSource,
                     onInbox = { activeFilter = "needs_you" }, onOpenRoom = onOpenRoom,
-                    onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it }, onStopTask = { stopTaskTarget = it },
+                    onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it },
+                    onResumeRun = ::handleResumeRun, resumingRunIds = resumingRunIds,
+                    onStopTask = { stopTaskTarget = it },
                 )
             } else if (resolvedFilter == "runs") {
                 LiveRunsList(
@@ -480,6 +497,8 @@ fun LiveApprovalsScreen(
                     onWatchRun = onWatchRun,
                     onOpenRoom = onOpenRoom,
                     onStopRun = { stopRunTarget = it },
+                    onResumeRun = ::handleResumeRun,
+                    resumingRunIds = resumingRunIds,
                     onStopTask = { stopTaskTarget = it },
                 )
             } else if (resolvedFilter == "agents") {

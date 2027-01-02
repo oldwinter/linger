@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -60,6 +61,23 @@ import dev.oldwinter.lingerx.ui.components.resolveLiveTaskQueuePresentation
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
+@StringRes
+internal fun resolveLiveRunActionLabelRes(
+    action: LiveQueuePrimaryAction,
+    isCapExhausted: Boolean,
+    isResuming: Boolean,
+): Int = when (action) {
+    LiveQueuePrimaryAction.STOP -> R.string.runwatch_live_stop
+    LiveQueuePrimaryAction.RESUME -> when {
+        isResuming -> R.string.runwatch_recovery_resuming
+        isCapExhausted -> R.string.runwatch_recovery_resume_anyway
+        else -> R.string.runwatch_recovery_resume
+    }
+    LiveQueuePrimaryAction.WATCH,
+    LiveQueuePrimaryAction.OPEN_SOURCE,
+    -> R.string.runwatch_live_watch
+}
+
 /** Live tab "Runs" filter: agent runs and background tasks across rooms. */
 @Composable
 fun LiveRunsList(
@@ -72,6 +90,8 @@ fun LiveRunsList(
     onStopRun: (RoomRunStatusDto) -> Unit,
     onStopTask: (TenantRunningTaskDto) -> Unit,
     onTaskSource: (TenantRunningTaskDto) -> Unit,
+    onResumeRun: (RoomRunStatusDto) -> Unit = { onWatchRun(it.roomId, it.runId) },
+    resumingRunIds: Set<String> = emptySet(),
 ) {
     if (runs.isEmpty() && tasks.isEmpty()) {
         LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -102,8 +122,10 @@ fun LiveRunsList(
                     run = run,
                     roomName = roomNames[run.roomId].orEmpty().ifBlank { run.roomId },
                     avatar = actorAvatars[run.agent.id],
+                    resuming = run.runId in resumingRunIds,
                     onWatch = { onWatchRun(run.roomId, run.runId) },
                     onStop = { onStopRun(run) },
+                    onResume = { onResumeRun(run) },
                 )
             }
         }
@@ -147,8 +169,10 @@ private fun LiveRunRow(
     run: RoomRunStatusDto,
     roomName: String,
     avatar: ResolvedAvatarDto?,
+    resuming: Boolean,
     onWatch: () -> Unit,
     onStop: () -> Unit,
+    onResume: () -> Unit,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -263,17 +287,27 @@ private fun LiveRunRow(
                         )
                     }
                 }
+                val actionLabel = stringResource(
+                    resolveLiveRunActionLabelRes(
+                        action = presentation.primaryAction,
+                        isCapExhausted = recovery.isCapExhausted,
+                        isResuming = resuming,
+                    ),
+                )
                 when (presentation.primaryAction) {
                     LiveQueuePrimaryAction.STOP -> LiveTextAction(
-                        label = stringResource(R.string.runwatch_live_stop),
+                        label = actionLabel,
                         danger = true,
                         onClick = onStop,
                     )
-                    LiveQueuePrimaryAction.RESUME,
+                    LiveQueuePrimaryAction.RESUME -> LiveTextAction(
+                        label = actionLabel,
+                        onClick = { if (!resuming) onResume() },
+                    )
                     LiveQueuePrimaryAction.WATCH,
                     LiveQueuePrimaryAction.OPEN_SOURCE,
                     -> LiveTextAction(
-                        label = stringResource(R.string.runwatch_live_watch),
+                        label = actionLabel,
                         onClick = onWatch,
                     )
                 }
@@ -669,6 +703,8 @@ internal fun LiveOverview(
     onStopRun: (RoomRunStatusDto) -> Unit,
     onStopTask: (TenantRunningTaskDto) -> Unit,
     onTaskSource: (TenantRunningTaskDto) -> Unit,
+    onResumeRun: (RoomRunStatusDto) -> Unit = { onWatchRun(it.roomId, it.runId) },
+    resumingRunIds: Set<String> = emptySet(),
 ) {
     val colors = TownTheme.colors
     val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
@@ -683,8 +719,15 @@ internal fun LiveOverview(
     val working = projection.working
     fun LazyListScope.runsSection(rows: List<RoomRunStatusDto>) {
         items(rows, key = { "run:${it.roomId}:${it.runId}" }) { run ->
-            LiveRunRow(run, names[run.roomId].orEmpty(), scope.actorAvatars[run.agent.id],
-                { onWatchRun(run.roomId, run.runId) }, { onStopRun(run) })
+            LiveRunRow(
+                run = run,
+                roomName = names[run.roomId].orEmpty(),
+                avatar = scope.actorAvatars[run.agent.id],
+                resuming = run.runId in resumingRunIds,
+                onWatch = { onWatchRun(run.roomId, run.runId) },
+                onStop = { onStopRun(run) },
+                onResume = { onResumeRun(run) },
+            )
         }
     }
     fun LazyListScope.tasksSection(rows: List<TenantRunningTaskDto>) {

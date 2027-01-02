@@ -3,6 +3,7 @@ package dev.oldwinter.lingerx.ui.theme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.FoldableShellKind
+import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.RunStopPhase
@@ -24,6 +25,7 @@ import dev.oldwinter.lingerx.ui.components.resolveDecisionActionState
 import dev.oldwinter.lingerx.ui.components.resolveLiveRunQueuePresentation
 import dev.oldwinter.lingerx.ui.components.resolveLiveTaskQueuePresentation
 import dev.oldwinter.lingerx.ui.components.solidDestructiveButtonColors
+import dev.oldwinter.lingerx.ui.screens.resolveLiveRunActionLabelRes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -429,6 +431,9 @@ class TownAdaptiveTest {
         val negativeGuard = resolveBottomTabPresentation(RootTab.ACTIVITY, waitingBots = -3, unreadRooms = -1)
         assertEquals(BottomTabBadgeTone.NONE, negativeGuard.tone)
         assertEquals("", formatCompactBadgeCount(0))
+        assertEquals("99", formatCompactBadgeCount(99))
+        assertEquals("99+", formatCompactBadgeCount(100))
+        assertEquals("99+", formatCompactBadgeCount(250))
 
         for (tab in listOf(RootTab.FEED, RootTab.SESSIONS, RootTab.MORE)) {
             val pres = resolveBottomTabPresentation(tab, waitingBots = 4, unreadRooms = 7)
@@ -457,11 +462,16 @@ class TownAdaptiveTest {
                 BotBubbleTheme.contrastRatio(palette.onPrimary, palette.ink) >= 7.0,
             )
             val (destBg, destFg) = solidDestructiveButtonColors(palette)
+            assertEquals(palette.danger, destBg)
+            assertEquals(if (palette.isDark) palette.onPrimary else palette.onFill, destFg)
             assertTrue(
-                "Solid destructive sheet CTA contrast >= 4.5 (isDark=${palette.isDark})",
-                BotBubbleTheme.contrastRatio(destFg, destBg) >= 4.5,
+                "Solid destructive sheet CTA contrast >= 6.0 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(destFg, destBg) >= 6.0,
             )
         }
+        assertEquals(TownLightColors.danger to TownLightColors.onFill, solidDestructiveButtonColors(TownLightColors))
+        assertEquals(TownDarkColors.danger to TownDarkColors.onPrimary, solidDestructiveButtonColors(TownDarkColors))
+        assertEquals(oled.danger to oled.onPrimary, solidDestructiveButtonColors(oled))
         assertTrue(TownSpacing().touchTarget >= 48.dp)
     }
 
@@ -510,6 +520,26 @@ class TownAdaptiveTest {
         val interruptedResumable = resolveLiveRunQueuePresentation(status = "failed", isActive = false, canManualResume = true)
         assertEquals(LiveQueueVisualState.BLOCKED, interruptedResumable.state)
         assertEquals(LiveQueuePrimaryAction.RESUME, interruptedResumable.primaryAction)
+        assertEquals(
+            R.string.runwatch_recovery_resume,
+            resolveLiveRunActionLabelRes(interruptedResumable.primaryAction, isCapExhausted = false, isResuming = false),
+        )
+        assertEquals(
+            R.string.runwatch_recovery_resume_anyway,
+            resolveLiveRunActionLabelRes(interruptedResumable.primaryAction, isCapExhausted = true, isResuming = false),
+        )
+        assertEquals(
+            R.string.runwatch_recovery_resuming,
+            resolveLiveRunActionLabelRes(interruptedResumable.primaryAction, isCapExhausted = false, isResuming = true),
+        )
+        assertEquals(
+            R.string.runwatch_live_stop,
+            resolveLiveRunActionLabelRes(LiveQueuePrimaryAction.STOP, isCapExhausted = false, isResuming = false),
+        )
+        assertEquals(
+            R.string.runwatch_live_watch,
+            resolveLiveRunActionLabelRes(LiveQueuePrimaryAction.WATCH, isCapExhausted = false, isResuming = false),
+        )
 
         val completedRun = resolveLiveRunQueuePresentation(status = "completed", isActive = false, canManualResume = false)
         assertEquals(LiveQueueVisualState.COMPLETED, completedRun.state)
