@@ -125,6 +125,58 @@ export type WorkflowImportAction =
     }
   | { readonly type: "import_error"; readonly error: OpsCanvasActionError };
 
+export function createEmptyStepBindings(): Record<
+  string,
+  OpsCanvasHandoffSource
+> {
+  return Object.create(null) as Record<string, OpsCanvasHandoffSource>;
+}
+
+export function isValidStepBindingSource(
+  value: unknown,
+): value is OpsCanvasHandoffSource {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as { kind?: unknown; id?: unknown };
+  return (
+    typeof candidate.kind === "string" &&
+    candidate.kind.trim().length > 0 &&
+    typeof candidate.id === "string" &&
+    candidate.id.trim().length > 0
+  );
+}
+
+export function getStepBinding(
+  stepBindings:
+    | Readonly<Record<string, OpsCanvasHandoffSource>>
+    | null
+    | undefined,
+  stepId: string,
+): OpsCanvasHandoffSource | undefined {
+  if (!stepBindings || typeof stepBindings !== "object") return undefined;
+  if (!Object.hasOwn(stepBindings, stepId)) return undefined;
+  const candidate = stepBindings[stepId];
+  return isValidStepBindingSource(candidate) ? candidate : undefined;
+}
+
+function cloneStepBindings(
+  bindings: Readonly<Record<string, OpsCanvasHandoffSource>>,
+): Record<string, OpsCanvasHandoffSource> {
+  const next = createEmptyStepBindings();
+  for (const key of Object.keys(bindings)) {
+    const value = getStepBinding(bindings, key);
+    if (!value) continue;
+    Object.defineProperty(next, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    });
+  }
+  return next;
+}
+
 export const INITIAL_IMPORT_STATE: WorkflowImportState = {
   checkSeq: 0,
   checkedYaml: null,
@@ -135,7 +187,7 @@ export const INITIAL_IMPORT_STATE: WorkflowImportState = {
   importError: null,
   localValidationError: null,
   replaceExisting: false,
-  stepBindings: {},
+  stepBindings: createEmptyStepBindings(),
   validateResult: null,
   yamlDraft: "",
 };
@@ -165,6 +217,7 @@ export function workflowImportReducer(
         elevatedConfirmed: false,
         importError: null,
         localValidationError: action.localError ?? null,
+        stepBindings: createEmptyStepBindings(),
         validateResult: null,
         yamlDraft: action.yaml,
       };
@@ -182,6 +235,7 @@ export function workflowImportReducer(
         elevatedConfirmed: false,
         importError: null,
         localValidationError: action.error,
+        stepBindings: createEmptyStepBindings(),
         validateResult: null,
       };
     case "cancel_check":
@@ -198,6 +252,7 @@ export function workflowImportReducer(
         elevatedConfirmed: false,
         importError: null,
         localValidationError: null,
+        stepBindings: createEmptyStepBindings(),
         validateResult: null,
       };
     case "file_pick_error":
@@ -207,7 +262,9 @@ export function workflowImportReducer(
       return {
         ...state,
         checking: false,
+        elevatedConfirmed: false,
         importError: action.error,
+        stepBindings: createEmptyStepBindings(),
       };
     case "check_start":
       if (action.seq < state.checkSeq) {
@@ -223,6 +280,7 @@ export function workflowImportReducer(
         elevatedConfirmed: false,
         importError: null,
         localValidationError: null,
+        stepBindings: createEmptyStepBindings(),
         validateResult: null,
       };
     case "check_validated":
@@ -248,7 +306,12 @@ export function workflowImportReducer(
       if (action.seq !== state.checkSeq || action.yaml !== state.yamlDraft) {
         return state;
       }
-      return { ...state, importError: action.error };
+      return {
+        ...state,
+        elevatedConfirmed: false,
+        importError: action.error,
+        stepBindings: createEmptyStepBindings(),
+      };
     case "check_done":
       if (action.seq !== state.checkSeq) {
         return state;
@@ -265,9 +328,14 @@ export function workflowImportReducer(
         replaceExisting: action.replaceExisting,
       };
     case "set_binding": {
-      const next = { ...state.stepBindings };
-      if (action.source) {
-        next[action.stepId] = action.source;
+      const next = cloneStepBindings(state.stepBindings);
+      if (action.source && isValidStepBindingSource(action.source)) {
+        Object.defineProperty(next, action.stepId, {
+          configurable: true,
+          enumerable: true,
+          value: action.source,
+          writable: true,
+        });
       } else {
         delete next[action.stepId];
       }
@@ -284,7 +352,12 @@ export function workflowImportReducer(
     case "import_dry_run":
       return { ...state, dryRunResult: action.result };
     case "import_error":
-      return { ...state, checking: false, importError: action.error };
+      return {
+        ...state,
+        checking: false,
+        elevatedConfirmed: false,
+        importError: action.error,
+      };
   }
 }
 
@@ -356,16 +429,33 @@ export function useWorkflowDrawerController({
   }, [tenantId]);
 
   const handleEscapeKey = useEffectEvent((event: KeyboardEvent) => {
-    if (event.key !== "Escape" || isImeComposition(event)) return;
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      isImeComposition(event)
+    ) {
+      return;
+    }
+    // Let open nested Select listboxes, menus, or popovers consume Escape first.
+    if (
+      typeof document !== "undefined" &&
+      document.querySelector(
+        '[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], [aria-expanded="true"][aria-haspopup="listbox"], [aria-expanded="true"][aria-haspopup="menu"]',
+      )
+    ) {
+      return;
+    }
     event.preventDefault();
-    event.stopImmediatePropagation();
+    event.stopPropagation();
     if (!isBusy) onClose();
   });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => handleEscapeKey(event);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    // Bubble on document so nested capture-phase popups (e.g. Select) close first,
+    // while still intercepting Escape before window-level canvas shortcuts.
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
   const nextCheckSeq = () => {
@@ -420,8 +510,22 @@ export function useWorkflowDrawerController({
     void exportOpsCanvasWorkflow(runtime.client, requestedTenant)
       .then(
         (res) => {
-          if (mountedRef.current && activeTenantRef.current === requestedTenant)
+          if (
+            mountedRef.current &&
+            activeTenantRef.current === requestedTenant
+          ) {
+            if (
+              !res ||
+              typeof res !== "object" ||
+              typeof res.yaml !== "string" ||
+              !res.yaml.trim()
+            ) {
+              setExportData(null);
+              setExportError({ code: "OPS_CANVAS_UNAVAILABLE" });
+              return;
+            }
             setExportData(res);
+          }
         },
         (err: unknown) => {
           if (mountedRef.current && activeTenantRef.current === requestedTenant)
@@ -436,7 +540,14 @@ export function useWorkflowDrawerController({
   };
 
   const handleCopyYaml = () => {
-    if (!exportData || !navigator.clipboard?.writeText) return;
+    if (
+      !exportData ||
+      typeof exportData.yaml !== "string" ||
+      !exportData.yaml ||
+      !navigator.clipboard?.writeText
+    ) {
+      return;
+    }
     void navigator.clipboard.writeText(exportData.yaml).then(
       () => {
         if (!mountedRef.current) return;
@@ -554,8 +665,21 @@ export function useWorkflowDrawerController({
           { yaml },
         );
         if (!isStillCurrent()) return;
+        if (
+          !valRes ||
+          typeof valRes !== "object" ||
+          typeof valRes.valid !== "boolean"
+        ) {
+          dispatchImport({
+            error: { code: "OPS_CANVAS_UNAVAILABLE" },
+            seq,
+            type: "check_error",
+            yaml,
+          });
+          return;
+        }
         dispatchImport({ result: valRes, seq, type: "check_validated", yaml });
-        if (!valRes?.valid) return;
+        if (!valRes.valid) return;
         const diffRes = await diffOpsCanvasWorkflow(
           runtime.client,
           requestedTenant,
@@ -618,7 +742,35 @@ export function useWorkflowDrawerController({
     importInFlightRef.current = true;
     const requestedTenant = tenantId;
     dispatchImport({ type: "import_start" });
-    const hasBindings = Object.keys(importState.stepBindings).length > 0;
+    // Defense-in-depth: only transmit own-property bindings for steps in the
+    // currently validated template that actually require binding.
+    const rawSteps = Array.isArray(importState.validateResult?.template?.steps)
+      ? importState.validateResult.template.steps
+      : [];
+    const unboundStepIds = new Set<string>();
+    for (const step of rawSteps) {
+      if (!step || typeof step !== "object" || Array.isArray(step)) continue;
+      if (typeof step.id !== "string" || !step.id) continue;
+      const hint =
+        typeof step.assigneeHint === "string" ? step.assigneeHint.trim() : "";
+      if (!hint || !bindableOptionSet.has(hint)) {
+        unboundStepIds.add(step.id);
+      }
+    }
+    const filteredBindings = createEmptyStepBindings();
+    let hasBindings = false;
+    for (const stepId of Object.keys(importState.stepBindings)) {
+      if (!unboundStepIds.has(stepId)) continue;
+      const binding = getStepBinding(importState.stepBindings, stepId);
+      if (!binding) continue;
+      Object.defineProperty(filteredBindings, stepId, {
+        configurable: true,
+        enumerable: true,
+        value: binding,
+        writable: true,
+      });
+      hasBindings = true;
+    }
     const opId = dryRun
       ? generateWorkflowImportOperationId()
       : (operationIdRef.current ??
@@ -630,7 +782,7 @@ export function useWorkflowDrawerController({
           dryRun,
           operationId: opId,
           replaceExisting: importState.replaceExisting,
-          ...(hasBindings ? { stepBindings: importState.stepBindings } : {}),
+          ...(hasBindings ? { stepBindings: filteredBindings } : {}),
           yaml,
         },
         tenantId: requestedTenant,
@@ -652,6 +804,21 @@ export function useWorkflowDrawerController({
             activeTenantRef.current !== requestedTenant
           )
             return;
+          const validCounts =
+            Boolean(res && typeof res === "object") &&
+            typeof res.createdWireCount === "number" &&
+            Number.isFinite(res.createdWireCount) &&
+            typeof res.updatedWireCount === "number" &&
+            Number.isFinite(res.updatedWireCount) &&
+            typeof res.removedWireCount === "number" &&
+            Number.isFinite(res.removedWireCount);
+          if (!validCounts) {
+            dispatchImport({
+              error: { code: "OPS_CANVAS_UNAVAILABLE" },
+              type: "import_error",
+            });
+            return;
+          }
           if (dryRun) {
             dispatchImport({ result: res, type: "import_dry_run" });
           } else {

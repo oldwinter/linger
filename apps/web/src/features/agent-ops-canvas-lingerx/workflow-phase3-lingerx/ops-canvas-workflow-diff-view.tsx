@@ -19,6 +19,8 @@ import {
   formatWorkflowDiffScope,
   formatWorkflowDiffValue,
   isElevatedWorkflowDiff,
+  isValidWorkflowDiffResponse,
+  safeWorkflowCount,
   safeWorkflowDiffChanges,
   safeWorkflowDiffReasons,
 } from "./ops-canvas-workflow-model";
@@ -35,6 +37,7 @@ export interface OpsCanvasWorkflowDiffViewProps {
  * - `low` risk: soft green card with structural summary & change details.
  * - `elevated` risk: high-contrast danger alert card listing every triggered
  *   escalation reason and gating apply behind an explicit confirmation checkbox.
+ * - `invalid` (malformed / empty diff): fail-closed danger card that blocks Apply.
  */
 export function OpsCanvasWorkflowDiffView({
   diff,
@@ -44,29 +47,59 @@ export function OpsCanvasWorkflowDiffView({
 }: OpsCanvasWorkflowDiffViewProps) {
   const t = useT();
   const confirmId = useId();
-  const elevated = isElevatedWorkflowDiff(diff);
-  const reasons = safeWorkflowDiffReasons(diff.reasons);
-  const changes = safeWorkflowDiffChanges(diff.changes);
-  const summary = diff.summary ?? {
-    elevatedReasonCount: reasons.length,
-    handoffsAdded: 0,
-    handoffsModified: 0,
-    handoffsRemoved: 0,
-    stepsAdded: 0,
-    stepsModified: 0,
-    stepsRemoved: 0,
+  const malformed = !isValidWorkflowDiffResponse(diff);
+  const elevated = malformed || isElevatedWorkflowDiff(diff);
+  const reasons = safeWorkflowDiffReasons(diff?.reasons);
+  const changes = safeWorkflowDiffChanges(diff?.changes);
+  const rawSummary =
+    diff && typeof diff.summary === "object" && diff.summary !== null
+      ? diff.summary
+      : undefined;
+  const summary = {
+    elevatedReasonCount: safeWorkflowCount(
+      rawSummary?.elevatedReasonCount ?? reasons.length,
+    ),
+    handoffsAdded: safeWorkflowCount(rawSummary?.handoffsAdded),
+    handoffsModified: safeWorkflowCount(rawSummary?.handoffsModified),
+    handoffsRemoved: safeWorkflowCount(rawSummary?.handoffsRemoved),
+    stepsAdded: safeWorkflowCount(rawSummary?.stepsAdded),
+    stepsModified: safeWorkflowCount(rawSummary?.stepsModified),
+    stepsRemoved: safeWorkflowCount(rawSummary?.stepsRemoved),
   };
+
+  const titleText = t(
+    malformed
+      ? p3.diffMalformedTitle
+      : elevated
+        ? p3.diffElevatedRiskTitle
+        : p3.diffLowRiskTitle,
+  );
+  const subtitleText = t(
+    malformed
+      ? p3.diffMalformedSubtitle
+      : elevated
+        ? p3.diffElevatedRiskSubtitle
+        : p3.diffLowRiskSubtitle,
+  );
+  const badgeText = t(
+    malformed
+      ? p3.diffRiskBadgeBlocked
+      : elevated
+        ? p3.diffRiskBadgeElevated
+        : p3.diffRiskBadgeLow,
+  );
 
   return (
     <section
-      aria-label={t(elevated ? p3.diffElevatedRiskTitle : p3.diffLowRiskTitle)}
+      aria-label={titleText}
       className={cn(
         "space-y-3 rounded-2xl border p-3.5 text-xs",
         elevated
           ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface)"
           : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
       )}
-      data-diff-risk={elevated ? "elevated" : "low"}
+      data-diff-malformed={malformed ? "true" : undefined}
+      data-diff-risk={malformed ? "invalid" : elevated ? "elevated" : "low"}
       data-testid="ops-canvas-workflow-diff-view"
     >
       <div className="flex items-start justify-between gap-2">
@@ -91,36 +124,42 @@ export function OpsCanvasWorkflowDiffView({
               )}
               data-testid="ops-canvas-workflow-diff-risk-title"
             >
-              {t(elevated ? p3.diffElevatedRiskTitle : p3.diffLowRiskTitle)}
+              {titleText}
             </h3>
-            <p className="mt-0.5 leading-4 text-app-ink">
-              {t(
-                elevated ? p3.diffElevatedRiskSubtitle : p3.diffLowRiskSubtitle,
-              )}
-            </p>
+            <p className="mt-0.5 leading-4 text-app-ink">{subtitleText}</p>
           </div>
         </div>
         <StatusPill tone={elevated ? "danger" : "success"}>
-          {t(elevated ? p3.diffRiskBadgeElevated : p3.diffRiskBadgeLow)}
+          {badgeText}
         </StatusPill>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums">
-        <span className="rounded-md border border-border bg-app-surface px-2 py-0.5 text-app-ink">
-          {t(p3.diffSummarySteps, {
-            added: summary.stepsAdded,
-            modified: summary.stepsModified,
-            removed: summary.stepsRemoved,
-          })}
-        </span>
-        <span className="rounded-md border border-border bg-app-surface px-2 py-0.5 text-app-ink">
-          {t(p3.diffSummaryHandoffs, {
-            added: summary.handoffsAdded,
-            modified: summary.handoffsModified,
-            removed: summary.handoffsRemoved,
-          })}
-        </span>
-      </div>
+      {malformed ? (
+        <p
+          className="rounded-xl border border-(--app-status-danger-border) bg-app-surface px-2.5 py-2 text-2xs font-medium text-(--app-status-danger-text)"
+          data-testid="ops-canvas-workflow-malformed-blocked-hint"
+          role="alert"
+        >
+          {t(p3.diffMalformedBlockedHint)}
+        </p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums">
+          <span className="rounded-md border border-border bg-app-surface px-2 py-0.5 text-app-ink">
+            {t(p3.diffSummarySteps, {
+              added: summary.stepsAdded,
+              modified: summary.stepsModified,
+              removed: summary.stepsRemoved,
+            })}
+          </span>
+          <span className="rounded-md border border-border bg-app-surface px-2 py-0.5 text-app-ink">
+            {t(p3.diffSummaryHandoffs, {
+              added: summary.handoffsAdded,
+              modified: summary.handoffsModified,
+              removed: summary.handoffsRemoved,
+            })}
+          </span>
+        </div>
+      )}
 
       {reasons.length > 0 ? (
         <div
@@ -167,83 +206,85 @@ export function OpsCanvasWorkflowDiffView({
         </div>
       ) : null}
 
-      <div
-        className="space-y-1.5"
-        data-testid="ops-canvas-workflow-diff-changes"
-      >
-        <p className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
-          {t(p3.diffChangesHeading, { count: changes.length })}
-        </p>
-        {changes.length === 0 ? (
-          <p className="rounded-xl border border-border bg-app-surface px-2.5 py-2 text-2xs text-app-muted">
-            {t(p3.diffNoChanges)}
+      {!malformed ? (
+        <div
+          className="space-y-1.5"
+          data-testid="ops-canvas-workflow-diff-changes"
+        >
+          <p className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
+            {t(p3.diffChangesHeading, { count: changes.length })}
           </p>
-        ) : (
-          <ul className="max-h-44 space-y-1.5 overflow-y-auto">
-            {changes.map((change) => {
-              const rawScope = change.handoffKey || change.stepId;
-              const scope = formatWorkflowDiffScope(rawScope, t);
-              const isHigh = change.riskImpact === "elevated";
-              const beforeLabel = formatWorkflowDiffValue(
-                change.beforeValue,
-                t,
-                change.field,
-              );
-              const afterLabel = formatWorkflowDiffValue(
-                change.afterValue,
-                t,
-                change.field,
-              );
-              return (
-                <li
-                  className={cn(
-                    "rounded-xl border bg-app-surface px-2.5 py-2",
-                    isHigh
-                      ? "border-(--app-status-danger-border)"
-                      : "border-border",
-                  )}
-                  data-diff-change-kind={change.kind}
-                  key={`${change.kind}:${rawScope ?? ""}:${change.field ?? ""}:${change.beforeValue ?? ""}:${change.afterValue ?? ""}:${change.message}`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="font-medium text-app-ink">
-                      {describeWorkflowDiffChange(change, t)}
-                    </span>
-                    {scope ? (
-                      <span className="rounded border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-2xs text-app-muted">
-                        {scope}
+          {changes.length === 0 ? (
+            <p className="rounded-xl border border-border bg-app-surface px-2.5 py-2 text-2xs text-app-muted">
+              {t(p3.diffNoChanges)}
+            </p>
+          ) : (
+            <ul className="max-h-44 space-y-1.5 overflow-y-auto">
+              {changes.map((change) => {
+                const rawScope = change.handoffKey || change.stepId;
+                const scope = formatWorkflowDiffScope(rawScope, t);
+                const isHigh = change.riskImpact === "elevated";
+                const beforeLabel = formatWorkflowDiffValue(
+                  change.beforeValue,
+                  t,
+                  change.field,
+                );
+                const afterLabel = formatWorkflowDiffValue(
+                  change.afterValue,
+                  t,
+                  change.field,
+                );
+                return (
+                  <li
+                    className={cn(
+                      "rounded-xl border bg-app-surface px-2.5 py-2",
+                      isHigh
+                        ? "border-(--app-status-danger-border)"
+                        : "border-border",
+                    )}
+                    data-diff-change-kind={change.kind}
+                    key={`${change.kind}:${rawScope ?? ""}:${change.field ?? ""}:${change.beforeValue ?? ""}:${change.afterValue ?? ""}:${change.message}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-medium text-app-ink">
+                        {describeWorkflowDiffChange(change, t)}
                       </span>
-                    ) : null}
-                  </div>
-                  {beforeLabel || afterLabel ? (
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
-                      {beforeLabel ? (
-                        <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono">
-                          {beforeLabel}
-                        </span>
-                      ) : null}
-                      {beforeLabel && afterLabel ? (
-                        <Icon
-                          className="shrink-0"
-                          icon={ArrowRight01Icon}
-                          size={10}
-                        />
-                      ) : null}
-                      {afterLabel ? (
-                        <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono text-app-ink">
-                          {afterLabel}
+                      {scope ? (
+                        <span className="rounded border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-2xs text-app-muted">
+                          {scope}
                         </span>
                       ) : null}
                     </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                    {beforeLabel || afterLabel ? (
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
+                        {beforeLabel ? (
+                          <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono">
+                            {beforeLabel}
+                          </span>
+                        ) : null}
+                        {beforeLabel && afterLabel ? (
+                          <Icon
+                            className="shrink-0"
+                            icon={ArrowRight01Icon}
+                            size={10}
+                          />
+                        ) : null}
+                        {afterLabel ? (
+                          <span className="max-w-full break-all rounded bg-app-surface-soft px-1.5 py-0.5 font-mono text-app-ink">
+                            {afterLabel}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      ) : null}
 
-      {elevated ? (
+      {!malformed && elevated ? (
         <div className="rounded-xl border border-(--app-status-danger-border) bg-app-surface p-2.5">
           <label
             className="flex cursor-pointer items-start gap-2 text-xs font-medium text-app-ink"

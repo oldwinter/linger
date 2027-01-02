@@ -102,6 +102,8 @@ export function downloadWorkflowYamlFile(
   filename = DEFAULT_WORKFLOW_DOWNLOAD_FILENAME,
 ): boolean {
   if (
+    typeof yaml !== "string" ||
+    !yaml.trim() ||
     typeof document === "undefined" ||
     typeof URL === "undefined" ||
     typeof URL.createObjectURL !== "function"

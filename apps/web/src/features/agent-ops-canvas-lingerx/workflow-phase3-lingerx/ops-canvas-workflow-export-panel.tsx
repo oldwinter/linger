@@ -15,9 +15,15 @@ import { formatOpsCanvasError } from "../ops-canvas-handoff-model";
 import type {
   OpsCanvasActionError,
   OpsCanvasWorkflowExportResponse,
+  OpsCanvasWorkflowHandoff,
+  OpsCanvasWorkflowStep,
 } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
-import { formatWorkflowByteSize } from "./ops-canvas-workflow-model";
+import {
+  formatWorkflowByteSize,
+  utf8ByteLength,
+} from "./ops-canvas-workflow-model";
+import { sanitizeWorkflowDownloadFilename } from "./ops-canvas-workflow-queries";
 
 export function WorkflowExportPanel({
   copied,
@@ -45,14 +51,36 @@ export function WorkflowExportPanel({
   const t = useT();
   const previewId = useId();
   const steps = Array.isArray(exportData?.template?.steps)
-    ? exportData.template.steps
+    ? exportData.template.steps.filter((step): step is OpsCanvasWorkflowStep =>
+        Boolean(step && typeof step === "object" && !Array.isArray(step)),
+      )
     : [];
   const handoffs = Array.isArray(exportData?.template?.handoffs)
-    ? exportData.template.handoffs
+    ? exportData.template.handoffs.filter(
+        (handoff): handoff is OpsCanvasWorkflowHandoff =>
+          Boolean(
+            handoff && typeof handoff === "object" && !Array.isArray(handoff),
+          ),
+      )
     : [];
   const reviewGateCount =
-    steps.filter((step) => step.youReview).length +
-    handoffs.filter((handoff) => handoff.youReview).length;
+    steps.filter((step) => Boolean(step.youReview)).length +
+    handoffs.filter((handoff) => Boolean(handoff.youReview)).length;
+  const hasValidYaml =
+    typeof exportData?.yaml === "string" && exportData.yaml.trim().length > 0;
+  const safeFilename = exportData
+    ? sanitizeWorkflowDownloadFilename(exportData.filename)
+    : "";
+  const safeSizeBytes =
+    exportData && typeof exportData.sizeBytes === "number"
+      ? exportData.sizeBytes
+      : hasValidYaml && exportData
+        ? utf8ByteLength(exportData.yaml)
+        : 0;
+  const safeShaPrefix =
+    typeof exportData?.sha256 === "string"
+      ? exportData.sha256.trim().slice(0, 12)
+      : "";
 
   return (
     <div className="space-y-3" data-testid="ops-canvas-workflow-export-panel">
@@ -106,12 +134,12 @@ export function WorkflowExportPanel({
                 className="truncate text-xs font-semibold text-app-ink"
                 data-testid="ops-canvas-workflow-export-filename"
               >
-                {exportData.filename}
+                {safeFilename}
               </span>
             </div>
             <span className="shrink-0 text-2xs tabular-nums text-app-muted">
               {t(p3.exportStatSize, {
-                size: formatWorkflowByteSize(exportData.sizeBytes),
+                size: formatWorkflowByteSize(safeSizeBytes),
               })}
             </span>
           </div>
@@ -126,12 +154,12 @@ export function WorkflowExportPanel({
             <span className="rounded-md border border-border bg-app-surface px-2 py-0.5 text-app-ink">
               {t(p3.exportStatReviewGates, { count: reviewGateCount })}
             </span>
-            {!simple && exportData.sha256 ? (
+            {!simple && safeShaPrefix ? (
               <span
                 className="rounded-md border border-border bg-app-surface px-2 py-0.5 font-mono text-app-muted"
                 data-testid="ops-canvas-workflow-export-sha"
               >
-                {t(p3.exportStatSha, { hash: exportData.sha256.slice(0, 12) })}
+                {t(p3.exportStatSha, { hash: safeShaPrefix })}
               </span>
             ) : null}
           </div>
@@ -140,6 +168,7 @@ export function WorkflowExportPanel({
             <Button
               data-testid="ops-canvas-workflow-export-download"
               data-voice-readonly=""
+              disabled={!hasValidYaml}
               onClick={onDownload}
               size="compact"
               tone="primary"
@@ -150,6 +179,7 @@ export function WorkflowExportPanel({
             <Button
               data-testid="ops-canvas-workflow-export-copy"
               data-voice-readonly=""
+              disabled={!hasValidYaml}
               onClick={onCopy}
               size="compact"
               tone="secondary"
