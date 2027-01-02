@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flynn/noise"
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -508,6 +510,107 @@ func TestSecurity3744HocuspocusCredentialInvalidationOnPolicyClamp(t *testing.T)
 		}
 		t.Logf("concurrent policy tighten vs document mutations: http500=0 deadlocks=0 conflicts409=%d", conflict409.Load())
 	})
+
+	// 5. Archived work-item-only Document access path MUST still be invalidated
+	// when the account's session is clamped by max_session_ttl_hours tightening.
+	t.Run("archived_work_item_only_document_invalidated_on_policy_clamp", func(t *testing.T) {
+		putSecurity3538MaxSessionTTL(t, env, owner, 720)
+		// Ensure Bob exists as an active enterprise member in acmeTenant.
+		_ = seedPeerHuman(t, env)
+		bobClient, bobSess, _ := loginAndDecodeSession(t, env, "bob@example.com", bobPassword)
+		bobCreated := time.Now().UTC().Truncate(time.Microsecond).Add(-2 * time.Hour)
+		if _, err := env.pool.Exec(t.Context(),
+			`UPDATE auth_sessions SET created_at = $2, expires_at = $3 WHERE id = $1`,
+			bobSess.ID, bobCreated, bobCreated.Add(720*time.Hour),
+		); err != nil {
+			t.Fatalf("seed aged bob session: %v", err)
+		}
+
+		// Owner creates a private BlockNote document (Bob has no room/owner/direct access).
+		st, _, privDocBody := env.request(owner, http.MethodPost, "/v0/tenants/"+acmeTenant+"/documents", map[string]any{}, "sec-3744-archived-wi-doc")
+		if st != http.StatusCreated {
+			t.Fatalf("create owner private doc: status=%d body=%s", st, privDocBody)
+		}
+		var privDoc roomDocumentResponse
+		decode(t, privDocBody, &privDoc)
+
+		// Verify Bob cannot access the document before the task binding exists.
+		if st, _, body := env.request(bobClient, http.MethodPost, "/v0/documents/"+privDoc.ID+"/collaboration-credentials", nil, ""); st != http.StatusNotFound {
+			t.Fatalf("expected 404 before task binding, got status=%d body=%s", st, body)
+		}
+
+		// Owner creates a work item assigned to Bob, binds the document to it,
+		// and archives the work item so Bob's ONLY access path is the archived task.
+		st, _, wiBody := env.request(owner, http.MethodPost, "/v0/tenants/"+acmeTenant+"/work-items", map[string]any{
+			"kind":               "issue",
+			"title":              "Archived Task Doc Access 3744",
+			"assignee_actor_ids": []string{"actor_acme_bob"},
+		}, "sec-3744-archived-wi")
+		if st != http.StatusCreated {
+			t.Fatalf("create work item: status=%d body=%s", st, wiBody)
+		}
+		var wi workItemResponse
+		decode(t, wiBody, &wi)
+
+		if st, _, body := env.request(owner, http.MethodPut, "/v0/work-items/"+wi.ID+"/documents/"+privDoc.ID, nil, "sec-3744-bind-wi-doc"); st != http.StatusOK && st != http.StatusCreated && st != http.StatusNoContent {
+			t.Fatalf("bind doc to work item: status=%d body=%s", st, body)
+		}
+		if _, err := env.pool.Exec(t.Context(), `UPDATE work_items SET archived_at = now() WHERE id = $1`, wi.ID); err != nil {
+			t.Fatalf("archive work item: %v", err)
+		}
+
+		// Confirm Bob obtains a real Hocuspocus collaboration credential solely via the archived task.
+		st, _, bobCredBody := env.request(bobClient, http.MethodPost, "/v0/documents/"+privDoc.ID+"/collaboration-credentials", nil, "")
+		if st != http.StatusCreated {
+			t.Fatalf("bob archived-task credential before clamp: status=%d body=%s", st, bobCredBody)
+		}
+		var preArchivedCred credResponse
+		decode(t, bobCredBody, &preArchivedCred)
+		preArchivedClaims := decodeCollabCredentialClaims(t, preArchivedCred.CollaborationCredential)
+
+		permBeforeArchived := documentPermissionCount(t, env, privDoc.ID)
+		if preArchivedClaims.PermissionCount != permBeforeArchived {
+			t.Fatalf("pre-clamp archived-task token permission_count=%d, want %d", preArchivedClaims.PermissionCount, permBeforeArchived)
+		}
+		discBeforeArchived := documentDisconnects(t, env, privDoc.ID, "actor_acme_bob")
+		var invBeforeArchived int
+		if err := env.pool.QueryRow(t.Context(), `
+			SELECT COUNT(*) FROM document_events
+			WHERE document_id = $1 AND event_type = 'document.access_invalidated'`, privDoc.ID,
+		).Scan(&invBeforeArchived); err != nil {
+			t.Fatalf("count archived-task invalidation events before clamp: %v", err)
+		}
+
+		// Tighten max_session_ttl_hours 720h -> 1h (clamping Bob's aged 2h session).
+		putSecurity3538MaxSessionTTL(t, env, owner, 1)
+
+		permAfterArchived := documentPermissionCount(t, env, privDoc.ID)
+		if permAfterArchived <= permBeforeArchived {
+			t.Fatalf("archived-task document permission_count did not increment on clamp: before=%d after=%d", permBeforeArchived, permAfterArchived)
+		}
+		if permAfterArchived == preArchivedClaims.PermissionCount {
+			t.Fatalf("pre-clamp archived-task Hocuspocus token still matches permission_count=%d", permAfterArchived)
+		}
+		discAfterArchived := documentDisconnects(t, env, privDoc.ID, "actor_acme_bob")
+		if discAfterArchived <= discBeforeArchived {
+			t.Fatalf("archived-task document.runtime_disconnect not enqueued for Bob: before=%d after=%d", discBeforeArchived, discAfterArchived)
+		}
+		var invAfterArchived int
+		if err := env.pool.QueryRow(t.Context(), `
+			SELECT COUNT(*) FROM document_events
+			WHERE document_id = $1 AND event_type = 'document.access_invalidated'`, privDoc.ID,
+		).Scan(&invAfterArchived); err != nil {
+			t.Fatalf("count archived-task invalidation events after clamp: %v", err)
+		}
+		if invAfterArchived <= invBeforeArchived {
+			t.Fatalf("archived-task document.access_invalidated not appended: before=%d after=%d", invBeforeArchived, invAfterArchived)
+		}
+		// Bob's expired session is rejected on re-issuance.
+		st, _, body := env.request(bobClient, http.MethodPost, "/v0/documents/"+privDoc.ID+"/collaboration-credentials", nil, "")
+		if st != http.StatusUnauthorized || !strings.Contains(string(body), "UNAUTHENTICATED") {
+			t.Fatalf("expired bob session on archived-task doc: status=%d body=%s, want 401 UNAUTHENTICATED", st, body)
+		}
+	})
 }
 
 func TestSecurity3744MobileGatewayClampVoiceBridgeAndOffboard(t *testing.T) {
@@ -822,6 +925,83 @@ func TestSecurity3744MobileGatewayClampVoiceBridgeAndOffboard(t *testing.T) {
 			t.Fatalf("offboarded bob resume = %v, want error PHONE_REMOVED", offboardedResume.hello)
 		}
 	})
+
+	t.Run("pending_noise_session_revoked_on_suspend_and_offboard", func(t *testing.T) {
+		env, owner := newSecurity3625EnterpriseMobileEnv(t, nil)
+		putSecurity3538MaxSessionTTL(t, env, owner, 720)
+
+		bob := seedPeerHuman(t, env)
+		if st, _, body := env.request(bob, http.MethodGet, "/v0/me", nil, ""); st != http.StatusOK {
+			t.Fatalf("bob GET /v0/me status=%d body=%s", st, body)
+		}
+		var bobMemberID string
+		if err := env.pool.QueryRow(t.Context(), `
+			SELECT m.id
+			FROM enterprise_memberships m
+			JOIN accounts a ON a.id = m.account_id
+			WHERE m.tenant_id = $1 AND a.email = 'bob@example.com'`, acmeTenant,
+		).Scan(&bobMemberID); err != nil {
+			t.Fatalf("lookup bob membership id: %v", err)
+		}
+
+		dialPendingPhone := func(client *http.Client, name, platform string) (*mobilePhone, noise.DHKey, []byte, string) {
+			t.Helper()
+			code := requestPhonePairingCode(t, env, client)
+			hostKey, err := base64.RawURLEncoding.DecodeString(code.HostKey)
+			if err != nil {
+				t.Fatalf("decode host key: %v", err)
+			}
+			staticKey, err := noise.DH25519.GenerateKeypair(rand.Reader)
+			if err != nil {
+				t.Fatalf("generate phone noise keypair: %v", err)
+			}
+			phone := dialMobilePhone(t, code.LAN[0], hostKey, staticKey, map[string]any{
+				"type":     "pair",
+				"invite":   code.Invite,
+				"name":     name,
+				"platform": platform,
+			})
+			if phone.hello["type"] != "pending" {
+				t.Fatalf("pair welcome = %v, want pending", phone.hello)
+			}
+			return phone, staticKey, hostKey, code.LAN[0]
+		}
+
+		// 1. Suspend Bob while his newly paired phone is still PENDING (unapproved).
+		pendingPhone1, pendingKey1, hostKey1, lanURL1 := dialPendingPhone(bob, "Bob Pending iPhone", "ios")
+		if st, _, body := env.request(owner, http.MethodPatch,
+			"/v0/tenants/"+acmeTenant+"/enterprise/members/"+bobMemberID,
+			map[string]any{"status": "suspended"}, "",
+		); st != http.StatusOK {
+			t.Fatalf("suspend bob status=%d body=%s", st, body)
+		}
+		awaitNoiseDisconnect(t, pendingPhone1, "pending_member_suspend")
+		suspendedPendingResume := dialMobilePhone(t, lanURL1, hostKey1, pendingKey1, map[string]any{"type": "resume"})
+		if suspendedPendingResume.hello["type"] != "error" || suspendedPendingResume.hello["code"] != "SESSION_EXPIRED" {
+			t.Fatalf("suspended bob pending resume = %v, want error SESSION_EXPIRED", suspendedPendingResume.hello)
+		}
+
+		// 2. Reactivate Bob, open a second PENDING Noise connection, then Offboard Bob.
+		if st, _, body := env.request(owner, http.MethodPatch,
+			"/v0/tenants/"+acmeTenant+"/enterprise/members/"+bobMemberID,
+			map[string]any{"status": "active"}, "",
+		); st != http.StatusOK {
+			t.Fatalf("reactivate bob status=%d body=%s", st, body)
+		}
+		bob = env.login("bob", bobPassword)
+		pendingPhone2, pendingKey2, hostKey2, lanURL2 := dialPendingPhone(bob, "Bob Pending Pixel", "android")
+		if st, _, body := env.request(owner, http.MethodPost,
+			"/v0/tenants/"+acmeTenant+"/enterprise/members/"+bobMemberID+"/offboard",
+			map[string]any{"reason": "security-test-pending-offboard"}, "",
+		); st != http.StatusOK {
+			t.Fatalf("offboard bob status=%d body=%s", st, body)
+		}
+		awaitNoiseDisconnect(t, pendingPhone2, "pending_member_offboard")
+		offboardedPendingResume := dialMobilePhone(t, lanURL2, hostKey2, pendingKey2, map[string]any{"type": "resume"})
+		if offboardedPendingResume.hello["type"] != "error" || offboardedPendingResume.hello["code"] != "PHONE_REMOVED" {
+			t.Fatalf("offboarded bob pending resume = %v, want error PHONE_REMOVED", offboardedPendingResume.hello)
+		}
+	})
 }
 
 func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
@@ -1006,7 +1186,6 @@ func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
 					JOIN work_items wi
 					  ON wi.created_by_actor_id = ta.actor_id
 					 AND wi.tenant_id = $1::text
-					 AND wi.archived_at IS NULL
 					UNION
 					SELECT a.work_item_id, ta.actor_id
 					FROM target_actors ta
@@ -1016,7 +1195,6 @@ func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
 					JOIN work_items wi
 					  ON wi.id = a.work_item_id
 					 AND wi.tenant_id = $1::text
-					 AND wi.archived_at IS NULL
 					UNION
 					SELECT r.work_item_id, ta.actor_id
 					FROM target_actors ta
@@ -1026,7 +1204,6 @@ func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
 					JOIN work_items wi
 					  ON wi.id = r.work_item_id
 					 AND wi.tenant_id = $1::text
-					 AND wi.archived_at IS NULL
 					UNION
 					SELECT r.work_item_id, ta.actor_id
 					FROM target_actors ta
@@ -1036,7 +1213,6 @@ func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
 					JOIN work_items wi
 					  ON wi.id = r.work_item_id
 					 AND wi.tenant_id = $1::text
-					 AND wi.archived_at IS NULL
 					UNION
 					SELECT g.work_item_id, ta.actor_id
 					FROM target_actors ta
@@ -1046,7 +1222,6 @@ func TestSecurity3744ExplainThreePlanModesZeroTempSpills(t *testing.T) {
 					JOIN work_items wi
 					  ON wi.id = g.work_item_id
 					 AND wi.tenant_id = $1::text
-					 AND wi.archived_at IS NULL
 				) task_actor
 				JOIN document_context_bindings b
 				  ON b.work_item_id = task_actor.work_item_id

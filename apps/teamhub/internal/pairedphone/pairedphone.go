@@ -299,6 +299,9 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 	if row.RemovedAt.Valid {
 		return mobilegateway.Phone{}, mobilegateway.ErrPhoneRevoked
 	}
+	if err := s.checkAccountAccess(ctx, row.AccountID); err != nil {
+		return mobilegateway.Phone{}, err
+	}
 	if !row.ApprovedAt.Valid {
 		if time.Since(row.CreatedAt.Time) > PendingLifetime {
 			if err := q.DeletePendingPairedPhone(ctx, row.ID); err != nil {
@@ -310,9 +313,6 @@ func (s *Service) Resume(ctx context.Context, publicKey []byte) (mobilegateway.P
 			return mobilegateway.Phone{}, mobilegateway.ErrPairingExpired
 		}
 		return mobilegateway.Phone{ID: row.ID, Pending: true, ConfirmationCode: row.ConfirmationCode, AccountID: row.AccountID}, nil
-	}
-	if err := s.checkAccountAccess(ctx, row.AccountID); err != nil {
-		return mobilegateway.Phone{}, err
 	}
 	maxLifetime, capped, err := s.resolveEnterpriseMaxLifetime(ctx, row.AccountID)
 	if err != nil {

@@ -148,16 +148,28 @@ func (a *App) removePairedPhone(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (a *App) writeApprovePairedPhoneError(c *gin.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, pairedphone.ErrNotFound):
+		a.writeError(c, http.StatusNotFound, "PHONE_NOT_PENDING", "No phone with this ID is waiting for approval")
+	case errors.Is(err, mobilegateway.ErrPhoneRevoked):
+		a.writeError(c, http.StatusForbidden, "PHONE_REVOKED", "This account is no longer permitted to approve paired phones")
+	case errors.Is(err, mobilegateway.ErrSessionExpired):
+		a.writeError(c, http.StatusUnauthorized, "SESSION_EXPIRED", "Session is no longer permitted to approve paired phones")
+	default:
+		a.internalError(c, "approve paired phone", err)
+	}
+	return true
+}
+
 func (a *App) approvePairedPhone(c *gin.Context) {
 	phoneID := c.Param("phoneId")
 	accountID := currentPrincipal(c).Session.AccountID
 	approved, err := a.pairedPhones.ApproveWithSession(c.Request.Context(), accountID, phoneID)
-	if errors.Is(err, pairedphone.ErrNotFound) {
-		a.writeError(c, http.StatusNotFound, "PHONE_NOT_PENDING", "No phone with this ID is waiting for approval")
-		return
-	}
-	if err != nil {
-		a.internalError(c, "approve paired phone", err)
+	if a.writeApprovePairedPhoneError(c, err) {
 		return
 	}
 	if a.mobileGateway != nil {

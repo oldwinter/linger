@@ -355,7 +355,6 @@ func listHumanAccessibleDocumentActorPairsTx(
 			JOIN work_items wi
 			  ON wi.created_by_actor_id = ta.actor_id
 			 AND wi.tenant_id = $1
-			 AND wi.archived_at IS NULL
 			UNION
 			SELECT a.work_item_id, ta.actor_id
 			FROM target_actors ta
@@ -365,7 +364,6 @@ func listHumanAccessibleDocumentActorPairsTx(
 			JOIN work_items wi
 			  ON wi.id = a.work_item_id
 			 AND wi.tenant_id = $1
-			 AND wi.archived_at IS NULL
 			UNION
 			SELECT r.work_item_id, ta.actor_id
 			FROM target_actors ta
@@ -375,7 +373,6 @@ func listHumanAccessibleDocumentActorPairsTx(
 			JOIN work_items wi
 			  ON wi.id = r.work_item_id
 			 AND wi.tenant_id = $1
-			 AND wi.archived_at IS NULL
 			UNION
 			SELECT r.work_item_id, ta.actor_id
 			FROM target_actors ta
@@ -385,7 +382,6 @@ func listHumanAccessibleDocumentActorPairsTx(
 			JOIN work_items wi
 			  ON wi.id = r.work_item_id
 			 AND wi.tenant_id = $1
-			 AND wi.archived_at IS NULL
 			UNION
 			SELECT g.work_item_id, ta.actor_id
 			FROM target_actors ta
@@ -395,7 +391,6 @@ func listHumanAccessibleDocumentActorPairsTx(
 			JOIN work_items wi
 			  ON wi.id = g.work_item_id
 			 AND wi.tenant_id = $1
-			 AND wi.archived_at IS NULL
 		) task_actor
 		JOIN document_context_bindings b
 		  ON b.work_item_id = task_actor.work_item_id
