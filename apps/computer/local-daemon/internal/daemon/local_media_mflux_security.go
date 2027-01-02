@@ -48,6 +48,12 @@ func classifyMFluxSecurityError(err error) (int, string, bool) {
 	if errors.Is(err, multimodal.ErrMFluxSecurityFloorBlocked) {
 		return http.StatusServiceUnavailable, multimodal.CodeImageSecurityFloorBlocked, true
 	}
+	if errors.Is(err, multimodal.ErrMFluxOfflineCacheMiss) {
+		return http.StatusServiceUnavailable, multimodal.CodeImageOfflineCacheMiss, true
+	}
+	if errors.Is(err, multimodal.ErrMFluxVersionUnsupported) {
+		return http.StatusServiceUnavailable, multimodal.CodeImageVersionUnsupported, true
+	}
 	return 0, "", false
 }
 

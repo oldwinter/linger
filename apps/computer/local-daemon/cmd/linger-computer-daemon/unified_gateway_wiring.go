@@ -668,6 +668,7 @@ func (a *localModelsCatalogAdapter) CatalogSnapshot(ctx context.Context, refresh
 				Vision:             m.Vision,
 				Reasoning:          m.Reasoning,
 				ImageSecurityFloor: m.ImageSecurityFloor,
+				ImageModelFeatures: m.ImageModelFeatures,
 			})
 		}
 	}
@@ -1393,6 +1394,10 @@ func mapImageGatewayErr(err error) error {
 	switch {
 	case errors.Is(err, multimodal.ErrMFluxSecurityFloorBlocked):
 		return mapMFluxSecurityFloorGatewayErr(err)
+	case errors.Is(err, multimodal.ErrMFluxOfflineCacheMiss):
+		return mapMFluxOfflineCacheMissGatewayErr(err)
+	case errors.Is(err, multimodal.ErrMFluxVersionUnsupported):
+		return mapMFluxVersionUnsupportedGatewayErr(err)
 	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
 		return &unifiedgateway.GatewayError{
 			Code:    "image_engine_not_installed",

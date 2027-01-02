@@ -118,65 +118,54 @@ func (e *MFluxNotInstalledError) Unwrap() error {
 
 // ImagePreset describes one vetted Apache-2.0 local MLX image generation model.
 type ImagePreset struct {
-	ID                     string `json:"id"`
-	Name                   string `json:"name"`
-	UpstreamModel          string `json:"upstream_model"`
-	License                string `json:"license"`
-	Quantization           string `json:"quantization"`
-	EstimatedDiskBytes     uint64 `json:"estimated_disk_bytes"`
-	EstimatedPeakBytes     uint64 `json:"estimated_peak_bytes"`
-	EstimatedEditPeakBytes uint64 `json:"estimated_edit_peak_bytes,omitempty"`
-	DefaultWidth           int    `json:"default_width"`
-	DefaultHeight          int    `json:"default_height"`
-	DefaultSteps           int    `json:"default_steps"`
-	SupportsEdit           bool   `json:"supports_edit"`
-	Default                bool   `json:"default"`
-	Description            string `json:"description"`
+	ID                        string  `json:"id"`
+	Name                      string  `json:"name"`
+	UpstreamModel             string  `json:"upstream_model"`
+	License                   string  `json:"license"`
+	Quantization              string  `json:"quantization"`
+	EstimatedDiskBytes        uint64  `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes        uint64  `json:"estimated_peak_bytes"`
+	EstimatedEditPeakBytes    uint64  `json:"estimated_edit_peak_bytes,omitempty"`
+	FullTextEncoderPeakBytes  uint64  `json:"-"`
+	DefaultWidth              int     `json:"default_width"`
+	DefaultHeight             int     `json:"default_height"`
+	DefaultSteps              int     `json:"default_steps"`
+	SupportsEdit              bool    `json:"supports_edit"`
+	Default                   bool    `json:"default"`
+	Description               string  `json:"description"`
+	PrequantQuantBits         int     `json:"prequant_quant_bits,omitempty"`
+	RecommendedQuantBits      int     `json:"recommended_quant_bits,omitempty"`
+	SupportedQuantBits        []int   `json:"supported_quant_bits,omitempty"`
+	PrequantRepo              string  `json:"prequant_repo,omitempty"`
+	UpstreamRepo              string  `json:"upstream_repo,omitempty"`
+	SupportsSmallTextEncoder  bool    `json:"supports_small_text_encoder,omitempty"`
+	SmallTextEncoderActive    bool    `json:"small_text_encoder_active,omitempty"`
+	SmallTextEncoderSavingsGB float64 `json:"small_text_encoder_savings_gb,omitempty"`
+	SmallTextEncoderRepo      string  `json:"small_text_encoder_repo,omitempty"`
+	NoVAE                     bool    `json:"no_vae,omitempty"`
+	MinMFluxVersion           string  `json:"min_mflux_version,omitempty"`
+	OfflineCacheReady         *bool   `json:"offline_cache_ready,omitempty"`
+	CachePreflightSource      string  `json:"cache_preflight_source,omitempty"`
 }
 
-// BuiltinImagePresets returns the curated Apache-2.0 4-bit MLX image presets
-// tuned for 24 GiB Apple Silicon Macs.
+// BuiltinImagePresets returns the curated Apache-2.0 MLX image presets
+// tuned for Apple Silicon Macs (including mflux v0.25.0+ models).
 func BuiltinImagePresets() []ImagePreset {
-	return []ImagePreset{
-		{
-			ID:                     PresetFlux2Klein4BID,
-			Name:                   "FLUX.2 Klein 4B (4-bit MLX)",
-			UpstreamModel:          "flux2-klein-4b",
-			License:                "Apache-2.0",
-			Quantization:           "4-bit",
-			EstimatedDiskBytes:     4617089843,               // ~4.3 GiB
-			EstimatedPeakBytes:     (10 << 30) + (512 << 20), // 10.5 GiB peak (soft-yields 20B LLM on 24 GiB)
-			EstimatedEditPeakBytes: 11 << 30,                 // 10.5 GiB + 0.5 GiB edit reference latent overhead
-			DefaultWidth:           1024,
-			DefaultHeight:          1024,
-			DefaultSteps:           4,
-			SupportsEdit:           true,
-			Default:                true,
-			Description:            "Fast 4-bit MLX default for 24 GB Apple Silicon (~15-16s for 1024x1024). Supports text-to-image and instruction-based image editing.",
-		},
-		{
-			ID:                 PresetZImageTurboID,
-			Name:               "Z-Image-Turbo (4-bit MLX)",
-			UpstreamModel:      "z-image-turbo",
-			License:            "Apache-2.0",
-			Quantization:       "4-bit",
-			EstimatedDiskBytes: 5905580032,              // ~5.5 GiB
-			EstimatedPeakBytes: (5 << 30) + (512 << 20), // 5.5 GiB peak (coexists with 9B LLM on 24 GiB)
-			DefaultWidth:       1024,
-			DefaultHeight:      1024,
-			DefaultSteps:       9,
-			SupportsEdit:       false,
-			Default:            false,
-			Description:        "Low-memory 4-bit MLX preset (5.5 GiB peak, coexists with a 9B LLM on 24 GB Macs) with strong Chinese and English text rendering.",
-		},
-	}
+	return builtinImagePresetsV025()
 }
 
-// LookupImagePreset finds a built-in Apache-2.0 preset by ID.
+// LookupImagePreset finds a built-in Apache-2.0 preset by ID (canonical or
+// case-insensitive canonical match).
 func LookupImagePreset(modelID string) (ImagePreset, bool) {
 	trimmed := strings.TrimSpace(modelID)
-	for _, preset := range BuiltinImagePresets() {
+	presets := BuiltinImagePresets()
+	for _, preset := range presets {
 		if preset.ID == trimmed {
+			return preset, true
+		}
+	}
+	for _, preset := range presets {
+		if strings.EqualFold(preset.ID, trimmed) {
 			return preset, true
 		}
 	}
@@ -222,8 +211,8 @@ type MFluxConfig struct {
 	ExtraPathDirs []string
 	// ModelBaseDir optionally names the root directory where managed mflux
 	// weights live (<ModelBaseDir>/multimodal/mflux/<preset-id>). When a preset's
-	// local quantized weights exist there, mflux receives `--path <dir>` instead
-	// of downloading from Hugging Face on demand.
+	// local weights exist there, mflux receives `--model <dir>` (and
+	// `--base-model <alias>` when needed) instead of downloading from Hugging Face.
 	ModelBaseDir string
 	// ExtraArgs appends validated non-network CLI arguments to the mflux CLI.
 	ExtraArgs []string
@@ -239,6 +228,15 @@ type MFluxConfig struct {
 	// RequireVerifiedSecurityFloor enforces fail-closed verification of Python >= 3.11
 	// and Pillow >= 13.0.0 (GHSA-5x8w-8jj5-q52h) for local mflux executions.
 	RequireVerifiedSecurityFloor bool
+	// HostTotalMemoryBytes optionally overrides detected host unified memory for
+	// deterministic quantization tiering and --small-text-encoder selection.
+	HostTotalMemoryBytes uint64
+	// LocalFilesOnly enforces authoritative huggingface_hub local_files_only=True
+	// offline cache preflight before MemoryArbiter.Acquire() even outside airgap.
+	LocalFilesOnly bool
+	// CachePreflight optionally overrides the authoritative Python huggingface_hub
+	// local_files_only=True cache preflight probe (tests).
+	CachePreflight func(ctx context.Context, binaryPath string, req MFluxCachePreflightRequest) (MFluxCachePreflightResult, error)
 	// Now overrides time.Now (tests).
 	Now func() time.Time
 }
@@ -282,6 +280,9 @@ type ImageGenerateRequest struct {
 	Steps                  int
 	Guidance               *float64
 	Seed                   *int64
+	QuantBits              int
+	SmallTextEncoder       *bool
+	LocalFilesOnly         bool
 	ReferenceImageBytes    []byte
 	ReferenceImageMimeType string
 	DisallowSoftYield      bool
@@ -290,21 +291,25 @@ type ImageGenerateRequest struct {
 // ImageGenerateResult holds generated image bytes, integrity metadata, and
 // MemoryArbiter decision telemetry.
 type ImageGenerateResult struct {
-	Model           string      `json:"model"`
-	ImageBytes      []byte      `json:"-"`
-	ContentType     string      `json:"content_type"`
-	Width           int         `json:"width"`
-	Height          int         `json:"height"`
-	Steps           int         `json:"steps"`
-	Seed            *int64      `json:"seed,omitempty"`
-	SizeBytes       int         `json:"size_bytes"`
-	SHA256          string      `json:"sha256"`
-	ArbiterStrategy Strategy    `json:"arbiter_strategy,omitempty"`
-	YieldedModels   []string    `json:"yielded_models,omitempty"`
-	YieldReason     string      `json:"yield_reason,omitempty"`
-	DurationMs      int64       `json:"duration_ms"`
-	CreatedAt       time.Time   `json:"created_at"`
-	Preset          ImagePreset `json:"preset"`
+	Model                  string      `json:"model"`
+	ImageBytes             []byte      `json:"-"`
+	ContentType            string      `json:"content_type"`
+	Width                  int         `json:"width"`
+	Height                 int         `json:"height"`
+	Steps                  int         `json:"steps"`
+	Seed                   *int64      `json:"seed,omitempty"`
+	SizeBytes              int         `json:"size_bytes"`
+	SHA256                 string      `json:"sha256"`
+	ArbiterStrategy        Strategy    `json:"arbiter_strategy,omitempty"`
+	YieldedModels          []string    `json:"yielded_models,omitempty"`
+	YieldReason            string      `json:"yield_reason,omitempty"`
+	DurationMs             int64       `json:"duration_ms"`
+	CreatedAt              time.Time   `json:"created_at"`
+	Preset                 ImagePreset `json:"preset"`
+	PrequantQuantBits      int         `json:"prequant_quant_bits,omitempty"`
+	PrequantRepo           string      `json:"prequant_repo,omitempty"`
+	SmallTextEncoderActive bool        `json:"small_text_encoder_active,omitempty"`
+	CachePreflightSource   string      `json:"cache_preflight_source,omitempty"`
 }
 
 // MFluxStatus summarizes local image runtime availability and per-preset readiness.
@@ -527,30 +532,60 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
-	estimatedPeakBytes, err := EstimateImagePeakBytes(preset, normalized)
-	if err != nil {
-		return ImageGenerateResult{}, err
-	}
 	isEdit := len(normalized.ReferenceImageBytes) > 0
 
-	// Verify mflux executable, local Python/Pillow security floor, and airgap
-	// local-weight availability BEFORE asking MemoryArbiter to soft-yield any
-	// resident LLM so preflight failures never evict the user's loaded model.
+	// Verify mflux executable, local Python/Pillow security floor, mflux v0.25.0
+	// capability gating, and offline huggingface_hub local_files_only=True cache
+	// readiness BEFORE asking MemoryArbiter to soft-yield any resident LLM so
+	// preflight failures never evict the user's loaded model.
 	var resolvedBin string
 	var localModelPath string
+	var plan MFluxExecutionPlan
+	hostMemBytes := a.effectiveHostMemoryBytes()
 	if a.attachedBaseURL == "" {
 		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
 		if err != nil {
 			return ImageGenerateResult{}, err
 		}
-		if err := a.checkLocalSecurityFloor(ctx, resolvedBin); err != nil {
+		floor, floorErr := a.checkLocalSecurityFloor(ctx, resolvedBin)
+		if floorErr != nil {
+			return ImageGenerateResult{}, floorErr
+		}
+		if verErr := checkPresetMinMFluxVersion(preset, normalized, floor); verErr != nil {
+			return ImageGenerateResult{}, verErr
+		}
+		plan, err = ResolveMFluxExecutionPlan(preset, normalized, hostMemBytes, effectiveV025Capability(floor))
+		if err != nil {
 			return ImageGenerateResult{}, err
 		}
 		localModelPath = a.resolveLocalModelPath(preset)
-		if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
-			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
-			return ImageGenerateResult{}, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
+		if err := a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan); err != nil {
+			return ImageGenerateResult{}, err
 		}
+	} else {
+		// Per F2-sec (#3666), attached HTTP BaseURL peers do not spawn a local
+		// Python CLI subprocess and therefore intentionally bypass local host
+		// LookPath/RuntimeProbe security-floor checks. When offline/airgap or
+		// an explicit CachePreflight is active, still enforce offline cache
+		// readiness BEFORE MemoryArbiter.Acquire() so offline misses never evict
+		// resident LLMs.
+		plan, err = ResolveMFluxExecutionPlan(preset, normalized, hostMemBytes, true)
+		if err != nil {
+			return ImageGenerateResult{}, err
+		}
+		if airgap.Enabled() || normalized.LocalFilesOnly || a.cfg.LocalFilesOnly || a.cfg.CachePreflight != nil {
+			localModelPath = a.resolveLocalModelPath(preset)
+			if a.cfg.CachePreflight == nil {
+				resolvedBin, _ = a.ResolveBinaryForPreset(preset.ID, isEdit)
+			}
+			if err := a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan); err != nil {
+				return ImageGenerateResult{}, err
+			}
+		}
+	}
+	estimatedPeakBytes, err := EstimateImagePeakBytesWithPlan(preset, normalized, plan)
+	if err != nil {
+		return ImageGenerateResult{}, err
 	}
 
 	finishInFlight, closeCtx, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
@@ -598,9 +633,9 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	var contentType string
 	var cleanupSup *unconfirmedCommandCleanup
 	if a.attachedBaseURL != "" {
-		imgBytes, contentType, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized)
+		imgBytes, contentType, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized, plan)
 	} else {
-		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervised(execCtx, resolvedBin, preset, normalized)
+		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervisedWithPlan(execCtx, resolvedBin, preset, normalized, localModelPath, plan)
 	}
 	leaseTransferred, err = a.cleanup.handOff(lease, ErrMFluxSidecarFailed, cleanupSup, err)
 	if err != nil {
@@ -609,18 +644,22 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 
 	sum := sha256.Sum256(imgBytes)
 	res := ImageGenerateResult{
-		Model:       preset.ID,
-		ImageBytes:  imgBytes,
-		ContentType: contentType,
-		Width:       normalized.Width,
-		Height:      normalized.Height,
-		Steps:       normalized.Steps,
-		Seed:        normalized.Seed,
-		SizeBytes:   len(imgBytes),
-		SHA256:      hex.EncodeToString(sum[:]),
-		DurationMs:  max(int64(0), a.now().UTC().Sub(startedAt).Milliseconds()),
-		CreatedAt:   a.now().UTC(),
-		Preset:      preset,
+		Model:                  preset.ID,
+		ImageBytes:             imgBytes,
+		ContentType:            contentType,
+		Width:                  normalized.Width,
+		Height:                 normalized.Height,
+		Steps:                  normalized.Steps,
+		Seed:                   normalized.Seed,
+		SizeBytes:              len(imgBytes),
+		SHA256:                 hex.EncodeToString(sum[:]),
+		DurationMs:             max(int64(0), a.now().UTC().Sub(startedAt).Milliseconds()),
+		CreatedAt:              a.now().UTC(),
+		Preset:                 preset,
+		PrequantQuantBits:      plan.SelectedQuantBits,
+		PrequantRepo:           plan.SelectedRepo,
+		SmallTextEncoderActive: plan.SmallTextEncoderActive,
+		CachePreflightSource:   MFluxCachePreflightSource,
 	}
 	if lease != nil {
 		res.ArbiterStrategy = lease.Strategy
@@ -673,12 +712,12 @@ func (a *MFluxAdapter) ResolveBinaryForPreset(presetID string, isEdit bool) (str
 	}
 	preset, ok := LookupImagePreset(trimmedPreset)
 	if !ok {
-		return "", fmt.Errorf("%w: %q (supported: %s, %s)",
-			ErrUnknownImagePreset, trimmedPreset, PresetFlux2Klein4BID, PresetZImageTurboID)
+		return "", fmt.Errorf("%w: %q (supported: %s, %s, %s, %s)",
+			ErrUnknownImagePreset, trimmedPreset, PresetFlux2Klein4BID, PresetZImageTurboID, PresetQwenImage21ID, PresetIris3BID)
 	}
 	if isEdit && !preset.SupportsEdit {
-		return "", fmt.Errorf("%w: model %q does not support reference image editing; use %s",
-			ErrInvalidImageRequest, preset.ID, PresetFlux2Klein4BID)
+		return "", fmt.Errorf("%w: model %q does not support reference image editing; use %s or %s",
+			ErrInvalidImageRequest, preset.ID, PresetFlux2Klein4BID, PresetQwenImage21ID)
 	}
 
 	if configured := strings.TrimSpace(a.cfg.BinaryPath); configured != "" {
@@ -705,37 +744,38 @@ func (a *MFluxAdapter) ResolveBinaryForPreset(presetID string, isEdit bool) (str
 	return "", &MFluxNotInstalledError{Binary: candidate, Hint: MFluxInstallHint}
 }
 
-func upstreamMFluxBinaryForPreset(presetID string, isEdit bool) string {
-	switch presetID {
-	case PresetZImageTurboID:
-		return MFluxZImageTurboCLI
-	case PresetFlux2Klein4BID:
-		if isEdit {
-			return MFluxFlux2EditCLI
-		}
-		return MFluxFlux2CLI
-	default:
-		return MFluxFlux2CLI
-	}
-}
-
 func (a *MFluxAdapter) runOneShotCLISupervised(
 	ctx context.Context,
 	bin string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
 ) ([]byte, string, *unconfirmedCommandCleanup, error) {
+	plan, err := ResolveMFluxExecutionPlan(preset, req, a.effectiveHostMemoryBytes(), true)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	localModelPath := a.resolveLocalModelPath(preset)
+	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
+		if err := a.ensureOfflineCacheReady(ctx, bin, preset, req, localModelPath, &plan); err != nil {
+			return nil, "", nil, err
+		}
+	}
+	return a.runOneShotCLISupervisedWithPlan(ctx, bin, preset, req, localModelPath, plan)
+}
+
+func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
+	ctx context.Context,
+	bin string,
+	preset ImagePreset,
+	req ImageGenerateRequest,
+	localModelPath string,
+	plan MFluxExecutionPlan,
+) ([]byte, string, *unconfirmedCommandCleanup, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
 	if err := checkOneShotLaunchAllowed(&a.mu, &a.closed, &a.cmd, "mflux adapter is closed", ErrMFluxSidecarFailed); err != nil {
 		return nil, "", nil, err
-	}
-
-	localModelPath := a.resolveLocalModelPath(preset)
-	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
-		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
-		return nil, "", nil, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
 	}
 
 	tmpDir, err := createSecureTempDir("linger-mflux-*")
@@ -759,7 +799,7 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 	}
 	const outputRelName = "output.png"
 	outputPath := filepath.Join(tmpDir, outputRelName)
-	args := buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, localModelPath, a.cfg.ExtraArgs)
+	args := buildMFluxCLIArgsWithPlan(preset, req, outputPath, refImagePath, localModelPath, plan, a.cfg.ExtraArgs)
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
 	cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
@@ -839,6 +879,7 @@ func (a *MFluxAdapter) invokeSidecar(
 	baseURL string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
+	plan MFluxExecutionPlan,
 ) ([]byte, string, error) {
 	if validatedLoopbackHTTPURL(baseURL) == "" {
 		return nil, "", fmt.Errorf("%w: refusing non-loopback sidecar target", ErrMFluxSidecarFailed)
@@ -847,12 +888,13 @@ func (a *MFluxAdapter) invokeSidecar(
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
 
+	localOnly := req.LocalFilesOnly || a.cfg.LocalFilesOnly || airgap.Enabled()
 	var httpReq *http.Request
 	var err error
 	if len(req.ReferenceImageBytes) > 0 {
-		httpReq, err = buildEditHTTPRequest(reqCtx, baseURL+"/v1/images/edits", preset, req)
+		httpReq, err = buildEditHTTPRequest(reqCtx, baseURL+"/v1/images/edits", preset, req, plan, localOnly)
 	} else {
-		httpReq, err = buildGenerateHTTPRequest(reqCtx, baseURL+"/v1/images/generations", preset, req)
+		httpReq, err = buildGenerateHTTPRequest(reqCtx, baseURL+"/v1/images/generations", preset, req, plan, localOnly)
 	}
 	if err != nil {
 		return nil, "", err
@@ -923,7 +965,7 @@ func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-
 	return stopManagedProcess(ctx, cmd, exited, a.gracefulStopTimeout)
 }
 
-// buildMFluxCLIArgs builds upstream filipstrand/mflux v0.24.0 CLI arguments
+// buildMFluxCLIArgs builds upstream filipstrand/mflux v0.25.0 CLI arguments
 // while enforcing model-specific CLI guardrails:
 //   - FLUX.2 Klein 4B (`mflux-generate-flux2` / `mflux-generate-flux2-edit`):
 //     never passes `--negative-prompt` (listed in upstream REJECTED_OPTIONS),
@@ -953,58 +995,13 @@ func buildMFluxCLIArgs(
 	return buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, "", extra)
 }
 
-// buildMFluxCLIArgsWithPath passes user prompts via `--prompt=<value>` (single
-// token) so Python argparse never misinterprets leading-hyphen prompts (such as
-// `-minimalist`, `--help`, `---`, or `-q`) as CLI options.
-func buildMFluxCLIArgsWithPath(
-	preset ImagePreset,
-	req ImageGenerateRequest,
-	outputPath string,
-	refImagePath string,
-	localModelPath string,
-	extra []string,
-) []string {
-	args := make([]string, 0, 22+len(extra))
-	hasLocalPath := strings.TrimSpace(localModelPath) != ""
-	if preset.ID != PresetZImageTurboID {
-		args = append(args, "--model", preset.UpstreamModel)
-	}
-	if hasLocalPath {
-		args = append(args, "--path", localModelPath)
-	}
-	if preset.ID == PresetFlux2Klein4BID && refImagePath != "" {
-		args = append(args, "--image-paths", refImagePath)
-	}
-	args = append(args,
-		"--prompt="+req.Prompt,
-		"--width", strconv.Itoa(req.Width),
-		"--height", strconv.Itoa(req.Height),
-		"--steps", strconv.Itoa(req.Steps),
-	)
-	if !hasLocalPath {
-		args = append(args, "-q", "4")
-	}
-	args = append(args, "--output", outputPath)
-	if req.Seed != nil {
-		args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
-	}
-	// Distilled FLUX.2 checkpoints reject any --guidance != 1.0.
-	if preset.ID == PresetFlux2Klein4BID && req.Guidance != nil && *req.Guidance == 1.0 {
-		args = append(args, "--guidance", "1.0")
-	}
-	for _, arg := range extra {
-		if trimmed := strings.TrimSpace(arg); trimmed != "" {
-			args = append(args, trimmed)
-		}
-	}
-	return args
-}
-
 func buildGenerateHTTPRequest(
 	ctx context.Context,
 	endpoint string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
+	plan MFluxExecutionPlan,
+	localFilesOnly bool,
 ) (*http.Request, error) {
 	payload := map[string]any{
 		"model":           preset.UpstreamModel,
@@ -1015,6 +1012,15 @@ func buildGenerateHTTPRequest(
 		"steps":           req.Steps,
 		"response_format": "b64_json",
 		"n":               1,
+	}
+	if plan.SelectedQuantBits > 0 {
+		payload["quant_bits"] = plan.SelectedQuantBits
+	}
+	if preset.SupportsSmallTextEncoder || req.SmallTextEncoder != nil {
+		payload["small_text_encoder"] = plan.SmallTextEncoderActive
+	}
+	if localFilesOnly {
+		payload["local_files_only"] = true
 	}
 	if req.NegativePrompt != "" {
 		payload["negative_prompt"] = req.NegativePrompt
@@ -1042,6 +1048,8 @@ func buildEditHTTPRequest(
 	endpoint string,
 	preset ImagePreset,
 	req ImageGenerateRequest,
+	plan MFluxExecutionPlan,
+	localFilesOnly bool,
 ) (*http.Request, error) {
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
@@ -1054,6 +1062,15 @@ func buildEditHTTPRequest(
 		"steps":           strconv.Itoa(req.Steps),
 		"response_format": "b64_json",
 		"n":               "1",
+	}
+	if plan.SelectedQuantBits > 0 {
+		fields["quant_bits"] = strconv.Itoa(plan.SelectedQuantBits)
+	}
+	if preset.SupportsSmallTextEncoder || req.SmallTextEncoder != nil {
+		fields["small_text_encoder"] = strconv.FormatBool(plan.SmallTextEncoderActive)
+	}
+	if localFilesOnly {
+		fields["local_files_only"] = "true"
 	}
 	if req.NegativePrompt != "" {
 		fields["negative_prompt"] = req.NegativePrompt
@@ -1095,8 +1112,11 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 	}
 	preset, ok := LookupImagePreset(modelID)
 	if !ok {
-		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: %q (supported: %s, %s)",
-			ErrUnknownImagePreset, modelID, PresetFlux2Klein4BID, PresetZImageTurboID)
+		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: %q (supported: %s, %s, %s, %s)",
+			ErrUnknownImagePreset, modelID, PresetFlux2Klein4BID, PresetZImageTurboID, PresetQwenImage21ID, PresetIris3BID)
+	}
+	if err := ValidateMFluxQuantBits(req.QuantBits, preset.SupportedQuantBits); err != nil {
+		return ImageGenerateRequest{}, ImagePreset{}, err
 	}
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
@@ -1139,7 +1159,7 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 	var refMime string
 	if len(req.ReferenceImageBytes) > 0 {
 		if !preset.SupportsEdit {
-			return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: model %q does not support reference image editing; use %s", ErrInvalidImageRequest, preset.ID, PresetFlux2Klein4BID)
+			return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: model %q does not support reference image editing; use %s or %s", ErrInvalidImageRequest, preset.ID, PresetFlux2Klein4BID, PresetQwenImage21ID)
 		}
 		if len(req.ReferenceImageBytes) > MaxReferenceImageBytes {
 			return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: reference image exceeds %d byte limit", ErrInvalidImageRequest, MaxReferenceImageBytes)
@@ -1225,6 +1245,7 @@ var blockedSidecarLongFlags = []string{
 	"--listen",
 	"--port",
 	"--model",
+	"--base-model",
 	"--model-dir",
 	"--model-path",
 	"--path",
@@ -1237,6 +1258,7 @@ var blockedSidecarLongFlags = []string{
 	"--guidance",
 	"--guide-scale",
 	"--quantize",
+	"--small-text-encoder",
 	"--mcp-config",
 	"--api-key",
 	"--auth",

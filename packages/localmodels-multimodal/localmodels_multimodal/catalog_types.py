@@ -77,12 +77,28 @@ class ModelSpec:
     artifact_repo_id: str = ""
     modelscope_repo_id: str = ""
     artifacts: Tuple[ArtifactSpec, ...] = ()
+    prequant_quant_bits: int = 0
+    supported_quant_bits: Tuple[int, ...] = ()
+    prequant_repos: Tuple[Tuple[int, str], ...] = ()
+    supports_small_text_encoder: bool = False
+    small_text_encoder_repo_id: str = ""
+    small_text_encoder_savings_gb: float = 0.0
+    full_text_encoder_peak_bytes: int = 0
+    default_steps: int = 0
+    no_vae: bool = False
+    min_mflux_version: str = ""
 
     def effective_upstream_repo_id(self) -> str:
         return self.upstream_repo_id or self.repo_id
 
     def effective_artifact_repo_id(self) -> str:
         return self.artifact_repo_id or self.repo_id
+
+    def prequant_repo_for_bits(self, quant_bits: int) -> str:
+        for bits, repo in self.prequant_repos:
+            if bits == quant_bits and repo:
+                return repo
+        return ""
 
     def effective_artifacts(self) -> Tuple[ArtifactSpec, ...]:
         if self.artifacts:

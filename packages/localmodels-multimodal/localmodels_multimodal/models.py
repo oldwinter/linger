@@ -626,7 +626,22 @@ def _probe_external_model(spec: ModelSpec, home: Path) -> Optional[Path]:
         except OSError:
             continue
 
-    # 2. Check standard Hugging Face hub cache.
+    # 2. Check Hugging Face hub cache. For mflux models, rely strictly on
+    # authoritative huggingface_hub local_files_only=True resolution with zero
+    # manual ~/.cache/huggingface/hub/models--* layout walking.
+    if spec.engine == "mflux":
+        from .mflux_preflight import _check_hf_repo_cached_internal
+
+        hf_cache_dir = str(home / ".cache" / "huggingface" / "hub")
+        for repo in spec.hf_cache_repos:
+            probe = _check_hf_repo_cached_internal(repo, cache_dir=hf_cache_dir)
+            snap_str = str(probe.get("snapshot_path") or "").strip()
+            if probe.get("cached") and snap_str:
+                snap_path = Path(snap_str)
+                if snap_path.is_dir():
+                    return snap_path
+        return None
+
     hf_hub = home / ".cache" / "huggingface" / "hub"
     if hf_hub.is_dir():
         for repo in spec.hf_cache_repos:
@@ -883,7 +898,25 @@ def probe_model(
     platform_info: Dict[str, Any],
 ) -> Dict[str, Any]:
     managed_path, manifest = _probe_managed_model(spec, paths)
-    external_path = None if managed_path is not None else _probe_external_model(spec, paths.resolved_home())
+    external_path = None
+    mflux_preflight_executed = False
+    if managed_path is None:
+        if spec.engine == "mflux":
+            from .mflux_preflight import _check_hf_repo_cached_internal
+
+            hf_cache_dir = str(paths.resolved_home() / ".cache" / "huggingface" / "hub")
+            for repo in spec.hf_cache_repos:
+                probe = _check_hf_repo_cached_internal(repo, cache_dir=hf_cache_dir)
+                if probe.get("huggingface_hub_available"):
+                    mflux_preflight_executed = True
+                snap_str = str(probe.get("snapshot_path") or "").strip()
+                if probe.get("cached") and snap_str:
+                    snap_path = Path(snap_str)
+                    if snap_path.is_dir():
+                        external_path = snap_path
+                        break
+        else:
+            external_path = _probe_external_model(spec, paths.resolved_home())
     job = read_active_job(paths, "model", spec.id)
 
     origin = "none"
@@ -937,7 +970,7 @@ def probe_model(
 
     busy = state in ("downloading", "removing")
     supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
-    return {
+    view: Dict[str, Any] = {
         "id": spec.id,
         "name": spec.name,
         "engine": spec.engine,
@@ -968,6 +1001,28 @@ def probe_model(
         "job": job_view,
         "error": error_obj,
     }
+    if spec.engine == "mflux":
+        from .mflux_preflight import MFLUX_PREFLIGHT_SOURCE
+
+        rec_bits = spec.prequant_quant_bits or 4
+        prequant_repo = spec.prequant_repo_for_bits(rec_bits)
+        view["prequant_quant_bits"] = rec_bits
+        view["recommended_quant_bits"] = rec_bits
+        if prequant_repo:
+            view["prequant_repo"] = prequant_repo
+        view["supports_small_text_encoder"] = spec.supports_small_text_encoder
+        view["small_text_encoder_active"] = spec.supports_small_text_encoder
+        if spec.small_text_encoder_savings_gb > 0:
+            view["small_text_encoder_savings_gb"] = spec.small_text_encoder_savings_gb
+        if spec.default_steps > 0:
+            view["default_steps"] = spec.default_steps
+        view["no_vae"] = spec.no_vae
+        # Only stamp cache_preflight_source / offline_cache_ready when the
+        # authoritative huggingface_hub local_files_only=True preflight ran.
+        if mflux_preflight_executed:
+            view["offline_cache_ready"] = external_path is not None
+            view["cache_preflight_source"] = MFLUX_PREFLIGHT_SOURCE
+    return view
 
 
 def probe_all_models(paths: RuntimePaths, platform_info: Dict[str, Any]) -> List[Dict[str, Any]]:

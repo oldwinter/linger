@@ -32,8 +32,9 @@ type mfluxRequestProbeEntry struct {
 }
 
 type mfluxRequestProbeCache struct {
-	mu      sync.Mutex
-	entries map[mfluxRequestProbeKey]mfluxRequestProbeEntry
+	mu             sync.Mutex
+	entries        map[mfluxRequestProbeKey]mfluxRequestProbeEntry
+	cachePreflight map[mfluxRequestCachePreflightKey]mfluxRequestCachePreflightEntry
 }
 
 func (c *mfluxRequestProbeCache) get(key mfluxRequestProbeKey) (mfluxRequestProbeEntry, bool) {
@@ -232,21 +233,23 @@ func (a *MFluxAdapter) probeRuntimeForBinaryUncached(ctx context.Context, binary
 // checkLocalSecurityFloor enforces the Python >= 3.11 and Pillow >= 13.0.0
 // (GHSA-5x8w-8jj5-q52h) floor for local managed/one-shot mflux executions
 // BEFORE MemoryArbiter.Acquire() so blocked requests never evict a loaded LLM.
-func (a *MFluxAdapter) checkLocalSecurityFloor(ctx context.Context, resolvedBin string) error {
+func (a *MFluxAdapter) checkLocalSecurityFloor(ctx context.Context, resolvedBin string) (MFluxSecurityFloorStatus, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return MFluxSecurityFloorStatus{}, ctx.Err()
 	}
 	probe, probeErr := a.probeRuntimeForBinary(ctx, resolvedBin)
 	if probeErr != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return MFluxSecurityFloorStatus{}, ctx.Err()
 		}
 		if a.cfg.RequireVerifiedSecurityFloor {
-			return EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true).SecurityFloorError()
+			st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true)
+			return st, st.SecurityFloorError()
 		}
 		probe = MFluxRuntimeProbe{Source: "unknown"}
 	}
-	return EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor).SecurityFloorError()
+	st := EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
+	return st, st.SecurityFloorError()
 }
 
 func selectImagePresetsForQuery(presetID string) ([]ImagePreset, bool) {
@@ -397,18 +400,25 @@ func (a *MFluxAdapter) populateStatusFromProbesWithEdit(ctx context.Context, st 
 		return false, presetAvail
 	}
 
-	presetCaps := make(map[string]MFluxPresetCapability, len(presets)+1)
+	presetCaps := make(map[string]MFluxPresetCapability, len(presets)+2)
 	if a.attachedBaseURL != "" {
 		// Attached remote HTTP peers run no local Python/mflux subprocess; do not
 		// claim local floor compliance or run local filesystem probes.
-		for _, p := range presets {
+		for i := range presets {
+			p := &presets[i]
+			enrichPresetStatusMetadata(ctx, a, p, "", MFluxSecurityFloorStatus{}, true)
 			presetAvail[p.ID] = true
-			presetCaps[p.ID] = buildPresetCapability(MFluxSecurityFloorStatus{}, true, false, EstimatePresetPeakBytes(p, false))
+			pc := buildPresetCapability(MFluxSecurityFloorStatus{}, true, false, EstimatePresetPeakBytes(*p, false))
+			applyPresetFeaturesToCapability(&pc, *p)
+			presetCaps[p.ID] = pc
 			if p.SupportsEdit {
 				presetAvail[p.ID+":edit"] = true
-				presetCaps[p.ID+":edit"] = buildPresetCapability(MFluxSecurityFloorStatus{}, true, false, EstimatePresetPeakBytes(p, true))
+				epc := buildPresetCapability(MFluxSecurityFloorStatus{}, true, false, EstimatePresetPeakBytes(*p, true))
+				applyPresetFeaturesToCapability(&epc, *p)
+				presetCaps[p.ID+":edit"] = epc
 			}
 		}
+		st.Presets = presets
 		caps := MFluxRuntimeCapabilities{
 			MinMFluxV025Version:     MinMFluxV025Version,
 			MinPythonVersion:        MinMFluxPythonVersion,
@@ -450,17 +460,23 @@ func (a *MFluxAdapter) populateStatusFromProbesWithEdit(ctx context.Context, st 
 		return floor
 	}
 
-	for _, p := range presets {
+	for i := range presets {
 		if ctx.Err() != nil {
 			break
 		}
+		p := &presets[i]
 		genBin, genErr := a.ResolveBinaryForPreset(p.ID, false)
 		if genErr == nil && strings.TrimSpace(genBin) != "" {
 			installed = true
 			presetAvail[p.ID] = true
 			pFloor := probeForBin(genBin)
 			tracker.add(pFloor)
-			presetCaps[p.ID] = buildPresetCapability(pFloor, true, true, EstimatePresetPeakBytes(p, false))
+			enrichPresetStatusMetadata(ctx, a, p, genBin, pFloor, false)
+			pc := buildPresetCapability(pFloor, true, true, EstimatePresetPeakBytes(*p, false))
+			applyPresetFeaturesToCapability(&pc, *p)
+			presetCaps[p.ID] = pc
+		} else {
+			enrichPresetStatusMetadata(ctx, a, p, "", MFluxSecurityFloorStatus{}, false)
 		}
 		if ctx.Err() != nil {
 			break
@@ -472,10 +488,15 @@ func (a *MFluxAdapter) populateStatusFromProbesWithEdit(ctx context.Context, st 
 				presetAvail[p.ID+":edit"] = true
 				eFloor := probeForBin(editBin)
 				tracker.add(eFloor)
-				presetCaps[p.ID+":edit"] = buildPresetCapability(eFloor, true, true, EstimatePresetPeakBytes(p, true))
+				editPreset := *p
+				enrichPresetStatusMetadata(ctx, a, &editPreset, editBin, eFloor, false)
+				epc := buildPresetCapability(eFloor, true, true, EstimatePresetPeakBytes(editPreset, true))
+				applyPresetFeaturesToCapability(&epc, editPreset)
+				presetCaps[p.ID+":edit"] = epc
 			}
 		}
 	}
+	st.Presets = presets
 
 	aggFloor, v025Capable, pillowVulnPtr := tracker.finalize()
 	caps := buildMFluxRuntimeCapabilities(aggFloor, v025Capable, pillowVulnPtr, presetCaps)

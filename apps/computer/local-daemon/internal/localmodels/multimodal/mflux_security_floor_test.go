@@ -368,8 +368,8 @@ func TestMFluxV025CompliantStatusAndEditOverheadParity(t *testing.T) {
 	t.Parallel()
 
 	presets := BuiltinImagePresets()
-	if len(presets) != 2 {
-		t.Fatalf("BuiltinImagePresets len = %d, want 2 (no new F2b models in F2-sec)", len(presets))
+	if len(presets) != 4 {
+		t.Fatalf("BuiltinImagePresets len = %d, want 4 (flux2-klein-4b, z-image-turbo, qwen-image-2.1, iris-3b)", len(presets))
 	}
 	flux2, ok := LookupImagePreset(PresetFlux2Klein4BID)
 	if !ok {
@@ -700,7 +700,7 @@ func TestMFluxSecurityRealSubprocessProbeManifestCacheAndTimeout(t *testing.T) {
 
 		adapter, err := NewMFluxAdapter(MFluxConfig{
 			BinaryPath:                   cliPath,
-			ProbeTimeout:                 200 * time.Millisecond,
+			ProbeTimeout:                 1500 * time.Millisecond,
 			RequireVerifiedSecurityFloor: true,
 		})
 		if err != nil {
@@ -1387,7 +1387,12 @@ func TestMFluxSecurityConcurrentProbeIsolationNoCrossRequest503(t *testing.T) {
 
 	t.Run("real_subprocess_transient_error_and_z_image_timeout_never_poison_flux", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		// Keep launcher shebang paths comfortably under macOS's 127-byte kernel #! limit.
+		tmp, err := os.MkdirTemp("", "mfiso-")
+		if err != nil {
+			t.Fatalf("os.MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
 		pngSrc := filepath.Join(tmp, "out.png")
 		if err := os.WriteFile(pngSrc, tinyPNG, 0o600); err != nil {
 			t.Fatalf("write pngSrc: %v", err)
@@ -1422,7 +1427,8 @@ func TestMFluxSecurityConcurrentProbeIsolationNoCrossRequest503(t *testing.T) {
 			t.Fatalf("write fluxPy: %v", err)
 		}
 		fluxBin := filepath.Join(fluxDir, MFluxFlux2CLI)
-		if err := os.WriteFile(fluxBin, []byte("#!"+fluxPy+"\n"), 0o700); err != nil {
+		fluxLauncher := "#!/bin/sh\n'''exec' '" + fluxPy + "' \"$0\" \"$@\"\n' '''\n"
+		if err := os.WriteFile(fluxBin, []byte(fluxLauncher), 0o700); err != nil {
 			t.Fatalf("write fluxBin: %v", err)
 		}
 
@@ -1436,7 +1442,8 @@ func TestMFluxSecurityConcurrentProbeIsolationNoCrossRequest503(t *testing.T) {
 			t.Fatalf("write zPy: %v", err)
 		}
 		zBin := filepath.Join(zDir, MFluxZImageTurboCLI)
-		if err := os.WriteFile(zBin, []byte("#!"+zPy+"\n"), 0o700); err != nil {
+		zLauncher := "#!/bin/sh\n'''exec' '" + zPy + "' \"$0\" \"$@\"\n' '''\n"
+		if err := os.WriteFile(zBin, []byte(zLauncher), 0o700); err != nil {
 			t.Fatalf("write zBin: %v", err)
 		}
 
@@ -1452,7 +1459,7 @@ func TestMFluxSecurityConcurrentProbeIsolationNoCrossRequest503(t *testing.T) {
 				return "", errors.New("not found")
 			},
 			Env:                          []string{"LINGER_TEST_OUT_PNG=" + pngSrc},
-			ProbeTimeout:                 250 * time.Millisecond,
+			ProbeTimeout:                 1500 * time.Millisecond,
 			RequireVerifiedSecurityFloor: true,
 		})
 		if err != nil {

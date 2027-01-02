@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 var testPNGBytes = []byte{
@@ -635,8 +637,8 @@ func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
 		t.Fatalf("expected 6 managed engines, got %T %+v", statusMap["managed_engines"], statusMap["managed_engines"])
 	}
 	models, ok := statusMap["managed_models"].([]multimodal.ManagedModelStatus)
-	if !ok || len(models) != 12 {
-		t.Fatalf("expected 12 managed models, got %T %+v", statusMap["managed_models"], statusMap["managed_models"])
+	if !ok || len(models) != 14 {
+		t.Fatalf("expected 14 managed models, got %T %+v", statusMap["managed_models"], statusMap["managed_models"])
 	}
 
 	startRes, err := ctrl.Execute("local_media_manage", json.RawMessage(`{"target_type":"engine","target_id":"omlx","action":"start"}`))
@@ -1524,5 +1526,149 @@ func TestLocalMediaMemoryArbiterPublishesSeam4CYieldAndResumeSignalFile(t *testi
 	resumeEv := waitEvent(localmodels.MemoryArbiterEventKindResume, false)
 	if resumeEv.EventSeq != 2 || resumeEv.Generation != yieldEv.Generation {
 		t.Fatalf("unexpected resume event=%+v (yield=%+v)", resumeEv, yieldEv)
+	}
+}
+
+func TestLocalMediaMFluxPrequantQwenIrisAndOfflineZeroEviction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX stub binary test")
+	}
+	t.Parallel()
+
+	tmp := t.TempDir()
+	qwenBin := filepath.Join(tmp, multimodal.MFluxQwenImage21CLI)
+	irisBin := filepath.Join(tmp, multimodal.MFluxIris3BCLI)
+	for _, p := range []string{qwenBin, irisBin} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub %s: %v", p, err)
+		}
+	}
+
+	var unloadCount atomic.Int32
+	llmCtrl := multimodal.NewSnapshotLLMController(
+		func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{ID: "resident-20b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30},
+				},
+			}
+		},
+		func(context.Context, string) error {
+			unloadCount.Add(1)
+			return nil
+		},
+	)
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      multimodal.Default24GBSafeBudgetBytes,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+		LLM:                  llmCtrl,
+	})
+	defer arb.Close()
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			switch file {
+			case multimodal.MFluxQwenImage21CLI:
+				return qwenBin, nil
+			case multimodal.MFluxIris3BCLI:
+				return irisBin, nil
+			default:
+				return "", errors.New("not found")
+			}
+		},
+		Arbiter:                      arb,
+		HostTotalMemoryBytes:         24 << 30,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+		CachePreflight: func(context.Context, string, multimodal.MFluxCachePreflightRequest) (multimodal.MFluxCachePreflightResult, error) {
+			return multimodal.MFluxCachePreflightResult{
+				Source:                  multimodal.MFluxCachePreflightSource,
+				HuggingFaceHubAvailable: true,
+				OfflineCacheReady:       false,
+				Reason:                  "not_cached_locally",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. GET /v1/local-media/status exposes additive Track B->A metadata for qwen-image-2.1 and iris-3b.
+	stReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, svc.GatewayURL()+"/v1/local-media/status", nil)
+	stReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+	stResp, err := client.Do(stReq)
+	if err != nil {
+		t.Fatalf("GET status: %v", err)
+	}
+	stRaw, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("status HTTP = %d body=%s", stResp.StatusCode, string(stRaw))
+	}
+	stBody := string(stRaw)
+	for _, want := range []string{
+		`"id":"qwen-image-2.1"`,
+		`"supports_small_text_encoder":true`,
+		`"small_text_encoder_active":true`,
+		`"small_text_encoder_savings_gb":15.4`,
+		`"id":"iris-3b"`,
+		`"no_vae":true`,
+		`"default_steps":4`,
+		`"cache_preflight_source":"huggingface_hub_local_files_only"`,
+	} {
+		if !strings.Contains(stBody, want) {
+			t.Fatalf("status missing %s in payload: %s", want, stBody)
+		}
+	}
+
+	// 2. POST /v1/local-media/images/generations with local_files_only=true fails
+	// with HTTP 503 image_offline_cache_miss and 0 LLM evictions.
+	genReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		svc.GatewayURL()+"/v1/local-media/images/generations",
+		bytes.NewReader([]byte(`{"model":"qwen-image-2.1","prompt":"offline check","local_files_only":true}`)),
+	)
+	genReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+	genReq.Header.Set("Content-Type", "application/json")
+	genResp, err := client.Do(genReq)
+	if err != nil {
+		t.Fatalf("POST generate: %v", err)
+	}
+	genRaw, _ := io.ReadAll(genResp.Body)
+	_ = genResp.Body.Close()
+	if genResp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(genRaw), multimodal.CodeImageOfflineCacheMiss) {
+		t.Fatalf("offline miss = (%d, %s), want 503 %s", genResp.StatusCode, string(genRaw), multimodal.CodeImageOfflineCacheMiss)
+	}
+	if unloadCount.Load() != 0 {
+		t.Fatalf("offline miss evicted resident LLM %d times, want 0", unloadCount.Load())
 	}
 }
