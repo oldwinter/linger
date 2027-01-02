@@ -720,30 +720,71 @@ var (
 	computerMessageHomeRelSingleQuoted = regexp.MustCompile(`'~[/\\][^']*'`)
 	computerMessageHomeRelDoubleQuoted = regexp.MustCompile(`"~[/\\][^"]*"`)
 	computerMessageHomeRelPathPattern  = regexp.MustCompile(`(^|[\s"'(\[=,:])~[/\\][^\s"'<>)\]}]+`)
+	computerMessageDialSocketPattern   = regexp.MustCompile(`(?i)\b(?:dial|connect|listen)\s+(?:unix|unixpacket|unixgram|tcp[46]?|udp[46]?|ip[46]?)\s+[^\s,;\"'<>)\]}]+`)
+	computerMessageSockPathPattern     = regexp.MustCompile(`(?i)(^|[\s"'(\[=,:])(?:[A-Za-z]:)?[^\s"'<>)\]}]*\.sock\b`)
+	computerMessageWinPipePattern      = regexp.MustCompile(`(?i)\\\\[.?]\\pipe\\[^\s"'<>)\]}]+`)
+	computerMessageTempPathSingleQuote = regexp.MustCompile(`'/(?:tmp|var|private|run)/[^']*'`)
+	computerMessageTempPathDoubleQuote = regexp.MustCompile(`"/(?:tmp|var|private|run)/[^"]*"`)
+	computerMessageTempPathPattern     = regexp.MustCompile(`(^|[\s"'(\[=,:])/(?:tmp|var|private|run)/[^\s"'<>)\]}]+`)
+	computerMessageSyscallTailPattern  = regexp.MustCompile(`(?i)\b(?:connect|dial|listen|bind|accept|read|write|open):\s+(?:E[A-Z0-9_]+|no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|operation timed out|i/o timeout|not a socket)\b`)
+	computerMessageErrnoTokenPattern   = regexp.MustCompile(`\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOENT|ENOTSOCK|EPIPE|ETIMEDOUT|EACCES|EPERM|EADDRINUSE|EHOSTUNREACH|ENETUNREACH|EISDIR|ENOTDIR)\b`)
+	voiceErrorUnsafePathOrStackPattern = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=,:])(?:(?:/(?:home|Users|root|tmp|var|private|run)/|~[/\\]|[A-Za-z]:\\)[^\s"'<>)\]}]+)|\b(?:unix|unixpacket|unixgram|ipc)://|goroutine\s+\d+|\.go:\d+\b`)
 )
 
-// scrubComputerMessage removes secrets, URL query strings/userinfo, and
-// user-home paths while preserving benign system binary paths such as /bin/ps.
+// scrubComputerMessage removes secrets, URL query strings/userinfo, sockets,
+// named pipes, syscall/errno tails, and user-home/temp paths while preserving
+// benign system binary paths such as /bin/ps.
 func scrubComputerMessage(message string) string {
 	scrubbed := computerMessageURLQueryPattern.ReplaceAllString(message, "${1}?[REDACTED]")
 	scrubbed = computerMessageURLUserinfoPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]@")
 	scrubbed = computerMessageBearerPattern.ReplaceAllString(scrubbed, "${1} [REDACTED]")
 	scrubbed = computerMessageSecretAssignPattern.ReplaceAllString(scrubbed, "${1}${2}[REDACTED]")
 	scrubbed = computerMessageTokenPattern.ReplaceAllString(scrubbed, "[REDACTED]")
+	scrubbed = computerMessageDialSocketPattern.ReplaceAllString(scrubbed, "[REDACTED SOCKET]")
+	scrubbed = computerMessageWinPipePattern.ReplaceAllString(scrubbed, "[REDACTED PIPE]")
+	scrubbed = computerMessageSockPathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED SOCKET]")
 	scrubbed = computerMessageWinHomeSingleQuoted.ReplaceAllString(scrubbed, "'[REDACTED PATH]'")
 	scrubbed = computerMessageWinHomeDoubleQuoted.ReplaceAllString(scrubbed, `"[REDACTED PATH]"`)
 	scrubbed = computerMessageWinHomePathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED PATH]")
 	scrubbed = computerMessageUnixHomeSingleQuote.ReplaceAllString(scrubbed, "'[REDACTED PATH]'")
 	scrubbed = computerMessageUnixHomeDoubleQuote.ReplaceAllString(scrubbed, `"[REDACTED PATH]"`)
 	scrubbed = computerMessageUnixHomePathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED PATH]")
+	scrubbed = computerMessageTempPathSingleQuote.ReplaceAllString(scrubbed, "'[REDACTED PATH]'")
+	scrubbed = computerMessageTempPathDoubleQuote.ReplaceAllString(scrubbed, `"[REDACTED PATH]"`)
+	scrubbed = computerMessageTempPathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED PATH]")
 	scrubbed = computerMessageHomeRelSingleQuoted.ReplaceAllString(scrubbed, "'[REDACTED PATH]'")
 	scrubbed = computerMessageHomeRelDoubleQuoted.ReplaceAllString(scrubbed, `"[REDACTED PATH]"`)
 	scrubbed = computerMessageHomeRelPathPattern.ReplaceAllString(scrubbed, "${1}[REDACTED PATH]")
+	scrubbed = computerMessageSyscallTailPattern.ReplaceAllString(scrubbed, "[REDACTED]")
+	scrubbed = computerMessageErrnoTokenPattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	return strings.Join(strings.Fields(scrubbed), " ")
 }
 
-// safeComputerMessage scrubs secrets/paths and drops overlong text.
+func hasRawSocketOrSyscallDetail(message string) bool {
+	return computerMessageDialSocketPattern.MatchString(message) ||
+		computerMessageSockPathPattern.MatchString(message) ||
+		computerMessageWinPipePattern.MatchString(message) ||
+		computerMessageSyscallTailPattern.MatchString(message) ||
+		computerMessageErrnoTokenPattern.MatchString(message)
+}
+
+// sanitizeVoiceModelErrorMessage strips host paths, Unix sockets, Windows named
+// pipes, raw syscall/errno tails, and stack frames from ASR/TTS model errors
+// while preserving benign human-readable errors.
+func sanitizeVoiceModelErrorMessage(message string) string {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" || hasRawSocketOrSyscallDetail(trimmed) || voiceErrorUnsafePathOrStackPattern.MatchString(trimmed) {
+		return ""
+	}
+	return scrubComputerMessage(trimmed)
+}
+
+// safeComputerMessage scrubs secrets/paths, rejects raw socket/errno transport
+// diagnostics, and drops overlong text.
 func safeComputerMessage(message string) string {
+	if hasRawSocketOrSyscallDetail(message) {
+		return ""
+	}
 	cleaned := scrubComputerMessage(message)
 	if cleaned == "" || len(cleaned) > maxComputerMessageLength {
 		return ""

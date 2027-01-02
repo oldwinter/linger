@@ -438,6 +438,75 @@ export function normalizeSystemModelRouteList(
   };
 }
 
+function validPresetRouteItem(item: unknown): boolean {
+  if (!isRouteObject(item)) return false;
+  const route = item as TeamHubSystemModelRouteItem;
+  if (
+    !Object.hasOwn(route, "workload_kind") ||
+    !optionalTrimmedString(route.workload_kind) ||
+    !Object.hasOwn(route, "mode") ||
+    (route.mode !== "custom" && route.mode !== "follow_another_me") ||
+    (route.updated_at !== undefined && typeof route.updated_at !== "string")
+  ) {
+    return false;
+  }
+  if (route.mode === "custom") {
+    if (!route.configured || !validRouteTarget(route.configured)) {
+      return false;
+    }
+  } else if (route.configured !== undefined) {
+    return false;
+  }
+  if (
+    route.effective !== undefined &&
+    (!validRouteTarget(route.effective) ||
+      !Object.hasOwn(route.effective, "source") ||
+      (route.effective.source !== "another_me" &&
+        route.effective.source !== "custom" &&
+        route.effective.source !== "another_me_fallback") ||
+      (route.effective.computer_name !== undefined &&
+        typeof route.effective.computer_name !== "string") ||
+      (route.effective.fallback_reason !== undefined &&
+        route.effective.fallback_reason !== "computer_missing" &&
+        route.effective.fallback_reason !== "computer_removed"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// Validate before the tolerant normalizer can fabricate missing fields on a
+// malformed 200 OK body (such as `{}` or `null`).
+export function confirmSystemModelRoutePreset(
+  response: TeamHubApplySystemModelRoutePresetResponse,
+  input: TeamHubApplySystemModelRoutePresetRequest,
+): TeamHubApplySystemModelRoutePresetResponse {
+  if (
+    !isRouteObject(response) ||
+    !Object.hasOwn(response, "preset") ||
+    response.preset !== input.preset ||
+    !Object.hasOwn(response, "updated_workloads") ||
+    !Array.isArray(response.updated_workloads) ||
+    !response.updated_workloads.every((kind) =>
+      Boolean(optionalTrimmedString(kind)),
+    ) ||
+    !Object.hasOwn(response, "routes") ||
+    !isRouteObject(response.routes) ||
+    !Object.hasOwn(response.routes, "items") ||
+    !Array.isArray(response.routes.items) ||
+    !response.routes.items.every(validPresetRouteItem) ||
+    (response.routes.another_me !== undefined &&
+      !isRouteObject(response.routes.another_me))
+  ) {
+    throw new TeamHubError({
+      code: "INVALID_SYSTEM_MODEL_ROUTE_RESPONSE",
+      message: translate(teamHubErrorMessages.internal),
+      status: 502,
+    });
+  }
+  return normalizeSystemModelRoutePresetResponse(response);
+}
+
 export function normalizeSystemModelRoutePresetResponse(
   raw: TeamHubApplySystemModelRoutePresetResponse,
 ): TeamHubApplySystemModelRoutePresetResponse {
@@ -499,14 +568,14 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
       );
       return confirmSystemModelRoute(updated, workloadKind, input);
     },
-    applySystemModelRoutePreset: async (tenantId, input) =>
-      normalizeSystemModelRoutePresetResponse(
-        await teamHubData(
-          api.POST("/v0/tenants/{tenantId}/system-model-routes/preset", {
-            body: input,
-            params: { path: { tenantId } },
-          }),
-        ),
-      ),
+    applySystemModelRoutePreset: async (tenantId, input) => {
+      const response = await teamHubData(
+        api.POST("/v0/tenants/{tenantId}/system-model-routes/preset", {
+          body: input,
+          params: { path: { tenantId } },
+        }),
+      );
+      return confirmSystemModelRoutePreset(response, input);
+    },
   };
 }

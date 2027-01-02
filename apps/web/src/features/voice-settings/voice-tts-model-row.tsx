@@ -42,6 +42,7 @@ import {
 } from "./voice-speech-copy";
 import {
   ttsFallbackReasonCopy,
+  ttsModelErrorCopy,
   ttsUnavailableMessages,
 } from "./voice-tts-copy";
 import {
@@ -108,7 +109,7 @@ export function VoiceTtsModelRow({
   const t = useT();
   const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const resolvedName =
-    computerName || view?.computer.display_name || t(m.tabLocal);
+    computerName || view?.computer?.display_name || t(m.tabLocal);
 
   let localContent: ReactNode;
   if (!localSpeech) {
@@ -331,11 +332,12 @@ function TtsModelListItem({
     model.state === "downloading" || pendingAction === "download";
   const isFailed = model.state === "failed" && pendingAction !== "download";
   const isAbsent = model.state === "absent" && pendingAction !== "download";
+  const safeModelError = ttsModelErrorCopy(model.error, t);
   const isLoadFailed =
     !isDownloading &&
     !isAbsent &&
     !isFailed &&
-    (runtimeFailed || Boolean(model.error?.message));
+    (runtimeFailed || Boolean(safeModelError));
   const isLoading =
     (model.state === "loading" || pendingAction === "load") && !isLoadFailed;
   const isDownloaded =
@@ -343,7 +345,7 @@ function TtsModelListItem({
   const isInUse = !isLoadFailed && isSelected && (isDownloaded || isLoading);
   const hasError = isFailed || isLoadFailed;
   const errorMessage =
-    model.error?.message ?? (runtimeFailed ? t(m.runtimeError) : undefined);
+    safeModelError ?? (runtimeFailed ? t(m.runtimeError) : undefined);
   const isVerifying = download?.step === "verify";
   const progressPercent = formatSpeechDownloadPercent(download);
 

@@ -431,10 +431,14 @@ export function normalizeByokModelList(raw: ByokModelList): ByokModelList {
   }
   const detectedBackend = normalizeDetectedBackend(raw.detected_backend);
   const models: ByokModel[] = [];
+  const seenIds = new Set<string>();
   if (Array.isArray(raw.models)) {
     for (const entry of raw.models) {
       const normalized = normalizeByokModel(entry);
-      if (normalized) models.push(normalized);
+      if (normalized && !seenIds.has(normalized.id)) {
+        seenIds.add(normalized.id);
+        models.push(normalized);
+      }
     }
   }
   return {
