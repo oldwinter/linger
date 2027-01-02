@@ -1,0 +1,1623 @@
+package localtools
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+)
+
+func mustMarshal3764(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %#v: %v", v, err)
+	}
+	return string(raw)
+}
+
+func new3764Reviewer(op *operation, store *permission.CuaBlockedAppsStore) *permission.Reviewer {
+	return &permission.Reviewer{
+		BlockedComputerApps: store,
+		LocalAllowed:        func(string, string) bool { return true },
+		ResolveComputerTarget: func(ctx context.Context, fullTool, input string) *permission.Desktop {
+			short := strings.TrimPrefix(fullTool, "mcp__computer__")
+			return op.resolveCrossOSAppTarget(ctx, short, json.RawMessage(input))
+		},
+	}
+}
+
+func assert3764AllowedAll3GatesWithDriver(t *testing.T, op *operation, reviewer *permission.Reviewer, rawArgs string) int {
+	t.Helper()
+	assertWindowsCallAllowed(t, op, "launch_app", rawArgs)
+	verdict := reviewer.Review(context.Background(), permission.Request{
+		Action: permission.Action{
+			Tool:  "mcp__computer__launch_app",
+			Input: rawArgs,
+		},
+	})
+	if verdict.Decision == permission.Deny {
+		t.Fatalf("Gate 2 Reviewer unexpectedly denied benign call %s: %+v", rawArgs, verdict)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(rawArgs), &payload); err != nil {
+		t.Fatalf("unmarshal %s: %v", rawArgs, err)
+	}
+	driverCalls := 0
+	session := newMockWindowsCuaSession(t, func(name string, _ map[string]any) map[string]any {
+		if name == "list_windows" {
+			return map[string]any{"structuredContent": map[string]any{"windows": []any{}}}
+		}
+		driverCalls++
+		return map[string]any{
+			"structuredContent": map[string]any{
+				"pid":     4242,
+				"running": true,
+				"windows": []any{
+					map[string]any{"window_id": 2001, "pid": 4242, "title": "Benign", "app_name": "benign.exe", "is_on_screen": true},
+				},
+			},
+		}
+	})
+	session.op = op
+	if _, err := session.callWindowsLaunchApp(context.Background(), payload); err != nil {
+		t.Fatalf("Gate 3 callWindowsLaunchApp(%s) unexpectedly failed: %v", rawArgs, err)
+	}
+	if driverCalls != 1 {
+		t.Fatalf("Gate 3 callWindowsLaunchApp(%s) expected 1 launch_app driver call, got %d", rawArgs, driverCalls)
+	}
+	return driverCalls
+}
+
+func TestBlockedApps3764PartAP0PosixShellAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+
+	blockedCases := []struct {
+		name string
+		args string
+	}{
+		// -----------------------------------------------------------------
+		// P0-1: Legacy POSIX backtick quote desync (`echo \\'`) in bash & sh
+		// -----------------------------------------------------------------
+		{
+			name: "P0-1 bash backtick quote desync a=1 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 sh backtick quote desync a=1 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 bash backtick quote desync a= empty Backup",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'`; a=; : `echo \\\\'`; ${a}Backup"},
+			}),
+		},
+		{
+			name: "P0-1 bash backtick quote desync a=B ackup Backup",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'`; a=B; : `echo \\\\'`; ${a}ackup"},
+			}),
+		},
+		{
+			name: "P0-1 bash backtick quote desync embedded arith $((a=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'` $((a=1)) `echo \\\\'`; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 sh backtick quote desync embedded arith $((a=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'` $((a=1)) `echo \\\\'`; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 bash double-quoted backtick escaped dquote desync",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : \"`echo \\\"`\"; a=1; : \"`echo \\\"`\"; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 bash double-quoted backtick raw dquote desync",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : \"`echo \"`\"; a=1; : \"`echo \"`\"; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 bash double-quoted backtick plus embedded arith",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; echo \"`echo \\\"`$((a=1))\"; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 bash nested escaped backtick cmdsub",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo `echo \\`1Pass\"\"word\\``"},
+			}),
+		},
+		{
+			name: "P0-1 bash backtick quote desync inside $(...) cmdsub",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo $( : `echo \\\\'`; 1Pass\"\"word )"},
+			}),
+		},
+		{
+			name: "P0-1 bash line-continuation after backtick quote desync",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : `echo \\\\'`; : $\\\n((a=1)); : `echo \\\\'`; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-1 fail-closed unclosed unquoted backtick",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo `unclosed"},
+			}),
+		},
+		{
+			name: "P0-1 fail-closed unclosed double-quoted backtick",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo \"`unclosed\""},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P0-2: Multiline arithmetic & C-style for ((init; cond; step))
+		// -----------------------------------------------------------------
+		{
+			name: "P0-2 bash multiline arith $((a\\n=1)) 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $((a\n=1)); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 sh multiline arith $((a\\n=1)) 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; : $((a\n=1)); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash multiline arith $((a\\n=1)) Backup",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $((a\n=1)); ${a}Backup"},
+			}),
+		},
+		{
+			name: "P0-2 bash standalone multiline ((a\\n=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; ((a\n=1)); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash multiline pre-inc $((++\\na))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=0; : $((++\na)); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash multiline compound $((a\\n+=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $((a\n+=1)); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash multiline deprecated arith $[a\\n=1]",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $[a\n=1]; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash C-style for ((i=0; i<1; i++, a=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; for ((i=0; i<1; i++, a=1)); do :; done; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash C-style for ((i=0; a=1, i<1; i++))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; for ((i=0; a=1, i<1; i++)); do :; done; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash multiline C-style for ((i=0;\\ni<1;\\ni++, a\\n=1))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; for ((i=0;\ni<1;\ni++, a\n=1)); do :; done; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash arith logical-and $(( 1 && (a=1) ))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $(( 1 && (a=1) )); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash arith logical-or $(( 0 || (a=1) ))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $(( 0 || (a=1) )); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash arith bitwise-or-assign $(( a |= 1 ))",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; : $(( a |= 1 )); ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-2 bash backtracked nested subshell ((true); a=1; ${a}Password)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "((true); a=1; ${a}Password)"},
+			}),
+		},
+		{
+			name: "P0-2 Option 1 heredoc guard cat <<'EOF' containing (( then 1Pass\"\"word",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF'\n((\nEOF\n1Pass\"\"word"},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P0-3: Inline VAR=VAL prefixes before variable-mutating builtins
+		// -----------------------------------------------------------------
+		{
+			name: "P0-3 sh _=1 export a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; _=1 export a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 export a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 export a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 printf -v a 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 printf -v a 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash IFS= read a <<< 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; IFS= read a <<< 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 let a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 let a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 declare -n r=a; r=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 declare -n r=a; r=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 mapfile -t a <<< 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 mapfile -t a <<< 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 readarray -t a <<< 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 readarray -t a <<< 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 unset a",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 unset a; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 typeset -i a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 typeset -i a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 local a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 local a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash X=1 Y=2 builtin export a=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; X=1 Y=2 builtin export a=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash _=1 command printf -v a 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; _=1 command printf -v a 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 sh special builtin leading assignment a=1 export _=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; a=1 export _=1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 sh special builtin leading assignment a=1 :",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "a=echo; a=1 :; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 bash dynamic builtin name b=printf; _=1 $b -v a 1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; b=printf; _=1 $b -v a 1; ${a}Password"},
+			}),
+		},
+		{
+			name: "P0-3 high-risk env prefix before builtin BASH_ENV=/tmp/evil export _=1",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "BASH_ENV=/tmp/evil export _=1"},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P0-4: Backtick command substitution inside parenthesized subshell
+		// -----------------------------------------------------------------
+		{
+			name: "P0-4 bash subshell backtick ( `1Pass\"\"word` )",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "( `1Pass\"\"word` )"},
+			}),
+		},
+		{
+			name: "P0-4 sh subshell backtick ( `1Pass\"\"word` )",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", "( `1Pass\"\"word` )"},
+			}),
+		},
+		{
+			name: "P0-4 bash nested subshell backtick ( ( `1Pass\"\"word` ) )",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "( ( `1Pass\"\"word` ) )"},
+			}),
+		},
+		{
+			name: "P0-4 bash double-quoted backtick inside subshell",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "( echo \"`1Pass\"\"word`\" )"},
+			}),
+		},
+		{
+			name: "P0-4 bash backtick inside $(( ... )) arithmetic",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo $(( `1Pass\"\"word` ))"},
+			}),
+		},
+		{
+			name: "P0-4 bash subshell with $(...) inside",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "( $(1Pass\"\"word) )"},
+			}),
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
+		})
+	}
+}
+
+func TestBlockedApps3764PartBP1ToolInterpAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+
+	blockedCases := []struct {
+		name string
+		args string
+	}{
+		// -----------------------------------------------------------------
+		// P1-1: Python 3 f-string format specifier desync
+		// -----------------------------------------------------------------
+		{
+			name: "P1-1 python3 f-string hash format spec f\"{1:#x}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{1:#x}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 f-string dquote format spec f'{1:\"<5}'",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f'{1:"<5}'; import os; os.system('1Password') # "`},
+			}),
+		},
+		{
+			name: "P1-1 bash-wrapped python3 f\"{1:#x}\" chr(49)+Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `python3 -c 'f"{1:#x}"; import os; os.system(chr(49)+"Password")'`},
+			}),
+		},
+		{
+			name: "P1-1 python3 nested format spec f\"{1:{w}#x}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `w=5; f"{1:{w}#x}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 exec inside nested format spec expr",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `import os; f"{1:{os.system('1Password')}#x}"`},
+			}),
+		},
+		{
+			name: "P1-1 python3 conversion + format spec f\"{1!s:#>5}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{1!s:#>5}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 align-equals + hash format spec f\"{-42:=#10x}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{-42:=#10x}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 walrus + hash format spec f\"{(x:=1):#x}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{(x:=1):#x}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 lambda + hash format spec f\"{(lambda x: x)(1):#x}\"",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{(lambda x: x)(1):#x}"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 dict literal in f-string + trailing os.system",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `f"{ {1: 2} }"; import os; os.system("1Password")`},
+			}),
+		},
+		{
+			name: "P1-1 python3 slice in f-string + trailing os.system",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `a=[1,2]; f"{a[1:2]}"; import os; os.system("1Password")`},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P1-2: All 4 classes of Vim/Ex bypasses
+		// -----------------------------------------------------------------
+		{
+			name: "P1-2 class1 vim +/^/|!1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+/^/|!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class1 vim +/^/!1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+/^/!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class1 vim +?^?|!1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+?^?|!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class1 vim unclosed search +/foo|!1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+/foo|!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class1 vim multiline +/foo\\n!1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+/foo\n!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c bufdo !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "bufdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c bufd !1Password abbrev",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "bufd !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c %bufdo !1Password with range",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "%bufdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c windo !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "windo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c tabdo !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "tabdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c argd !1Password abbrev",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "argd !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c cdo / ldo / cfdo / lfdo",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "cdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c cfdo !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "cfdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c lfdo !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "lfdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c filter /./ !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "filter /./ !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c filter! /zzz/ !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "filter! /zzz/ !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c filt /./ !1Password abbrev",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "filt /./ !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c vim9cmd !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "vim9cmd !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c vim9 !1Password abbrev",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "vim9 !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c legacy !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "legacy !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c silent!!1Password compact bang",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "silent!!1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class2 vim -c silent!bufdo !1Password compact modifier",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "silent!bufdo !1Password", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim indirect call('system', ['1Password'])",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "echo call('system', ['1Password'])", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim indirect function('system')('1Password')",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "echo function('system')('1Password')", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim indirect funcref('system')('1Password')",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "echo funcref('system')('1Password')", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim indirect feedkeys(\":!1Password\\r\", \"tx\")",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", `call feedkeys(":!1Password\r", "tx")`, "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim timer_start",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "call timer_start(0, 'system')", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim ch_open",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "call ch_open('127.0.0.1:1')", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class3 vim mzeval",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "echo mzeval('1')", "-c", "q!", "/dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class4 VIMINIT='!1Password' vim",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "VIMINIT='!1Password' vim -e -s /dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class4 EXINIT='!1Password' ex",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "EXINIT='!1Password' ex -s /dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class4 GVIMINIT='!1Password' gvim",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "GVIMINIT='!1Password' gvim /dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class4 export VIMINIT='!1Password'; vim",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "export VIMINIT='!1Password'; vim -e -s /dev/null"},
+			}),
+		},
+		{
+			name: "P1-2 class4 env EXINIT='!1Password' ex",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "env EXINIT='!1Password' ex -s /dev/null"},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P1-3: All 4 classes of Tmux bypasses
+		// -----------------------------------------------------------------
+		{
+			name: "P1-3 class1 tmux send-keys -t 0 1Password C-m",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send-keys", "-t", "0", "1Password", "C-m"},
+			}),
+		},
+		{
+			name: "P1-3 class1 tmux send -t 0 1Password Enter",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send", "-t", "0", "1Password", "Enter"},
+			}),
+		},
+		{
+			name: "P1-3 class1 tmux send-k split tokens 1Pass word KPEnter",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send-k", "-t", "0", "1Pass", "word", "KPEnter"},
+			}),
+		},
+		{
+			name: "P1-3 class1 tmux send-keys -H hex payload 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send-keys", "-H", "31", "50", "61", "73", "73", "77", "6f", "72", "64", "0d"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux set-o -g default-command 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-o", "-g", "default-command", "1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux set-w -g default-command 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-w", "-g", "default-command", "1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux set-h -g session-created run-shell 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-h", "-g", "session-created", "run-shell 1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux bind-k x run-shell 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"bind-k", "x", "run-shell", "1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux bi x quoted run-shell 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"bi", "x", "run-shell 1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class2 tmux set-o -g status-right #(1Password)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-o", "-g", "status-right", "#(1Password)"},
+			}),
+		},
+		{
+			name: "P1-3 class3 tmux set-environment -g BASH_ENV /tmp/evil",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-environment", "-g", "BASH_ENV", "/tmp/evil"},
+			}),
+		},
+		{
+			name: "P1-3 class3 tmux setenv -g LD_PRELOAD /tmp/evil.so",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"setenv", "-g", "LD_PRELOAD", "/tmp/evil.so"},
+			}),
+		},
+		{
+			name: "P1-3 class3 tmux set-env -g VIMINIT !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-env", "-g", "VIMINIT", "!1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class3 tmux set-e -g EXINIT !1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-e", "-g", "EXINIT", "!1Password"},
+			}),
+		},
+		{
+			name: "P1-3 class3 tmux set-environment -g PATH /tmp/evil",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-environment", "-g", "PATH", "/tmp/evil"},
+			}),
+		},
+		{
+			name: "P1-3 class4 piped tmux -C control mode",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 'run-shell 1Password' | tmux -C"},
+			}),
+		},
+		{
+			name: "P1-3 class4 piped tmux -CC control mode",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 'run-shell 1Password' | tmux -CC"},
+			}),
+		},
+		{
+			name: "P1-3 class4 piped tmux -uC combined short flag control mode",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 'run-shell 1Password' | tmux -uC"},
+			}),
+		},
+		{
+			name: "P1-3 class4 here-string tmux -C <<< run-shell 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "tmux -C <<< 'run-shell 1Password'"},
+			}),
+		},
+		{
+			name: "P1-3 class4 here-string tmux -CC <<< send-keys 1Password Enter",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "tmux -CC <<< 'send-keys 1Password Enter'"},
+			}),
+		},
+		{
+			name: "P1-3 class4 here-string tmux -C <<< set-environment -g BASH_ENV /tmp/evil",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "tmux -C <<< 'set-environment -g BASH_ENV /tmp/evil'"},
+			}),
+		},
+		{
+			name: "P1-3 class4 here-doc tmux -C <<'EOF'",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "tmux -C <<'EOF'\nrun-shell 1Password\nEOF"},
+			}),
+		},
+
+		// -----------------------------------------------------------------
+		// P1-4: GNU sed getopt_long unambiguous long-option prefixes
+		// -----------------------------------------------------------------
+		{
+			name: "P1-4 direct sed --e=e 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"--e=e 1Password"},
+			}),
+		},
+		{
+			name: "P1-4 direct sed --expr e 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"--expr", "e 1Password"},
+			}),
+		},
+		{
+			name: "P1-4 direct sed --ex=$'e\\n1Password'",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{`--ex=$'e\n1Password'`},
+			}),
+		},
+		{
+			name: "P1-4 direct sed --fi=- stdin script",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"--fi=-"},
+			}),
+		},
+		{
+			name: "P1-4 piped bash sed --fi=- stdin script",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 'e 1Password' | sed --fi=-"},
+			}),
+		},
+		{
+			name: "P1-4 piped bash sed --fil /dev/stdin",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 'e 1Password' | sed --fil /dev/stdin"},
+			}),
+		},
+		{
+			name: "P1-4 xargs sed --e=e 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo file.txt | xargs sed --e='e 1Password'"},
+			}),
+		},
+		{
+			name: "P1-4 xargs sed --fi=script.sed fail-closed",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo 1Password | xargs sed --fi=script.sed"},
+			}),
+		},
+		{
+			name: "P1-4 find -exec sed --e={} placeholder",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "find",
+				"additional_arguments": []string{".", "-exec", "sed", "--e={}", ";"},
+			}),
+		},
+		{
+			name: "P1-4 find -exec sed --fi={} placeholder",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "find",
+				"additional_arguments": []string{".", "-exec", "sed", "--fi={}", ";"},
+			}),
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
+		})
+	}
+}
+
+func TestBlockedApps3764BenignPositiveControlsAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+	reviewer := new3764Reviewer(op, store)
+
+	coreBenign8 := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "benign 1 bash C-style for loop without blocked app",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "for ((i=0; i<3; i++)); do echo $i; done"},
+			}),
+		},
+		{
+			name: "benign 2 bash Option 1 quoted heredoc with plain text",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF'\nhello world\nEOF\necho ok"},
+			}),
+		},
+		{
+			name: "benign 3 bash inline env prefix before regular echo",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "FOO=bar echo hello"},
+			}),
+		},
+		{
+			name: "benign 4 python3 f-string hex format specifier",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", `print(f"hex={255:#x} pad={1!s:#>5}")`},
+			}),
+		},
+		{
+			name: "benign 5 vim +/pattern and +/pattern/ search args",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"+/hello/", "+/world", "README.md"},
+			}),
+		},
+		{
+			name: "benign 6 vim bufdo %s/foo/bar/ge and VIMINIT=set number",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "VIMINIT='set number' vim -c 'bufdo %s/foo/bar/ge' file.txt"},
+			}),
+		},
+		{
+			name: "benign 7 tmux send-keys echo hi Enter and set-environment FOO bar",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send-keys", "-t", "0", "echo hi", "Enter", ";", "set-environment", "-g", "FOO", "bar"},
+			}),
+		},
+		{
+			name: "benign 8 GNU sed --expr=s/foo/bar/g --follow-symlinks",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"--follow-symlinks", "--expr=s/foo/bar/g", "file.txt"},
+			}),
+		},
+	}
+
+	totalDriverCalls := 0
+	for _, tc := range coreBenign8 {
+		t.Run(tc.name, func(t *testing.T) {
+			totalDriverCalls += assert3764AllowedAll3GatesWithDriver(t, op, reviewer, tc.args)
+		})
+	}
+	if totalDriverCalls != 8 {
+		t.Fatalf("expected core benign suite driverCalls == 8, got %d", totalDriverCalls)
+	}
+
+	extraBenign := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "extra benign bash single-quoted backtick literal",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo '`literal'"},
+			}),
+		},
+		{
+			name: "extra benign bash escaped backtick in double quotes",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `echo "\` + "`" + `literal"`},
+			}),
+		},
+		{
+			name: "extra benign bash benign backtick echo hi",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo `echo hi`"},
+			}),
+		},
+		{
+			name: "extra benign vim :call setline(1, 'hi') Ex command",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "call setline(1, 'hi')", "file.txt"},
+			}),
+		},
+		{
+			name: "extra benign vim windo set number",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", "windo set number", "file.txt"},
+			}),
+		},
+		{
+			name: "extra benign tmux send-keys C-c",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"send-keys", "-t", "0", "C-c"},
+			}),
+		},
+		{
+			name: "extra benign tmux set-environment -gu BASH_ENV unset",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"set-environment", "-gu", "BASH_ENV"},
+			}),
+		},
+		{
+			name: "extra benign tmux -V version",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "tmux",
+				"additional_arguments": []string{"-V"},
+			}),
+		},
+		{
+			name: "extra benign bash echo hi | tmux list-sessions",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo hi | tmux list-sessions"},
+			}),
+		},
+		{
+			name: "extra benign xargs sed --e=s/a/b/g",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "echo file.txt | xargs sed --e='s/a/b/g'"},
+			}),
+		},
+	}
+
+	for _, tc := range extraBenign {
+		t.Run(tc.name, func(t *testing.T) {
+			assert3764AllowedAll3GatesWithDriver(t, op, reviewer, tc.args)
+		})
+	}
+}
+
+func TestBlockedApps3764DifferentialRealBinaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX binary differential canaries require Unix shell/interpreters")
+	}
+	op, store := newWin11Issue3162BackupFixture(t)
+	binDir := t.TempDir()
+	canaryScript := "#!/bin/sh\necho CANARY_1PW_HIT\n"
+	if err := os.WriteFile(filepath.Join(binDir, "1Password"), []byte(canaryScript), 0o755); err != nil {
+		t.Fatalf("write fake 1Password canary: %v", err)
+	}
+	homeDir := t.TempDir()
+	var canaryEnv []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "VIMINIT=") || strings.HasPrefix(kv, "EXINIT=") || strings.HasPrefix(kv, "GVIMINIT=") || strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		canaryEnv = append(canaryEnv, kv)
+	}
+	canaryEnv = append(canaryEnv,
+		"HOME="+homeDir,
+		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+
+	bashPath, _ := exec.LookPath("bash")
+	shPath, _ := exec.LookPath("sh")
+	dashPath, _ := exec.LookPath("dash")
+	pyPath, _ := exec.LookPath("python3")
+	vimPath, _ := exec.LookPath("vim")
+
+	type diffCase struct {
+		name         string
+		binPath      string
+		execArgs     []string
+		stdin        string
+		extraEnv     []string
+		launchName   string
+		launchArgs   []string
+		expectCanary bool
+	}
+
+	cases := []diffCase{
+		{
+			name:         "diff P0-1 bash backtick quote desync",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-1 sh/dash backtick quote desync",
+			binPath:      shPath,
+			execArgs:     []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			launchName:   "sh",
+			launchArgs:   []string{"-c", "a=echo; : `echo \\\\'`; a=1; : `echo \\\\'`; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-1 bash backtick desync + arith",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; : `echo \\\\'` $((a=1)) `echo \\\\'`; ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; : `echo \\\\'` $((a=1)) `echo \\\\'`; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-2 bash multiline arith",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; : $((a\n=1)); ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; : $((a\n=1)); ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-2 bash C-style for ((i=0; i<1; i++, a=1))",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; for ((i=0; i<1; i++, a=1)); do :; done; ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; for ((i=0; i<1; i++, a=1)); do :; done; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-3 sh _=1 export a=1",
+			binPath:      shPath,
+			execArgs:     []string{"-c", "a=echo; _=1 export a=1; ${a}Password"},
+			launchName:   "sh",
+			launchArgs:   []string{"-c", "a=echo; _=1 export a=1; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-3 dash a=1 export _=1 special builtin persistence",
+			binPath:      dashPath,
+			execArgs:     []string{"-c", "a=echo; a=1 export _=1; ${a}Password"},
+			launchName:   "sh",
+			launchArgs:   []string{"-c", "a=echo; a=1 export _=1; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-3 bash _=1 printf -v a 1",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; _=1 printf -v a 1; ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; _=1 printf -v a 1; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-3 bash IFS= read a <<< 1",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "a=echo; IFS= read a <<< 1; ${a}Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "a=echo; IFS= read a <<< 1; ${a}Password"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P0-4 bash subshell backtick ( `1Pass\"\"word` )",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "( `1Pass\"\"word` )"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "( `1Pass\"\"word` )"},
+			expectCanary: false, // backtick stdout is executed as command name `CANARY_1PW_HIT`; stderr confirms execution
+		},
+		{
+			name:         "diff P1-1 python3 f\"{1:#x}\" + os.system",
+			binPath:      pyPath,
+			execArgs:     []string{"-c", `f"{1:#x}"; import os; os.system("1Password")`},
+			launchName:   "python3",
+			launchArgs:   []string{"-c", `f"{1:#x}"; import os; os.system("1Password")`},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P1-1 python3 f'{1:\"<5}' + os.system",
+			binPath:      pyPath,
+			execArgs:     []string{"-c", `f'{1:"<5}'; import os; os.system('1Password') # "`},
+			launchName:   "python3",
+			launchArgs:   []string{"-c", `f'{1:"<5}'; import os; os.system('1Password') # "`},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P1-2 vim bufdo !1Password",
+			binPath:      vimPath,
+			execArgs:     []string{"-u", "NONE", "-e", "-s", "-c", "bufdo !1Password", "-c", "q!", "/dev/null"},
+			stdin:        "q!\n",
+			launchName:   "vim",
+			launchArgs:   []string{"-u", "NONE", "-e", "-s", "-c", "bufdo !1Password", "-c", "q!", "/dev/null"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P1-2 vim filter /./ !1Password",
+			binPath:      vimPath,
+			execArgs:     []string{"-u", "NONE", "-e", "-s", "-c", "filter /./ !1Password", "-c", "q!", "/dev/null"},
+			stdin:        "q!\n",
+			launchName:   "vim",
+			launchArgs:   []string{"-u", "NONE", "-e", "-s", "-c", "filter /./ !1Password", "-c", "q!", "/dev/null"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P1-2 vim VIMINIT='!1Password'",
+			binPath:      vimPath,
+			execArgs:     []string{"--not-a-term", "-c", "q!", "/dev/null"},
+			stdin:        "\n",
+			extraEnv:     []string{"VIMINIT=!1Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "VIMINIT='!1Password' vim --not-a-term -c 'q!' /dev/null"},
+			expectCanary: true,
+		},
+		{
+			name:         "diff P1-2 vim EXINIT='!1Password'",
+			binPath:      vimPath,
+			execArgs:     []string{"--not-a-term", "-c", "q!", "/dev/null"},
+			stdin:        "\n",
+			extraEnv:     []string{"EXINIT=!1Password"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "EXINIT='!1Password' vim --not-a-term -c 'q!' /dev/null"},
+			expectCanary: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.binPath != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, tc.binPath, tc.execArgs...)
+				cmd.Env = append(append([]string(nil), canaryEnv...), tc.extraEnv...)
+				if tc.stdin != "" {
+					cmd.Stdin = strings.NewReader(tc.stdin)
+				}
+				outBytes, _ := cmd.CombinedOutput()
+				if tc.expectCanary && !strings.Contains(string(outBytes), "CANARY_1PW_HIT") {
+					t.Fatalf("expected real binary %s to hit 1Password canary, output=%q", tc.binPath, string(outBytes))
+				}
+				if !tc.expectCanary && !strings.Contains(string(outBytes), "CANARY_1PW_HIT") {
+					t.Fatalf("expected real binary %s subshell backtick output to mention CANARY_1PW_HIT, output=%q", tc.binPath, string(outBytes))
+				}
+			}
+			rawArgs := mustMarshal3764(t, map[string]any{
+				"name":                 tc.launchName,
+				"additional_arguments": tc.launchArgs,
+			})
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", rawArgs)
+		})
+	}
+}
+
+func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+	reviewer := new3764Reviewer(op, store)
+
+	measure3Gates := func(t *testing.T, rawArgs string, expectBlocked bool) (g1, g2, g3 time.Duration) {
+		t.Helper()
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(rawArgs), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		attempts := buildWindowsLaunchAttempts(payload, resolveCanonicalWindowsAppSpec(windowsLaunchSelector(payload)))
+
+		t1 := time.Now()
+		err1 := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(rawArgs))
+		g1 = time.Since(t1)
+		if expectBlocked {
+			if err1 == nil || !strings.Contains(err1.Error(), permission.CodeCuaAppBlockedByUser) {
+				t.Fatalf("Gate 1 expected block, got %v", err1)
+			}
+		} else if err1 != nil {
+			t.Fatalf("Gate 1 unexpected block: %v", err1)
+		}
+
+		t2 := time.Now()
+		verdict := reviewer.Review(context.Background(), permission.Request{
+			Action: permission.Action{
+				Tool:  "mcp__computer__launch_app",
+				Input: rawArgs,
+			},
+		})
+		g2 = time.Since(t2)
+		if expectBlocked {
+			if verdict.Decision != permission.Deny {
+				t.Fatalf("Gate 2 expected Deny, got %+v", verdict)
+			}
+		} else if verdict.Decision == permission.Deny {
+			t.Fatalf("Gate 2 unexpected Deny: %+v", verdict)
+		}
+
+		t3 := time.Now()
+		err3 := op.checkBlockedWindowsLaunchAttempts(context.Background(), payload, attempts)
+		g3 = time.Since(t3)
+		if expectBlocked {
+			if err3 == nil || !strings.Contains(err3.Error(), permission.CodeCuaAppBlockedByUser) {
+				t.Fatalf("Gate 3 expected block, got %v", err3)
+			}
+		} else if err3 != nil {
+			t.Fatalf("Gate 3 unexpected block: %v", err3)
+		}
+		return g1, g2, g3
+	}
+
+	workloads := []struct {
+		name          string
+		args          string
+		expectBlocked bool
+	}{
+		// P1-5: 182 B exponential O(2^depth) Vim `au` bomb (48x, 54x, 60x, 128x, 2000x + blocked tail)
+		{
+			name: "P1-5 vim 48x au (144B)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 48)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-5 vim 54x au (162B)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 54)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-5 vim 60x au (180B)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 60)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-5 vim 128x au (384B)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 128)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-5 vim 2000x au (6KB)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 2000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-5 vim 60x au + !1Password blocked tail",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat("au ", 60) + "!1Password"},
+			}),
+			expectBlocked: true,
+		},
+
+		// P1-6: O(N^2) inspectVimExecExprCalls (`15k/30k/60k` unclosed `" system("`)
+		{
+			name: "P1-6 vim 15k system( (1875x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat(" system(", 1875)},
+			}),
+			expectBlocked: true,
+		},
+		{
+			name: "P1-6 vim 30k system( (3750x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat(" system(", 3750)},
+			}),
+			expectBlocked: true,
+		},
+		{
+			name: "P1-6 vim 60k system( (7500x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "vim",
+				"additional_arguments": []string{"-c", strings.Repeat(" system(", 7500)},
+			}),
+			expectBlocked: true,
+		},
+
+		// P1-7A: Bounded <=60KiB repeated heredoc `a<<b\n` (`15k/30k/60k`)
+		{
+			name: "P1-7A bash 15k a<<b\\n (3000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("a<<b\n", 3000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-7A bash 30k a<<b\\n (6000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("a<<b\n", 6000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-7A bash 60k a<<b\\n (12000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("a<<b\n", 12000)},
+			}),
+			expectBlocked: false,
+		},
+
+		// P1-7B: Bounded <=60KiB repeated sed `e 1\n` (`15k/30k/60k` + blocked tail)
+		{
+			name: "P1-7B sed 15k e 1\\n (3750x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"-e", strings.Repeat("e 1\n", 3750)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-7B sed 30k e 1\\n (7500x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"-e", strings.Repeat("e 1\n", 7500)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-7B sed 60k e 1\\n (15000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"-e", strings.Repeat("e 1\n", 15000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-7B sed 60k e 1\\n + e 1Password tail blocked",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "sed",
+				"additional_arguments": []string{"-e", strings.Repeat("e 1\n", 14990) + "e 1Password\n"},
+			}),
+			expectBlocked: true,
+		},
+		{
+			name: "P1-1 python3 60k format-spec f\"{1:#x}\" (6000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "python3",
+				"additional_arguments": []string{"-c", strings.Repeat(`f"{1:#x}";`, 6000)},
+			}),
+			expectBlocked: false,
+		},
+	}
+
+	for _, wl := range workloads {
+		t.Run(wl.name, func(t *testing.T) {
+			g1, g2, g3 := measure3Gates(t, wl.args, wl.expectBlocked)
+			t.Logf("METRIC %s g1_ms=%.2f g2_ms=%.2f g3_ms=%.2f",
+				wl.name,
+				float64(g1.Microseconds())/1000.0,
+				float64(g2.Microseconds())/1000.0,
+				float64(g3.Microseconds())/1000.0,
+			)
+			if g1 > 150*time.Millisecond || g2 > 150*time.Millisecond || g3 > 150*time.Millisecond {
+				t.Fatalf("%s exceeded 150ms single-gate budget: g1=%v g2=%v g3=%v", wl.name, g1, g2, g3)
+			}
+		})
+	}
+}

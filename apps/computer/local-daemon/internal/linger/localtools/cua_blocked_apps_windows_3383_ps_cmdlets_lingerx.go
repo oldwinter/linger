@@ -646,6 +646,8 @@ func isStdinExecutingCommand(argv []string) bool {
 		return isPosixM4StdinExec(cur[1:])
 	case "ed":
 		return isPosixEdStdinExec(cur[1:])
+	case "tmux":
+		return isPosixTmuxStdinExec(cur[1:])
 	default:
 		if isPosixVimToolBase(base) {
 			return isPosixVimStdinExec(base, cur[1:])

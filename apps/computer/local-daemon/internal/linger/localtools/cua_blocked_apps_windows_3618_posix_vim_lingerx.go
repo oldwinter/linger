@@ -174,20 +174,83 @@ func isVimExModifierWord(w string) bool {
 		isUnambiguousOptionPrefix(w, "botright", 2),
 		isUnambiguousOptionPrefix(w, "aboveleft", 3),
 		isUnambiguousOptionPrefix(w, "belowright", 3),
+		isUnambiguousOptionPrefix(w, "leftabove", 5),
+		isUnambiguousOptionPrefix(w, "rightbelow", 6),
 		isUnambiguousOptionPrefix(w, "hide", 3),
-		w == "tab", w == "confirm", w == "browse":
+		isUnambiguousOptionPrefix(w, "confirm", 3),
+		isUnambiguousOptionPrefix(w, "browse", 3),
+		isUnambiguousOptionPrefix(w, "bufdo", 4),
+		isUnambiguousOptionPrefix(w, "windo", 4),
+		isUnambiguousOptionPrefix(w, "tabdo", 4),
+		isUnambiguousOptionPrefix(w, "argdo", 4),
+		w == "cdo", w == "ldo",
+		isUnambiguousOptionPrefix(w, "cfdo", 3),
+		isUnambiguousOptionPrefix(w, "lfdo", 3),
+		isUnambiguousOptionPrefix(w, "vim9cmd", 4),
+		isUnambiguousOptionPrefix(w, "legacy", 3),
+		isUnambiguousOptionPrefix(w, "debug", 3),
+		w == "tab":
 		return true
 	default:
 		return false
 	}
 }
 
+func skipPosixVimWhitespaceTokens(s string, start int, count int) (int, bool) {
+	n := len(s)
+	pos := start
+	for t := 0; t < count; t++ {
+		for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= n {
+			return n, false
+		}
+		for pos < n && s[pos] != ' ' && s[pos] != '\t' {
+			pos++
+		}
+	}
+	for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	for pos+2 < n && s[pos] == '+' && s[pos+1] == '+' {
+		for pos < n && s[pos] != ' ' && s[pos] != '\t' {
+			pos++
+		}
+		for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+	}
+	return pos, pos < n
+}
+
 func inspectVimExecExprCalls(expr string, depth int, allowTailFallback bool) []*permission.Desktop {
+	if !strings.ContainsRune(expr, '(') {
+		return nil
+	}
 	low := asciiLowerString(expr)
-	var out []*permission.Desktop
+	for _, dynFn := range []string{
+		"call", "function", "funcref", "feedkeys", "timer_start", "ch_open", "mzeval",
+		"libcall", "libcallnr", "pyeval", "py3eval", "pyxeval",
+		"luaeval", "perleval", "rubyeval", "execute", "eval", "chansend",
+		"nvim_exec", "nvim_exec2", "nvim_command", "nvim_eval",
+		"nvim_call_function", "nvim_feedkeys", "nvim_input",
+	} {
+		if containsCallIdent(low, dynFn) {
+			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX vim dynamic execution call " + dynFn)}
+		}
+	}
+	parenMatches := computeSimpleParenMatches(expr)
+	var (
+		out      []*permission.Desktop
+		seenCmds map[string]struct{}
+	)
 	for _, fn := range []string{
 		"system", "systemlist", "job_start", "jobstart", "term_start", "termopen",
 	} {
+		if !strings.Contains(low, fn) {
+			continue
+		}
 		pos := 0
 		for pos < len(low) {
 			idx := strings.Index(low[pos:], fn)
@@ -204,16 +267,17 @@ func inspectVimExecExprCalls(expr string, depth int, allowTailFallback bool) []*
 			if openIdx >= len(expr) || expr[openIdx] != '(' {
 				continue
 			}
-			closeIdx := findBalancedParensSimple(expr, openIdx)
+			closeIdx := -1
+			if openIdx < len(parenMatches) {
+				closeIdx = parenMatches[openIdx]
+			}
 			if closeIdx <= openIdx {
-				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX vim "+fn+"() call"))
-				continue
+				return append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX vim "+fn+"() call"))
 			}
 			inner := strings.TrimSpace(expr[openIdx+1 : closeIdx])
 			parts := splitTopLevelCommasSimple(inner)
 			if len(parts) == 0 {
-				out = append(out, windowsFailClosedBlockedAppDesktop("empty POSIX vim "+fn+"() call"))
-				continue
+				return append(out, windowsFailClosedBlockedAppDesktop("empty POSIX vim "+fn+"() call"))
 			}
 			arg0 := strings.TrimSpace(parts[0])
 			if strings.HasPrefix(arg0, "[") && strings.HasSuffix(arg0, "]") {
@@ -231,27 +295,24 @@ func inspectVimExecExprCalls(expr string, depth int, allowTailFallback bool) []*
 				if allStatic {
 					out = append(out, analyzePosixSubcommandArgv(subArgv, depth+1, allowTailFallback)...)
 				} else {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() list command"))
+					return append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() list command"))
 				}
 				continue
 			}
 			if folded, ok := foldSimpleQuotedConcat(arg0, false); ok {
 				if hasPosixDollarRef(folded) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() shell command"))
-				} else {
+					return append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() shell command"))
+				}
+				if seenCmds == nil {
+					seenCmds = make(map[string]struct{}, 4)
+				}
+				if _, dup := seenCmds[folded]; !dup {
+					seenCmds[folded] = struct{}{}
 					out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
 				}
 			} else {
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() command"))
+				return append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim "+fn+"() command"))
 			}
-		}
-	}
-	for _, dynFn := range []string{
-		"libcall", "libcallnr", "pyeval", "py3eval", "pyxeval",
-		"luaeval", "perleval", "rubyeval", "execute", "eval", "chansend",
-	} {
-		if containsCallIdent(low, dynFn) {
-			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim dynamic execution call "+dynFn))
 		}
 	}
 	return out
@@ -298,94 +359,178 @@ func analyzePosixVimExScript(script string, depth int, allowTailFallback bool) [
 	decoded := decodePosixAnsiCFragments(script)
 	var out []*permission.Desktop
 	for _, rawLine := range strings.Split(decoded, "\n") {
-		cur := strings.TrimSpace(rawLine)
-		for cur != "" {
-			cur = strings.TrimLeft(cur, " \t:")
-			if cur == "" || cur[0] == '"' {
-				break
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		work := []int{0}
+		var visited map[int]struct{}
+		enqueue := func(off int) {
+			if off < 0 || off >= len(line) {
+				return
 			}
-			// Strip leading Ex command modifiers (`silent`, `noautocmd`, etc.).
-			for {
-				trimmed := strings.TrimLeft(cur, " \t:")
-				if trimmed == "" || !isASCIIIdentChar(trimmed[0]) {
-					cur = trimmed
+			if visited == nil {
+				visited = make(map[int]struct{}, 8)
+			}
+			if _, dup := visited[off]; dup {
+				return
+			}
+			visited[off] = struct{}{}
+			work = append(work, off)
+		}
+		for len(work) > 0 {
+			curOff := work[len(work)-1]
+			work = work[:len(work)-1]
+			for curOff < len(line) {
+				for curOff < len(line) && (line[curOff] == ' ' || line[curOff] == '\t' || line[curOff] == ':') {
+					curOff++
+				}
+				if curOff >= len(line) || line[curOff] == '"' {
 					break
 				}
-				end := 0
-				for end < len(trimmed) && (isASCIIIdentChar(trimmed[end]) || trimmed[end] == '!') {
-					end++
-				}
-				w := asciiLowerString(trimmed[:end])
-				if end < len(trimmed) && (trimmed[end] == ' ' || trimmed[end] == '\t') && isVimExModifierWord(w) {
-					cur = strings.TrimLeft(trimmed[end:], " \t")
-					continue
-				}
-				cur = trimmed
-				break
-			}
-			cur = stripVimExLeadingRange(cur)
-			if cur == "" {
-				break
-			}
-			// Shell escape `[range]!<cmd>` consumes the entire rest of the line
-			// (including any `|` shell pipes).
-			if cur[0] == '!' {
-				shellCmd := strings.TrimSpace(cur[1:])
-				if shellCmd == "" || hasPosixDollarRef(shellCmd) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex shell escape"))
-				} else {
-					out = append(out, analyzePosixEmbeddedCommand(shellCmd, depth, allowTailFallback)...)
-				}
-				break
-			}
-			// Read command head identifier (optional trailing `!`).
-			wordEnd := 0
-			for wordEnd < len(cur) && isASCIIIdentChar(cur[wordEnd]) {
-				wordEnd++
-			}
-			cmdRaw := cur[:wordEnd]
-			cmdLow := asciiLowerString(cmdRaw)
-			afterWord := cur[wordEnd:]
-			hasBang := strings.HasPrefix(afterWord, "!")
-			if hasBang {
-				afterWord = afterWord[1:]
-			}
-
-			// Commands that consume the entire rest of the line (`r !`, `w !`,
-			// `term`, `py*`, `lua*`, `ruby*`, `perl*`, `tcl*`, `shell`).
-			switch {
-			case isUnambiguousOptionPrefix(cmdLow, "read", 1):
-				rem := strings.TrimSpace(afterWord)
-				if hasBang {
-					// `:r!cmd` executes cmd directly in Vim/Ex.
-					if rem == "" || hasPosixDollarRef(rem) {
-						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :read! shell command"))
-					} else {
-						out = append(out, analyzePosixEmbeddedCommand(rem, depth, allowTailFallback)...)
+				// Alternately strip leading ranges, Ex command modifiers,
+				// iterative wrappers (`bufdo`, `windo`, `tabdo`, `argdo`,
+				// `cdo`, `ldo`, `cfdo`, `lfdo`, `vim9cmd`, `legacy`), and
+				// `filter[!] /pat/` prefixes.
+				for curOff < len(line) {
+					before := curOff
+					for curOff < len(line) && (line[curOff] == ' ' || line[curOff] == '\t' || line[curOff] == ':') {
+						curOff++
 					}
-					cur = ""
-					continue
-				}
-				for strings.HasPrefix(rem, "++") {
-					sp := strings.IndexAny(rem, " \t")
-					if sp < 0 {
-						rem = ""
+					if curOff >= len(line) {
 						break
 					}
-					rem = strings.TrimSpace(rem[sp:])
+					if afterRange := stripVimExLeadingRange(line[curOff:]); len(afterRange) < len(line)-curOff {
+						curOff = len(line) - len(afterRange)
+					}
+					if curOff >= len(line) || !isASCIIIdentChar(line[curOff]) {
+						break
+					}
+					end := curOff
+					for end < len(line) && isASCIIIdentChar(line[end]) {
+						end++
+					}
+					if end < len(line) && line[end] == '!' {
+						end++
+					}
+					w := asciiLowerString(line[curOff:end])
+					wBase := strings.TrimSuffix(w, "!")
+					if isUnambiguousOptionPrefix(wBase, "filter", 4) {
+						patStart := skipASCIIHorizSpace(line, end)
+						if patStart < len(line) && !isASCIIIdentChar(line[patStart]) {
+							delim := line[patStart]
+							j := patStart + 1
+							for j < len(line) {
+								if line[j] == '\\' && j+1 < len(line) {
+									j += 2
+									continue
+								}
+								if line[j] == delim {
+									j++
+									break
+								}
+								j++
+							}
+							curOff = skipASCIIHorizSpace(line, j)
+							continue
+						}
+					}
+					if end < len(line) && (line[end] == ' ' || line[end] == '\t' || (strings.HasSuffix(w, "!") && line[end] != '|')) && isVimExModifierWord(w) {
+						curOff = skipASCIIHorizSpace(line, end)
+						continue
+					}
+					if curOff == before {
+						break
+					}
 				}
-				if strings.HasPrefix(rem, "!") {
-					shellCmd := strings.TrimSpace(rem[1:])
+				if curOff >= len(line) || line[curOff] == '"' {
+					break
+				}
+				cur := line[curOff:]
+				// Shell escape `[range]!<cmd>` consumes the entire rest of the line
+				// (including any `|` shell pipes).
+				if cur[0] == '!' {
+					shellCmd := strings.TrimSpace(cur[1:])
 					if shellCmd == "" || hasPosixDollarRef(shellCmd) {
-						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :read ! shell command"))
+						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex shell escape"))
 					} else {
 						out = append(out, analyzePosixEmbeddedCommand(shellCmd, depth, allowTailFallback)...)
 					}
-					cur = ""
-					continue
+					break
 				}
-			case isUnambiguousOptionPrefix(cmdLow, "write", 1):
-				if !hasBang {
+				// Read command head identifier (optional trailing `!`).
+				wordEnd := 0
+				for wordEnd < len(cur) && isASCIIIdentChar(cur[wordEnd]) {
+					wordEnd++
+				}
+				cmdRaw := cur[:wordEnd]
+				cmdLow := asciiLowerString(cmdRaw)
+				afterWordOff := curOff + wordEnd
+				afterWord := cur[wordEnd:]
+				hasBang := strings.HasPrefix(afterWord, "!")
+				if hasBang {
+					afterWord = afterWord[1:]
+					afterWordOff++
+				}
+
+				// Commands that consume the entire rest of the line (`r !`, `w !`,
+				// `term`, `py*`, `lua*`, `ruby*`, `perl*`, `tcl*`, `shell`, `au`).
+				consumedLine := false
+				switch {
+				case isUnambiguousOptionPrefix(cmdLow, "read", 1):
+					rem := strings.TrimSpace(afterWord)
+					if hasBang {
+						// `:r!cmd` executes cmd directly in Vim/Ex.
+						if rem == "" || hasPosixDollarRef(rem) {
+							out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :read! shell command"))
+						} else {
+							out = append(out, analyzePosixEmbeddedCommand(rem, depth, allowTailFallback)...)
+						}
+						consumedLine = true
+					} else {
+						for strings.HasPrefix(rem, "++") {
+							sp := strings.IndexAny(rem, " \t")
+							if sp < 0 {
+								rem = ""
+								break
+							}
+							rem = strings.TrimSpace(rem[sp:])
+						}
+						if strings.HasPrefix(rem, "!") {
+							shellCmd := strings.TrimSpace(rem[1:])
+							if shellCmd == "" || hasPosixDollarRef(shellCmd) {
+								out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :read ! shell command"))
+							} else {
+								out = append(out, analyzePosixEmbeddedCommand(shellCmd, depth, allowTailFallback)...)
+							}
+							consumedLine = true
+						}
+					}
+				case isUnambiguousOptionPrefix(cmdLow, "write", 1):
+					if !hasBang {
+						rem := strings.TrimSpace(afterWord)
+						for strings.HasPrefix(rem, "++") {
+							sp := strings.IndexAny(rem, " \t")
+							if sp < 0 {
+								rem = ""
+								break
+							}
+							rem = strings.TrimSpace(rem[sp:])
+						}
+						if strings.HasPrefix(rem, "!") {
+							shellCmd := strings.TrimSpace(rem[1:])
+							if shellCmd == "" || hasPosixDollarRef(shellCmd) {
+								out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :write ! shell command"))
+							} else {
+								out = append(out, analyzePosixEmbeddedCommand(shellCmd, depth, allowTailFallback)...)
+							}
+							consumedLine = true
+						}
+					}
+				case isUnambiguousOptionPrefix(cmdLow, "shell", 2):
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :shell invocation"))
+					consumedLine = true
+				case isUnambiguousOptionPrefix(cmdLow, "terminal", 3):
 					rem := strings.TrimSpace(afterWord)
 					for strings.HasPrefix(rem, "++") {
 						sp := strings.IndexAny(rem, " \t")
@@ -395,208 +540,168 @@ func analyzePosixVimExScript(script string, depth int, allowTailFallback bool) [
 						}
 						rem = strings.TrimSpace(rem[sp:])
 					}
-					if strings.HasPrefix(rem, "!") {
-						shellCmd := strings.TrimSpace(rem[1:])
-						if shellCmd == "" || hasPosixDollarRef(shellCmd) {
-							out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :write ! shell command"))
+					if rem == "" || hasPosixDollarRef(rem) {
+						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :terminal command"))
+					} else {
+						out = append(out, analyzePosixEmbeddedCommand(rem, depth, allowTailFallback)...)
+					}
+					consumedLine = true
+				case cmdLow == "py" || cmdLow == "py3" || cmdLow == "pyx" ||
+					cmdLow == "python" || cmdLow == "python3" ||
+					cmdLow == "pydo" || cmdLow == "py3do" || cmdLow == "pyxdo":
+					rem := strings.TrimSpace(afterWord)
+					if rem == "" || strings.HasPrefix(rem, "<<") {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded python block"))
+					} else {
+						out = append(out, analyzePosixPythonCode(rem)...)
+					}
+					consumedLine = true
+				case cmdLow == "pyf" || cmdLow == "pyfile" || cmdLow == "py3f" || cmdLow == "py3file" || cmdLow == "pyxf" || cmdLow == "pyxfile":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex python file execution"))
+					consumedLine = true
+				case cmdLow == "lua" || cmdLow == "luado" || cmdLow == "luafile":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/nvim embedded lua execution"))
+					consumedLine = true
+				case cmdLow == "rub" || cmdLow == "ruby" || cmdLow == "rubydo":
+					rem := strings.TrimSpace(afterWord)
+					if rem == "" || strings.HasPrefix(rem, "<<") {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded ruby block"))
+					} else {
+						out = append(out, analyzePosixRubyCode(rem)...)
+					}
+					consumedLine = true
+				case cmdLow == "rubyf" || cmdLow == "rubyfile":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex ruby file execution"))
+					consumedLine = true
+				case cmdLow == "perl" || cmdLow == "perldo":
+					rem := strings.TrimSpace(afterWord)
+					if rem == "" || strings.HasPrefix(rem, "<<") {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded perl block"))
+					} else {
+						out = append(out, analyzePosixPerlCode(rem, depth, allowTailFallback)...)
+					}
+					consumedLine = true
+				case cmdLow == "perlf" || cmdLow == "perlfile":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex perl file execution"))
+					consumedLine = true
+				case cmdLow == "tcl" || cmdLow == "tcldo":
+					rem := strings.TrimSpace(afterWord)
+					if rem == "" || strings.HasPrefix(rem, "<<") {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded tcl block"))
+					} else {
+						out = append(out, analyzePosixTclExpectCode(rem, depth, allowTailFallback)...)
+					}
+					consumedLine = true
+				case cmdLow == "tclf" || cmdLow == "tclfile" || cmdLow == "mz" || cmdLow == "mzscheme" || cmdLow == "mzfile":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded script execution"))
+					consumedLine = true
+				case cmdLow == "au" || isUnambiguousOptionPrefix(cmdLow, "autocmd", 4):
+					// `au[!] [group] event pattern [++once|++nested] cmd`:
+					// advance O(token_len) to both skip=2 and skip=3 tails and
+					// enqueue deduplicated offsets so nested `au` chains run in O(N).
+					if off2, ok2 := skipPosixVimWhitespaceTokens(line, afterWordOff, 2); ok2 {
+						enqueue(off2)
+					}
+					if off3, ok3 := skipPosixVimWhitespaceTokens(line, afterWordOff, 3); ok3 {
+						enqueue(off3)
+					}
+					consumedLine = true
+				case isUnambiguousOptionPrefix(cmdLow, "normal", 4):
+					rem := strings.TrimSpace(afterWord)
+					if colon := strings.IndexByte(afterWord, ':'); colon >= 0 {
+						exTail := strings.TrimSpace(afterWord[colon+1:])
+						if idxCR := strings.Index(asciiLowerString(exTail), "<cr>"); idxCR >= 0 {
+							out = append(out, analyzePosixVimExScript(exTail[:idxCR], depth+1, allowTailFallback)...)
 						} else {
-							out = append(out, analyzePosixEmbeddedCommand(shellCmd, depth, allowTailFallback)...)
+							enqueue(afterWordOff + colon + 1)
 						}
-						cur = ""
-						continue
+					} else if strings.ContainsRune(rem, '!') {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :normal shell command"))
 					}
-				}
-			case isUnambiguousOptionPrefix(cmdLow, "shell", 2):
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :shell invocation"))
-				cur = ""
-				continue
-			case isUnambiguousOptionPrefix(cmdLow, "terminal", 3):
-				rem := strings.TrimSpace(afterWord)
-				for strings.HasPrefix(rem, "++") {
-					sp := strings.IndexAny(rem, " \t")
-					if sp < 0 {
-						rem = ""
-						break
-					}
-					rem = strings.TrimSpace(rem[sp:])
-				}
-				if rem == "" || hasPosixDollarRef(rem) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX vim/ex :terminal command"))
-				} else {
-					out = append(out, analyzePosixEmbeddedCommand(rem, depth, allowTailFallback)...)
-				}
-				cur = ""
-				continue
-			case cmdLow == "py" || cmdLow == "py3" || cmdLow == "pyx" ||
-				cmdLow == "python" || cmdLow == "python3" ||
-				cmdLow == "pydo" || cmdLow == "py3do" || cmdLow == "pyxdo":
-				rem := strings.TrimSpace(afterWord)
-				if rem == "" || strings.HasPrefix(rem, "<<") {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded python block"))
-				} else {
-					out = append(out, analyzePosixPythonCode(rem)...)
-				}
-				cur = ""
-				continue
-			case cmdLow == "pyf" || cmdLow == "pyfile" || cmdLow == "py3f" || cmdLow == "py3file" || cmdLow == "pyxf" || cmdLow == "pyxfile":
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex python file execution"))
-				cur = ""
-				continue
-			case cmdLow == "lua" || cmdLow == "luado" || cmdLow == "luafile":
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/nvim embedded lua execution"))
-				cur = ""
-				continue
-			case cmdLow == "rub" || cmdLow == "ruby" || cmdLow == "rubydo":
-				rem := strings.TrimSpace(afterWord)
-				if rem == "" || strings.HasPrefix(rem, "<<") {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded ruby block"))
-				} else {
-					out = append(out, analyzePosixRubyCode(rem)...)
-				}
-				cur = ""
-				continue
-			case cmdLow == "rubyf" || cmdLow == "rubyfile":
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex ruby file execution"))
-				cur = ""
-				continue
-			case cmdLow == "perl" || cmdLow == "perldo":
-				rem := strings.TrimSpace(afterWord)
-				if rem == "" || strings.HasPrefix(rem, "<<") {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded perl block"))
-				} else {
-					out = append(out, analyzePosixPerlCode(rem, depth, allowTailFallback)...)
-				}
-				cur = ""
-				continue
-			case cmdLow == "perlf" || cmdLow == "perlfile":
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex perl file execution"))
-				cur = ""
-				continue
-			case cmdLow == "tcl" || cmdLow == "tcldo":
-				rem := strings.TrimSpace(afterWord)
-				if rem == "" || strings.HasPrefix(rem, "<<") {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded tcl block"))
-				} else {
-					out = append(out, analyzePosixTclExpectCode(rem, depth, allowTailFallback)...)
-				}
-				cur = ""
-				continue
-			case cmdLow == "tclf" || cmdLow == "tclfile" || cmdLow == "mz" || cmdLow == "mzscheme" || cmdLow == "mzfile":
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex embedded script execution"))
-				cur = ""
-				continue
-			case cmdLow == "au" || isUnambiguousOptionPrefix(cmdLow, "autocmd", 4):
-				rem := strings.TrimSpace(afterWord)
-				fields := strings.Fields(rem)
-				if len(fields) >= 3 {
-					// `au[!] [group] event pattern cmd` — check tail after event+pattern
-					// (and after group+event+pattern when present).
-					for _, skipCount := range []int{2, 3} {
-						if len(fields) > skipCount {
-							tail := strings.Join(fields[skipCount:], " ")
-							out = append(out, analyzePosixVimExScript(tail, depth+1, allowTailFallback)...)
-						}
-					}
-				}
-				cur = ""
-				continue
-			case isUnambiguousOptionPrefix(cmdLow, "normal", 4):
-				rem := strings.TrimSpace(afterWord)
-				if colon := strings.IndexByte(rem, ':'); colon >= 0 {
-					exTail := strings.TrimSpace(rem[colon+1:])
-					if idxCR := strings.Index(asciiLowerString(exTail), "<cr>"); idxCR >= 0 {
-						exTail = exTail[:idxCR]
-					}
-					out = append(out, analyzePosixVimExScript(exTail, depth+1, allowTailFallback)...)
-				} else if strings.ContainsRune(rem, '!') {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :normal shell command"))
-				}
-				cur = ""
-				continue
-			case cmdLow == "g" || isUnambiguousOptionPrefix(cmdLow, "global", 2) ||
-				cmdLow == "v" || isUnambiguousOptionPrefix(cmdLow, "vglobal", 2):
-				rem := strings.TrimSpace(afterWord)
-				if len(rem) >= 2 {
-					delim := rem[0]
-					if !isASCIIIdentChar(delim) {
-						j := 1
-						for j < len(rem) {
-							if rem[j] == '\\' && j+1 < len(rem) {
+					consumedLine = true
+				case cmdLow == "g" || isUnambiguousOptionPrefix(cmdLow, "global", 2) ||
+					cmdLow == "v" || isUnambiguousOptionPrefix(cmdLow, "vglobal", 2):
+					patStart := skipASCIIHorizSpace(line, afterWordOff)
+					if patStart+1 < len(line) && !isASCIIIdentChar(line[patStart]) {
+						delim := line[patStart]
+						j := patStart + 1
+						for j < len(line) {
+							if line[j] == '\\' && j+1 < len(line) {
 								j += 2
 								continue
 							}
-							if rem[j] == delim {
+							if line[j] == delim {
 								j++
 								break
 							}
 							j++
 						}
-						if j < len(rem) {
-							out = append(out, analyzePosixVimExScript(rem[j:], depth+1, allowTailFallback)...)
+						if j < len(line) {
+							enqueue(j)
 						}
 					}
+					consumedLine = true
+				case isUnambiguousOptionPrefix(cmdLow, "source", 2):
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :source script execution"))
+					consumedLine = true
+				case isUnambiguousOptionPrefix(cmdLow, "execute", 3):
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :execute dynamic command"))
+					consumedLine = true
 				}
-				cur = ""
-				continue
-			case isUnambiguousOptionPrefix(cmdLow, "source", 2):
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :source script execution"))
-				cur = ""
-				continue
-			case isUnambiguousOptionPrefix(cmdLow, "execute", 3):
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex :execute dynamic command"))
-				cur = ""
-				continue
-			}
+				if consumedLine {
+					break
+				}
 
-			// Find next unquoted `|` separator for chained Ex commands.
-			segEnd := len(cur)
-			inQ := byte(0)
-			for k := 0; k < len(cur); k++ {
-				ch := cur[k]
-				if inQ != 0 {
-					if ch == '\\' && inQ == '"' && k+1 < len(cur) {
+				// Find next unquoted `|` separator for chained Ex commands.
+				segEnd := len(cur)
+				inQ := byte(0)
+				for k := 0; k < len(cur); k++ {
+					ch := cur[k]
+					if inQ != 0 {
+						if ch == '\\' && inQ == '"' && k+1 < len(cur) {
+							k++
+							continue
+						}
+						if ch == inQ {
+							inQ = 0
+						}
+						continue
+					}
+					if ch == '\'' || ch == '"' {
+						inQ = ch
+						continue
+					}
+					if ch == '\\' && k+1 < len(cur) {
 						k++
 						continue
 					}
-					if ch == inQ {
-						inQ = 0
+					if ch == '|' {
+						segEnd = k
+						break
 					}
+				}
+				stmt := strings.TrimSpace(cur[:segEnd])
+				if segEnd < len(cur) {
+					curOff += segEnd + 1
+				} else {
+					curOff = len(line)
+				}
+				if stmt == "" {
 					continue
 				}
-				if ch == '\'' || ch == '"' {
-					inQ = ch
+				stmtLow := asciiLowerString(stmt)
+				if (cmdLow == "se" || isUnambiguousOptionPrefix(cmdLow, "set", 3) ||
+					isUnambiguousOptionPrefix(cmdLow, "setlocal", 4) ||
+					isUnambiguousOptionPrefix(cmdLow, "setglobal", 4)) && isVimDangerousOptionSet(stmtLow) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex dangerous shell/prg option override"))
 					continue
 				}
-				if ch == '\\' && k+1 < len(cur) {
-					k++
+				if cmdLow == "let" && strings.ContainsRune(stmtLow, '&') && isVimDangerousOptionSet(stmtLow) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex dangerous &option assignment"))
 					continue
 				}
-				if ch == '|' {
-					segEnd = k
-					break
-				}
+				out = append(out, inspectVimExecExprCalls(stmt, depth, allowTailFallback)...)
 			}
-			stmt := strings.TrimSpace(cur[:segEnd])
-			if segEnd < len(cur) {
-				cur = strings.TrimSpace(cur[segEnd+1:])
-			} else {
-				cur = ""
-			}
-			if stmt == "" {
-				continue
-			}
-			stmtLow := asciiLowerString(stmt)
-			if (cmdLow == "se" || isUnambiguousOptionPrefix(cmdLow, "set", 3) ||
-				isUnambiguousOptionPrefix(cmdLow, "setlocal", 4) ||
-				isUnambiguousOptionPrefix(cmdLow, "setglobal", 4)) && isVimDangerousOptionSet(stmtLow) {
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex dangerous shell/prg option override"))
-				continue
-			}
-			if cmdLow == "let" && strings.ContainsRune(stmtLow, '&') && isVimDangerousOptionSet(stmtLow) {
-				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX vim/ex dangerous &option assignment"))
-				continue
-			}
-			out = append(out, inspectVimExecExprCalls(stmt, depth, allowTailFallback)...)
 		}
 	}
 	return out
@@ -606,17 +711,28 @@ func isBenignVimPlusArg(plusArg string) bool {
 	if plusArg == "" || plusArg == "$" {
 		return true
 	}
-	if plusArg[0] == '/' || plusArg[0] == '?' {
-		return true
+	if strings.ContainsAny(plusArg, "\r\n") {
+		return false
 	}
-	allDigits := true
+	if plusArg[0] == '/' || plusArg[0] == '?' {
+		delim := plusArg[0]
+		for i := 1; i < len(plusArg); i++ {
+			if plusArg[i] == '\\' && i+1 < len(plusArg) {
+				i++
+				continue
+			}
+			if plusArg[i] == delim {
+				return i == len(plusArg)-1
+			}
+		}
+		return !strings.ContainsAny(plusArg[1:], "|!;")
+	}
 	for i := 0; i < len(plusArg); i++ {
 		if plusArg[i] < '0' || plusArg[i] > '9' {
-			allDigits = false
-			break
+			return false
 		}
 	}
-	return allDigits
+	return true
 }
 
 func unwrapVimSingleQuotes(s string) string {

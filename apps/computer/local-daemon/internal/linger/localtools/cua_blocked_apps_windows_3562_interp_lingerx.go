@@ -169,21 +169,32 @@ func skipPerlBareRegex(s string, start int) (body string, afterFlags int, ok boo
 	return s[start+1:], n, false
 }
 
+type pythonFStrFrameKind uint8
+
+const (
+	pyFStrFrameLit pythonFStrFrameKind = iota + 1
+	pyFStrFrameExpr
+	pyFStrFrameFmtSpec
+)
+
 type pythonFStrFrame struct {
-	quote      byte
-	triple     bool
-	isRaw      bool
-	inExpr     bool
-	braceDepth int
+	kind         pythonFStrFrameKind
+	quote        byte
+	triple       bool
+	isRaw        bool
+	braceDepth   int
+	parenDepth   int
+	bracketDepth int
 }
 
 // normalizePythonCodeForScan strips Python string literals (preserving `{...}`
 // expressions inside f-strings via a strict single-pass O(N) explicit-stack
-// lexer, preventing O(N^2) recursive blowups on unclosed `f'{'` runs) and `#`
-// comments, folds `\`+`\n` physical line continuations, and collapses
-// horizontal/newline whitespace around `.` so `os . system`,
-// `from os import\\\nsystem as s`, and builtin aliases are analyzed cleanly
-// without false positives on string literals.
+// lexer, preventing O(N^2) recursive blowups on unclosed `f'{'` runs and
+// isolating format specifiers like `f"{1:#x}"` / `f'{1:"<5}'` from comments
+// and string delimiters) and `#` comments, folds `\`+`\n` physical line
+// continuations, and collapses horizontal/newline whitespace around `.` so
+// `os . system`, `from os import\\\nsystem as s`, and builtin aliases are
+// analyzed cleanly without false positives on string literals.
 func normalizePythonCodeForScan(code string) string {
 	n := len(code)
 	var b strings.Builder
@@ -192,7 +203,7 @@ func normalizePythonCodeForScan(code string) string {
 	i := 0
 	for i < n {
 		// Inside f-string literal text (outside `{...}` expressions).
-		if len(stack) > 0 && !stack[len(stack)-1].inExpr {
+		if len(stack) > 0 && stack[len(stack)-1].kind == pyFStrFrameLit {
 			f := &stack[len(stack)-1]
 			ch := code[i]
 			if ch == '\\' && i+1 < n {
@@ -224,14 +235,82 @@ func normalizePythonCodeForScan(code string) string {
 					i += 2
 					continue
 				}
-				f.inExpr = true
-				f.braceDepth = 1
+				stack = append(stack, pythonFStrFrame{
+					kind:       pyFStrFrameExpr,
+					quote:      f.quote,
+					triple:     f.triple,
+					isRaw:      f.isRaw,
+					braceDepth: 1,
+				})
 				b.WriteByte(' ')
 				i++
 				continue
 			}
 			if ch == '}' && i+1 < n && code[i+1] == '}' {
 				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Inside f-string format specifier (`f"{1:#x}"`, `f'{1:"<5}'`,
+		// `f"{1:{w}#x}"`): `#`, `'`, `"` are literal format characters; only
+		// nested `{...}` fields, closing `}`, or an unescaped outer closing
+		// quote change state.
+		if len(stack) > 0 && stack[len(stack)-1].kind == pyFStrFrameFmtSpec {
+			f := &stack[len(stack)-1]
+			ch := code[i]
+			if ch == '\\' && i+1 < n {
+				next := code[i+1]
+				if next == '\\' || next == f.quote || (!f.isRaw && next != '{' && next != '}') {
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+			if f.triple {
+				if i+2 < n && ch == f.quote && code[i+1] == f.quote && code[i+2] == f.quote {
+					for len(stack) > 0 {
+						k := stack[len(stack)-1].kind
+						stack = stack[:len(stack)-1]
+						if k == pyFStrFrameLit {
+							break
+						}
+					}
+					b.WriteByte(' ')
+					i += 3
+					continue
+				}
+			} else if ch == f.quote {
+				for len(stack) > 0 {
+					k := stack[len(stack)-1].kind
+					stack = stack[:len(stack)-1]
+					if k == pyFStrFrameLit {
+						break
+					}
+				}
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if ch == '{' {
+				stack = append(stack, pythonFStrFrame{
+					kind:       pyFStrFrameExpr,
+					quote:      f.quote,
+					triple:     f.triple,
+					isRaw:      f.isRaw,
+					braceDepth: 1,
+				})
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if ch == '}' {
+				stack = stack[:len(stack)-1]
+				b.WriteByte(' ')
+				i++
 				continue
 			}
 			i++
@@ -258,17 +337,42 @@ func normalizePythonCodeForScan(code string) string {
 				continue
 			}
 		}
-		if len(stack) > 0 && stack[len(stack)-1].inExpr {
-			if ch == '{' {
-				stack[len(stack)-1].braceDepth++
+		if len(stack) > 0 && stack[len(stack)-1].kind == pyFStrFrameExpr {
+			f := &stack[len(stack)-1]
+			switch ch {
+			case '(':
+				f.parenDepth++
 				b.WriteByte(ch)
 				i++
 				continue
-			}
-			if ch == '}' {
-				stack[len(stack)-1].braceDepth--
-				if stack[len(stack)-1].braceDepth == 0 {
-					stack[len(stack)-1].inExpr = false
+			case ')':
+				if f.parenDepth > 0 {
+					f.parenDepth--
+				}
+				b.WriteByte(ch)
+				i++
+				continue
+			case '[':
+				f.bracketDepth++
+				b.WriteByte(ch)
+				i++
+				continue
+			case ']':
+				if f.bracketDepth > 0 {
+					f.bracketDepth--
+				}
+				b.WriteByte(ch)
+				i++
+				continue
+			case '{':
+				f.braceDepth++
+				b.WriteByte(ch)
+				i++
+				continue
+			case '}':
+				f.braceDepth--
+				if f.braceDepth == 0 {
+					stack = stack[:len(stack)-1]
 					b.WriteByte(' ')
 					i++
 					continue
@@ -276,6 +380,13 @@ func normalizePythonCodeForScan(code string) string {
 				b.WriteByte(ch)
 				i++
 				continue
+			case ':':
+				if f.braceDepth == 1 && f.parenDepth == 0 && f.bracketDepth == 0 {
+					f.kind = pyFStrFrameFmtSpec
+					b.WriteByte(' ')
+					i++
+					continue
+				}
 			}
 		}
 		// Check optional string prefix (`r`, `b`, `u`, `f` and 2-char combos).
@@ -309,6 +420,7 @@ func normalizePythonCodeForScan(code string) string {
 			b.WriteByte(' ')
 			if isFStr {
 				stack = append(stack, pythonFStrFrame{
+					kind:   pyFStrFrameLit,
 					quote:  q,
 					triple: triple,
 					isRaw:  isRaw,

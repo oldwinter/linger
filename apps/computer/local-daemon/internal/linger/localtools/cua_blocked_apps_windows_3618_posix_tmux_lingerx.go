@@ -10,6 +10,222 @@ func isPosixTmuxToolBase(base string) bool {
 	return base == "tmux"
 }
 
+// isPosixTmuxStdinExec reports whether tmux is invoked in control mode (`-C`,
+// `-CC`, or combined short flags containing `C` such as `-uC`), which reads
+// and executes tmux commands directly from standard input.
+func isPosixTmuxStdinExec(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		tok := strings.TrimSpace(args[i])
+		if tok == "" {
+			continue
+		}
+		if tok == "--" || !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		for j := 1; j < len(tok); j++ {
+			switch tok[j] {
+			case 'C':
+				return true
+			case 'c', 'f', 'L', 'S', 'T':
+				if j+1 >= len(tok) && i+1 < len(args) {
+					i++
+				}
+				j = len(tok)
+			}
+		}
+	}
+	return false
+}
+
+func isPosixTmuxSendKeysNewlineToken(low string) bool {
+	switch low {
+	case "enter", "kpenter", "c-m", "^m", "c-j", "^j", "return":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPosixTmuxControlNavKey(low string) bool {
+	switch low {
+	case "escape", "up", "down", "left", "right", "bspace", "dc", "ic",
+		"home", "end", "ppage", "npage", "c-c", "c-d", "c-z", "c-l",
+		"c-a", "c-e", "c-u", "c-k", "c-w", "c-r":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeTmuxHexKeyPayload(tokens []string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(tokens))
+	for _, rawTok := range tokens {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		if len(tok) != 2 {
+			return "", false
+		}
+		hi, ok1 := hexNibble(tok[0])
+		lo, ok2 := hexNibble(tok[1])
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		b.WriteByte(hi<<4 | lo)
+	}
+	return b.String(), true
+}
+
+func inspectTmuxFormatShellCommands(val string, depth int, allowTailFallback bool) []*permission.Desktop {
+	if !strings.Contains(val, "#(") {
+		return nil
+	}
+	var out []*permission.Desktop
+	n := len(val)
+	for i := 0; i+1 < n; i++ {
+		if val[i] == '#' && val[i+1] == '(' {
+			depthP := 1
+			j := i + 2
+			for j < n && depthP > 0 {
+				if val[j] == '(' {
+					depthP++
+				} else if val[j] == ')' {
+					depthP--
+				}
+				j++
+			}
+			end := j
+			if depthP == 0 {
+				end = j - 1
+			}
+			out = append(out, inspectPosixToolExecOption(val[i+2:end], "tmux #() format shell command", depth, allowTailFallback)...)
+			i = j - 1
+		}
+	}
+	return out
+}
+
+func analyzePosixTmuxSendKeys(subArgs []string, depth int, allowTailFallback bool) []*permission.Desktop {
+	hasHex := false
+	for i := 0; i < len(subArgs); i++ {
+		tok := strings.TrimSpace(subArgs[i])
+		if tok == "" {
+			continue
+		}
+		if tok == "--" || !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		for j := 1; j < len(tok); j++ {
+			if tok[j] == 'H' {
+				hasHex = true
+			}
+			if tok[j] == 'N' || tok[j] == 't' {
+				if j+1 >= len(tok) && i+1 < len(subArgs) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "Nt", false, depth, allowTailFallback)
+	if len(rest) == 0 {
+		return extra
+	}
+	if hasHex {
+		decoded, ok := decodeTmuxHexKeyPayload(rest)
+		if !ok {
+			return append(extra, windowsFailClosedBlockedAppDesktop("dynamic POSIX tmux send-keys -H hex payload"))
+		}
+		for _, line := range strings.FieldsFunc(decoded, func(r rune) bool { return r == '\r' || r == '\n' }) {
+			extra = append(extra, inspectPosixToolExecOption(line, "tmux send-keys -H command", depth, allowTailFallback)...)
+		}
+		return extra
+	}
+	var (
+		lineConcat strings.Builder
+		lineToks   []string
+	)
+	flushLine := func() {
+		concat := strings.TrimSpace(lineConcat.String())
+		if concat != "" {
+			extra = append(extra, inspectPosixToolExecOption(concat, "tmux send-keys payload", depth, allowTailFallback)...)
+		}
+		if len(lineToks) > 1 {
+			joined := strings.TrimSpace(strings.Join(lineToks, " "))
+			if joined != "" && joined != concat {
+				extra = append(extra, inspectPosixToolExecOption(joined, "tmux send-keys payload", depth, allowTailFallback)...)
+			}
+		}
+		lineConcat.Reset()
+		lineToks = lineToks[:0]
+	}
+	for _, rawTok := range rest {
+		trimmed := strings.TrimSpace(rawTok)
+		low := asciiLowerString(trimmed)
+		if isPosixTmuxSendKeysNewlineToken(low) {
+			flushLine()
+			continue
+		}
+		if low == "space" {
+			lineConcat.WriteByte(' ')
+			continue
+		}
+		if low == "tab" || low == "btab" {
+			lineConcat.WriteByte(' ')
+			continue
+		}
+		if low == "semicolon" {
+			lineConcat.WriteByte(';')
+			lineToks = append(lineToks, ";")
+			continue
+		}
+		if isPosixTmuxControlNavKey(low) {
+			continue
+		}
+		dec := decodePosixAnsiCFragments(rawTok)
+		if strings.ContainsAny(dec, "\r\n") {
+			for idxPart, part := range strings.FieldsFunc(dec, func(r rune) bool { return r == '\r' || r == '\n' }) {
+				if idxPart > 0 {
+					flushLine()
+				}
+				lineConcat.WriteString(part)
+				if p := strings.TrimSpace(part); p != "" {
+					lineToks = append(lineToks, p)
+				}
+			}
+			if strings.HasSuffix(dec, "\n") || strings.HasSuffix(dec, "\r") {
+				flushLine()
+			}
+			continue
+		}
+		lineConcat.WriteString(dec)
+		if p := strings.TrimSpace(dec); p != "" {
+			lineToks = append(lineToks, p)
+		}
+	}
+	flushLine()
+	return extra
+}
+
+func analyzePosixTmuxControlScript(script string, depth int, allowTailFallback bool) []*permission.Desktop {
+	if depth > maxWindowsCommandInspectDepth {
+		return nil
+	}
+	var out []*permission.Desktop
+	for _, line := range strings.Split(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		for _, seg := range splitPosixShellSegments(trimmed) {
+			out = append(out, analyzePosixTmuxSubcommand(seg.argv, depth+1, allowTailFallback)...)
+		}
+	}
+	return out
+}
+
 func inspectPosixTmuxCommandTail(tail []string, label string, depth int, allowTailFallback bool) []*permission.Desktop {
 	if len(tail) == 0 {
 		return nil
@@ -98,6 +314,9 @@ func analyzePosixTmuxSubcommand(tokens []string, depth int, allowTailFallback bo
 	case sub == "neww" || isUnambiguousOptionPrefix(sub, "new-window", 5):
 		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "ceFnt", true, depth, allowTailFallback)
 		return append(extra, inspectPosixTmuxCommandTail(rest, "tmux new-window command", depth, allowTailFallback)...)
+	case sub == "newp" || isUnambiguousOptionPrefix(sub, "new-pane", 5):
+		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "ceFlpt", true, depth, allowTailFallback)
+		return append(extra, inspectPosixTmuxCommandTail(rest, "tmux new-pane command", depth, allowTailFallback)...)
 	case sub == "splitw" || isUnambiguousOptionPrefix(sub, "split-window", 5):
 		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "ceFlpt", true, depth, allowTailFallback)
 		return append(extra, inspectPosixTmuxCommandTail(rest, "tmux split-window command", depth, allowTailFallback)...)
@@ -141,16 +360,27 @@ func analyzePosixTmuxSubcommand(tokens []string, depth int, allowTailFallback bo
 			extra = append(extra, inspectPosixTmuxConfigPath(p, "tmux source-file config")...)
 		}
 		return extra
-	case sub == "set-option" || sub == "set" || sub == "set-window-option" || sub == "setw":
+	case sub == "send" || isUnambiguousOptionPrefix(sub, "send-keys", 6):
+		return analyzePosixTmuxSendKeys(subArgs, depth, allowTailFallback)
+	case sub == "set" || isUnambiguousOptionPrefix(sub, "set-option", 5) ||
+		sub == "setw" || isUnambiguousOptionPrefix(sub, "set-window-option", 5):
 		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "t", false, depth, allowTailFallback)
 		if len(rest) >= 2 {
 			optLow := asciiLowerString(strings.TrimSpace(rest[0]))
+			optVal := strings.Join(rest[1:], " ")
 			if optLow == "default-command" || optLow == "default-shell" || optLow == "lock-command" {
-				extra = append(extra, inspectPosixToolExecOption(strings.Join(rest[1:], " "), "tmux "+optLow+" option", depth, allowTailFallback)...)
+				extra = append(extra, inspectPosixToolExecOption(optVal, "tmux "+optLow+" option", depth, allowTailFallback)...)
+			} else if optLow == "command-alias" || strings.HasPrefix(optLow, "command-alias[") {
+				if _, aliasCmd, hasEq := strings.Cut(optVal, "="); hasEq {
+					for _, seg := range splitPosixShellSegments(aliasCmd) {
+						extra = append(extra, analyzePosixTmuxSubcommand(seg.argv, depth+1, allowTailFallback)...)
+					}
+				}
 			}
+			extra = append(extra, inspectTmuxFormatShellCommands(optVal, depth, allowTailFallback)...)
 		}
 		return extra
-	case sub == "set-hook":
+	case isUnambiguousOptionPrefix(sub, "set-hook", 5):
 		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "t", false, depth, allowTailFallback)
 		if len(rest) >= 2 {
 			segs := splitPosixShellSegments(strings.Join(rest[1:], " "))
@@ -159,10 +389,49 @@ func analyzePosixTmuxSubcommand(tokens []string, depth int, allowTailFallback bo
 			}
 		}
 		return extra
-	case sub == "bind-key" || sub == "bind":
+	case sub == "setenv" || isUnambiguousOptionPrefix(sub, "set-environment", 5):
+		unsetMode := false
+		for i := 0; i < len(subArgs); i++ {
+			tok := strings.TrimSpace(subArgs[i])
+			if tok == "" {
+				continue
+			}
+			if tok == "--" || !strings.HasPrefix(tok, "-") || tok == "-" {
+				break
+			}
+			for j := 1; j < len(tok); j++ {
+				if tok[j] == 'u' || tok[j] == 'r' {
+					unsetMode = true
+				}
+				if tok[j] == 't' {
+					if j+1 >= len(tok) && i+1 < len(subArgs) {
+						i++
+					}
+					break
+				}
+			}
+		}
+		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "t", false, depth, allowTailFallback)
+		if !unsetMode && len(rest) >= 2 {
+			envName := strings.TrimSpace(rest[0])
+			envVal := strings.Join(rest[1:], " ")
+			envCands, _ := inspectPosixRuntimeEnvBindings([]posixEnvBinding{{name: envName, val: envVal}}, "", depth, allowTailFallback)
+			extra = append(extra, envCands...)
+			if (envName == "PATH" || envName == "SHELL") && strings.TrimSpace(envVal) != "" {
+				extra = append(extra, windowsFailClosedBlockedAppDesktop("POSIX tmux set-environment "+envName+" override"))
+			}
+		}
+		return extra
+	case sub == "bind" || isUnambiguousOptionPrefix(sub, "bind-key", 2):
 		rest, _, _, extra := parseTmuxSubcommandFlags(subArgs, "TN", false, depth, allowTailFallback)
 		if len(rest) >= 2 {
-			extra = append(extra, analyzePosixTmuxSubcommand(rest[1:], depth+1, allowTailFallback)...)
+			if len(rest) == 2 && strings.ContainsAny(rest[1], " \t;") {
+				for _, seg := range splitPosixShellSegments(rest[1]) {
+					extra = append(extra, analyzePosixTmuxSubcommand(seg.argv, depth+1, allowTailFallback)...)
+				}
+			} else {
+				extra = append(extra, analyzePosixTmuxSubcommand(rest[1:], depth+1, allowTailFallback)...)
+			}
 		}
 		return extra
 	default:

@@ -289,25 +289,12 @@ func extractPosixCommandSubstitutionsLinear(raw string) []string {
 	}
 	n := len(raw)
 	stack := make([]posixCmdSubFrame, 1, 16)
+	cmdSubDepth := 0
 	var spans []psSubexprSpan
 	var backticks []string
-	btOpen := -1
 	for i := 0; i < n; i++ {
 		ch := raw[i]
 		cur := &stack[len(stack)-1]
-		if btOpen >= 0 {
-			if ch == '\\' && i+1 < n {
-				i++
-				continue
-			}
-			if ch == '`' {
-				if inner := strings.TrimSpace(raw[btOpen:i]); inner != "" {
-					backticks = append(backticks, inner)
-				}
-				btOpen = -1
-			}
-			continue
-		}
 		if cur.inSingle {
 			if ch == '\'' {
 				cur.inSingle = false
@@ -316,6 +303,39 @@ func extractPosixCommandSubstitutionsLinear(raw string) []string {
 		}
 		if ch == '\\' && i+1 < n {
 			i++
+			continue
+		}
+		if ch == '`' {
+			if cmdSubDepth == 0 {
+				inner, closeIdx, closed := scanPosixBacktickSpan(raw, i, cur.inDouble, true)
+				if trimmed := strings.TrimSpace(inner); trimmed != "" {
+					backticks = append(backticks, trimmed)
+				}
+				if !closed {
+					break
+				}
+				i = closeIdx
+				continue
+			}
+			_, closeIdx, closed := scanPosixBacktickSpan(raw, i, cur.inDouble, false)
+			if !closed {
+				break
+			}
+			i = closeIdx
+			continue
+		}
+		if !cur.inDouble && ch == '$' && i+1 < n && raw[i+1] == '\'' {
+			i += 2
+			for i < n {
+				if raw[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if raw[i] == '\'' {
+					break
+				}
+				i++
+			}
 			continue
 		}
 		if ch == '"' {
@@ -330,6 +350,7 @@ func extractPosixCommandSubstitutionsLinear(raw string) []string {
 		if (ch == '$' || isProcSub) && i+1 < n && raw[i+1] == '(' {
 			isArith := ch == '$' && i+2 < n && raw[i+2] == '('
 			stack = append(stack, posixCmdSubFrame{start: i + 2, isCmdSub: true, inArith: isArith})
+			cmdSubDepth++
 			i++
 			continue
 		}
@@ -342,15 +363,13 @@ func extractPosixCommandSubstitutionsLinear(raw string) []string {
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			if top.isCmdSub {
+				cmdSubDepth--
 				for len(spans) > 0 && spans[len(spans)-1].start > top.start {
 					spans = spans[:len(spans)-1]
 				}
 				spans = append(spans, psSubexprSpan{start: top.start, end: i})
 			}
 			continue
-		}
-		if ch == '`' && len(stack) == 1 {
-			btOpen = i + 1
 		}
 	}
 	if len(spans) == 0 && len(backticks) == 0 {

@@ -681,35 +681,30 @@ func findExecHasUnsafePlaceholderForSedOrAwk(kind posixScriptInterpreterKind, ar
 			}
 			switch kind {
 			case posixScriptInterpSed:
-				switch {
-				case tok == "--expression":
-					if i+1 < len(args) {
+				if _, hasEq, ok := matchPosixSedLongOpt(tok, "--expression", 3); ok {
+					if !hasEq && i+1 < len(args) {
 						i++
 						if strings.Contains(args[i], "{}") {
 							return true
 						}
-						hasInlineScript = true
 					}
-				case strings.HasPrefix(tok, "--expression="):
 					hasInlineScript = true
-				case tok == "--file":
+				} else if _, hasEq, ok := matchPosixSedLongOpt(tok, "--file", 4); ok {
 					hasScriptFile = true
-					if i+1 < len(args) {
+					if !hasEq && i+1 < len(args) {
 						i++
 						if strings.Contains(args[i], "{}") {
 							return true
 						}
 					}
-				case strings.HasPrefix(tok, "--file="):
-					hasScriptFile = true
-				case tok == "--line-length":
-					if i+1 < len(args) {
+				} else if _, hasEq, ok := matchPosixSedLongOpt(tok, "--line-length", 3); ok {
+					if !hasEq && i+1 < len(args) {
 						i++
 						if strings.Contains(args[i], "{}") {
 							return true
 						}
 					}
-				case !strings.HasPrefix(tok, "--"):
+				} else if !strings.HasPrefix(tok, "--") {
 					for j := 1; j < len(tok); j++ {
 						switch tok[j] {
 						case 'e':

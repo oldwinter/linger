@@ -55,6 +55,8 @@ func analyzePosixHereStringsForCommandWithForce(argv []string, hereStrings []str
 			out = append(out, analyzePosixM4Script(trimmed, depth+1, allowTailFallback)...)
 		case "ed":
 			out = append(out, analyzePosixEdScript(trimmed, depth+1, allowTailFallback)...)
+		case "tmux":
+			out = append(out, analyzePosixTmuxControlScript(trimmed, depth+1, allowTailFallback)...)
 		default:
 			if isPosixVimToolBase(base) {
 				out = append(out, analyzePosixVimExScript(trimmed, depth+1, allowTailFallback)...)

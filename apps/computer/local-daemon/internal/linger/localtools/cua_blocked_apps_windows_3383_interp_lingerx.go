@@ -428,19 +428,22 @@ func isPosixSedStdinScript(args []string) bool {
 			break
 		}
 		if strings.HasPrefix(tok, "--") {
-			switch {
-			case tok == "--file":
-				if i+1 < len(args) && isPosixFDOrStdinDevicePath(args[i+1]) {
-					return true
+			if val, hasEq, ok := matchPosixSedLongOpt(tok, "--file", 4); ok {
+				if hasEq {
+					if isPosixFDOrStdinDevicePath(val) {
+						return true
+					}
+				} else if i+1 < len(args) {
+					i++
+					if isPosixFDOrStdinDevicePath(args[i]) {
+						return true
+					}
 				}
+			} else if _, hasEq, ok := matchPosixSedLongOpt(tok, "--expression", 3); ok && !hasEq {
 				if i+1 < len(args) {
 					i++
 				}
-			case strings.HasPrefix(tok, "--file="):
-				if isPosixFDOrStdinDevicePath(strings.TrimPrefix(tok, "--file=")) {
-					return true
-				}
-			case tok == "--expression" || tok == "--line-length":
+			} else if _, hasEq, ok := matchPosixSedLongOpt(tok, "--line-length", 3); ok && !hasEq {
 				if i+1 < len(args) {
 					i++
 				}

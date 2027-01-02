@@ -483,7 +483,12 @@ func skipSedAddressAtom(s string, pos int) (int, bool) {
 // space) and `s/pat/repl/e` substitution-execute flags while keeping benign
 // `s/foo/bar/g`, `1,5p`, and `/pat/d` scripts zero-FP.
 func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*permission.Desktop {
-	var out []*permission.Desktop
+	var (
+		out           []*permission.Desktop
+		seenExec      map[string]struct{}
+		seenEmptyExec bool
+		seenSubstExec bool
+	)
 	n := len(script)
 	for i := 0; i < n; {
 		for i < n && (script[i] == ' ' || script[i] == '\t' || script[i] == '\r' || script[i] == '\n' || script[i] == ';' || script[i] == '{' || script[i] == '}') {
@@ -526,27 +531,51 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 		i++
 		switch cmd {
 		case 'e':
-			var cmdBuf strings.Builder
-			for i < n {
-				if script[i] == '\\' && i+1 < n && script[i+1] == '\n' {
-					i += 2
-					continue
-				}
-				if script[i] == '\\' && i+2 < n && script[i+1] == '\r' && script[i+2] == '\n' {
-					i += 3
-					continue
-				}
-				if script[i] == '\n' {
+			start := i
+			hasCont := false
+			for i < n && script[i] != '\n' {
+				if script[i] == '\\' && i+1 < n && (script[i+1] == '\n' || (script[i+1] == '\r' && i+2 < n && script[i+2] == '\n')) {
+					hasCont = true
 					break
 				}
-				cmdBuf.WriteByte(script[i])
 				i++
 			}
-			execCmd := strings.TrimSpace(cmdBuf.String())
-			if execCmd == "" {
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed e pattern-space execution"))
+			var execCmd string
+			if !hasCont {
+				execCmd = strings.TrimSpace(script[start:i])
 			} else {
-				out = append(out, analyzePosixEmbeddedCommand(execCmd, depth, allowTailFallback)...)
+				i = start
+				var cmdBuf strings.Builder
+				for i < n {
+					if script[i] == '\\' && i+1 < n && script[i+1] == '\n' {
+						i += 2
+						continue
+					}
+					if script[i] == '\\' && i+2 < n && script[i+1] == '\r' && script[i+2] == '\n' {
+						i += 3
+						continue
+					}
+					if script[i] == '\n' {
+						break
+					}
+					cmdBuf.WriteByte(script[i])
+					i++
+				}
+				execCmd = strings.TrimSpace(cmdBuf.String())
+			}
+			if execCmd == "" {
+				if !seenEmptyExec {
+					seenEmptyExec = true
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed e pattern-space execution"))
+				}
+			} else {
+				if seenExec == nil {
+					seenExec = make(map[string]struct{}, 8)
+				}
+				if _, dup := seenExec[execCmd]; !dup {
+					seenExec[execCmd] = struct{}{}
+					out = append(out, analyzePosixEmbeddedCommand(execCmd, depth, allowTailFallback)...)
+				}
 			}
 		case 's', 'y':
 			if i >= n {
@@ -601,10 +630,19 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 				flagEnd = i
 			}
 			if strings.ContainsRune(script[flagStart:flagEnd], 'e') {
-				if strings.TrimSpace(repl) != "" {
-					out = append(out, analyzePosixEmbeddedCommand(repl, depth, allowTailFallback)...)
+				if trimmedRepl := strings.TrimSpace(repl); trimmedRepl != "" {
+					if seenExec == nil {
+						seenExec = make(map[string]struct{}, 8)
+					}
+					if _, dup := seenExec[trimmedRepl]; !dup {
+						seenExec[trimmedRepl] = struct{}{}
+						out = append(out, analyzePosixEmbeddedCommand(trimmedRepl, depth, allowTailFallback)...)
+					}
 				}
-				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed s///e command execution"))
+				if !seenSubstExec {
+					seenSubstExec = true
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed s///e command execution"))
+				}
 			}
 		case 'a', 'i', 'c':
 			for i < n && script[i] != '\n' {
@@ -625,6 +663,17 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 		}
 	}
 	return out
+}
+
+func matchPosixSedLongOpt(tok, full string, minLen int) (val string, hasEq bool, matched bool) {
+	if !strings.HasPrefix(tok, "--") {
+		return "", false, false
+	}
+	flagPart, inlineVal, eq := strings.Cut(tok, "=")
+	if !isUnambiguousOptionPrefix(flagPart, full, minLen) {
+		return "", false, false
+	}
+	return inlineVal, eq, true
 }
 
 func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*permission.Desktop {
@@ -655,24 +704,22 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 		}
 		if strings.HasPrefix(tok, "--") {
 			sawBareDashI = false
-			switch {
-			case tok == "--expression":
-				if i+1 < len(args) {
+			if val, hasEq, ok := matchPosixSedLongOpt(tok, "--expression", 3); ok {
+				if hasEq {
+					scripts = append(scripts, decodePosixAnsiCFragments(val))
+				} else if i+1 < len(args) {
 					i++
 					scripts = append(scripts, decodePosixAnsiCFragments(args[i]))
 				}
-			case strings.HasPrefix(tok, "--expression="):
-				scripts = append(scripts, decodePosixAnsiCFragments(strings.TrimPrefix(tok, "--expression=")))
-			case tok == "--file":
+			} else if val, hasEq, ok := matchPosixSedLongOpt(tok, "--file", 4); ok {
 				hasFile = true
-				if i+1 < len(args) {
+				if hasEq {
+					inspectSedFile(val)
+				} else if i+1 < len(args) {
 					i++
 					inspectSedFile(args[i])
 				}
-			case strings.HasPrefix(tok, "--file="):
-				hasFile = true
-				inspectSedFile(strings.TrimPrefix(tok, "--file="))
-			case tok == "--line-length":
+			} else if _, hasEq, ok := matchPosixSedLongOpt(tok, "--line-length", 3); ok && !hasEq {
 				if i+1 < len(args) {
 					i++
 				}

@@ -176,11 +176,31 @@ func stripPosixLineContinuationsOutsideSingleQuotes(s string) string {
 			continue
 		}
 		if inDouble {
+			if ch == '`' {
+				_, closeIdx, closed := scanPosixBacktickSpan(s, i, true, false)
+				if !closed {
+					b.WriteString(s[i:])
+					break
+				}
+				b.WriteString(s[i : closeIdx+1])
+				i = closeIdx + 1
+				continue
+			}
 			b.WriteByte(ch)
 			if ch == '"' {
 				inDouble = false
 			}
 			i++
+			continue
+		}
+		if ch == '`' {
+			_, closeIdx, closed := scanPosixBacktickSpan(s, i, false, false)
+			if !closed {
+				b.WriteString(s[i:])
+				break
+			}
+			b.WriteString(s[i : closeIdx+1])
+			i = closeIdx + 1
 			continue
 		}
 		if ch == '#' && isPosixCommentStart(s, i, i > 0) {
