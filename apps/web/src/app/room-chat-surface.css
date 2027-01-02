@@ -5137,7 +5137,7 @@ button.question-choice:focus-visible {
   padding: 10px 0;
 }
 
-.room-message-card[data-reading-mode="direct-borderless"]
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start]
   > .room-message-avatar {
   position: absolute;
   top: 10px;
@@ -5272,7 +5272,7 @@ button.question-choice:focus-visible {
 }
 
 @media (pointer: coarse), (max-width: 47.999rem) {
-  .room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-card[data-reading-mode="direct-borderless"][data-group-start]
     > .room-message-avatar {
     top: 20px;
   }
