@@ -79,7 +79,9 @@ func cachedJoinScript(t *testing.T, runtime string) string {
 			"antigravity": joinAntigravityScript,
 		} {
 			p := filepath.Join(dir, name)
-			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			// A child publishes the script so this process never holds a writer
+			// fd that a sibling fork can inherit into execve (golang/go#22315).
+			if err := writeExecutableFromChild(p, body); err != nil {
 				joinScriptsErr = err
 				return
 			}
