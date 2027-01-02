@@ -16,7 +16,7 @@ import {
 } from "../rooms/members/agent-avatar";
 import { uniform } from "./wardrobe";
 import type { Clothes, FigureOverrides } from "./preferences";
-import type { Signal, Room, Input, Person } from "./plan";
+import type { HandoffLink, Signal, Room, Input, Person } from "./plan";
 
 interface Source {
   agents?: TeamHubTenantAgent[];
@@ -357,10 +357,34 @@ export function adapt(src: Source): Input {
         state: failed ? "error" : running ? "working" : "idle",
       });
     }
+  const handoffs: HandoffLink[] = [];
+  for (const edge of src.snapshot?.handoff_edges ?? []) {
+    if (
+      !edge ||
+      typeof edge.from_actor_id !== "string" ||
+      typeof edge.to_actor_id !== "string" ||
+      !edge.from_actor_id ||
+      !edge.to_actor_id ||
+      edge.from_actor_id === edge.to_actor_id ||
+      archived.has(edge.room_id ?? "")
+    ) {
+      continue;
+    }
+    const kind = edge.kind === "recent_handoff" ? "recent_handoff" : "protocol";
+    handoffs.push({
+      fromActor: edge.from_actor_id,
+      toActor: edge.to_actor_id,
+      kind,
+      ...(edge.room_id ? { room: edge.room_id } : {}),
+      ...(edge.occurred_at ? { occurredAt: edge.occurred_at } : {}),
+    });
+  }
+
   return {
     people: [...people.values()],
     rooms,
     signals: signals.filter((s) => !archived.has(s.room ?? "")),
+    ...(handoffs.length > 0 ? { handoffs } : {}),
     home: src.home,
     snapshotAt: src.snapshot?.generated_at,
     multiDecisionWorkIds,

@@ -2934,7 +2934,7 @@ function OpsCanvasWorkspace({
           onClose={closeFigureInspector}
           roomHref={figureCtrl.inspectingTarget.roomHref}
           towerHref={figureCtrl.inspectingTarget.towerHref}
-          towerState={figureCtrl.hudTowerState}
+          towerState={figureCtrl.inspectingTarget.towerState}
         >
           <LazyCanvasTurntablePopover
             actorId={figureCtrl.inspectingTarget.actorId}
@@ -2954,7 +2954,7 @@ function OpsCanvasWorkspace({
             reducedMotion={reducedMotion}
             roomHref={figureCtrl.inspectingTarget.roomHref}
             towerHref={figureCtrl.inspectingTarget.towerHref}
-            towerState={figureCtrl.hudTowerState}
+            towerState={figureCtrl.inspectingTarget.towerState}
             visible={visible}
           />
         </CanvasTurntableBoundary>

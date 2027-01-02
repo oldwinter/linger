@@ -18,7 +18,7 @@ export const DEFAULT_FIGURE_BYTE_CACHE_CAPACITY = 24;
 export const MAX_CONCURRENT_FIGURE_LOADS = 4;
 
 const DESK_ROTATION_Y = 0.09;
-const SEATED_ACTOR_HEIGHT = 1.28;
+const SEATED_ACTOR_HEIGHT = 1.44;
 
 export interface FigureBounds {
   readonly min: T.Vector3;

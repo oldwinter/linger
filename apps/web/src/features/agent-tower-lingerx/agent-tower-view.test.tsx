@@ -993,7 +993,7 @@ it("handles real POP history traversal (unrelated sibling preserved, invalidated
     fireEvent.click(button("Nova'1"));
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'1");
+    ).toHaveAccessibleName("Nova'1");
     expect(loc.search).toBe("?filter=today");
     expect(loc.hash).toBe("#tower?actor=a&room=Design");
 
@@ -1009,7 +1009,7 @@ it("handles real POP history traversal (unrelated sibling preserved, invalidated
     click("Theme");
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'1");
+    ).toHaveAccessibleName("Nova'1");
 
     // `wa` finishes -> card closes, store clears, URL strips to #tower while preserving `?filter=today`!
     state.workActive = false;
@@ -1058,7 +1058,7 @@ it("handles real POP history traversal (unrelated sibling preserved, invalidated
     expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
 
     // P2-R4-04 Repro 2 (real POP): A/Design(wa) -> B/Research -> A/Design(wa) -> resolve wa -> manually select idle A/Design -> Back twice -> older invalidated A/Design MUST NOT reopen!
     state.workActive = true;
@@ -1079,7 +1079,7 @@ it("handles real POP history traversal (unrelated sibling preserved, invalidated
     fireEvent.click(button("Nova'1"));
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'1");
+    ).toHaveAccessibleName("Nova'1");
     // POP back to Lyra:
     act(() => {
       void nav(-1);
@@ -1259,7 +1259,7 @@ it("integrates real LiveStudioPage POP navigation across 3D <-> 2D without leaki
   try {
     // Tower resolves and commits Nova in sibling room Research.
     const card = await screen.findByTestId("tower-card");
-    expect(within(card).getByRole("heading")).toHaveTextContent("Nova'2");
+    expect(within(card).getByRole("heading")).toHaveAccessibleName("Nova'2");
 
     // Switch 3D -> 2D via link preserves sibling room Research in 3D return link!
     fireEvent.click(screen.getByRole("link", { name: "2D" }));
@@ -1276,7 +1276,7 @@ it("integrates real LiveStudioPage POP navigation across 3D <-> 2D without leaki
     });
     expect(
       within(await screen.findByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
   } finally {
     app.unmount();
     client.clear();
@@ -1425,12 +1425,12 @@ it("preserves provisional provenance across close-up, keeps explicit active desk
     fireEvent.click(button("Nova'2"));
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
     state.fresh = true;
     app.rerender(tree());
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
 
     // P2-R5-04: Cross-room provisional rebinding commits desk, store, and canonical URL atomically.
     state.workA = false;

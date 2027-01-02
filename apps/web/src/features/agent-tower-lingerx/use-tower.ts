@@ -322,7 +322,32 @@ export function useTower(
     snapshotFetching ||
     inboxRefreshing ||
     activityFetching;
+  const actorTelemetry = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        readonly activityLabel?: string;
+        readonly contextOccupancyPct?: number;
+        readonly contextWindow?: number;
+      }
+    >();
+    for (const a of snapshot?.agents ?? []) {
+      if (!a?.actor_id) continue;
+      map.set(a.actor_id, {
+        activityLabel: a.activity_label ?? undefined,
+        contextOccupancyPct:
+          typeof a.context_occupancy_pct === "number"
+            ? a.context_occupancy_pct
+            : undefined,
+        contextWindow:
+          typeof a.context_window === "number" ? a.context_window : undefined,
+      });
+    }
+    return map;
+  }, [snapshot?.agents]);
+
   return {
+    actorTelemetry,
     building,
     inbox,
     visible,

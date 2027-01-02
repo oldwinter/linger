@@ -9,7 +9,7 @@ import {
   type Palette,
 } from "./environment";
 import { rise, type Plan, type Suite, type State, type Slot } from "./plan";
-import { applyScreenChannelUv, Screens } from "./screens";
+import { applyScreenChannelUv, channelForState, Screens } from "./screens";
 import { Cabinet } from "./pocket/scene/cabinet";
 
 const ivory = "#fff1d9",
@@ -390,15 +390,33 @@ function vault(b: Batch, w: number, p: Palette, simple: boolean) {
   lampMesh.instanceMatrix.needsUpdate = true;
   b.parent.add(lampMesh);
   const lamps = [lampMesh];
+  // Precision rack-aligned compute telemetry console grounded along the server
+  // aisle, replacing the former floating oversized ring.
+  b.box(0, 0.52, 0.78, 1.48, 1.04, 0.24, p.trim, 0.05);
+  b.box(0, 0.58, 0.905, 1.24, 0.68, 0.02, ink, 0.015);
+  b.box(0, 0.14, 0.89, 1.24, 0.06, 0.04, p.metal, 0, "brass");
+  for (let i = 0; i < 6; i++) {
+    b.box(
+      -0.42 + i * 0.168,
+      0.32,
+      0.92,
+      0.11,
+      0.045,
+      0.02,
+      i % 2 === 0 ? "#52ffdd" : "#62bffc",
+      0,
+      "light",
+    );
+  }
   const dial = new T.Mesh(
-    new T.TorusGeometry(0.98, 0.09, 8, 48),
-    new T.MeshBasicMaterial({ color: warm }),
+    new T.TorusGeometry(0.2, 0.022, 8, 36),
+    new T.MeshBasicMaterial({ color: "#52ffdd", toneMapped: false }),
   );
-  dial.position.set(0, 1.75, 2.22);
+  dial.position.set(0, 0.64, 0.93);
   b.parent.add(dial);
   const hand = new T.Mesh(
-    new T.BoxGeometry(0.09, 0.79, 0.08).translate(0, 0.39, 0),
-    new T.MeshBasicMaterial({ color: ivory }),
+    new T.BoxGeometry(0.024, 0.16, 0.018).translate(0, 0.08, 0),
+    new T.MeshBasicMaterial({ color: ivory, toneMapped: false }),
   );
   dial.add(hand);
   return { lamps, dial };
@@ -578,18 +596,19 @@ export function buildTower(
         slotDeskIndices.push(dIndex);
         deskFurniture(deskBatch, slot, p);
 
+        const initialChannel = channelForState(slot.state, dIndex);
         const mx = slot.x + 0.87,
           mz = slot.z + 0.94;
         const fg = new T.PlaneGeometry(0.76, 0.49);
         fg.rotateY(-0.31);
         fg.translate(mx - 0.023, 1.48, mz + 0.059);
-        applyScreenChannelUv(fg.getAttribute("uv"), 0, dIndex % 11);
+        applyScreenChannelUv(fg.getAttribute("uv"), 0, initialChannel);
         frontGeos.push(fg);
 
         const bg = new T.PlaneGeometry(0.76, 0.49);
         bg.rotateY(Math.PI - 0.31);
         bg.translate(mx + 0.023, 1.48, mz - 0.059);
-        applyScreenChannelUv(bg.getAttribute("uv"), 0, dIndex % 11);
+        applyScreenChannelUv(bg.getAttribute("uv"), 0, initialChannel);
         backGeos.push(bg);
 
         scratchDummy.position.set(slot.x - 0.82, 1.66, slot.z + 0.97);
@@ -649,7 +668,7 @@ export function buildTower(
         let lastChairY = 0;
         let lastLampColor = statusColor(slot.state);
         let lastLampScale = 1;
-        let lastChannel = slotDeskIndices[i]! % 11;
+        let lastChannel = channelForState(slot.state, slotDeskIndices[i]!);
 
         const entry: DeskEntry = {
           cup: anchor.cup,

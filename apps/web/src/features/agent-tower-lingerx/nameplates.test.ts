@@ -90,3 +90,23 @@ it("reuses the scratch Map, pooled Bounds, and pooled face descriptors across st
   expect(scratch.facePool[0]).toBe(firstFace);
   expect(second.get("launch")?.left).not.toBe(firstLeft);
 });
+
+it("keeps 3D agent nameplates strictly clear of projected room plaque bounds (B3)", () => {
+  const upperPlaque: Bounds = { left: 110, top: 230, width: 150, height: 24 };
+  const lowerPlaque: Bounds = { left: 110, top: 344, width: 150, height: 24 };
+  const labels = placeNameplates(
+    [
+      { ...seat, key: "codex-2", x: 184, head: 296, feet: 344, width: 76 },
+      { ...seat, key: "claude", x: 110, head: 296, feet: 344, width: 68 },
+      { ...seat, key: "nova", x: 258, head: 296, feet: 344, width: 64 },
+    ],
+    [upperPlaque, lowerPlaque],
+    600,
+    600,
+  );
+  expect(labels.size).toBeGreaterThanOrEqual(2);
+  for (const box of labels.values()) {
+    expect(apart(box, upperPlaque)).toBe(true);
+    expect(apart(box, lowerPlaque)).toBe(true);
+  }
+});

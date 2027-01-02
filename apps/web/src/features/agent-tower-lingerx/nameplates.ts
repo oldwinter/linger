@@ -131,7 +131,7 @@ export function placeNameplates(
     const lift = Math.max(0, Math.min(10, 40 - (feet - head)));
 
     let placed = false;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 7; attempt++) {
       let left: number;
       let top: number;
       if (attempt === 0) {
@@ -143,9 +143,19 @@ export function placeNameplates(
       } else if (attempt === 2) {
         left = x + radius + 5;
         top = side;
-      } else {
+      } else if (attempt === 3) {
         left = x - radius - 5 - seat.width;
         top = side;
+      } else if (attempt === 4) {
+        // Desk apron tuck: clears lower-floor room plaques when feet overlap them.
+        left = center;
+        top = head + radius + 3;
+      } else if (attempt === 5) {
+        left = center - 26;
+        top = Math.max(feet - lift - 4, head + radius + 4);
+      } else {
+        left = center + 26;
+        top = Math.max(feet - lift - 4, head + radius + 4);
       }
       const rLeft = Math.round(left);
       const rTop = Math.round(top);

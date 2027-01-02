@@ -1,12 +1,4 @@
-import {
-  Cancel01Icon,
-  RefreshIcon,
-  Maximize01Icon,
-  Minimize01Icon,
-  Moon02Icon,
-  Sun01Icon,
-  Shirt01Icon,
-} from "@hugeicons/core-free-icons";
+import { Cancel01Icon, Shirt01Icon } from "@hugeicons/core-free-icons";
 import {
   useEffect,
   useEffectEvent,
@@ -24,7 +16,6 @@ import {
 } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
-import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
@@ -33,7 +24,6 @@ import {
   buildCanvasHash,
   buildStudioUrl,
   buildTowerHash,
-  isUnmodifiedPrimaryClick,
   parseStudioHash,
   readStudioHistoryState,
   type StudioHistoryState,
@@ -71,10 +61,9 @@ import {
   type CharacterMode,
 } from "./preferences";
 import { TowerAppearancePanel } from "./appearance-panel";
-import {
-  TowerCharacterModeSwitch,
-  TowerGalleryButton,
-} from "./tower-mode-controls";
+import { TowerAgentScreenPreview } from "./tower-agent-screen-preview";
+import { TowerMobileControlsSheet } from "./tower-mobile-controls-sheet";
+import { TowerTopBar } from "./tower-top-bar";
 import type { Player } from "./pocket/album/seating";
 import { deskIdentity, findDesk, pendingFor, type Desk } from "./pocket/return";
 import PocketDialog from "./pocket/dialog";
@@ -118,6 +107,7 @@ type Panel =
   | { decisionId: string; roomId: string }
   | "energy"
   | "layout"
+  | "mobileControls"
   | null;
 interface Visit {
   stop: Stop | "checking";
@@ -205,6 +195,10 @@ function Headquarters({
     total: 0,
   });
   const [hiddenPins, setHiddenPins] = useState(0);
+  const [flyIn, setFlyIn] = useState<
+    { key: string; token: number } | undefined
+  >(undefined);
+  const flyInSeq = useRef(0);
   const [pendingInvalidation, setPendingInvalidation] = useState<{
     seq: number;
     actorId: string | null;
@@ -223,6 +217,7 @@ function Headquarters({
     pendingCanonical?: StudioSelectionHandoff;
   } | null>(null);
   const {
+    actorTelemetry,
     building,
     inbox,
     metrics,
@@ -696,6 +691,7 @@ function Headquarters({
     authoritativeProvisionalSlot,
     desk,
     historyState.studioCleared,
+    historyState.studioFlyIn,
     historyState.studioGen,
     location,
     location.hash,
@@ -926,6 +922,10 @@ function Headquarters({
               ...(provisionalOrigin ? { provisional: provisionalOrigin } : {}),
             },
       );
+      if (historyState.studioFlyIn || parsedHash.hasSelectionParams) {
+        flyInSeq.current += 1;
+        setFlyIn({ key: chosenSlot.key, token: flyInSeq.current });
+      }
       selectionStore?.set(canonical);
       const currentHash = parseStudioHash(location.hash);
       if (currentHash.view === "#tower") {
@@ -1024,6 +1024,7 @@ function Headquarters({
     fresh,
     handoffKey,
     historyState.studioCleared,
+    historyState.studioFlyIn,
     historyState.studioGen,
     location,
     location.hash,
@@ -1254,6 +1255,7 @@ function Headquarters({
       stowed,
       reduce,
       selected,
+      flyIn,
       controls: Array.from(
         surface.current?.querySelectorAll("[data-tower-overlay]") ?? [],
       ),
@@ -1276,6 +1278,7 @@ function Headquarters({
     zen,
     reduce,
     selected,
+    flyIn,
     figure,
     closeup,
     modal,
@@ -1533,183 +1536,38 @@ function Headquarters({
           );
         })}
       {!closeup && !approveOpen && !checking && (
-        <div
-          data-tower-overlay=""
-          className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-2 sm:p-4"
-        >
-          <div
-            className={
-              glass + " pointer-events-auto flex items-center gap-1 p-1"
-            }
-            aria-label={t(m.switchView)}
-          >
-            <span className={choice(true)}>3D</span>
-            <Link
-              className={pill}
-              onClick={() => syncSelection(activeTowerSelection)}
-              to={buildStudioUrl(location, "")}
-            >
-              2D
-            </Link>
-            <Link
-              className={pill}
-              onClick={(event) => {
-                if (isUnmodifiedPrimaryClick(event))
-                  syncSelection(activeTowerSelection);
-              }}
-              state={{
-                studioGen: selectionStore?.currentGen() ?? 0,
-                studioPreserveSelection: Boolean(
-                  activeTowerSelection.actorId || activeTowerSelection.roomId,
-                ),
-              }}
-              to={buildStudioUrl(location, "#canvas")}
-            >
-              {t(cm.canvasViewTab)}
-            </Link>
-            <div className="hidden items-center border-l border-border pl-1 xl:flex">
-              {(["auto", "loft", "tower"] as const).map((k) => (
-                <button
-                  type="button"
-                  key={k}
-                  aria-pressed={layout === k}
-                  className={choice(layout === k)}
-                  onClick={() => setLayout(k)}
-                >
-                  {t(m[k])}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className={pill + " xl:hidden"}
-              aria-label={t(m.building)}
-              aria-expanded={panel === "layout"}
-              onClick={() => toggle("layout")}
-            >
-              {t(m[layout])}
-            </button>
-            <TowerCharacterModeSwitch
-              characterMode={characterMode}
-              onChange={changeCharacterMode}
-            />
-          </div>
-          <div
-            className={
-              glass +
-              " pointer-events-auto flex max-w-full flex-wrap items-center p-1"
-            }
-          >
-            {approvalSlots.length > 0 && !visit && (
-              <button
-                type="button"
-                data-testid="tower-next-approval"
-                aria-label={`${t(m.nextApproval)} (${approvalSlots.length})`}
-                title={`${t(m.nextApproval)} (N)`}
-                className={
-                  pillBase +
-                  " border border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text) hover:opacity-90"
-                }
-                onClick={jumpNextApproval}
-              >
-                <span className="size-1.5 shrink-0 rounded-full bg-current" />
-                <span className="hidden sm:inline">{t(m.nextApproval)}</span>
-                <span className="tabular-nums">{approvalSlots.length}</span>
-                <kbd className="hidden rounded border border-current/25 px-1 text-xs sm:inline">
-                  N
-                </kbd>
-              </button>
-            )}
-            <TowerGalleryButton
-              onClick={() => travel("album", owner?.figure)}
-            />
-            <button
-              type="button"
-              className={choice(panel === "theme")}
-              aria-expanded={panel === "theme"}
-              onClick={() => toggle("theme")}
-            >
-              <Icon
-                icon={
-                  daylight === "night" || daylight === "dusk"
-                    ? Moon02Icon
-                    : Sun01Icon
-                }
-                size={15}
-              />
-              {t(m.theme)}
-            </button>
-            <button
-              type="button"
-              className={choice(panel === "perks")}
-              aria-expanded={panel === "perks"}
-              onClick={() => toggle("perks")}
-            >
-              {t(m.perks)}
-            </button>
-            <button
-              type="button"
-              title={t(m.camera)}
-              className={pill}
-              aria-pressed={perspective}
-              onClick={() => setPerspective(!perspective)}
-            >
-              {t(perspective ? m.cinema : m.iso)}
-            </button>
-            <button
-              type="button"
-              aria-label={t(m.reset)}
-              className={pill}
-              onClick={() => stage.current?.reset()}
-            >
-              <Icon icon={RefreshIcon} size={15} />
-            </button>
-            <button
-              type="button"
-              aria-label={t(zen ? m.exit : m.zen)}
-              className={pill}
-              onClick={() => setZen(!zen)}
-            >
-              <Icon icon={zen ? Minimize01Icon : Maximize01Icon} size={15} />
-            </button>
-          </div>
-          {!visit &&
-            ((loading.total > 0 && loading.loaded < loading.total) ||
-              hiddenPins > 0) && (
-              <div className="flex w-full flex-wrap items-center gap-1.5">
-                {loading.total > 0 && loading.loaded < loading.total && (
-                  <div
-                    data-testid="tower-loading-pill"
-                    role="status"
-                    aria-live="polite"
-                    className={
-                      glass +
-                      " flex items-center gap-2 px-3 py-1.5 text-xs font-medium tabular-nums"
-                    }
-                  >
-                    <span className="size-1.5 shrink-0 rounded-full bg-app-ink" />
-                    <span>
-                      {t(m.loadingModels, {
-                        loaded: loading.loaded,
-                        total: loading.total,
-                      })}
-                    </span>
-                  </div>
-                )}
-                {hiddenPins > 0 && (
-                  <div
-                    data-testid="tower-pin-overflow"
-                    className={
-                      glass +
-                      " px-2.5 py-1 text-xs font-medium tabular-nums text-app-muted"
-                    }
-                  >
-                    {t(m.moreAgents, { count: hiddenPins })}
-                  </div>
-                )}
-              </div>
-            )}
-        </div>
+        <TowerTopBar
+          activePanel={typeof panel === "string" ? panel : null}
+          approvalCount={approvalSlots.length}
+          canvasHref={buildStudioUrl(location, "#canvas")}
+          canvasState={{
+            studioGen: selectionStore?.currentGen() ?? 0,
+            studioPreserveSelection: Boolean(
+              activeTowerSelection.actorId || activeTowerSelection.roomId,
+            ),
+          }}
+          cardsHref={buildStudioUrl(location, "")}
+          characterMode={characterMode}
+          daylight={daylight}
+          hiddenPins={hiddenPins}
+          layout={layout}
+          loading={loading}
+          onBeforeSelectCanvas={() => syncSelection(activeTowerSelection)}
+          onBeforeSelectCards={() => syncSelection(activeTowerSelection)}
+          onCharacterModeChange={changeCharacterMode}
+          onJumpNextApproval={jumpNextApproval}
+          onLayoutChange={setLayout}
+          onOpenGallery={() => travel("album", owner?.figure)}
+          onResetCamera={() => stage.current?.reset()}
+          onTogglePanel={(nextPanel) => toggle(nextPanel)}
+          onTogglePerspective={() => setPerspective(!perspective)}
+          onToggleZen={() => setZen(!zen)}
+          perspective={perspective}
+          showApprovals={!visit}
+          showStatusPills={!visit}
+          towerHref={buildStudioUrl(location, "#tower")}
+          zen={zen}
+        />
       )}
       {!approveOpen && !popover && !closeup && !checking && (
         <nav
@@ -1717,13 +1575,15 @@ function Headquarters({
           aria-label={t(m.directory)}
           className={
             glass +
-            " absolute right-2 top-1/2 flex max-h-[60%] -translate-y-1/2 flex-col gap-1 overflow-y-auto p-1 sm:right-4"
+            " absolute right-2 top-[52%] flex max-h-[68%] -translate-y-1/2 flex-col gap-0.5 overflow-y-auto p-1 sm:right-4 sm:top-1/2 sm:max-h-[60%] sm:gap-1"
           }
         >
           <button
             type="button"
             aria-pressed={current.floor === null}
-            className={choice(current.floor === null)}
+            className={
+              choice(current.floor === null) + " px-2 py-1 sm:px-3 sm:py-2"
+            }
             onClick={() => stage.current?.reset()}
           >
             {t(m.all)}
@@ -1743,14 +1603,17 @@ function Headquarters({
             return (
               <div
                 key={floor}
-                className="flex shrink-0 flex-col items-stretch gap-1 border-t border-border pt-1"
+                className="flex shrink-0 flex-col items-stretch gap-0.5 border-t border-border pt-0.5 sm:gap-1 sm:pt-1"
               >
                 <button
                   type="button"
                   title={name}
                   aria-label={name}
                   aria-pressed={current.floor === floor && !current.room}
-                  className={choice(current.floor === floor && !current.room)}
+                  className={
+                    choice(current.floor === floor && !current.room) +
+                    " px-2 py-1 sm:px-3 sm:py-2"
+                  }
                   onClick={() => open({ floor, room: null })}
                 >
                   <span>
@@ -1779,12 +1642,12 @@ function Headquarters({
                     title={r.title}
                     className={
                       choice(current.room === r.id) +
-                      " min-h-10 max-w-28 sm:min-h-9 sm:max-w-36"
+                      " min-h-6 max-w-28 px-2 py-1 sm:min-h-9 sm:max-w-36 sm:px-3 sm:py-2"
                     }
                     onClick={() => open({ floor, room: r.id })}
                   >
                     <span
-                      className="size-3 shrink-0 rounded-full ring-1 ring-border sm:size-2"
+                      className="size-2 shrink-0 rounded-full ring-1 ring-border"
                       style={{ backgroundColor: statusColor(r.state) }}
                     />
                     <span className="hidden truncate sm:block">{r.title}</span>
@@ -1794,6 +1657,24 @@ function Headquarters({
             );
           })}
         </nav>
+      )}
+      {panel === "mobileControls" && !closeup && !approveOpen && !checking && (
+        <TowerMobileControlsSheet
+          characterMode={characterMode}
+          daylight={daylight}
+          layout={layout}
+          onCharacterModeChange={changeCharacterMode}
+          onClose={() => setPanel(null)}
+          onLayoutChange={setLayout}
+          onOpenGallery={() => travel("album", owner?.figure)}
+          onOpenPerks={() => setPanel("perks")}
+          onOpenTheme={() => setPanel("theme")}
+          onResetCamera={() => stage.current?.reset()}
+          onTogglePerspective={() => setPerspective(!perspective)}
+          onToggleZen={() => setZen(!zen)}
+          perspective={perspective}
+          zen={zen}
+        />
       )}
       {popover && (
         <aside
@@ -1923,8 +1804,17 @@ function Headquarters({
               >
                 <SeatName actor={actor} />
               </h2>
-              <p className="text-xs text-app-muted">
-                {t(stateMessage(actor.state))}
+              <p className="truncate text-xs text-app-muted">
+                <span>{t(stateMessage(actor.state))}</span>
+                {(() => {
+                  const roomTitle = rooms.get(actor.room)?.title;
+                  return roomTitle ? (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span>{roomTitle}</span>
+                    </>
+                  ) : null;
+                })()}
               </p>
             </div>
             {close}
@@ -1971,12 +1861,17 @@ function Headquarters({
                   )}
                 </div>
               )}
-              <canvas
-                aria-label={t(m.peek)}
-                ref={(el) => stage.current?.preview(el)}
-                width={256}
-                height={144}
-                className="hidden w-full rounded-xl sm:block"
+              <TowerAgentScreenPreview
+                activityLabel={actorTelemetry?.get(actor.id)?.activityLabel}
+                actor={actor}
+                contextOccupancyPct={
+                  actorTelemetry?.get(actor.id)?.contextOccupancyPct
+                }
+                contextWindow={actorTelemetry?.get(actor.id)?.contextWindow}
+                decisionTitle={decision?.card.title}
+                onCanvasRef={(el) => stage.current?.preview(el)}
+                roomTitle={rooms.get(actor.room)?.title}
+                simple={simple}
               />
               {owner && actor.siblings.length > 1 && (
                 <div

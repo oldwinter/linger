@@ -61,23 +61,59 @@ function pulse() {
   return ring;
 }
 
+function arrivalHalo() {
+  const ring = new T.Mesh(
+    new T.TorusGeometry(1, 0.032, 8, 48),
+    new T.MeshBasicMaterial({
+      color: "#67d8ef",
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+    }),
+  );
+  ring.rotation.x = Math.PI / 2;
+  ring.visible = false;
+  return ring;
+}
+
 export class DeskCues {
   readonly rings = [pulse(), pulse()];
+  readonly arrivalRing = arrivalHalo();
   private pair?: { keys: string[]; start: number };
+  private arrival?: { key: string; start: number };
   private bows = new Map<string, number>();
   private latest?: { time: number; slots: Slot[] };
   private baseline = -Infinity;
   private completed = new Map<string, number>();
   private fallbacks = new Set<T.Group>();
   get active() {
-    return this.bows.size > 0 || this.pair !== undefined;
+    return (
+      this.bows.size > 0 ||
+      this.pair !== undefined ||
+      this.arrival !== undefined
+    );
   }
   hasBow(key: string): boolean {
     return this.bows.has(key);
   }
+  /**
+   * Trigger a brief, self-settling floor halo around a targeted workstation
+   * when flying in from 2D Ops Canvas or 2D Cards. Auto-expires after 1100ms
+   * so PowerLoop returns cleanly to 0-FPS still sleep.
+   */
+  triggerArrival(key: string, now: number, reduce: boolean) {
+    if (reduce) {
+      this.arrival = undefined;
+      this.arrivalRing.visible = false;
+      return;
+    }
+    this.arrival = { key, start: now };
+  }
   clear() {
     this.bows.clear();
     this.pair = undefined;
+    this.arrival = undefined;
+    this.arrivalRing.visible = false;
     if (this.latest) this.baseline = this.latest.time;
   }
   // A completion can first be masked by running activity, then appear
@@ -226,5 +262,28 @@ export class DeskCues {
       ring.material.opacity = 0.9 * Math.sin(Math.PI * u);
     });
     if (pair && now - pair.start > 990) this.pair = undefined;
+
+    this.arrivalRing.visible = false;
+    const arrival = this.arrival;
+    if (arrival) {
+      const u = (now - arrival.start) / 1100;
+      if (u >= 1 || close) {
+        this.arrival = undefined;
+      } else if (u >= 0) {
+        const seat = crew.people.get(arrival.key)?.slot;
+        if (seat) {
+          const eased = 1 - (1 - u) ** 3;
+          this.arrivalRing.visible = true;
+          this.arrivalRing.position.set(
+            seat.x,
+            elevation(seat.floor) + 0.09,
+            seat.z + 0.25,
+          );
+          this.arrivalRing.scale.setScalar(0.68 + 0.72 * eased);
+          this.arrivalRing.material.opacity =
+            0.78 * Math.sin(Math.PI * u) * (1 - u * 0.25);
+        }
+      }
+    }
   }
 }

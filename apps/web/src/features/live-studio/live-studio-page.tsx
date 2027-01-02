@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Link, useLocation, useParams } from "react-router";
+import { useLocation, useParams } from "react-router";
 
 import { useTheme } from "@/app/theme";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -20,6 +20,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { LazyStudioApprovalDrawer } from "./lazy-studio-approval-drawer";
 import { StudioStageKeepaliveProvider } from "./studio-stage-keepalive";
+import { StudioViewSwitcher } from "./studio-view-switcher";
 import { liveStudioMessages as m } from "./live-studio.messages";
 import { liveStudioSnapshotQueryKey } from "./queries";
 import {
@@ -68,24 +69,17 @@ function TowerLoadingFallback({
       data-testid="agent-tower-loading-skeleton"
       role="status"
     >
-      <div className="absolute left-4 top-4 flex items-center gap-1 rounded-2xl border border-border bg-app-surface/75 p-1 text-app-ink shadow-lg backdrop-blur-md">
-        <span className="inline-flex items-center rounded-full bg-app-ink px-3 py-2 text-xs font-medium text-app-surface">
-          3D
-        </span>
-        <Link
-          aria-label={"2D · " + title}
-          className="inline-flex items-center rounded-full px-3 py-2 text-xs font-medium text-app-ink hover:bg-app-hover"
-          to={pathname}
-        >
-          2D
-        </Link>
-        <Link
-          className="inline-flex items-center rounded-full px-3 py-2 text-xs font-medium text-app-ink hover:bg-app-hover"
-          to={canvasUrl}
-        >
-          {canvasLabel}
-        </Link>
-      </div>
+      <StudioViewSwitcher
+        activeView="tower"
+        canvasHref={canvasUrl}
+        canvasLabel={canvasLabel}
+        cardsAriaLabel={"2D · " + title}
+        cardsHref={pathname}
+        className="absolute left-4 top-4"
+        testId="tower-loading-view-switcher"
+        towerHref={pathname}
+        variant="glass"
+      />
 
       <div className="flex w-full max-w-md flex-col gap-3 rounded-2xl border border-border bg-app-surface/75 p-5 shadow-lg backdrop-blur-md">
         <div className="flex items-center justify-between gap-3">
@@ -134,25 +128,18 @@ function OpsCanvasLoadingFallback({
       data-testid="ops-canvas-loading-skeleton"
       role="status"
     >
-      <div className="absolute left-4 top-3 flex items-center gap-1 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-sm">
-        <Link
-          aria-label={"2D · " + title}
-          className="inline-flex items-center rounded-full px-3 py-1.5 text-xs font-medium text-app-ink hover:bg-app-hover"
-          to={pathname}
-        >
-          2D
-        </Link>
-        <span className="inline-flex items-center rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">
-          {canvasLabel}
-        </span>
-        <Link
-          aria-label={"3D · " + title}
-          className="inline-flex items-center rounded-full px-3 py-1.5 text-xs font-medium text-app-ink hover:bg-app-hover"
-          to={towerUrl}
-        >
-          3D
-        </Link>
-      </div>
+      <StudioViewSwitcher
+        activeView="canvas"
+        canvasHref={pathname}
+        canvasLabel={canvasLabel}
+        cardsAriaLabel={"2D · " + title}
+        cardsHref={pathname}
+        className="absolute left-4 top-3"
+        testId="ops-canvas-loading-view-switcher"
+        towerAriaLabel={"3D · " + title}
+        towerHref={towerUrl}
+        variant="surface"
+      />
 
       <div className="flex w-full max-w-lg flex-col gap-3 rounded-2xl border border-border bg-app-surface/90 p-5 shadow-sm">
         <div className="flex items-center justify-between gap-3">

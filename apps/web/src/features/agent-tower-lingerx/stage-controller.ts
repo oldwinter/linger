@@ -11,15 +11,22 @@ import {
 } from "./environment";
 import { Effects, type Perk } from "./fx";
 import { disposeTree } from "./geometry";
+import { HandoffArcs } from "./handoff-arcs";
 import { Models } from "./models";
 import type { Bounds } from "./nameplates";
 import { PinOverlay } from "./pin-overlay";
 import type { Plan } from "./plan";
 import type { CharacterMode } from "./preferences";
-import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { Resonance } from "./resonance";
 import { PowerLoop } from "./power";
 import { Screens } from "./screens";
+import {
+  litWindows,
+  nextApprovalKey,
+  planVisualSignature,
+  resetKey,
+} from "./stage-shortcuts";
+export { nextApprovalKey, resetKey };
 import { buildTower, elevation, label, statusColor } from "./tower-builder";
 import {
   acquireSharedFigureCache,
@@ -49,6 +56,7 @@ export interface SceneInput {
   characterMode?: CharacterMode;
   stowed?: ReadonlySet<string>;
   controls?: Element[];
+  flyIn?: { key: string; token: number };
   pocket?: {
     figure?: string;
     closeup?: "desk" | "cabinet";
@@ -87,58 +95,6 @@ interface CachedRect {
   top: number;
   width: number;
   height: number;
-}
-function editable(el: EventTarget | null) {
-  return (
-    el instanceof HTMLElement &&
-    (el.isContentEditable ||
-      el.closest(
-        'input,textarea,select,[contenteditable]:not([contenteditable="false"])',
-      ))
-  );
-}
-export function resetKey(e: KeyboardEvent) {
-  return (
-    e.key === "0" &&
-    !e.defaultPrevented &&
-    !e.metaKey &&
-    !e.ctrlKey &&
-    !e.shiftKey &&
-    !e.altKey &&
-    !e.isComposing &&
-    !editable(e.target) &&
-    !editable(document.activeElement) &&
-    !hasOpenModalDialog()
-  );
-}
-export function nextApprovalKey(e: KeyboardEvent) {
-  return (
-    (e.key === "n" || e.key === "N") &&
-    !e.defaultPrevented &&
-    !e.metaKey &&
-    !e.ctrlKey &&
-    !e.shiftKey &&
-    !e.altKey &&
-    !e.isComposing &&
-    !editable(e.target) &&
-    !editable(document.activeElement) &&
-    !hasOpenModalDialog()
-  );
-}
-function litWindows(day: Day) {
-  return day === "night" || day === "dusk";
-}
-function planVisualSignature(plan: Plan): string {
-  let out = "";
-  for (let i = 0; i < plan.slots.length; i++) {
-    const s = plan.slots[i]!;
-    out += `${s.key}:${s.state}:${s.decision ?? ""}:${s.figure ?? ""}:${s.outfit}|`;
-  }
-  for (let i = 0; i < plan.suites.length; i++) {
-    const suite = plan.suites[i]!;
-    out += `r:${suite.id}:${suite.title}:${suite.state}|`;
-  }
-  return out;
 }
 type Hit =
   | { kind: "pocket"; target: PocketTarget }
@@ -184,8 +140,11 @@ export class AgentTowerStageController {
   private hover: string | null = null;
   private lastSlotSig = "";
   private links = new T.Group();
+  private handoffArcs = new HandoffArcs();
   private connected?: string;
   private arcs = new Map<string, Resonance>();
+  private lastFlyInToken = 0;
+  private pendingFlyInKey: string | null = null;
   private lost = false;
   private recovery?: number;
   private shadowDirty = true;
@@ -203,6 +162,7 @@ export class AgentTowerStageController {
     kind: "desk",
     center: this.scratchDetailCenter,
   };
+  private scratchHeadBox = new T.Box3();
   private scratchSphere = new T.Sphere(new T.Vector3(), 0.56);
   private scratchHitPoint = new T.Vector3();
   private scratchFrustum = new T.Frustum();
@@ -218,6 +178,7 @@ export class AgentTowerStageController {
     floorVisible: this.crewFloorVisible,
     isBowing: this.crewIsBowing,
     cameraPosition: undefined as T.Vector3 | undefined,
+    allowWander: true,
   };
 
   private power = new PowerLoop((time) => {
@@ -292,7 +253,9 @@ export class AgentTowerStageController {
         this.sun,
         this.sun.target,
         this.links,
+        this.handoffArcs.group,
         ...this.cues.rings,
+        this.cues.arrivalRing,
       );
       const canvas = renderer.domElement;
       canvas.className = "block h-full w-full touch-none";
@@ -332,7 +295,24 @@ export class AgentTowerStageController {
       this.warmupUsesIdle = false;
       if (this.closed || this.parked || this.lost || !this.renderer) return;
       this.shadersWarmed = true;
-      this.backdrop.warmup(this.renderer, this.scene, this.camera.current);
+      const display = this.world?.display;
+      const detachStand = display && !display.root.parent ? display : undefined;
+      if (detachStand) {
+        detachStand.root.position.set(0, -200, 0);
+        detachStand.root.visible = true;
+        detachStand.stand.visible = true;
+        this.scene.add(detachStand.root);
+      }
+      try {
+        this.backdrop.warmup(this.renderer, this.scene, this.camera.current);
+      } finally {
+        if (detachStand) {
+          detachStand.root.removeFromParent();
+          detachStand.root.visible = false;
+          detachStand.stand.visible = false;
+          detachStand.root.position.set(0, 0, 0);
+        }
+      }
     };
     if (typeof window.requestIdleCallback === "function") {
       this.warmupUsesIdle = true;
@@ -429,12 +409,16 @@ export class AgentTowerStageController {
     this.measure();
   }
 
+  private isGlContextLost(): boolean {
+    return Boolean(this.renderer?.getContext?.().isContextLost?.());
+  }
+
   /**
    * Whether this stage holds a healthy WebGL2 context eligible to park across
    * in-studio view switches. Closed or context-lost controllers must be disposed.
    */
   canPark(): boolean {
-    return !this.closed && !this.lost;
+    return !this.closed && !this.lost && !this.isGlContextLost();
   }
 
   /**
@@ -470,7 +454,10 @@ export class AgentTowerStageController {
    * stage was disposed or lost its WebGL context so callers create a fresh one.
    */
   attach(newHost: HTMLDivElement, newEvents: Events): boolean {
-    if (this.closed || this.lost) return false;
+    if (this.closed || this.lost || this.isGlContextLost()) {
+      if (this.isGlContextLost()) this.lost = true;
+      return false;
+    }
     this.parked = false;
     this.host = newHost;
     this.events = newEvents;
@@ -604,8 +591,26 @@ export class AgentTowerStageController {
       if (prevNight !== nextNight) this.nightDirty = true;
     }
     this.camera.perspective = input.perspective;
+    const flyInRequested =
+      Boolean(input.flyIn?.key) && input.flyIn!.token !== this.lastFlyInToken;
+    if (flyInRequested) {
+      this.lastFlyInToken = input.flyIn!.token;
+      if (!input.reduce) {
+        if (input.focus.floor !== null) {
+          const aspect =
+            this.width > 0 && this.height > 0
+              ? this.width / this.height
+              : 16 / 9;
+          this.camera.seedOverview(input.plan, aspect);
+        }
+        this.pendingFlyInKey = input.flyIn!.key;
+      } else {
+        this.pendingFlyInKey = null;
+      }
+    }
     const focusChanged =
       changed ||
+      flyInRequested ||
       old?.focus.room !== input.focus.room ||
       old?.focus.floor !== input.focus.floor;
     if (focusChanged) {
@@ -633,10 +638,13 @@ export class AgentTowerStageController {
       old?.pocket?.closeup !== input.pocket?.closeup ||
       old?.pocket?.figure !== input.pocket?.figure ||
       old?.day !== input.day ||
-      old?.quota !== input.quota;
+      old?.quota !== input.quota ||
+      old?.reduce !== input.reduce;
     this.power.invalidate(input.reduce);
     if (urgentVisualChange) {
-      if (slotStateChanged && !input.reduce) {
+      if (flyInRequested && !input.reduce) {
+        this.power.interact(1400);
+      } else if (slotStateChanged && !input.reduce) {
         // Keep the loop live briefly so pose slerps and chair turns converge.
         this.power.interact(1200);
       } else {
@@ -1001,14 +1009,29 @@ export class AgentTowerStageController {
         .copy(tower.cabinet.root.position)
         .add(this.scratchCenter.set(0, 0.41, 0));
       this.scratchDetail.kind = "cabinet";
+      this.scratchDetail.headTop = undefined;
       this.detail = this.scratchDetail;
     } else if (desk) {
-      this.scratchDetailCenter.set(
-        desk.x + 0.03,
-        elevation(desk.floor) + 1.62,
-        desk.z + 0.46,
-      );
+      const floorY = elevation(desk.floor);
+      this.scratchDetailCenter.set(desk.x + 0.03, floorY + 1.62, desk.z + 0.46);
       this.scratchDetail.kind = "desk";
+      const deskPerson = selected ? crew.people.get(selected) : undefined;
+      const actorMesh =
+        deskPerson?.body?.pivot ??
+        deskPerson?.figurePivot ??
+        deskPerson?.fallback;
+      let headTop = floorY + 2.52;
+      if (actorMesh) {
+        actorMesh.updateMatrixWorld(true);
+        this.scratchHeadBox.setFromObject(actorMesh);
+        if (
+          !this.scratchHeadBox.isEmpty() &&
+          Number.isFinite(this.scratchHeadBox.max.y)
+        ) {
+          headTop = Math.max(headTop, this.scratchHeadBox.max.y);
+        }
+      }
+      this.scratchDetail.headTop = headTop;
       this.detail = this.scratchDetail;
     } else {
       this.detail = undefined;
@@ -1123,8 +1146,10 @@ export class AgentTowerStageController {
       floor === null || tower.lift.position.y <= elevation(floor);
     if (tower.energy) {
       tower.energy.dial.rotation.z = -t * 0.3;
+      const energyColor = online ? "#52ffdd" : "#e6a75b";
+      tower.energy.dial.material.color.set(energyColor);
       for (const lamp of tower.energy.lamps)
-        lamp.material.color.set(online ? "#52ffdd" : "#e6a75b");
+        lamp.material.color.set(energyColor);
     }
     for (const [id, sign] of tower.signs) {
       sign.visible = !detail;
@@ -1167,6 +1192,7 @@ export class AgentTowerStageController {
     this.scratchCrewOptions.detail = !!detail;
     this.scratchCrewOptions.onlyKey = detail ? (desk ? selected : "") : null;
     this.scratchCrewOptions.cameraPosition = c.position;
+    this.scratchCrewOptions.allowWander = !this.power.isPassive(now);
     const walking = crew.tick(
       t,
       dt,
@@ -1177,6 +1203,11 @@ export class AgentTowerStageController {
       reduce,
       this.scratchCrewOptions,
     );
+    if (this.pendingFlyInKey) {
+      const flyKey = this.pendingFlyInKey;
+      this.pendingFlyInKey = null;
+      this.cues.triggerArrival(flyKey, now, reduce);
+    }
     this.cues.tick(now, crew, c, !!detail);
     const moving = walking || peeling;
     // Always capture the final resting pose, even inside the motion throttle.
@@ -1204,7 +1235,16 @@ export class AgentTowerStageController {
       }
     }
     this.power.setBusy(busy, !hasActiveAlerts);
-    this.tether(detail ? null : (this.hover ?? selected));
+    const spotlightKey = detail ? null : (this.hover ?? selected);
+    this.tether(spotlightKey);
+    this.handoffArcs.sync(
+      plan.handoffs,
+      crew.people,
+      spotlightKey,
+      !detail,
+      t,
+      reduce,
+    );
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
     if (!detail && this.pinOverlay.size) {
@@ -1217,6 +1257,7 @@ export class AgentTowerStageController {
         this.width,
         this.height,
         this.host.ownerDocument,
+        tower.signs,
       );
     } else {
       this.pinOverlay.resetOverflow();
@@ -1291,6 +1332,7 @@ export class AgentTowerStageController {
     disposeTree(w.root);
     this.world = undefined;
     this.clearLinks();
+    this.handoffArcs.clear();
     this.connected = undefined;
     this.hover = null;
     this.events.loading?.({ loaded: 0, total: 0 });
@@ -1307,6 +1349,7 @@ export class AgentTowerStageController {
     this.observer?.disconnect();
     this.resize?.disconnect();
     this.clearWorld();
+    this.handoffArcs.dispose();
     this.drainPendingCleanup();
     this.backdrop.dispose();
     this.models.dispose();

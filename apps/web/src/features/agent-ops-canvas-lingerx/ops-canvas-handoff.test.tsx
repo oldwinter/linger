@@ -1371,6 +1371,7 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
     expect(layoutGroupCounts).toEqual([2, 3]);
 
     // 4. Rapid synchronous double-clicks on submitQueueAfter fire strictly 1 POST + handle { rule: null }
+    fireEvent.click(screen.getByTestId("ops-canvas-conflict-toggle"));
     const conflictQueueBtn = screen.getByTestId(
       "ops-canvas-conflict-queue-conf-null-test",
     );

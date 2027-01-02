@@ -691,14 +691,14 @@ export function StudioTimelapsePanel({
         </div>
       ) : effectiveData ? (
         <div className="mt-4 space-y-4">
-          {/* Deep warm cinema frame viewport (prevents white-paper washout in Town Light) */}
+          {/* Adaptive Town Light / Town Dark timelapse frame viewport */}
           <div className="live-studio-timelapse-stage flex justify-center">
             <canvas
               aria-label={t(m.timelapseCanvasAria)}
               className={`live-studio-timelapse-canvas block ${
                 aspectRatio === "9:16"
                   ? "max-h-[480px] w-auto max-w-full"
-                  : "h-auto w-full max-w-[780px]"
+                  : "h-auto w-full"
               }`}
               data-aspect-ratio={aspectRatio}
               data-redacted={redact ? "true" : "false"}
@@ -820,19 +820,26 @@ export function StudioTimelapsePanel({
             ) : null}
           </div>
 
-          {/* Zero-value-safe summary achievement watermark bar */}
-          {metrics.length > 0 ? (
-            <div
-              className="flex flex-wrap items-center gap-2"
-              data-testid="timelapse-metrics-bar"
-            >
-              {metrics.map((metric) => (
-                <StatusPill key={metric.id} tone="neutral">
-                  <span className="tabular-nums">{metric.text}</span>
-                </StatusPill>
-              ))}
-            </div>
-          ) : null}
+          {/* Zero-value-safe achievement pill bar (deduplicated against KPI cards above) */}
+          {(() => {
+            const pillMetrics = metrics.filter(
+              (metric) =>
+                !(metric.id === "tokens_processed" && tokensProcessed > 0) &&
+                !(metric.id === "local_savings_usd" && localSavingsUsd > 0),
+            );
+            return pillMetrics.length > 0 ? (
+              <div
+                className="flex flex-wrap items-center gap-2"
+                data-testid="timelapse-metrics-bar"
+              >
+                {pillMetrics.map((metric) => (
+                  <StatusPill key={metric.id} tone="neutral">
+                    <span className="tabular-nums">{metric.text}</span>
+                  </StatusPill>
+                ))}
+              </div>
+            ) : null;
+          })()}
 
           {/* Export toolbar with two-stage GIF progress & silent note */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">

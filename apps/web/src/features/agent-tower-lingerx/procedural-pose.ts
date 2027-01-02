@@ -4,7 +4,7 @@ import type { FigureBounds } from "./pocket/figure-model";
 
 export type ProceduralAction = Action;
 
-export const DEFAULT_SEATED_FIGURE_HEIGHT = 1.28;
+export const DEFAULT_SEATED_FIGURE_HEIGHT = 1.44;
 export const DEFAULT_STANDING_FIGURE_HEIGHT = 1.68;
 export const DEFAULT_CHAIR_SEAT_Y = 0.8;
 const SEATED_Z_OFFSET = 0.02;

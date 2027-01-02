@@ -5,7 +5,7 @@ import type { CharacterMode } from "./preferences";
 import { m } from "./tower.messages";
 
 const pillBase =
-  "inline-flex shrink-0 items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring";
+  "inline-flex shrink-0 items-center justify-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring";
 const pill = pillBase + " hover:bg-app-hover";
 const choice = (active: boolean) =>
   active ? pillBase + " bg-app-ink text-app-surface" : pill;
@@ -23,7 +23,7 @@ export function TowerCharacterModeSwitch({
       role="group"
       aria-label={t(m.characterMode)}
       data-testid="tower-character-mode"
-      className="flex items-center border-l border-border pl-1"
+      className="flex items-center gap-0.5"
     >
       <button
         type="button"

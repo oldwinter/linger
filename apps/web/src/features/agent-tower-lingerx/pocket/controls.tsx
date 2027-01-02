@@ -27,11 +27,23 @@ const quiet = button + " hover:bg-app-hover";
 const primary = button + " bg-app-ink text-app-surface hover:opacity-90";
 
 export function SeatName({ actor }: { actor: Slot }) {
-  // Keep the current seat number readable even when a long nickname elides.
+  const suffix = actor.label.slice(actor.name.length);
+  const cloneMatch = /^'(\d+)$/.exec(suffix);
+  // Keep clone index cleanly readable as a subtle pill badge when an Agent
+  // appears across multiple rooms, even when a long nickname elides.
   return (
-    <span className="inline-flex min-w-0 max-w-full items-center">
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1">
       <span className="truncate">{actor.name}</span>
-      <span className="shrink-0">{actor.label.slice(actor.name.length)}</span>
+      {cloneMatch ? (
+        <span
+          className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full border border-current/25 bg-current/10 px-1 text-[10px] font-semibold leading-none tabular-nums opacity-85"
+          data-clone-index={cloneMatch[1]}
+        >
+          {cloneMatch[1]}
+        </span>
+      ) : suffix ? (
+        <span className="shrink-0">{suffix}</span>
+      ) : null}
     </span>
   );
 }

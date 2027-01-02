@@ -13,6 +13,7 @@ import { Link, useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { StudioViewSwitcher } from "@/features/live-studio/studio-view-switcher";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 
@@ -772,29 +773,20 @@ export function OpsCanvasMobileOutline({
           ) : null}
         </div>
 
-        <nav
-          aria-label={t(m.switchViewAria)}
-          className="inline-flex w-fit items-center gap-1 rounded-full border border-border bg-app-surface p-1"
-        >
-          <Link
-            className="rounded-full px-3 py-1 text-xs font-medium text-app-ink hover:bg-app-hover"
-            to={location.pathname}
-          >
-            {t(m.view2d)}
-          </Link>
-          <span
-            aria-current="page"
-            className="rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground"
-          >
-            {t(cm.canvasViewTab)}
-          </span>
-          <Link
-            className="rounded-full px-3 py-1 text-xs font-medium text-app-ink hover:bg-app-hover"
-            to="#tower"
-          >
-            {t(m.view3d)}
-          </Link>
-        </nav>
+        <StudioViewSwitcher
+          activeView="canvas"
+          ariaLabel={t(m.switchViewAria)}
+          canvasHref={location.pathname}
+          canvasLabel={t(cm.canvasViewTab)}
+          cardsHref={location.pathname}
+          className="w-fit"
+          compact
+          testId="ops-canvas-mobile-view-switcher"
+          towerHref="#tower"
+          variant="surface"
+          view2dLabel={t(m.view2d)}
+          view3dLabel={t(m.view3d)}
+        />
       </header>
 
       {actionError ? (

@@ -2134,4 +2134,132 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
       controller.dispose();
     }
   });
+
+  it("refuses attach() when WebGL context is silently lost while parked (PR1 R2 P2-1)", () => {
+    const controller = new AgentTowerStageController(host, events);
+    const host2 = document.createElement("div");
+    Object.defineProperties(host2, {
+      clientWidth: { configurable: true, value: 1120 },
+      clientHeight: { configurable: true, value: 800 },
+    });
+    try {
+      controller.updateScene(scene);
+      vi.advanceTimersByTime(32);
+      controller.park();
+      // Simulate silent GPU TDR while parked (webglcontextlost listener aborted by park()).
+      const renderer = (
+        controller as unknown as {
+          renderer?: { getContext?: () => { isContextLost?: () => boolean } };
+        }
+      ).renderer;
+      renderer!.getContext = () => ({ isContextLost: () => true });
+
+      expect(controller.canPark()).toBe(false);
+      expect(controller.attach(host2, events)).toBe(false);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("renders 3D cross-Agent handoff arcs, uses static dashed lines in reduced-motion, and still settles calm scenes to 0-FPS still (B4)", () => {
+    const handoffPlan = plan(
+      {
+        people: [
+          { id: "a", name: "Ada", outfit: "codex" },
+          { id: "b", name: "Bob", outfit: "claude" },
+        ],
+        home: "Studio",
+        rooms: [
+          { id: "r0", title: "Lab", state: "working", members: ["a", "b"] },
+        ],
+        signals: [
+          { actor: "a", room: "r0", state: "working" },
+          { actor: "b", room: "r0", state: "working" },
+        ],
+        handoffs: [
+          {
+            fromActor: "a",
+            toActor: "b",
+            room: "r0",
+            kind: "recent_handoff",
+          },
+        ],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({
+        ...scene,
+        plan: handoffPlan,
+        reduce: false,
+      });
+      vi.advanceTimersByTime(32);
+      const renderedScene = gpu.render.mock.calls.at(-1)?.[0] as T.Scene;
+      const hasDashedLine = () => {
+        let found = false;
+        renderedScene.traverse((obj) => {
+          if (obj instanceof T.Line && obj.visible) found = true;
+        });
+        return found;
+      };
+      expect(hasDashedLine()).toBe(false);
+
+      // Calm alert-free scene with active handoff arcs must still drop to 0-FPS still!
+      vi.advanceTimersByTime(10_500);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(gpu.render).not.toHaveBeenCalled();
+
+      // Reduced-motion switches handoff arcs to static dashed line with 0 moving orbs.
+      controller.updateScene({
+        ...scene,
+        plan: handoffPlan,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(hasDashedLine()).toBe(true);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("executes smooth fly-in + self-settling arrival halo and returns cleanly to 0-FPS still (B1)", () => {
+    const targetPlan = plan(
+      {
+        people: [
+          { id: "a", name: "Ada", outfit: "codex" },
+          { id: "b", name: "Bob", outfit: "claude" },
+        ],
+        home: "Studio",
+        rooms: [
+          { id: "r0", title: "Lab", state: "working", members: ["a"] },
+          { id: "r1", title: "Design", state: "idle", members: ["b"] },
+        ],
+        signals: [{ actor: "a", room: "r0", state: "working" }],
+      },
+      "tower",
+    );
+    const slot = targetPlan.slots.find((s) => s.id === "a")!;
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({
+        ...scene,
+        plan: targetPlan,
+        focus: { floor: slot.floor, room: slot.room },
+        selected: slot.key,
+        flyIn: { key: slot.key, token: 1 },
+        reduce: false,
+      });
+      vi.advanceTimersByTime(60);
+      expect(gpu.render).toHaveBeenCalled();
+      // Arrival halo expires at 1100ms and calm scene returns cleanly to 0-FPS still.
+      vi.advanceTimersByTime(11_000);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(gpu.render).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
 });

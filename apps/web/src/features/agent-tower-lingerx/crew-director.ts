@@ -14,7 +14,7 @@ import {
 import { type FigureCache, type FigureInstance } from "./pocket/figure-model";
 import { figureUrl } from "./pocket/figures";
 import { elevation, statusColor, type buildTower } from "./tower-builder";
-import type { Screens } from "./screens";
+import { channelForState, type Screens } from "./screens";
 import type { Perk } from "./fx";
 
 type Tower = ReturnType<typeof buildTower>;
@@ -446,14 +446,7 @@ export class Crew {
       const desk = this.tower.desks.get(slot.key);
       if (desk) {
         desk.setLamp(statusColor(slot.state), 1);
-        person.channel =
-          slot.state === "needs_you"
-            ? 4
-            : slot.state === "error"
-              ? 10
-              : slot.state === "working"
-                ? desk.index % 4
-                : 5 + (desk.index % 6);
+        person.channel = channelForState(slot.state, desk.index);
         desk.setChannel(person.channel);
       }
 
@@ -612,6 +605,7 @@ export class Crew {
       floorVisible?: (floor: number) => boolean;
       isBowing?: (key: string) => boolean;
       cameraPosition?: T.Vector3;
+      allowWander?: boolean;
     },
   ) {
     let i = 0;
@@ -622,6 +616,7 @@ export class Crew {
     const frustum = options?.frustum;
     const floorVisible = options?.floorVisible;
     const cameraPosition = options?.cameraPosition;
+    const allowWander = options?.allowWander ?? true;
     const selectedPerson = selected ? this.people.get(selected) : undefined;
     const hoverPerson = hover ? this.people.get(hover) : undefined;
     const activeSiblings = this.scratchActiveSiblings;
@@ -653,7 +648,7 @@ export class Crew {
       p.elapsed = away ? p.elapsed + dt : 0;
       let action: Action = s.state;
       const chair = desk.chair;
-      if (!p.path && away && p.elapsed > 8 && !this.passenger) {
+      if (!p.path && away && allowWander && p.elapsed > 8 && !this.passenger) {
         p.path = route(s, this.plan, this.journey++);
         p.step = 1;
         p.pause = 0.85;

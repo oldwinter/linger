@@ -240,7 +240,7 @@ it("uses live raycast callbacks, suspends the tower, and returns to the original
       figure: "beat_12",
       suspended: false,
     });
-    expect(within(card).getByRole("heading")).toHaveTextContent("Nova'2");
+    expect(within(card).getByRole("heading")).toHaveAccessibleName("Nova'2");
     expect(within(card).getByRole("link")).toHaveAttribute(
       "href",
       "/t/north/rooms/launch/chat",
@@ -299,7 +299,7 @@ it("ignores a resolved callback from an earlier drawer instance during another r
     act(() => resolved[1]!());
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
     click("Nova'1 · launch");
     click("Handle now");
     click("Save and leave");
@@ -393,7 +393,7 @@ it("does not pull the visitor back after they cancel a slow return", async () =>
     await act(async () => finish(true));
     expect(
       within(screen.getByTestId("tower-card")).getByRole("heading"),
-    ).toHaveTextContent("Nova'2");
+    ).toHaveAccessibleName("Nova'2");
   } finally {
     unmount();
   }

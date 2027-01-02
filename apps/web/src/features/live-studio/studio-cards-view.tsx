@@ -34,6 +34,7 @@ import {
   type StudioSelectionStore,
 } from "./studio-hash";
 import { StudioMicroOffice } from "./studio-micro-office";
+import { StudioViewSwitcher } from "./studio-view-switcher";
 import {
   type StudioTimelapseHandle,
   StudioTimelapsePanel,
@@ -227,59 +228,61 @@ export default function StudioCardsView({
       data-testid="live-studio-page"
     >
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
-        {/* Page header */}
-        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
+        {/* Page header with unified top-left spatial view switcher */}
+        <header className="flex flex-col gap-3 border-b border-border pb-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <StudioViewSwitcher
+              activeView="cards"
+              ariaLabel={t(m.pageTitle)}
+              canvasAriaLabel={t(cm.canvasEntryAria)}
+              canvasHref={buildStudioUrl(location, "#canvas")}
+              canvasLabel={t(cm.canvasViewTab)}
+              canvasState={{
+                studioGen: selectionStore.currentGen(),
+                studioPreserveSelection: Boolean(
+                  viewHandoff.actorId || viewHandoff.roomId,
+                ),
+              }}
+              cardsHref={buildStudioUrl(location, "")}
+              onBeforeSelectCanvas={(event) => {
+                if (isUnmodifiedPrimaryClick(event)) {
+                  onSelectionChange(viewHandoff);
+                }
+              }}
+              onBeforeSelectTower={() => onSelectionChange(viewHandoff)}
+              testId="cards-view-switcher"
+              towerAriaLabel={"3D · " + t(m.pageTitle)}
+              towerHref={buildStudioUrl(location, buildTowerHash(viewHandoff))}
+              towerState={{
+                studioFlyIn: Boolean(viewHandoff.actorId || viewHandoff.roomId),
+                studioGen: selectionStore.currentGen(),
+              }}
+              variant="surface"
+            />
+            <Button
+              data-voice-risk="confirm"
+              loading={snapshotQuery.isFetching}
+              onClick={() => {
+                void snapshotQuery.refetch();
+                void timelapseQuery.refetch();
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              <span>
+                {snapshotQuery.isFetching
+                  ? t(m.refreshingSnapshot)
+                  : t(m.refreshSnapshot)}
+              </span>
+            </Button>
+          </div>
           <div>
             <h1 className="text-2xl font-medium tracking-tight text-app-ink">
               {t(m.pageTitle)}
             </h1>
-            <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
+            <p className="mt-1 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
           </div>
-
-          <Link
-            aria-label={t(cm.canvasEntryAria)}
-            className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
-            onClick={(event) => {
-              if (isUnmodifiedPrimaryClick(event)) {
-                onSelectionChange(viewHandoff);
-              }
-            }}
-            state={{
-              studioGen: selectionStore.currentGen(),
-              studioPreserveSelection: Boolean(
-                viewHandoff.actorId || viewHandoff.roomId,
-              ),
-            }}
-            to={buildStudioUrl(location, "#canvas")}
-          >
-            {t(cm.canvasViewTab)}
-          </Link>
-          <Link
-            aria-label={"3D · " + t(m.pageTitle)}
-            className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
-            onClick={() => onSelectionChange(viewHandoff)}
-            state={{ studioGen: selectionStore.currentGen() }}
-            to={buildStudioUrl(location, buildTowerHash(viewHandoff))}
-          >
-            3D
-          </Link>
-          <Button
-            data-voice-risk="confirm"
-            loading={snapshotQuery.isFetching}
-            onClick={() => {
-              void snapshotQuery.refetch();
-              void timelapseQuery.refetch();
-            }}
-            size="compact"
-            tone="secondary"
-          >
-            <Icon icon={RefreshIcon} size={14} />
-            <span>
-              {snapshotQuery.isFetching
-                ? t(m.refreshingSnapshot)
-                : t(m.refreshSnapshot)}
-            </span>
-          </Button>
         </header>
 
         {/* Dismissible morning overnight timelapse banner */}

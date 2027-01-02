@@ -29,10 +29,18 @@ export interface Signal {
   active?: boolean;
   completedAt?: string;
 }
+export interface HandoffLink {
+  fromActor: string;
+  toActor: string;
+  room?: string;
+  kind: "recent_handoff" | "protocol";
+  occurredAt?: string;
+}
 export interface Input {
   people: Person[];
   rooms: Room[];
   signals: Signal[];
+  handoffs?: HandoffLink[];
   home: string;
   snapshotAt?: string;
   multiDecisionWorkIds?: ReadonlySet<string>;
@@ -65,6 +73,7 @@ export interface Suite {
 export interface Plan {
   suites: Suite[];
   slots: Slot[];
+  handoffs?: HandoffLink[];
   width: number;
   depth: number;
   roof: number;
@@ -287,6 +296,7 @@ export function plan(input: Input, layout: Layout): Plan {
   return {
     suites,
     slots: suites.flatMap((r) => r.slots),
+    ...(input.handoffs?.length ? { handoffs: input.handoffs } : {}),
     width,
     depth,
     roof,

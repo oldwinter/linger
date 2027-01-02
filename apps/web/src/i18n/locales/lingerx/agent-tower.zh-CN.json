@@ -144,6 +144,7 @@
     "figureReset": "恢复默认",
     "figureBotsHint": "已即时更新桌面摆件",
     "switchToMinis": "切换小人模式",
-    "openInCanvas": "在画布中查看"
+    "openInCanvas": "在画布中查看",
+    "controls": "场景控制"
   }
 }

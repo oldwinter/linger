@@ -689,3 +689,45 @@ it.each([false, true])(
     expect(camera.panClampEvaluations).toBe(evalsBefore);
   },
 );
+
+it("reserves ~12% top breathing headroom in detailFraming for tall character bounds (B3)", () => {
+  const baseCenter = new T.Vector3(0, 6.27, 0.46);
+  const regular = detailFraming(
+    { kind: "desk", center: baseCenter },
+    16 / 9,
+    false,
+  );
+  const tallOrca = detailFraming(
+    { kind: "desk", center: baseCenter, headTop: baseCenter.y + 1.25 },
+    16 / 9,
+    false,
+  );
+  expect(tallOrca.size).toBeGreaterThan(regular.size);
+  expect(tallOrca.center.y).toBeGreaterThan(regular.center.y);
+  // Top edge of ortho frame clears headTop + pitch projection by >= 10% of frame height.
+  const frameTop = tallOrca.center.y + tallOrca.size * 0.5;
+  expect(frameTop - (baseCenter.y + 1.25)).toBeGreaterThanOrEqual(
+    tallOrca.size * 0.1,
+  );
+});
+
+it("seeds overview pose for smooth 2D -> 3D fly-in and tightens framing for sparse <= 3 desk towers (B1 & B4)", () => {
+  const sparse = building(1, 2);
+  const dense = building(4, 3);
+  const sparseFrame = framing(sparse, overview, 16 / 9, 0.19, 0.19, false);
+  const denseFrame = framing(dense, overview, 16 / 9, 0.19, 0.19, false);
+  expect(sparseFrame.size).toBeLessThan(denseFrame.size);
+
+  const camera = new Camera();
+  camera.seedOverview(dense, 16 / 9);
+  const overviewSize = camera.viewSize;
+  const targetSuite = dense.suites[0]!;
+  camera.reset({ floor: targetSuite.floor, room: targetSuite.id });
+  // Normal motion glides smoothly from macro overview toward room size.
+  camera.update(dense, 16 / 9, 0.016, false);
+  expect(camera.settled).toBe(false);
+  expect(camera.viewSize).toBeLessThan(overviewSize);
+  // Reduced-motion arrives immediately with zero animation.
+  camera.update(dense, 16 / 9, 0.016, true);
+  expect(camera.settled).toBe(true);
+});

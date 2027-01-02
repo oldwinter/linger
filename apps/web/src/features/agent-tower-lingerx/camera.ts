@@ -1,4 +1,10 @@
 import * as T from "three";
+import {
+  BOX_EDGES,
+  buildConvexHull2D,
+  convexPolygonIntersectsBox,
+  type Point2D,
+} from "./camera-geometry";
 import type { Plan } from "./plan";
 import { elevation } from "./tower-builder";
 
@@ -10,6 +16,8 @@ export const overview: Focus = { floor: null, room: null };
 export interface Detail {
   kind: "desk" | "cabinet";
   center: T.Vector3;
+  /** World-space top Y of the focused character mesh to reserve top breathing headroom. */
+  headTop?: number;
 }
 
 export const OVERVIEW_ZOOM_MIN = 0.55;
@@ -23,140 +31,6 @@ export interface FramingResult {
   fov: number;
 }
 
-interface Point2D {
-  x: number;
-  y: number;
-}
-
-function cross2D(o: Point2D, a: Point2D, b: Point2D) {
-  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-}
-
-const comparePoints2D = (a: Point2D, b: Point2D) => a.x - b.x || a.y - b.y;
-
-/**
- * Build the 2D convex hull of `points[0..pointCount-1]` into `hull` and return
- * the hull vertex count, with zero heap allocations.
- */
-function buildConvexHull2D(
-  points: Point2D[],
-  pointCount: number,
-  hull: Point2D[],
-): number {
-  if (pointCount <= 1) {
-    if (pointCount === 1) hull[0] = points[0]!;
-    return pointCount;
-  }
-  // In-place insertion sort on `points[0..pointCount-1]` (at most 12 vertices)
-  // so we never slice or allocate comparator arrays.
-  for (let i = 1; i < pointCount; i++) {
-    const key = points[i]!;
-    let j = i - 1;
-    while (j >= 0 && comparePoints2D(points[j]!, key) > 0) {
-      points[j + 1] = points[j]!;
-      j--;
-    }
-    points[j + 1] = key;
-  }
-  let k = 0;
-  for (let i = 0; i < pointCount; i++) {
-    const p = points[i]!;
-    while (k >= 2 && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
-    hull[k++] = p;
-  }
-  const lower = k + 1;
-  for (let i = pointCount - 2; i >= 0; i--) {
-    const p = points[i]!;
-    while (k >= lower && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
-    hull[k++] = p;
-  }
-  return k > 1 ? k - 1 : k;
-}
-
-const BOX_EDGES: readonly (readonly [number, number])[] = [
-  [0, 1],
-  [2, 3],
-  [4, 5],
-  [6, 7],
-  [0, 2],
-  [1, 3],
-  [4, 6],
-  [5, 7],
-  [0, 4],
-  [1, 5],
-  [2, 6],
-  [3, 7],
-];
-
-/**
- * Sutherland-Hodgman clip of a 2D convex polygon `input[0..inCount-1]` against
- * a single axis-aligned half-plane, writing into `output` with zero allocations.
- */
-function clipPolygonHalfPlane(
-  input: Point2D[],
-  inCount: number,
-  output: Point2D[],
-  axis: 0 | 1,
-  limit: number,
-  keepGreater: boolean,
-): number {
-  if (inCount === 0) return 0;
-  let outCount = 0;
-  let prev = input[inCount - 1]!;
-  let prevVal = axis === 0 ? prev.x : prev.y;
-  let prevIn = keepGreater ? prevVal >= limit : prevVal <= limit;
-  for (let i = 0; i < inCount; i++) {
-    const curr = input[i]!;
-    const currVal = axis === 0 ? curr.x : curr.y;
-    const currIn = keepGreater ? currVal >= limit : currVal <= limit;
-    if (currIn !== prevIn) {
-      const denom = currVal - prevVal;
-      const t = Math.abs(denom) > 1e-12 ? (limit - prevVal) / denom : 0;
-      const dst = output[outCount++]!;
-      dst.x = prev.x + (curr.x - prev.x) * t;
-      dst.y = prev.y + (curr.y - prev.y) * t;
-    }
-    if (currIn) {
-      const dst = output[outCount++]!;
-      dst.x = curr.x;
-      dst.y = curr.y;
-    }
-    prev = curr;
-    prevVal = currVal;
-    prevIn = currIn;
-  }
-  return outCount;
-}
-
-/**
- * Return true iff the 2D convex polygon `poly[0..count-1]` intersects the
- * axis-aligned square `[-limit, +limit] x [-limit, +limit]` (including full
- * containment when zoomed into a focused room). Zero heap allocations.
- */
-function convexPolygonIntersectsBox(
-  poly: Point2D[],
-  count: number,
-  limit: number,
-  bufA: Point2D[],
-  bufB: Point2D[],
-): boolean {
-  if (count === 0) return false;
-  for (let i = 0; i < count; i++) {
-    const src = poly[i]!;
-    const dst = bufA[i]!;
-    dst.x = src.x;
-    dst.y = src.y;
-  }
-  let n = clipPolygonHalfPlane(bufA, count, bufB, 0, -limit, true);
-  if (n === 0) return false;
-  n = clipPolygonHalfPlane(bufB, n, bufA, 0, limit, false);
-  if (n === 0) return false;
-  n = clipPolygonHalfPlane(bufA, n, bufB, 1, -limit, true);
-  if (n === 0) return false;
-  n = clipPolygonHalfPlane(bufB, n, bufA, 1, limit, false);
-  return n > 0;
-}
-
 export function detailFraming(
   detail: Detail,
   aspect: number,
@@ -164,16 +38,37 @@ export function detailFraming(
   out?: FramingResult,
 ): FramingResult {
   const desk = detail.kind === "desk";
-  const width = desk ? 3.13 : 3.83;
-  const height = desk ? 1.92 : 1.75;
+  const width = desk ? 3.24 : 3.83;
+  let height = desk ? 2.14 : 1.75;
+  let centerShiftY = 0;
+  if (
+    desk &&
+    typeof detail.headTop === "number" &&
+    Number.isFinite(detail.headTop)
+  ) {
+    // Account for the ~15.5 deg downward desk closeup pitch over the 0.46z
+    // offset between character and desk center, then reserve ~12% top headroom.
+    const bottomExtent = 0.9;
+    const topExtent = Math.max(
+      0.96,
+      (detail.headTop - detail.center.y) * 0.964 + 0.13,
+    );
+    const spanWithHeadroom = (topExtent + bottomExtent) / 0.88;
+    height = Math.max(height, spanWithHeadroom);
+    const topMargin = height * 0.12;
+    centerShiftY = Math.max(0, (topExtent + topMargin - bottomExtent) * 0.5);
+  }
   const size = Math.max(height, width / aspect) * (perspective ? 1.09 : 1);
   if (out) {
     out.center.copy(detail.center);
+    out.center.y += centerShiftY;
     out.size = size;
     out.fov = 23;
     return out;
   }
-  return { center: detail.center, size, fov: 23 };
+  const center = detail.center.clone();
+  center.y += centerShiftY;
+  return { center, size, fov: 23 };
 }
 
 export function framing(
@@ -188,13 +83,18 @@ export function framing(
 ): FramingResult {
   const suite = plan.suites.find((r) => r.id === focus.room);
   const all = focus.floor === null;
+  const sparseOverview = all && plan.slots.length > 0 && plan.slots.length <= 3;
   const portrait = aspect < 0.83;
-  let w = suite?.width ?? plan.width + 3,
-    d = plan.depth + 1;
-  const height = all ? elevation(plan.roof) + 8.6 : 4.8;
+  let w = suite?.width ?? plan.width + (sparseOverview ? 1.4 : 3),
+    d = plan.depth + (sparseOverview ? 0.4 : 1);
+  const height = all
+    ? elevation(plan.roof) + (sparseOverview ? 7.6 : 8.6)
+    : 4.8;
   const center = (out?.center ?? targetCenter ?? new T.Vector3()).set(
-    suite?.x ?? 1.03,
-    all ? (elevation(plan.roof) - 1.2) / 2 : elevation(focus.floor!) + 1.86,
+    suite?.x ?? (sparseOverview ? 0.65 : 1.03),
+    all
+      ? (elevation(plan.roof) - (sparseOverview ? 1.45 : 1.2)) / 2
+      : elevation(focus.floor!) + 1.86,
     0,
   );
   if (suite?.slots.length && suite.floor === focus.floor) {
@@ -222,8 +122,9 @@ export function framing(
   const vertical = height * Math.cos(pitch) + depth * Math.sin(pitch);
   const fov = 33;
   const fit = Math.max(
-    (horizontal / aspect) * (portrait ? 1.13 : 1.19),
-    vertical * (all ? 1.16 : 1.26),
+    (horizontal / aspect) *
+      (sparseOverview ? (portrait ? 1.04 : 1.05) : portrait ? 1.13 : 1.19),
+    vertical * (sparseOverview ? 1.04 : all ? 1.16 : 1.26),
   );
   // Use spare portrait height to clear the bottom agent card without
   // pushing the lintel out of view or aiming below the floor.
@@ -846,6 +747,37 @@ export class Camera {
     this.desiredPitch = focus.floor === null ? 0.19 : 0.285;
     this.desiredYaw = focus.room ? 0.13 : 0.19;
     this.desiredPan.set(0, 0, 0);
+    this.framingActive = true;
+    this.isSettled = false;
+  }
+
+  /**
+   * Seed the camera at the full-tower overview pose before transitioning into
+   * a target floor/room so 2D -> 3D handoffs perform a continuous spatial
+   * fly-in rather than snapping straight into the focused suite.
+   */
+  seedOverview(plan: Plan, aspect: number) {
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+    const frame = framing(
+      plan,
+      overview,
+      safeAspect,
+      0.19,
+      0.19,
+      this.perspective,
+      this.scratchFrame.center,
+      this.scratchFrame,
+    );
+    this.yaw = 0.19;
+    this.pitch = 0.19;
+    this.zoom = 1;
+    this.baseCenter.copy(frame.center);
+    this.panOffset.set(0, 0, 0);
+    this.desiredPan.set(0, 0, 0);
+    this.baseSize = frame.size;
+    this.size = frame.size;
+    this.crop = 0;
+    this.cinema.fov = frame.fov;
     this.framingActive = true;
     this.isSettled = false;
   }

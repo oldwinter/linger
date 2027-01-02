@@ -25,8 +25,11 @@ export class PinOverlay {
   private pinStyles = new WeakMap<HTMLElement, PinStyleCache>();
   private scratchHead = new T.Vector3();
   private scratchFeet = new T.Vector3();
+  private scratchCorner = new T.Vector3();
   private scratchSeats: ProjectedSeat[] = [];
   private seatPool: ProjectedSeat[] = [];
+  private scratchObstacles: Bounds[] = [];
+  private signBoundsPool: Bounds[] = [];
   private scratchNameplates = createNameplateScratch();
   private lastOverflow = 0;
 
@@ -123,6 +126,66 @@ export class PinOverlay {
     }
   }
 
+  private projectSignObstacles(
+    camera: T.Camera,
+    signs: ReadonlyMap<string, T.Mesh> | undefined,
+    width: number,
+    height: number,
+    obstacles: Bounds[],
+  ): void {
+    if (!signs || signs.size === 0) return;
+    let poolIdx = 0;
+    const corner = this.scratchCorner;
+    for (const sign of signs.values()) {
+      if (!sign.visible) continue;
+      const parent = sign.parent;
+      if (parent && (!parent.visible || parent.scale.y < 0.1)) continue;
+      const params = (
+        sign.geometry as Partial<T.PlaneGeometry> & {
+          parameters?: { width?: number; height?: number };
+        }
+      ).parameters;
+      const hw = (params?.width ?? 4.2) * 0.5;
+      const hh = (params?.height ?? 0.66) * 0.5;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      let anyInFront = false;
+      for (let c = 0; c < 4; c++) {
+        const lx = c & 1 ? hw : -hw;
+        const ly = c & 2 ? hh : -hh;
+        corner.set(lx, ly, 0).applyMatrix4(sign.matrixWorld).project(camera);
+        if (corner.z <= 1) anyInFront = true;
+        const sx = (corner.x + 1) * width * 0.5;
+        const sy = (1 - corner.y) * height * 0.5;
+        if (sx < minX) minX = sx;
+        if (sx > maxX) maxX = sx;
+        if (sy < minY) minY = sy;
+        if (sy > maxY) maxY = sy;
+      }
+      if (!anyInFront) continue;
+      if (maxX < 0 || minX > width || maxY < 0 || minY > height) continue;
+      const padX = 3;
+      const padY = 4;
+      const left = minX - padX;
+      const top = minY - padY;
+      const bw = Math.max(0, maxX - minX + padX * 2);
+      const bh = Math.max(0, maxY - minY + padY * 2);
+      let box = this.signBoundsPool[poolIdx++];
+      if (!box) {
+        box = { left, top, width: bw, height: bh };
+        this.signBoundsPool.push(box);
+      } else {
+        box.left = left;
+        box.top = top;
+        box.width = bw;
+        box.height = bh;
+      }
+      obstacles.push(box);
+    }
+  }
+
   position(
     camera: T.Camera,
     crew: Crew,
@@ -132,6 +195,7 @@ export class PinOverlay {
     width: number,
     height: number,
     ownerDocument: Document,
+    signs?: ReadonlyMap<string, T.Mesh>,
   ): void {
     const seats = this.scratchSeats;
     seats.length = 0;
@@ -184,9 +248,15 @@ export class PinOverlay {
       entry.focused = pin === focused;
       seats.push(entry);
     }
+    const obstacles = this.scratchObstacles;
+    obstacles.length = 0;
+    for (let i = 0; i < controlBounds.length; i++) {
+      obstacles.push(controlBounds[i]!);
+    }
+    this.projectSignObstacles(camera, signs, width, height, obstacles);
     const positions = placeNameplates(
       seats,
-      controlBounds,
+      obstacles,
       width,
       height,
       this.scratchNameplates,

@@ -1,6 +1,7 @@
 export type Power = "live" | "ambient" | "idle" | "still" | "hidden";
 
 const LIVE_WINDOW_MS = 4000;
+const PASSIVE_WANDER_CUTOFF_MS = 6000;
 const AMBIENT_SETTLE_MS = 8000;
 const STILL_SETTLE_MS = 9000;
 const AMBIENT_FPS = 30;
@@ -93,6 +94,14 @@ export class PowerLoop {
     if (mode === "live") return 60;
     if (mode === "ambient") return this.blurred ? IDLE_FPS : AMBIENT_FPS;
     return this.blurred ? BLURRED_IDLE_FPS : IDLE_FPS;
+  }
+
+  /** True once user interaction has elapsed past the passive wander cutoff. */
+  isPassive(now = performance.now()): boolean {
+    return (
+      now - this.interaction >= PASSIVE_WANDER_CUTOFF_MS &&
+      now >= this.activeUntil
+    );
   }
 
   show(visible: boolean) {

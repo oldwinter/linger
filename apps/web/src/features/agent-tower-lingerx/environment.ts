@@ -1,6 +1,7 @@
 import * as T from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { Batch, disposeTree, randomSeries, surface } from "./geometry";
+import { buildWeatherParticles } from "./weather-particles";
 import { rise, type Plan } from "./plan";
 
 export const themes = {
@@ -172,56 +173,6 @@ function trees(
   crown.castShadow = false;
   crown.receiveShadow = true;
   root.add(crown);
-}
-function weather(root: T.Group, plan: Plan, season: Season) {
-  const time = { value: 0 };
-  if (season === "summer") return time;
-  const bits = new T.InstancedMesh(
-    new T.PlaneGeometry(0.1, 0.15),
-    new T.ShaderMaterial({
-      uniforms: {
-        time,
-        tint: {
-          value: new T.Color(
-            season === "winter"
-              ? "#ffffff"
-              : season === "spring"
-                ? "#ff99bd"
-                : "#ffad44",
-          ),
-        },
-      },
-      vertexShader: `uniform float time;
- void main(){
- vec3 p=instanceMatrix[3].xyz;
- p.y=mod(p.y-time*1.3,${(rise * plan.roof + 7).toFixed(1)})-3.;
- p.x+=.6*sin(p.y+p.z);p.z+=.6*cos(p.x+time);
- vec4 v=modelViewMatrix*vec4(p,1.);
- v.xy+=position.xy*vec2(cos(p.x+time*2.),1.);
- gl_Position=projectionMatrix*v;}`,
-      fragmentShader:
-        "uniform vec3 tint; void main(){gl_FragColor=vec4(tint,.84);}",
-      transparent: true,
-      side: T.DoubleSide,
-      depthWrite: false,
-    }),
-    360,
-  );
-  const random = randomSeries(903);
-  for (let i = 0; i < bits.count; i++) {
-    const x = (i % 2 ? 1 : -1) * (plan.width / 2 + 3 + random() * 13);
-    bits.setMatrixAt(
-      i,
-      new T.Matrix4().makeTranslation(
-        x,
-        random() * (rise * plan.roof + 7),
-        random() * 40 - 20,
-      ),
-    );
-  }
-  bits.frustumCulled = false;
-  root.add(bits);
-  return time;
 }
 
 export function environment(
@@ -448,7 +399,7 @@ export function environment(
 
   const weatherGroup = new T.Group();
   root.add(weatherGroup);
-  let weatherUniform = weather(weatherGroup, plan, season);
+  let weatherUniform = buildWeatherParticles(weatherGroup, plan, season);
   let currentNight = night;
   let currentSeason = season;
 
@@ -480,7 +431,7 @@ export function environment(
       buildFoliage(nextSeason);
       const prevTime = weatherUniform.value;
       for (const child of [...weatherGroup.children]) disposeTree(child);
-      weatherUniform = weather(weatherGroup, plan, nextSeason);
+      weatherUniform = buildWeatherParticles(weatherGroup, plan, nextSeason);
       weatherUniform.value = prevTime;
     },
   };

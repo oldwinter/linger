@@ -771,6 +771,9 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
       .mockImplementation(() => undefined);
 
     renderCanvas({ runtime });
+    // Conflict radar starts cleanly collapsed as a bottom-left corner pill
+    // so it never covers underlying card action buttons; clicking expands it.
+    fireEvent.click(await screen.findByTestId("ops-canvas-conflict-toggle"));
     await screen.findByTestId("ops-canvas-conflict-radar");
 
     // Ports on all connectable nodes (task, agent, automation, room, side_chat), never on approval
@@ -858,6 +861,7 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
 
     // Everyday mode hides runId, resourceKey, workspace_overlap, and jargon summary
     const everyday = renderCanvas({ runtime, simple: true });
+    fireEvent.click(await screen.findByTestId("ops-canvas-conflict-toggle"));
     await screen.findByTestId("ops-canvas-conflict-radar");
     expect(screen.getByTestId("ops-canvas-workspace")).toHaveAttribute(
       "data-ops-mode",
@@ -872,6 +876,7 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
 
     // Engineering mode shows Ops Canvas title, runId, reasonKind, and resourceKey
     renderCanvas({ runtime, simple: false });
+    fireEvent.click(await screen.findByTestId("ops-canvas-conflict-toggle"));
     await screen.findByTestId("ops-canvas-conflict-radar");
     expect(screen.getByText("Ops Canvas")).toBeInTheDocument();
     expect(screen.getByText(/workspace_overlap/)).toBeInTheDocument();

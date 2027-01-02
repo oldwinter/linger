@@ -1,21 +1,56 @@
 import * as T from "three";
 import { markSharedTexture, plane, texture } from "./geometry";
+import type { State } from "./plan";
+import {
+  paintScreenChannelCell,
+  SCREEN_CELL_H,
+  SCREEN_CELL_W,
+} from "./screen-painters";
+
 export const channels = [
-  "build",
-  "graph",
-  "wave",
-  "spectrum",
-  "mail",
-  "tiles",
-  "brief",
-  "orbit",
-  "levels",
-  "timeline",
-  "pulse",
+  "working_editor",
+  "working_terminal",
+  "working_split",
+  "working_metrics",
+  "needs_you",
+  "idle",
+  "done",
+  "waiting_quota",
+  "look_around",
+  "conference",
+  "error",
   "arcade",
 ] as const;
 
 const DRAW_HZ = 2.5;
+
+/**
+ * Strictly structured state-to-channel mapping (zero prose matching).
+ * Working desks rotate across 4 calm dark-slate editor/terminal layouts so
+ * neighboring desks read as distinct active workstations.
+ */
+export function channelForState(state: State, deskIndex: number): number {
+  switch (state) {
+    case "working":
+      return Math.abs(deskIndex) % 4;
+    case "needs_you":
+      return 4;
+    case "idle":
+      return 5;
+    case "done":
+      return 6;
+    case "waiting_quota":
+      return 7;
+    case "look_around":
+      return 8;
+    case "conference":
+      return 9;
+    case "error":
+      return 10;
+    default:
+      return 5;
+  }
+}
 
 export function applyScreenChannelUv(
   uv: T.BufferAttribute | T.InterleavedBufferAttribute,
@@ -69,39 +104,14 @@ export class Screens {
     const bucket = Math.floor(time * DRAW_HZ);
     if (!firstPaint && bucket === this.last) return false;
     this.last = bucket;
-    const c = this.atlas.image.getContext("2d")!;
-    channels.forEach((_, i) => {
+    const c = this.atlas.image.getContext("2d");
+    if (!c) return false;
+    for (let i = 0; i < channels.length; i++) {
       c.save();
-      c.translate((i % 4) * 256, Math.floor(i / 4) * 144);
-      c.fillStyle = ["#163258", "#34235e", "#17454b", "#2a2452"][i % 4]!;
-      c.fillRect(0, 0, 256, 144);
-      const accent = ["#86ffe5", "#ffad65", "#81c6ff", "#ff79bc"][i % 4]!;
-      c.fillStyle = accent;
-      c.fillRect(12, 12, 58, 6);
-      for (let j = 0; j < 12; j++) {
-        const s = Math.sin(time * 3 + j * 0.74 + i);
-        c.fillStyle = j % 3 ? accent : "#fff3e1";
-        if (i === 11) {
-          c.fillRect(24 + j * 18, 52 + 28 * s, 11, 11);
-          c.fillRect(90 + 56 * Math.cos(time), 120, 42, 6);
-        } else if (i % 3 === 0)
-          c.fillRect(12 + 18 * j, 92 - 31 * s, 11, 35 + 31 * s);
-        else if (i % 3 === 1)
-          c.fillRect(15 + 16 * (j % 3), 28 + 9 * j, 100 + 53 * s, 4);
-        else {
-          c.beginPath();
-          c.arc(
-            130 + Math.cos(j + time) * j * 8,
-            78 + s * 45,
-            4 + j / 2,
-            0,
-            6.29,
-          );
-          c.fill();
-        }
-      }
+      c.translate((i % 4) * SCREEN_CELL_W, Math.floor(i / 4) * SCREEN_CELL_H);
+      paintScreenChannelCell(c, i, time);
       c.restore();
-    });
+    }
     this.atlas.needsUpdate = true;
     this.uploads++;
     return true;
@@ -112,10 +122,10 @@ export class Screens {
       .getContext("2d")
       ?.drawImage(
         this.atlas.image,
-        (index % 4) * 256,
-        Math.floor(index / 4) * 144,
-        256,
-        144,
+        (index % 4) * SCREEN_CELL_W,
+        Math.floor(index / 4) * SCREEN_CELL_H,
+        SCREEN_CELL_W,
+        SCREEN_CELL_H,
         0,
         0,
         canvas.width,
