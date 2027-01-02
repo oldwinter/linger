@@ -339,27 +339,13 @@ func (s *Service) collectHostMetrics() HostMetrics {
 	extras := s.deps.SampleHostExtras()
 	policy := s.GetPolicy()
 
-	pressure := "normal"
-	if snap.HasPressure && snap.NativePressure {
-		switch snap.Pressure {
-		case "normal", "warning", "critical":
-			pressure = snap.Pressure
-		}
-	}
 	const gib = float64(1 << 30)
-	if snap.HasSwap && snap.SwapUsedBytes >= int64(math.Round(policy.SwapCriticalGB*gib)) {
-		pressure = "critical"
-	} else if snap.HasSwap && snap.SwapUsedBytes >= int64(math.Round(policy.SwapWarningGB*gib)) && pressure == "normal" {
-		pressure = "warning"
-	}
-	if snap.HasRAMTotal && snap.HasRAMAvailable && snap.RAMTotalBytes > 0 {
-		availPct := float64(snap.RAMAvailableBytes) / float64(snap.RAMTotalBytes) * 100
-		if availPct < float64(policy.RAMCriticalAvailPct) {
-			pressure = "critical"
-		} else if availPct < float64(policy.RAMWarningAvailPct) && pressure == "normal" {
-			pressure = "warning"
-		}
-	}
+	pressure := coltel.EvaluateHostMemoryPressure(snap, coltel.HostMemoryPressureThresholds{
+		SwapWarningBytes:    int64(math.Round(policy.SwapWarningGB * gib)),
+		SwapCriticalBytes:   int64(math.Round(policy.SwapCriticalGB * gib)),
+		RAMWarningAvailPct:  float64(policy.RAMWarningAvailPct),
+		RAMCriticalAvailPct: float64(policy.RAMCriticalAvailPct),
+	})
 
 	usedBytes := int64(0)
 	if snap.RAMTotalBytes > snap.RAMAvailableBytes {
