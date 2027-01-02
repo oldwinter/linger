@@ -1,14 +1,22 @@
 package provider
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func sampleEightAntigravityModels() []RuntimeModel {
@@ -648,4 +656,843 @@ func TestAntigravityLKGCacheApplyFallbackDeepCopiesDiagnosticAndCache(t *testing
 		t.Fatalf("second ApplyFallback observed mutated fields: health=%+v cmds=%+v paths=%v",
 			secondFallback.Health, secondFallback.AvailableCommands, secondFallback.candidatePaths)
 	}
+}
+
+func seedSyntheticHostOAuthEnv(t *testing.T, homeDir, email, accessToken, refreshToken string) (map[string]string, string) {
+	t.Helper()
+	appDataDir := filepath.Join(homeDir, ".config", "antigravity")
+	if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPayload := fmt.Sprintf(`{"email":%q,"access_token":%q,"refresh_token":%q}`, email, accessToken, refreshToken)
+	tokenPath := filepath.Join(appDataDir, "antigravity-oauth-token")
+	if err := os.WriteFile(tokenPath, []byte(tokenPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, ok := localworkspace.ParseAntigravityPublicIdentity([]byte(tokenPayload))
+	if !ok || strings.TrimSpace(parsed.AccountKeyHash) == "" {
+		t.Fatalf("failed to parse synthetic host OAuth identity")
+	}
+	env := map[string]string{
+		"HOME":                 homeDir,
+		"XDG_CONFIG_HOME":      filepath.Join(homeDir, ".config"),
+		"ANTIGRAVITY_HOME":     homeDir,
+		"ANTIGRAVITY_DATA_DIR": appDataDir,
+	}
+	return env, parsed.AccountKeyHash
+}
+
+func TestAntigravityLKGCacheInvalidateIfAccountNotAndMalformedAccountRejection(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	t.Run("invalidate_if_account_not_preserves_matching_and_purges_other_or_invalid", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		execPath := filepath.Join(stateDir, "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+
+		seed := func(acct string) {
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: acct,
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatalf("SaveFromDiagnostic(%s) failed", acct)
+			}
+		}
+
+		seed("acct-hash-alice")
+		cache.InvalidateIfAccountNot("antigravity", "acct-hash-alice")
+		if snap, ok := cache.Snapshot("antigravity"); !ok || snap.Key.AccountKeyHash != "acct-hash-alice" {
+			t.Fatalf("matching keepAccountKeyHash was unexpectedly invalidated: ok=%v snap=%+v", ok, snap)
+		}
+
+		// Non-matching account purges memory and disk.
+		cache.InvalidateIfAccountNot("antigravity", "acct-hash-bob")
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("non-matching keepAccountKeyHash did not purge memory")
+		}
+		if _, err := os.Stat(cache.Path()); !os.IsNotExist(err) {
+			t.Fatalf("non-matching keepAccountKeyHash did not purge disk: err=%v", err)
+		}
+
+		// Empty and malformed keepAccountKeyHash fail closed and invalidate unconditionally.
+		for _, badKeep := range []string{"", "   ", "acct with space", "acct\nline", "acct\x00nul", strings.Repeat("a", 300)} {
+			seed("acct-hash-alice")
+			cache.InvalidateIfAccountNot("antigravity", badKeep)
+			if _, ok := cache.Snapshot("antigravity"); ok {
+				t.Fatalf("InvalidateIfAccountNot(%q) failed to invalidate fail-closed", badKeep)
+			}
+			if _, err := os.Stat(cache.Path()); !os.IsNotExist(err) {
+				t.Fatalf("InvalidateIfAccountNot(%q) left disk file behind: err=%v", badKeep, err)
+			}
+		}
+	})
+
+	t.Run("rejects_empty_and_malformed_account_hashes_and_runtime_keys", func(t *testing.T) {
+		t.Parallel()
+		for _, badDir := range []string{"", "   ", ".", "..", "bad\x00dir"} {
+			if got := NewAntigravityLKGCacheWithClock(badDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now }).Path(); got != "" {
+				t.Fatalf("NewAntigravityLKGCacheWithClock(%q).Path() = %q, want empty", badDir, got)
+			}
+		}
+		stateDir := t.TempDir()
+		execPath := filepath.Join(stateDir, "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+
+		badAccounts := []string{"", "   ", "acct space", "acct\tbad", "acct\nbad", "acct\x00bad", strings.Repeat("x", 257)}
+		for _, acct := range badAccounts {
+			if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: acct,
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatalf("SaveFromDiagnostic accepted malformed AccountKeyHash %q", acct)
+			}
+		}
+
+		badRuntimeKeys := []string{"", "  ", "../escape", "AntiGravity", "bad key", "a/b", "-leading-dash", strings.Repeat("a", 65)}
+		for _, rt := range badRuntimeKeys {
+			if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           rt,
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: "acct-hash-alice",
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatalf("SaveFromDiagnostic accepted malformed runtime key %q", rt)
+			}
+		}
+
+		// Seed valid entry, then verify Lookup with blank or malformed account rejects and purges.
+		for _, badAcct := range badAccounts {
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: "acct-hash-alice",
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatal("failed to seed valid Alice entry")
+			}
+			if _, ok := cache.Lookup("antigravity", execPath, "1.6.4", badAcct); ok {
+				t.Fatalf("Lookup accepted invalid account %q", badAcct)
+			}
+			if _, ok := cache.Snapshot("antigravity"); ok {
+				t.Fatalf("Lookup(%q) did not purge conflicting entry", badAcct)
+			}
+		}
+	})
+
+	t.Run("reconcile_never_borrows_host_oauth_env_and_rejects_conflicting_or_inconclusive_signals", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		hostHome := filepath.Join(root, "host")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-binary"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hostEnv, hostHashA := seedSyntheticHostOAuthEnv(t, hostHome, "alice@example.com", "access-a", "refresh-a")
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		seedA := func() {
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: hostHashA,
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatal("failed to seed Alice LKG")
+			}
+		}
+
+		// 1. Missing both diag.AccountKeyHash and fallbackAccountKeyHash must fail closed
+		// even when env contains a matching host OAuth token file.
+		seedA()
+		out, used := cache.ReconcileAntigravityDiagnostic(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, hostEnv, "")
+		if used || out.Status != "error" {
+			t.Fatalf("ReconcileAntigravityDiagnostic borrowed host OAuth from env: used=%v out=%+v", used, out)
+		}
+
+		// 2. Explicit valid caller fallbackAccountKeyHash works only when diag has zero
+		// conflicting, revoked, or inconclusive signals.
+		seedA()
+		out, used = cache.ReconcileAntigravityDiagnostic(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, hostEnv, hostHashA)
+		if !used || out.Status != "ready" || len(out.Models) != 8 {
+			t.Fatalf("expected explicit well-formed fallbackAccountKeyHash to apply: used=%v out=%+v", used, out)
+		}
+
+		// 3. Inconclusive or known-store-without-hash signals fail closed and purge even
+		// when explicit fallbackAccountKeyHash matches cached Alice.
+		blockedCases := []RuntimeDiagnostic{
+			{
+				Type:                        "antigravity",
+				Status:                      "error",
+				ExecutablePath:              execPath,
+				Version:                     "1.6.4",
+				AccountIdentityInconclusive: true,
+				authProbeTimedOut:           true,
+				Error:                       &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "inconclusive"},
+			},
+			{
+				Type:                        "antigravity",
+				Status:                      "error",
+				ExecutablePath:              execPath,
+				Version:                     "1.6.4",
+				AccountKeyHash:              hostHashA,
+				AccountIdentityInconclusive: true,
+				authProbeTimedOut:           true,
+				Error:                       &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "inconclusive-with-hash"},
+			},
+			{
+				Type:                 "antigravity",
+				Status:               "error",
+				ExecutablePath:       execPath,
+				Version:              "1.6.4",
+				AccountIdentityKnown: true,
+				authProbeTimedOut:    true,
+				Error:                &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "known-empty-hash"},
+			},
+			{
+				Type:                   "antigravity",
+				Status:                 "error",
+				ExecutablePath:         execPath,
+				Version:                "1.6.4",
+				AntigravityLoginSource: localworkspace.AntigravityStorageKeychain,
+				authProbeTimedOut:      true,
+				Error:                  &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "login-source-empty-hash"},
+			},
+			{
+				Type:              "antigravity",
+				Status:            "error",
+				ExecutablePath:    execPath,
+				Version:           "1.6.4",
+				AccountEmail:      "bob@example.com",
+				authProbeTimedOut: true,
+				Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "email-empty-hash"},
+			},
+		}
+		for i, badDiag := range blockedCases {
+			seedA()
+			if fb, ok := cache.ReconcileAntigravityDiagnostic(badDiag, hostEnv, hostHashA); ok || fb.Status != "error" {
+				t.Fatalf("case %d: ReconcileAntigravityDiagnostic bypassed fail-closed guard: ok=%v fb=%+v", i, ok, fb)
+			}
+			if _, exists := cache.Snapshot("antigravity"); exists {
+				t.Fatalf("case %d: ReconcileAntigravityDiagnostic did not purge Alice", i)
+			}
+			seedA()
+			if fb, ok := cache.ApplyFallback(badDiag, hostHashA); ok || fb.Status != "error" {
+				t.Fatalf("case %d: ApplyFallback bypassed fail-closed guard: ok=%v fb=%+v", i, ok, fb)
+			}
+			if _, exists := cache.Snapshot("antigravity"); exists {
+				t.Fatalf("case %d: ApplyFallback did not purge Alice", i)
+			}
+		}
+
+		// 4. Conflicting diag.AccountKeyHash vs fallbackAccountKeyHash fails closed.
+		seedA()
+		if fb, ok := cache.ReconcileAntigravityDiagnostic(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			AccountKeyHash:    "acct-hash-bob",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, hostEnv, hostHashA); ok || fb.Status != "error" {
+			t.Fatalf("conflicting diag/fallback account hashes were not rejected: ok=%v fb=%+v", ok, fb)
+		}
+		if _, exists := cache.Snapshot("antigravity"); exists {
+			t.Fatal("conflicting diag/fallback account hashes did not purge Alice")
+		}
+
+		// 5. Malformed fallbackAccountKeyHash fails closed and purges.
+		seedA()
+		if fb, ok := cache.ReconcileAntigravityDiagnostic(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, hostEnv, "bad\nhash"); ok || fb.Status != "error" {
+			t.Fatalf("malformed fallbackAccountKeyHash was not rejected: ok=%v fb=%+v", ok, fb)
+		}
+		if _, exists := cache.Snapshot("antigravity"); exists {
+			t.Fatal("malformed fallbackAccountKeyHash did not purge Alice")
+		}
+
+		// 6. Terminal statuses (not_installed, incompatible) invalidate LKG.
+		for _, termStatus := range []string{"not_installed", "incompatible"} {
+			seedA()
+			if fb, ok := cache.ReconcileAntigravityDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         termStatus,
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+			}, hostEnv, hostHashA); ok || fb.Status != termStatus {
+				t.Fatalf("terminal status %q unexpectedly fell back: ok=%v fb=%+v", termStatus, ok, fb)
+			}
+			if _, exists := cache.Snapshot("antigravity"); exists {
+				t.Fatalf("terminal status %q did not invalidate Alice", termStatus)
+			}
+		}
+
+		// 7. Cached ready diagnostic never overwrites or refreshes TTL.
+		seedA()
+		cachedReadyA := RuntimeDiagnostic{
+			Type:                     "antigravity",
+			Status:                   "ready",
+			ExecutablePath:           execPath,
+			Version:                  "1.6.4",
+			AccountKeyHash:           hostHashA,
+			AccountObservationCached: true,
+			Models:                   sampleEightAntigravityModels(),
+		}
+		if cache.SaveFromDiagnostic(cachedReadyA) {
+			t.Fatal("SaveFromDiagnostic accepted AccountObservationCached diagnostic")
+		}
+	})
+}
+
+func TestAntigravityLKGCacheDiskDirtySelfHealingAndMalformedDiskPurge(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	t.Run("failed_disk_write_and_purge_self_heal_without_resurrecting_stale_account", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		execPath := filepath.Join(stateDir, "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		readyA := RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         []RuntimeModel{{ID: "model-a", Label: "Model A"}},
+		}
+		readyB := readyA
+		readyB.AccountKeyHash = "acct-hash-bob"
+		readyB.Models = []RuntimeModel{{ID: "model-b", Label: "Model B"}}
+
+		if !cache.SaveFromDiagnostic(readyA) {
+			t.Fatal("failed to save A")
+		}
+
+		ioErr := errors.New("injected total disk failure")
+		cache.mu.Lock()
+		cache.testAtomicWriteHook = func(string, []byte) error { return ioErr }
+		cache.testRemoveFileHook = func(string) error { return ioErr }
+		cache.testOverwriteFileHook = func(string, []byte) error { return ioErr }
+		cache.mu.Unlock()
+
+		// Save(B) must return false, clear stale A from memory, and mark diskDirty=true.
+		if cache.SaveFromDiagnostic(readyB) {
+			t.Fatal("SaveFromDiagnostic(B) returned true despite failed disk write")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("failed SaveFromDiagnostic(B) left stale A in memory")
+		}
+		cache.mu.Lock()
+		dirty := cache.diskDirty
+		cache.mu.Unlock()
+		if !dirty {
+			t.Fatal("expected diskDirty=true after failed disk write and purge")
+		}
+
+		// Restore I/O and invoke InvalidateIfAccountNot(B): must purge stale disk A and clear diskDirty.
+		cache.mu.Lock()
+		cache.testAtomicWriteHook = nil
+		cache.testRemoveFileHook = nil
+		cache.testOverwriteFileHook = nil
+		cache.mu.Unlock()
+
+		cache.InvalidateIfAccountNot("antigravity", "acct-hash-bob")
+		cache.mu.Lock()
+		dirtyAfter := cache.diskDirty
+		cache.mu.Unlock()
+		if dirtyAfter {
+			t.Fatal("expected diskDirty=false after self-healing purge")
+		}
+		reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if snap, ok := reloaded.Snapshot("antigravity"); ok {
+			t.Fatalf("restart resurrected stale disk A after recovery: %+v", snap)
+		}
+
+		// Non-empty map fallback: another runtime key survives while antigravity is invalidated
+		// under atomic write failure; disk is purged immediately and healed on next operation.
+		if !cache.SaveFromDiagnostic(readyA) {
+			t.Fatal("failed to re-save A")
+		}
+		cache.mu.Lock()
+		cache.entries["other-runtime"] = RuntimeCatalogLKGEntry{
+			Key: RuntimeCatalogLKGKey{
+				RuntimeType:         "other-runtime",
+				CanonicalExecutable: execPath,
+				Version:             "1.0.0",
+				AccountKeyHash:      "acct-other",
+			},
+			Models:     []RuntimeModel{{ID: "other-model", Label: "Other"}},
+			ObservedAt: now,
+			ExpiresAt:  now.Add(time.Hour),
+		}
+		cache.testAtomicWriteHook = func(string, []byte) error { return ioErr }
+		cache.mu.Unlock()
+
+		cache.Invalidate("antigravity")
+		reloadedAfterFail := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if snap, ok := reloadedAfterFail.Snapshot("antigravity"); ok {
+			t.Fatalf("restart resurrected invalidated antigravity A: %+v", snap)
+		}
+		cache.mu.Lock()
+		dirtyNonEmpty := cache.diskDirty
+		cache.testAtomicWriteHook = nil
+		cache.mu.Unlock()
+		if !dirtyNonEmpty {
+			t.Fatal("expected diskDirty=true after failed non-empty atomic write")
+		}
+
+		cache.InvalidateIfAccountNot("other-runtime", "acct-other")
+		reloadedHealed := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if _, ok := reloadedHealed.Snapshot("antigravity"); ok {
+			t.Fatal("healed disk still contained antigravity A")
+		}
+		if _, ok := reloadedHealed.Snapshot("other-runtime"); !ok {
+			t.Fatal("healed disk lost surviving other-runtime entry")
+		}
+	})
+
+	t.Run("unremovable_disk_file_falls_back_to_empty_v1_in_place_overwrite", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		execPath := filepath.Join(stateDir, "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("failed to save Alice")
+		}
+
+		// Simulate RemoveFile and AtomicOverwriteFile failing while OverwriteExistingFile succeeds.
+		cache.mu.Lock()
+		cache.testRemoveFileHook = func(string) error { return errors.New("unlink denied") }
+		cache.testAtomicWriteHook = func(string, []byte) error { return errors.New("rename denied") }
+		cache.mu.Unlock()
+
+		cache.Invalidate("antigravity")
+		reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if snap, ok := reloaded.Snapshot("antigravity"); ok {
+			t.Fatalf("restart resurrected stale Alice after in-place empty overwrite fallback: %+v", snap)
+		}
+	})
+
+	t.Run("load_from_disk_rejects_and_purges_bad_schema_corrupt_json_malformed_keys_oversize_and_zero_expiry", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{
+				name: "corrupt_json",
+				raw:  []byte(`{"schema_version":1,"entries":BROKEN`),
+			},
+			{
+				name: "future_schema_version_2",
+				raw:  []byte(`{"schema_version":2,"entries":{"antigravity":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct-a"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z","expires_at":"2026-12-31T12:00:00Z"}}}`),
+			},
+			{
+				name: "zero_schema_version",
+				raw:  []byte(`{"schema_version":0,"entries":{"antigravity":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct-a"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z","expires_at":"2026-12-31T12:00:00Z"}}}`),
+			},
+			{
+				name: "malformed_runtime_map_key",
+				raw:  []byte(`{"schema_version":1,"entries":{"../bad":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct-a"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z","expires_at":"2026-12-31T12:00:00Z"}}}`),
+			},
+			{
+				name: "mismatched_map_key_vs_entry_runtime_type",
+				raw:  []byte(`{"schema_version":1,"entries":{"codex":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct-a"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z","expires_at":"2026-12-31T12:00:00Z"}}}`),
+			},
+			{
+				name: "malformed_account_key_hash",
+				raw:  []byte(`{"schema_version":1,"entries":{"antigravity":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct with space"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z","expires_at":"2026-12-31T12:00:00Z"}}}`),
+			},
+			{
+				name: "zero_expires_at",
+				raw:  []byte(`{"schema_version":1,"entries":{"antigravity":{"key":{"runtime_type":"antigravity","canonical_executable":"/bin/agy","version":"1.6.4","account_key_hash":"acct-a"},"models":[{"id":"m1","label":"M1"}],"observed_at":"2026-12-30T12:00:00Z"}}}`),
+			},
+			{
+				name: "oversized_payload_gt_2mib",
+				raw:  bytes.Repeat([]byte("A"), antigravityLKGMaxFileBytes+128),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				stateDir := filepath.Join(t.TempDir(), "state")
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cachePath := filepath.Join(stateDir, RuntimeCatalogLKGFilename)
+				if err := os.WriteFile(cachePath, tc.raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+				if snap, ok := reloaded.Snapshot("antigravity"); ok {
+					t.Fatalf("%s: loadFromDisk unexpectedly loaded entry: %+v", tc.name, snap)
+				}
+				if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+					t.Fatalf("%s: loadFromDisk did not purge invalid disk file: stat err=%v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("enforces_2mib_budget_before_mutating_memory_or_disk", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		execPath := filepath.Join(stateDir, "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         []RuntimeModel{{ID: "valid-model", Label: "Valid"}},
+		}) {
+			t.Fatal("failed to save initial valid entry")
+		}
+
+		hugeLabel := strings.Repeat("Z", antigravityLKGMaxFileBytes)
+		if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-bob",
+			Models:         []RuntimeModel{{ID: "huge-model", Label: hugeLabel}},
+		}) {
+			t.Fatal("SaveFromDiagnostic accepted >2 MiB payload")
+		}
+		snap, ok := cache.Snapshot("antigravity")
+		if !ok || snap.Key.AccountKeyHash != "acct-hash-alice" {
+			t.Fatalf("oversized rejected Save corrupted prior valid entry: ok=%v snap=%+v", ok, snap)
+		}
+	})
+}
+
+func TestAntigravityLKGCacheExecutableDigestSaveTOCTOUAndEntryPathValidation(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	t.Run("save_time_toctou_executable_swap_between_hash_and_commit_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-binary-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		hookFired := false
+		cache.mu.Lock()
+		cache.testAfterSaveInspectHook = func() {
+			hookFired = true
+			// Swap the file on disk AFTER outside-lock hashing and BEFORE commit under c.mu.
+			if err := os.WriteFile(execPath, []byte("native-binary-v2-swapped"), 0o700); err != nil {
+				t.Errorf("swap binary during save hook: %v", err)
+			}
+		}
+		cache.mu.Unlock()
+
+		if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("SaveFromDiagnostic committed entry despite executable swap between hash and lock")
+		}
+		if !hookFired {
+			t.Fatal("expected testAfterSaveInspectHook to execute")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("TOCTOU-rejected Save populated memory cache")
+		}
+		if _, err := os.Stat(cache.Path()); !os.IsNotExist(err) {
+			t.Fatalf("TOCTOU-rejected Save wrote disk file: err=%v", err)
+		}
+	})
+
+	t.Run("over_4mib_binary_replacement_and_fingerprintless_disk_entry_rejected_and_purged", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const fiveMiB = 5 << 20
+		v1 := bytes.Repeat([]byte("X"), fiveMiB)
+		v2 := bytes.Repeat([]byte("X"), fiveMiB)
+		v2[fiveMiB-1] = 'Y'
+		sameMtime := now.Add(-15 * time.Minute)
+		if err := os.WriteFile(execPath, v1, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(execPath, sameMtime, sameMtime); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("failed to save 5 MiB binary LKG")
+		}
+		snap, ok := cache.Snapshot("antigravity")
+		if !ok || !strings.HasPrefix(snap.Key.ExecutableFingerprint, "sha256:") {
+			t.Fatalf("expected sha256 fingerprint for 5 MiB binary, got (%+v, %v)", snap.Key, ok)
+		}
+
+		// Replace with distinct 5 MiB binary of identical size and identical mtime.
+		if err := os.WriteFile(execPath, v2, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(execPath, sameMtime, sameMtime); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.Lookup("antigravity", execPath, "1.6.4", "acct-hash-alice"); ok {
+			t.Fatal("Lookup matched replaced 5 MiB binary with identical size and mtime")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("Lookup did not purge replaced 5 MiB binary")
+		}
+
+		// Legacy v1 disk entry lacking executable_fingerprint for an existing binary
+		// must be rejected and purged on loadFromDisk.
+		legacyPayload := runtimeCatalogLKGFile{
+			SchemaVersion: 1,
+			Entries: map[string]RuntimeCatalogLKGEntry{
+				"antigravity": {
+					Key: RuntimeCatalogLKGKey{
+						RuntimeType:         "antigravity",
+						CanonicalExecutable: execPath,
+						Version:             "1.6.4",
+						AccountKeyHash:      "acct-hash-alice",
+					},
+					Models:     sampleEightAntigravityModels(),
+					ObservedAt: now,
+					ExpiresAt:  now.Add(time.Hour),
+				},
+			},
+		}
+		raw, err := json.Marshal(legacyPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cache.Path(), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if _, ok := reloaded.Snapshot("antigravity"); ok {
+			t.Fatal("loadFromDisk accepted fingerprintless v1 entry for existing binary")
+		}
+		if _, err := os.Stat(cache.Path()); !os.IsNotExist(err) {
+			t.Fatalf("loadFromDisk did not purge fingerprintless v1 entry: stat err=%v", err)
+		}
+	})
+
+	t.Run("entry_path_validated_before_and_under_lock_prevents_alias_retarget", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink alias test")
+		}
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		binX := filepath.Join(root, "bin-x", "agy")
+		binY := filepath.Join(root, "bin-y", "agy")
+		if err := os.MkdirAll(filepath.Dir(binX), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(binY), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binX, []byte("native-x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binY, []byte("native-y"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(root, "agy-alias")
+		if err := os.Symlink(binX, alias); err != nil {
+			t.Fatal(err)
+		}
+		canonicalX, err := filepath.EvalSymlinks(binX)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		var sawPreLock, sawUnderLock atomic.Bool
+		cache.mu.Lock()
+		cache.testValidateExecutableHook = func(entryPath, canonicalPath string) error {
+			if cache.mu.TryLock() {
+				cache.mu.Unlock()
+				sawPreLock.Store(true)
+			} else {
+				sawUnderLock.Store(true)
+			}
+			return ValidateRuntimeExecutable(entryPath, canonicalPath)
+		}
+		cache.mu.Unlock()
+
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			EntryPath:      alias,
+			ExecutablePath: canonicalX,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("SaveFromDiagnostic rejected valid alias -> X")
+		}
+		if !sawPreLock.Load() || !sawUnderLock.Load() {
+			t.Fatalf("expected EntryPath validation both pre-lock and under-lock, got pre=%v under=%v", sawPreLock.Load(), sawUnderLock.Load())
+		}
+
+		// Retarget alias -> Y: ApplyFallback must reject and purge X.
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(binY, alias); err != nil {
+			t.Fatal(err)
+		}
+		if fb, used := cache.ApplyFallback(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			EntryPath:         alias,
+			ExecutablePath:    canonicalX,
+			Version:           "1.6.4",
+			AccountKeyHash:    "acct-hash-alice",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, "acct-hash-alice"); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served X after alias retargeted to Y: used=%v fb=%+v", used, fb)
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("ApplyFallback did not purge X after alias retarget")
+		}
+	})
+
+	t.Run("concurrent_save_lookup_invalidate_and_fallback_race_isolation", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-race-agy"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for g := 0; g < 4; g++ {
+			acct := "acct-hash-alice"
+			modelID := "model-alice"
+			if g%2 == 1 {
+				acct = "acct-hash-bob"
+				modelID = "model-bob"
+			}
+			wg.Add(1)
+			go func(acctHash, wantModel string) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					cache.SaveFromDiagnostic(RuntimeDiagnostic{
+						Type:           "antigravity",
+						Status:         "ready",
+						ExecutablePath: execPath,
+						Version:        "1.6.4",
+						AccountKeyHash: acctHash,
+						Models:         []RuntimeModel{{ID: wantModel, Label: wantModel}},
+					})
+					fb, used := cache.ApplyFallback(RuntimeDiagnostic{
+						Type:              "antigravity",
+						Status:            "error",
+						ExecutablePath:    execPath,
+						Version:           "1.6.4",
+						AccountKeyHash:    acctHash,
+						authProbeTimedOut: true,
+						Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+					}, acctHash)
+					if used {
+						if fb.AccountKeyHash != acctHash || len(fb.Models) != 1 || fb.Models[0].ID != wantModel {
+							errCh <- fmt.Errorf("cross-account leak: wanted (%s, %s), got (%s, %+v)", acctHash, wantModel, fb.AccountKeyHash, fb.Models)
+							return
+						}
+					}
+					if i%5 == 0 {
+						cache.InvalidateIfAccountNot("antigravity", acctHash)
+					}
+				}
+			}(acct, modelID)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
 }
