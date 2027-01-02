@@ -1,8 +1,15 @@
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { dirname, join, posix } from "node:path";
+import { posix } from "node:path";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
+import { isRecord } from "@linger/service-kit";
+import { MAX_WIKI_PAGE_BYTES } from "./actor-wiki/wiki-workspace.js";
 import type { WikiCandidateIssue } from "./wiki-candidate-validation.js";
-import { isNodeError, isRecord } from "@linger/service-kit";
+import {
+  readConfinedWikiFile,
+  readConfinedWikiFileBufferOptional,
+  removeConfinedWikiPath,
+  writeConfinedWikiFile,
+} from "./wiki-confined-fs.js";
+import { listConfinedMarkdownFiles } from "./wiki-confined-tree-ops.js";
 
 export function isWikiQualityWarning(issue: WikiCandidateIssue): boolean {
   return !issue.page && issue.code === "no_content_changes";
@@ -35,23 +42,28 @@ export async function recoverOptionalWikiPages(input: {
   const omitted: string[] = [];
   for (const page of new Set(issues.map((issue) => issue.page!))) {
     if (input.baseline.has(page)) {
-      let priorBytes: Buffer;
-      try {
-        priorBytes = await readFile(join(input.baselineDirectory, page));
-      } catch (error) {
-        if (isNodeError(error, "ENOENT")) {
-          await rm(join(input.directory, page), { force: true });
-          omitted.push(page);
-          continue;
-        }
-        throw error;
+      const priorBytes = await readConfinedWikiFileBufferOptional(
+        input.baselineDirectory,
+        page,
+        "Wiki baseline page",
+        MAX_WIKI_PAGE_BYTES,
+      );
+      if (priorBytes === undefined) {
+        await removeConfinedWikiPath(input.directory, page, {
+          label: "Wiki candidate page",
+        });
+        omitted.push(page);
+        continue;
       }
-      const target = join(input.directory, page);
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, priorBytes);
+      await writeConfinedWikiFile(input.directory, page, priorBytes, {
+        label: "Wiki candidate page",
+        createRoot: true,
+      });
       restored.push(page);
     } else {
-      await rm(join(input.directory, page), { force: true });
+      await removeConfinedWikiPath(input.directory, page, {
+        label: "Wiki candidate page",
+      });
       omitted.push(page);
     }
   }
@@ -66,17 +78,29 @@ async function removeOmittedWikiReferences(
   omittedPages: ReadonlySet<string>,
 ): Promise<void> {
   const relationAliases = omittedRelationAliases(omittedPages);
-  for (const page of await listMarkdownFiles(directory)) {
+  const pages = await listConfinedMarkdownFiles(directory, {
+    label: "Wiki candidate",
+    filter: (relativePath) => relativePath.endsWith(".md"),
+  });
+  for (const page of pages) {
     if (omittedPages.has(page)) continue;
-    const target = join(directory, page);
-    const content = await readFile(target, "utf8");
+    const content = await readConfinedWikiFile(
+      directory,
+      page,
+      "Wiki candidate page",
+      MAX_WIKI_PAGE_BYTES,
+    );
     const withoutLinks = removeOmittedMarkdownLinks(
       content,
       page,
       omittedPages,
     );
     const updated = removeOmittedRelations(withoutLinks, relationAliases);
-    if (updated !== content) await writeFile(target, updated);
+    if (updated !== content) {
+      await writeConfinedWikiFile(directory, page, updated, {
+        label: "Wiki candidate page",
+      });
+    }
   }
 }
 
@@ -193,22 +217,6 @@ function removeOmittedRelations(
   );
   if (!changed) return content;
   return `---\n${JSON.stringify({ ...fields, relations }, null, 2)}\n---\n${content.slice(frontmatter.length)}`;
-}
-
-async function listMarkdownFiles(directory: string): Promise<string[]> {
-  const result: string[] = [];
-  const walk = async (relative: string): Promise<void> => {
-    const entries = await readdir(join(directory, relative), {
-      withFileTypes: true,
-    });
-    for (const entry of entries) {
-      const child = relative ? posix.join(relative, entry.name) : entry.name;
-      if (entry.isDirectory()) await walk(child);
-      else if (entry.isFile() && child.endsWith(".md")) result.push(child);
-    }
-  };
-  await walk("");
-  return result.sort();
 }
 
 function isIndexPage(page: string): boolean {

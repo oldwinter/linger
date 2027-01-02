@@ -1,5 +1,5 @@
-import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { ensureConfinedParentDir } from "../confined-file-io.js";
 import { ModelRunBudget } from "../runtime-model-call.js";
 import type {
   LlmWikiBackend,
@@ -11,6 +11,13 @@ import { ActorAssetError } from "./actor-wiki/actor-asset-client.js";
 import { wikiLogger, writeWikiLog } from "./log.js";
 import { isWikiQualityWarning } from "./wiki-candidate-recovery.js";
 import { WikiCandidateValidationError } from "./wiki-candidate-validation.js";
+import { copyConfinedFile } from "./wiki-confined-fs.js";
+import {
+  copyConfinedDirTree,
+  createConfinedTempDir,
+  removeConfinedDirectory,
+  removeConfinedTempDir,
+} from "./wiki-confined-tree-ops.js";
 
 // Runs allowed after a rejected first run. Bisecting down to one rejected
 // source costs about 2*log2(n) runs; initial backfills may span many sources,
@@ -117,7 +124,9 @@ export async function generateWikiCandidate(
     return { unsettled, deferred };
   } catch (error) {
     if (!(error instanceof WikiCandidateValidationError)) throw error;
-    await rm(request.outputDirectory, { recursive: true, force: true });
+    await removeConfinedDirectory(request.outputDirectory, {
+      label: "Wiki candidate output",
+    });
     rejected = error;
   }
   if (!isBisectableValidationError(rejected)) {
@@ -151,9 +160,10 @@ export async function generateWikiCandidate(
         a.date.localeCompare(b.date) ||
         a.input.contentPath.localeCompare(b.input.contentPath),
     );
-  await mkdir(dirname(request.outputDirectory), { recursive: true });
-  const scratch = await mkdtemp(
-    join(dirname(request.outputDirectory), ".bisect-"),
+  const scratch = await createConfinedTempDir(
+    dirname(request.outputDirectory),
+    ".bisect-",
+    "Wiki bisection scratch",
   );
   const maxRetryRuns =
     request.mode === "update"
@@ -241,13 +251,17 @@ export async function generateWikiCandidate(
       );
       return;
     }
-    const stage = join(scratch, String(++attempt));
+    const stage = join(scratch.path, String(++attempt));
     const inputs = join(stage, "inputs");
-    await mkdir(inputs, { recursive: true });
+    await ensureConfinedParentDir(inputs, "Wiki bisection inputs", 0o700);
     for (const source of batch) {
-      const target = join(inputs, source.input.contentPath);
-      await mkdir(dirname(target), { recursive: true });
-      await cp(join(request.inputsDirectory, source.input.contentPath), target);
+      await copyConfinedFile(
+        request.inputsDirectory,
+        source.input.contentPath,
+        inputs,
+        source.input.contentPath,
+        "Wiki bisection input",
+      );
     }
     const output = join(stage, "wiki");
     try {
@@ -355,12 +369,16 @@ export async function generateWikiCandidate(
     }
     // Expose a complete candidate only after every frozen source settled or
     // was left pending.
-    await cp(previous, request.outputDirectory, { recursive: true });
+    await copyConfinedDirTree(
+      previous,
+      request.outputDirectory,
+      "Wiki candidate output",
+    );
     return {
       unsettled: [...unsettled],
       deferred: [...deferred].filter((key) => !unsettled.has(key)),
     };
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await removeConfinedTempDir(scratch, "Wiki bisection scratch");
   }
 }

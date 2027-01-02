@@ -2,10 +2,15 @@ import type {
   GenerateMeetingSummary,
   ReadMeetingSummary,
 } from "../meeting-summary.js";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
+
+import {
+  readConfinedWikiFile,
+  writeConfinedWikiFile,
+  writeConfinedWikiFileTree,
+} from "./wiki-confined-fs.js";
 
 import type {
   LlmWikiBackend,
@@ -300,8 +305,9 @@ export class WikiRefreshCandidateService {
         const inputsDirectory = join(operation.directory, "inputs");
         const outputDirectory = join(operation.directory, "candidate");
         const existingOutputDirectory = join(operation.directory, "existing");
-        await mkdir(inputsDirectory);
-        await writeFile(join(inputsDirectory, "meeting.md"), markdown);
+        await writeConfinedWikiFile(inputsDirectory, "meeting.md", markdown, {
+          createRoot: true,
+        });
         if (input.previous)
           await this.#materializeBasePages(
             [
@@ -339,9 +345,11 @@ export class WikiRefreshCandidateService {
         });
         if (result.unsettled.length || result.deferred.length)
           throw new Error("Meeting summary incomplete");
-        return await readFile(
-          join(outputDirectory, routing.targetPath),
-          "utf8",
+        return await readConfinedWikiFile(
+          outputDirectory,
+          routing.targetPath,
+          "Wiki meeting summary",
+          MAX_WIKI_PAGE_BYTES,
         );
       } finally {
         await operation.release();
@@ -562,12 +570,10 @@ export class WikiRefreshCandidateService {
     generator: AnotherMeActor,
     discoveryOffset = 0,
   ): Promise<WikiInput[]> {
-    await mkdir(inputsDirectory, { recursive: true, mode: 0o700 });
     const inputs: WikiInput[] = [];
+    const staged: [string, string | Uint8Array][] = [];
     for (const { source, content, session } of sources) {
       const assetKey = assetKeyOf(source);
-      const assetDirectory = join(inputsDirectory, assetKey);
-      await mkdir(assetDirectory, { mode: 0o700 });
       let rendered: ReturnType<typeof renderSessionSource> | undefined;
       try {
         rendered = session
@@ -599,20 +605,17 @@ export class WikiRefreshCandidateService {
       const markdown = rendered
         ? new TextEncoder().encode(rendered.markdown)
         : content;
-      await writeFile(join(assetDirectory, "document.md"), markdown, {
-        mode: 0o600,
-      });
       const sourceUrl = `document://${source.document_id}/versions/${source.document_version_id}`;
-      await writeFile(
-        join(assetDirectory, "metadata.json"),
-        `${JSON.stringify({
-          assetKey,
-          contentFile: "document.md",
-          discoveryIndex: discoveryOffset + inputs.length,
-          sourceUrl,
-          title: source.filename,
-        })}\n`,
-        { encoding: "utf8", mode: 0o600 },
+      const metadata = `${JSON.stringify({
+        assetKey,
+        contentFile: "document.md",
+        discoveryIndex: discoveryOffset + inputs.length,
+        sourceUrl,
+        title: source.filename,
+      })}\n`;
+      staged.push(
+        [`${assetKey}/document.md`, markdown],
+        [`${assetKey}/metadata.json`, metadata],
       );
       inputs.push({
         assetKey,
@@ -623,6 +626,9 @@ export class WikiRefreshCandidateService {
         ...(rendered ? { session: rendered.routing } : {}),
       });
     }
+    await writeConfinedWikiFileTree(inputsDirectory, staged, "Wiki input", {
+      ensureRoot: true,
+    });
     return inputs;
   }
 
@@ -630,17 +636,10 @@ export class WikiRefreshCandidateService {
     pages: CandidateRequest["basePages"],
     outputDirectory: string,
   ): Promise<void> {
-    if (pages.length === 0) return;
-    await mkdir(outputDirectory, { recursive: true, mode: 0o700 });
-    for (const { pageKey, content } of pages) {
-      await mkdir(join(outputDirectory, dirname(pageKey)), {
-        recursive: true,
-        mode: 0o700,
-      });
-      await writeFile(join(outputDirectory, pageKey), content, {
-        mode: 0o600,
-      });
-    }
+    await writeConfinedWikiFileTree(
+      outputDirectory,
+      pages.map(({ pageKey, content }) => [pageKey, content] as const),
+    );
   }
 }
 

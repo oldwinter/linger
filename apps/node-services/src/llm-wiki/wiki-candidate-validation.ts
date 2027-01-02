@@ -1,5 +1,4 @@
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { posix } from "node:path";
 
 import {
   normalizeOkfMarkdown,
@@ -16,13 +15,22 @@ import {
 } from "./personal-wiki-policy.js";
 import { personalWikiNodeTypeForPath } from "./personal-wiki-node-types.js";
 import { entityParts } from "./wiki-entity-registry.js";
-import { isPublishableWikiMarkdownPath } from "./actor-wiki/wiki-workspace.js";
+import {
+  isPublishableWikiMarkdownPath,
+  MAX_WIKI_PAGE_BYTES,
+} from "./actor-wiki/wiki-workspace.js";
 import {
   MAX_WIKI_LINT_WARNINGS,
   normalizeWikiLintWarnings,
   sanitizeWikiLintSourceRef,
 } from "./wiki-lint.js";
-import { isNodeError, isRecord } from "@linger/service-kit";
+import {
+  readConfinedWikiFile,
+  removeConfinedWikiPath,
+  writeConfinedWikiFile,
+} from "./wiki-confined-fs.js";
+import { listConfinedMarkdownFiles } from "./wiki-confined-tree-ops.js";
+import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 
 // Only explicit markup markers count: prose wording is never matched.
@@ -131,12 +139,11 @@ export async function inspectWikiCandidate(
   directory: string,
   options: WikiCandidateInspectionOptions = {},
 ): Promise<WikiCandidateInspection> {
-  const markdownPaths = await listMarkdownFiles(directory).catch(
-    (error: unknown) => {
-      if (isNodeError(error, "ENOENT")) return [];
-      throw error;
-    },
-  );
+  const markdownPaths = await listConfinedMarkdownFiles(directory, {
+    label: "Wiki candidate",
+    filter: isPublishableWikiMarkdownPath,
+    allowMissingRoot: true,
+  });
   const markdownPathSet = new Set(markdownPaths);
   const contents = new Map(
     await Promise.all(
@@ -144,7 +151,12 @@ export async function inspectWikiCandidate(
         async (relativePath) =>
           [
             relativePath,
-            await readFile(join(directory, relativePath), "utf8"),
+            await readConfinedWikiFile(
+              directory,
+              relativePath,
+              "Wiki candidate page",
+              MAX_WIKI_PAGE_BYTES,
+            ),
           ] as const,
       ),
     ),
@@ -782,12 +794,11 @@ export async function normalizeWikiCandidate(
     sourceTitles?: readonly string[];
   } = {},
 ): Promise<void> {
-  const markdownPaths = await listMarkdownFiles(directory).catch(
-    (error: unknown) => {
-      if (isNodeError(error, "ENOENT")) return [];
-      throw error;
-    },
-  );
+  const markdownPaths = await listConfinedMarkdownFiles(directory, {
+    label: "Wiki candidate",
+    filter: isPublishableWikiMarkdownPath,
+    allowMissingRoot: true,
+  });
   const exactSourcePaths = new Set(
     (options.sourcePaths ?? []).map((sourcePath) =>
       posix.normalize(sourcePath.replace(/^\/+/, "")),
@@ -817,9 +828,11 @@ export async function normalizeWikiCandidate(
   const publishablePaths = markdownPaths.filter(
     (relativePath) => !removedPages.has(relativePath),
   );
-  await Promise.all(
-    [...removedPages].map((relativePath) => rm(join(directory, relativePath))),
-  );
+  for (const relativePath of removedPages) {
+    await removeConfinedWikiPath(directory, relativePath, {
+      label: "Wiki candidate page",
+    });
+  }
   const markdownPathSet = new Set(publishablePaths);
   const sourcePaths = new Set(
     [...(options.sourcePaths ?? []), ...removedSourcePages].flatMap(
@@ -830,7 +843,12 @@ export async function normalizeWikiCandidate(
   const originalContents = new Map<string, string>();
   const normalizedContents = new Map<string, string>();
   for (const relativePath of publishablePaths) {
-    const content = await readFile(join(directory, relativePath), "utf8");
+    const content = await readConfinedWikiFile(
+      directory,
+      relativePath,
+      "Wiki candidate page",
+      MAX_WIKI_PAGE_BYTES,
+    );
     originalContents.set(relativePath, content);
     const withRootVersion =
       relativePath === "index.md"
@@ -862,7 +880,9 @@ export async function normalizeWikiCandidate(
   for (const [relativePath, content] of normalizedContents) {
     const normalized = normalizeOkfMarkdown(content);
     if (normalized !== originalContents.get(relativePath)) {
-      await writeFile(join(directory, relativePath), normalized, "utf8");
+      await writeConfinedWikiFile(directory, relativePath, normalized, {
+        label: "Wiki candidate page",
+      });
     }
   }
 }
@@ -1206,27 +1226,6 @@ export function formatWikiCandidateIssues(
         `${code}${page ? ` (${page})` : ""}: ${detail}`,
     )
     .join("; ");
-}
-
-async function listMarkdownFiles(
-  directory: string,
-  relativeDirectory = "",
-): Promise<string[]> {
-  const entries = await readdir(join(directory, relativeDirectory), {
-    withFileTypes: true,
-  });
-  const paths: string[] = [];
-  for (const entry of entries) {
-    const relativePath = relativeDirectory
-      ? posix.join(relativeDirectory, entry.name)
-      : entry.name;
-    if (entry.isDirectory()) {
-      paths.push(...(await listMarkdownFiles(directory, relativePath)));
-    } else if (entry.isFile() && isPublishableWikiMarkdownPath(relativePath)) {
-      paths.push(relativePath);
-    }
-  }
-  return paths.sort((left, right) => left.localeCompare(right));
 }
 
 function inspectMarkdownLinks(
