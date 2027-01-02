@@ -415,6 +415,217 @@ func TestDeviceAuditOverCapTailReadAndAppendPreservesNewest(t *testing.T) {
 	}
 }
 
+func TestDeviceAuditOverCapTailBoundaries(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	makeLine := func(id string, ts time.Time) string {
+		return fmt.Sprintf(
+			`{"id":"%s","occurred_at":"%s","device_id":"phone_boundary","device_name":"Studio Phone","event_type":"device_connected","outcome":"ok","relay_label":"Home Primary"}`+"\n",
+			id,
+			ts.Format(time.RFC3339),
+		)
+	}
+
+	t.Run("exact_line_boundary_preserves_first_and_newest", func(t *testing.T) {
+		t.Parallel()
+		auditPath := filepath.Join(t.TempDir(), "exact-boundary.jsonl")
+		olderLine := makeLine("boundary_older", now.Add(-10*time.Minute))
+		firstInWindow := makeLine("boundary_first", now.Add(-5*time.Minute))
+		newestLine := makeLine("boundary_newest", now.Add(-1*time.Minute))
+
+		fillerLen := DeviceAuditMaxFileBytes - len(firstInWindow) - len(newestLine)
+		if fillerLen <= 1 {
+			t.Fatalf("unexpected non-positive fillerLen %d", fillerLen)
+		}
+		tail := firstInWindow + strings.Repeat(" ", fillerLen-1) + "\n" + newestLine
+		if len(tail) != DeviceAuditMaxFileBytes {
+			t.Fatalf("tail len = %d, want %d", len(tail), DeviceAuditMaxFileBytes)
+		}
+		content := olderLine + tail
+		offset := len(content) - DeviceAuditMaxFileBytes
+		if content[offset-1] != '\n' {
+			t.Fatalf("expected byte at offset-1 (%d) to be newline, got %q", offset-1, content[offset-1])
+		}
+		if !strings.HasPrefix(content[offset:], firstInWindow) {
+			t.Fatal("expected tail window to start directly at boundary_first record")
+		}
+		if err := os.WriteFile(auditPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write boundary audit file: %v", err)
+		}
+
+		entries, err := readDeviceAuditFile(auditPath, now)
+		if err != nil {
+			t.Fatalf("readDeviceAuditFile failed: %v", err)
+		}
+		if len(entries) != 2 || entries[0].ID != "boundary_first" || entries[1].ID != "boundary_newest" {
+			t.Fatalf("expected [boundary_first, boundary_newest] to survive boundary read, got %+v", entries)
+		}
+
+		store := NewDeviceAuditStore(auditPath, func() time.Time { return now })
+		if _, err := store.AppendStrict(DeviceAuditEntry{
+			ID:         "boundary_appended",
+			OccurredAt: now.Format(time.RFC3339),
+			DeviceID:   "phone_boundary",
+			DeviceName: "Studio Phone",
+			EventType:  DeviceAuditEventDisconnected,
+			Outcome:    DeviceAuditOutcomeOK,
+			RelayLabel: "Home Primary",
+		}); err != nil {
+			t.Fatalf("AppendStrict after boundary read failed: %v", err)
+		}
+
+		after := store.Entries()
+		if len(after) != 3 || after[0].ID != "boundary_appended" || after[1].ID != "boundary_newest" || after[2].ID != "boundary_first" {
+			t.Fatalf("expected [boundary_appended, boundary_newest, boundary_first], got %+v", after)
+		}
+		st, err := os.Stat(auditPath)
+		if err != nil {
+			t.Fatalf("stat compacted boundary file: %v", err)
+		}
+		if st.Size() > DeviceAuditMaxFileBytes {
+			t.Fatalf("compacted boundary file exceeded 256 KiB: %d bytes", st.Size())
+		}
+	})
+
+	t.Run("mid_line_oversized_prefix_keeps_newest", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			prefixLen int
+			newestID  string
+		}{
+			{name: "prefix_over_256kib", prefixLen: DeviceAuditMaxFileBytes + 50, newestID: "mid_newest_over"},
+			{name: "prefix_near_256kib", prefixLen: DeviceAuditMaxFileBytes - 10, newestID: "mid_newest_near"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				auditPath := filepath.Join(t.TempDir(), tc.name+".jsonl")
+				newestLine := makeLine(tc.newestID, now.Add(-time.Minute))
+				var buf bytes.Buffer
+				buf.Grow(tc.prefixLen + 1 + len(newestLine))
+				buf.Write(bytes.Repeat([]byte("x"), tc.prefixLen))
+				buf.WriteByte('\n')
+				buf.WriteString(newestLine)
+
+				content := buf.Bytes()
+				if len(content) <= DeviceAuditMaxFileBytes {
+					t.Fatalf("expected over-cap content > %d, got %d", DeviceAuditMaxFileBytes, len(content))
+				}
+				offset := len(content) - DeviceAuditMaxFileBytes
+				if content[offset-1] == '\n' {
+					t.Fatalf("expected non-newline byte at offset-1 (%d)", offset-1)
+				}
+				if err := os.WriteFile(auditPath, content, 0o600); err != nil {
+					t.Fatalf("write mid-line file: %v", err)
+				}
+
+				entries, err := readDeviceAuditFile(auditPath, now)
+				if err != nil {
+					t.Fatalf("readDeviceAuditFile failed: %v", err)
+				}
+				if len(entries) != 1 || entries[0].ID != tc.newestID {
+					t.Fatalf("expected only %s to survive mid-line tail read, got %+v", tc.newestID, entries)
+				}
+			})
+		}
+	})
+
+	t.Run("single_corrupted_over_cap_line_without_separator", func(t *testing.T) {
+		t.Parallel()
+		newestLine := makeLine("corrupt_joined", now.Add(-time.Minute))
+		cases := []struct {
+			name   string
+			suffix string
+		}{
+			{name: "with_trailing_newline", suffix: newestLine},
+			{name: "without_any_newline", suffix: strings.TrimSuffix(newestLine, "\n")},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				auditPath := filepath.Join(t.TempDir(), tc.name+".jsonl")
+				content := append(bytes.Repeat([]byte("x"), DeviceAuditMaxFileBytes-10), []byte(tc.suffix)...)
+				if len(content) <= DeviceAuditMaxFileBytes {
+					t.Fatalf("expected over-cap corrupted line > %d, got %d", DeviceAuditMaxFileBytes, len(content))
+				}
+				if err := os.WriteFile(auditPath, content, 0o600); err != nil {
+					t.Fatalf("write corrupted line file: %v", err)
+				}
+
+				entries, err := readDeviceAuditFile(auditPath, now)
+				if err != nil {
+					t.Fatalf("expected nil error for single corrupted over-cap line, got %v", err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("expected empty slice for single corrupted over-cap line, got %+v", entries)
+				}
+			})
+		}
+	})
+
+	t.Run("exact_cap_preserves_all_records", func(t *testing.T) {
+		t.Parallel()
+		firstLine := makeLine("exact_first", now.Add(-5*time.Minute))
+		midLine := makeLine("exact_mid", now.Add(-3*time.Minute))
+		lastLine := makeLine("exact_last", now.Add(-1*time.Minute))
+
+		cases := []struct {
+			name string
+			last string
+		}{
+			{name: "trailing_newline", last: lastLine},
+			{name: "no_trailing_newline", last: strings.TrimSuffix(lastLine, "\n")},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				auditPath := filepath.Join(t.TempDir(), tc.name+".jsonl")
+				padLen := DeviceAuditMaxFileBytes - len(firstLine) - len(midLine) - len(tc.last)
+				if padLen <= 1 {
+					t.Fatalf("unexpected non-positive padLen %d", padLen)
+				}
+				content := firstLine + strings.Repeat(" ", padLen-1) + "\n" + midLine + tc.last
+				if len(content) != DeviceAuditMaxFileBytes {
+					t.Fatalf("exact-cap content len = %d, want %d", len(content), DeviceAuditMaxFileBytes)
+				}
+				if err := os.WriteFile(auditPath, []byte(content), 0o600); err != nil {
+					t.Fatalf("write exact-cap file: %v", err)
+				}
+
+				entries, err := readDeviceAuditFile(auditPath, now)
+				if err != nil {
+					t.Fatalf("readDeviceAuditFile exact cap failed: %v", err)
+				}
+				if len(entries) != 3 || entries[0].ID != "exact_first" || entries[1].ID != "exact_mid" || entries[2].ID != "exact_last" {
+					t.Fatalf("expected all 3 exact-cap records preserved, got %+v", entries)
+				}
+			})
+		}
+
+		t.Run("full_cap_single_line_no_err_too_long", func(t *testing.T) {
+			t.Parallel()
+			auditPath := filepath.Join(t.TempDir(), "exact-cap-single-line.jsonl")
+			singleRecord := strings.TrimSuffix(makeLine("exact_single_line", now.Add(-time.Minute)), "\n")
+			content := strings.Repeat(" ", DeviceAuditMaxFileBytes-len(singleRecord)) + singleRecord
+			if len(content) != DeviceAuditMaxFileBytes {
+				t.Fatalf("single-line exact-cap len = %d, want %d", len(content), DeviceAuditMaxFileBytes)
+			}
+			if err := os.WriteFile(auditPath, []byte(content), 0o600); err != nil {
+				t.Fatalf("write single-line exact-cap file: %v", err)
+			}
+
+			entries, err := readDeviceAuditFile(auditPath, now)
+			if err != nil {
+				t.Fatalf("readDeviceAuditFile single-line exact cap failed: %v", err)
+			}
+			if len(entries) != 1 || entries[0].ID != "exact_single_line" {
+				t.Fatalf("expected exact_single_line to survive 256 KiB single-line scan, got %+v", entries)
+			}
+		})
+	})
+}
+
 func TestDeviceAuditConnectAndDisconnectLifecycleOnce(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

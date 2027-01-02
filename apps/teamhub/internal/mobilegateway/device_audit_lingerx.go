@@ -429,29 +429,41 @@ func readDeviceAuditFile(path string, now time.Time) ([]DeviceAuditEntry, error)
 	if err != nil {
 		return nil, err
 	}
-	var offset int64
+	var tailed bool
 	if info.Size() > DeviceAuditMaxFileBytes {
-		offset = info.Size() - DeviceAuditMaxFileBytes
-		if _, err := file.Seek(offset, io.SeekStart); err != nil {
-			return nil, err
+		if pos, seekErr := file.Seek(-(DeviceAuditMaxFileBytes + 1), io.SeekEnd); seekErr == nil && pos >= 0 {
+			tailed = true
+		} else if _, resetErr := file.Seek(0, io.SeekStart); resetErr != nil {
+			return nil, resetErr
 		}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(file, DeviceAuditMaxFileBytes))
+	readLimit := int64(DeviceAuditMaxFileBytes)
+	if tailed {
+		readLimit = DeviceAuditMaxFileBytes + 1
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, readLimit))
 	if err != nil {
 		return nil, err
 	}
-	if offset > 0 {
-		// Seeking into an over-cap JSONL file may start mid-line; discard the
-		// leading partial line so only complete newest tail records are parsed.
-		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
-			data = data[idx+1:]
-		} else {
-			data = nil
+	var data []byte
+	if !tailed {
+		data = raw
+	} else if len(raw) > 0 {
+		startsAtLineBoundary := raw[0] == '\n'
+		data = raw[1:]
+		if !startsAtLineBoundary {
+			// Seeking into an over-cap JSONL file may start mid-line; discard the
+			// leading partial line so only complete newest tail records are parsed.
+			if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+				data = data[idx+1:]
+			} else {
+				data = nil
+			}
 		}
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 4096), DeviceAuditMaxFileBytes)
+	scanner.Buffer(make([]byte, 0, 4096), DeviceAuditMaxFileBytes+1)
 	parsed := make([]DeviceAuditEntry, 0, 32)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
