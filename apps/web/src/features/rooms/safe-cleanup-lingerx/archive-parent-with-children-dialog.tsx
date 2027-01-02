@@ -5,21 +5,24 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { showToast } from "@/components/ui/toast-store";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type {
-  TeamHubRoom,
-  TeamHubRoutine,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import {
+  type ArchiveGuardCallbacks,
+  type ArchiveTarget,
+  type RoomArchiveIntent,
   archiveGuardFailureMessage,
   inspectRoomArchiveGuard,
-  partitionRoutinesForRestore,
+  needsArchiveGuardPrompt,
+  resolveArchiveTargetFromCache,
   RoomRestoreRoutinesDialog,
 } from "./room-restore-routines-dialog";
 import { RoomRoutinesImpactList } from "./room-routines-impact-list";
 import { cleanupMessages as m } from "./safe-cleanup.messages";
 import { cleanupOnline, useCleanupOnline } from "./use-cleanup-online";
+
+export type { ArchiveGuardCallbacks, RoomArchiveIntent };
 
 export function ArchiveParentWithChildrenDialog({
   count,
@@ -57,7 +60,7 @@ export function ArchiveParentWithChildrenDialog({
       }
     >
       <div className="grid gap-3 px-5 py-1">
-        {count > 0 ? (
+        {count > 0 && (
           <>
             <label
               aria-label={t(count === 1 ? m.retainOne : m.retain, { count })}
@@ -83,10 +86,10 @@ export function ArchiveParentWithChildrenDialog({
               {t(keep ? m.undoHint : m.inherit)}
             </p>
           </>
-        ) : null}
-        {routines.length > 0 ? (
+        )}
+        {routines.length > 0 && (
           <RoomRoutinesImpactList mode="archive" routines={routines} />
-        ) : null}
+        )}
         {!online && (
           <p role="alert" className="text-xs text-app-danger">
             {t(m.offline)}
@@ -97,32 +100,19 @@ export function ArchiveParentWithChildrenDialog({
   );
 }
 
-export interface RoomArchiveIntent {
-  keepChildIds?: readonly string[];
-  pauseRoutineIds?: readonly string[];
-  archived: boolean;
-  roomId: string;
-  roomName: string;
-}
-
-type ArchiveTarget = Pick<TeamHubRoom, "id" | "kind" | "name" | "archived_at">;
-
 interface PendingChoice {
   kind: "archive" | "restore";
   ids: string[];
   routines: TeamHubRoutine[];
   room: ArchiveTarget;
-  onSuccess?: () => void;
+  callbacks?: ArchiveGuardCallbacks;
 }
 
 // Check on demand, including entry points outside the sidebar. A failed
 // lookup cannot safely be interpreted as zero side chats or zero routines.
 export function useParentArchiveChoice(
   tenantId: string,
-  mutate: (
-    intent: RoomArchiveIntent,
-    options?: { onSuccess?: () => void; onSettled: () => void },
-  ) => void,
+  mutate: (intent: RoomArchiveIntent, options?: ArchiveGuardCallbacks) => void,
 ) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -136,19 +126,24 @@ export function useParentArchiveChoice(
     networkMode: "always",
   });
   function cancel() {
+    const callbacks = choice?.callbacks;
     locked.current = false;
     setChoice(undefined);
+    callbacks?.onSettled?.();
   }
   function apply(
     room: ArchiveTarget,
-    onSuccess?: () => void,
-    keepChildIds?: string[],
-    pauseRoutineIds?: string[],
+    callbacks?: ArchiveGuardCallbacks,
+    keepChildIds?: readonly string[],
+    pauseRoutineIds?: readonly string[],
   ) {
     setChoice(undefined);
     if (!cleanupOnline()) {
-      cancel();
-      showToast({ message: t(m.offline), tone: "danger" });
+      locked.current = false;
+      const msg = t(m.offline);
+      showToast({ message: msg, tone: "danger" });
+      callbacks?.onError?.(new Error(msg));
+      callbacks?.onSettled?.();
       return;
     }
     mutate(
@@ -160,38 +155,48 @@ export function useParentArchiveChoice(
         pauseRoutineIds,
       },
       {
-        onSuccess,
+        onSuccess: callbacks?.onSuccess,
+        onError: callbacks?.onError,
         onSettled: () => {
           locked.current = false;
+          callbacks?.onSettled?.();
         },
       },
     );
   }
-  function request(room: ArchiveTarget, onSuccess?: () => void) {
+  function start(room: ArchiveTarget, callbacks?: ArchiveGuardCallbacks) {
     if (locked.current) return;
     locked.current = true;
     if (!cleanupOnline()) {
-      apply(room, onSuccess);
+      apply(room, callbacks);
       return;
     }
     check.mutate(room, {
       onSuccess: (res) => {
-        const needsPrompt =
-          res.kind === "restore"
-            ? partitionRoutinesForRestore(res.routines).selectable.length > 0
-            : res.ids.length > 0 || res.routines.length > 0;
-        if (needsPrompt) setChoice({ ...res, room, onSuccess });
-        else apply(room, onSuccess);
+        if (needsArchiveGuardPrompt(res))
+          setChoice({ ...res, room, callbacks });
+        else apply(room, callbacks);
       },
       onError: (err) => {
-        cancel();
-        showToast({
-          message: t(archiveGuardFailureMessage(room, isEverydayMode, err)),
-          tone: "danger",
-        });
+        locked.current = false;
+        setChoice(undefined);
+        const msg = t(archiveGuardFailureMessage(room, isEverydayMode, err));
+        showToast({ message: msg, tone: "danger" });
+        callbacks?.onError?.(err instanceof Error ? err : new Error(msg));
+        callbacks?.onSettled?.();
       },
     });
   }
+  const request = (room: ArchiveTarget, onSuccess?: () => void) =>
+    start(room, onSuccess ? { onSuccess: () => onSuccess() } : undefined);
+  const requestIntent = (
+    intent: RoomArchiveIntent,
+    callbacks?: ArchiveGuardCallbacks,
+  ) =>
+    start(
+      resolveArchiveTargetFromCache(queryClient, tenantId, intent),
+      callbacks,
+    );
   const dialog =
     choice?.kind === "archive" ? (
       <ArchiveParentWithChildrenDialog
@@ -201,7 +206,7 @@ export function useParentArchiveChoice(
         onConfirm={(keep) =>
           apply(
             choice.room,
-            choice.onSuccess,
+            choice.callbacks,
             keep && choice.ids.length ? choice.ids : undefined,
           )
         }
@@ -212,10 +217,10 @@ export function useParentArchiveChoice(
         name={choice.room.name}
         onClose={cancel}
         onConfirm={(pauseIds) =>
-          apply(choice.room, choice.onSuccess, undefined, pauseIds)
+          apply(choice.room, choice.callbacks, undefined, pauseIds)
         }
         routines={choice.routines}
       />
     ) : null;
-  return { request, checking: check.isPending, dialog };
+  return { request, requestIntent, checking: check.isPending, dialog };
 }

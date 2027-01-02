@@ -1,4 +1,5 @@
 import {
+  type ArchiveGuardCallbacks,
   type RoomArchiveIntent,
   useParentArchiveChoice,
 } from "./safe-cleanup-lingerx/archive-parent-with-children-dialog";
@@ -250,12 +251,38 @@ export function useRoomArchive(
       });
     },
   });
-  const { request, checking, dialog } = useParentArchiveChoice(
+  const { request, requestIntent, checking, dialog } = useParentArchiveChoice(
     tenantId,
     mutation.mutate,
   );
+  function mutateAsync(
+    intent: RoomArchiveIntent,
+    callbacks?: ArchiveGuardCallbacks,
+  ): Promise<TeamHubRoom> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      requestIntent(intent, {
+        onSuccess: (room) => {
+          settled = true;
+          callbacks?.onSuccess?.(room);
+          resolve(room);
+        },
+        onError: (err) => {
+          settled = true;
+          callbacks?.onError?.(err);
+          reject(err);
+        },
+        onSettled: () => {
+          callbacks?.onSettled?.();
+          if (!settled) resolve(undefined as unknown as TeamHubRoom);
+        },
+      });
+    });
+  }
   return {
     ...mutation,
+    mutate: requestIntent,
+    mutateAsync,
     request,
     dialog,
     isPending: checking || mutation.isPending,

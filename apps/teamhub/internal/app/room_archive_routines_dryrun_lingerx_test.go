@@ -1,14 +1,32 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+type roomLifecycleWithRoutinesFake struct {
+	*fakeAgentRoomLifecycleService
+	listRoutinesFn func(ctx context.Context, authority reminder.Authority, cursor string, limit int32) (reminder.Page, error)
+}
+
+func (f *roomLifecycleWithRoutinesFake) List(
+	ctx context.Context,
+	authority reminder.Authority,
+	cursor string,
+	limit int32,
+) (reminder.Page, error) {
+	return f.listRoutinesFn(ctx, authority, cursor, limit)
+}
 
 func TestAppendRoomRoutineDryRunChangesCoversDeleteArchiveAndRestore(t *testing.T) {
 	t.Parallel()
@@ -86,5 +104,77 @@ func TestAgentRoomArchivePauseValidationAndForwarding(t *testing.T) {
 	})
 	if okRes.Code != http.StatusOK {
 		t.Fatalf("expected 200 on valid selective unarchive, got %d body=%s", okRes.Code, okRes.Body.String())
+	}
+}
+
+func TestAgentRoomDryRunFailsClosedWhenRoutineLookupFails(t *testing.T) {
+	t.Parallel()
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	baseSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{
+			"room_ctx": sampleRoom("room_ctx", "tenant_1", "Platform Ops"),
+		},
+	}
+	failingSvc := &roomLifecycleWithRoutinesFake{
+		fakeAgentRoomLifecycleService: baseSvc,
+		listRoutinesFn: func(context.Context, reminder.Authority, string, int32) (reminder.Page, error) {
+			return reminder.Page{}, errors.New("routines store unavailable")
+		},
+	}
+	roomApp, cards := newInboxRoomPinsTestApp(auth, nil, failingSvc, nil)
+
+	cases := []struct {
+		name    string
+		handler func(*App) (int, string)
+	}{
+		{
+			name: "archive_dry_run",
+			handler: func(a *App) (int, string) {
+				rec := invokeAgentJSON(a.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+					"room_id":  "room_ctx",
+					"archived": true,
+					"dry_run":  true,
+				})
+				return rec.Code, rec.Body.String()
+			},
+		},
+		{
+			name: "unarchive_dry_run",
+			handler: func(a *App) (int, string) {
+				rec := invokeAgentJSON(a.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+					"room_id":  "room_ctx",
+					"archived": false,
+					"dry_run":  true,
+				})
+				return rec.Code, rec.Body.String()
+			},
+		},
+		{
+			name: "delete_dry_run",
+			handler: func(a *App) (int, string) {
+				rec := invokeAgentJSON(a.deleteAgentRoom, http.MethodPost, "/api/agent/v1/rooms/delete", map[string]any{
+					"room_id": "room_ctx",
+					"dry_run": true,
+				})
+				return rec.Code, rec.Body.String()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		code, body := tc.handler(roomApp)
+		if code != http.StatusInternalServerError {
+			t.Fatalf("%s: expected 500 fail-closed on routine lookup error, got %d body=%s", tc.name, code, body)
+		}
+		var env teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal([]byte(body), &env); err != nil {
+			t.Fatalf("%s: decode error envelope: %v body=%s", tc.name, err, body)
+		}
+		if env.Error.Code != teamhubagentapi.AgentApiErrorCodeInternalError {
+			t.Fatalf("%s: error.code=%q want %q", tc.name, env.Error.Code, teamhubagentapi.AgentApiErrorCodeInternalError)
+		}
+	}
+	if len(*cards) != 0 {
+		t.Fatalf("dry-run failure must not create confirmation cards, got %d", len(*cards))
 	}
 }

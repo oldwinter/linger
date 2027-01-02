@@ -1,4 +1,12 @@
-import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { showToast } from "@/components/ui/toast-store";
@@ -36,6 +44,7 @@ interface RestoreHelperTarget {
 }
 
 export interface RoomShellHelpersController {
+  readonly archiveDialog: ReactNode;
   readonly archivedDirectRooms: readonly TeamHubRoomListItem[];
   readonly archivedHelpersCount: number;
   readonly archivedHelpersOpen: boolean;
@@ -150,13 +159,15 @@ export function useRoomShellHelpers({
   );
 
   return {
+    archiveDialog: roomArchive.dialog,
     archivedDirectRooms,
     archivedHelpersCount: archivedDirectRooms.length,
     archivedHelpersOpen,
     busy:
       helperDialogMode !== null ||
       archivedHelpersOpen ||
-      restoreHelperTarget !== null,
+      restoreHelperTarget !== null ||
+      Boolean(roomArchive.dialog),
     cancelRestore: () => {
       if (restoreInFlightRef.current || restoreHelperMutation.isPending) return;
       restoreHelperMutation.reset();
@@ -256,7 +267,7 @@ export function RoomShellHelpersHost({
           />
         </Suspense>
       ) : null}
-      {restoreHelperTarget ? (
+      {restoreHelperTarget && !controller.archiveDialog ? (
         <Suspense fallback={null}>
           <LazyHelperRestoreDialog
             error={controller.restoreError}
@@ -267,6 +278,7 @@ export function RoomShellHelpersHost({
           />
         </Suspense>
       ) : null}
+      {controller.archiveDialog}
     </>
   );
 }

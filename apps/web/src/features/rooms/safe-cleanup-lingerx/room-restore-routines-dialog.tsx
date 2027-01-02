@@ -4,12 +4,17 @@ import { useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import { roomRoutinesQueryOptions } from "@/features/rooms/room-queries";
+import {
+  roomQueryKey,
+  roomRoutinesQueryOptions,
+  tenantRoomsQueryKey,
+} from "@/features/rooms/room-queries";
 import { roomSideChatsQueryOptions } from "@/features/rooms/side-chat/side-chat-queries";
 import { routineDisplayName } from "@/features/routines/routines-model";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRoom,
+  TeamHubRoomPage,
   TeamHubRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -28,6 +33,25 @@ import {
 import { cleanupMessages } from "./safe-cleanup.messages";
 import { useCleanupOnline } from "./use-cleanup-online";
 
+export interface RoomArchiveIntent {
+  keepChildIds?: readonly string[];
+  pauseRoutineIds?: readonly string[];
+  archived: boolean;
+  roomId: string;
+  roomName: string;
+}
+
+export interface ArchiveGuardCallbacks {
+  onSuccess?: (room: TeamHubRoom) => void;
+  onError?: (error: Error) => void;
+  onSettled?: () => void;
+}
+
+export type ArchiveTarget = Pick<
+  TeamHubRoom,
+  "id" | "kind" | "name" | "archived_at"
+>;
+
 export type RoomArchiveGuardCheckResult =
   | {
       readonly kind: "archive";
@@ -39,6 +63,14 @@ export type RoomArchiveGuardCheckResult =
       readonly ids: string[];
       readonly routines: TeamHubRoutine[];
     };
+
+export function needsArchiveGuardPrompt(
+  res: RoomArchiveGuardCheckResult,
+): boolean {
+  return res.kind === "restore"
+    ? partitionRoutinesForRestore(res.routines).selectable.length > 0
+    : res.ids.length > 0 || res.routines.length > 0;
+}
 
 export class ArchiveGuardError extends Error {
   readonly source: "routines" | "sideChats";
@@ -63,6 +95,32 @@ export function archiveGuardFailureMessage(
     return isEverydayMode ? m.loadFailedEveryday : m.loadFailedEngineering;
   }
   return cleanupMessages.unavailable;
+}
+
+export function resolveArchiveTargetFromCache(
+  queryClient: QueryClient,
+  tenantId: string,
+  intent: {
+    readonly archived: boolean;
+    readonly roomId: string;
+    readonly roomName: string;
+  },
+): Pick<TeamHubRoom, "archived_at" | "id" | "kind" | "name"> {
+  const cachedRoom = queryClient.getQueryData<TeamHubRoom>(
+    roomQueryKey(tenantId, intent.roomId),
+  );
+  const listRoom = cachedRoom
+    ? undefined
+    : queryClient
+        .getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
+        ?.items?.find((item) => item.id === intent.roomId);
+  const kind = cachedRoom?.kind ?? listRoom?.kind ?? "direct";
+  return {
+    id: intent.roomId,
+    name: intent.roomName,
+    kind,
+    archived_at: intent.archived ? undefined : "archived",
+  };
 }
 
 export async function inspectRoomArchiveGuard(
@@ -183,8 +241,13 @@ export function RoomRestoreRoutinesDialog({
   }
 
   function handleConfirm() {
+    const confirmNowMs = nowMs ?? Date.now();
     const pauseIds = selectable
-      .filter((item) => !checkedIds.has(item.id))
+      .filter(
+        (item) =>
+          !checkedIds.has(item.id) &&
+          !isExpiredOneShotRoutine(item, confirmNowMs),
+      )
       .map((item) => item.id);
     onConfirm(pauseIds);
   }

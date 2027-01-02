@@ -17,22 +17,29 @@ type roomRoutinesSummaryReader interface {
 	List(ctx context.Context, authority reminder.Authority, cursor string, limit int32) (reminder.Page, error)
 }
 
-func (a *App) listRoomRoutinesForDryRun(ctx context.Context, tenantID, roomID string) []reminder.Reminder {
-	var reader roomRoutinesSummaryReader
-	if a.reminders != nil {
-		reader = a.reminders
+func (a *App) roomRoutinesDryRunReader() roomRoutinesSummaryReader {
+	if reader, ok := a.agentRoomLifecycle.(roomRoutinesSummaryReader); ok && reader != nil {
+		return reader
 	}
+	if a.reminders != nil {
+		return a.reminders
+	}
+	return nil
+}
+
+func (a *App) listRoomRoutinesForDryRun(ctx context.Context, tenantID, roomID string) ([]reminder.Reminder, error) {
+	reader := a.roomRoutinesDryRunReader()
 	if reader == nil {
-		return nil
+		return nil, nil
 	}
 	page, err := reader.List(ctx, reminder.Authority{
 		TenantID: tenantID,
 		RoomID:   roomID,
 	}, "", 100)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return page.Items
+	return page.Items, nil
 }
 
 func isOneTimeReminder(r reminder.Reminder) bool {

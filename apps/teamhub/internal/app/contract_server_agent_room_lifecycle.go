@@ -338,7 +338,10 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 		changes := []teamhubagentapi.AgentDryRunDiffChange{
 			dryRunDiffChange("archived", strconv.FormatBool(currentlyArchived), strconv.FormatBool(targetArchived)),
 		}
-		routines := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		routines, routinesErr := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		if a.writeAgentRoomLifecycleError(c, "list room routines for archive dry-run", routinesErr) {
+			return
+		}
 		changes = appendRoomRoutineDryRunChanges(changes, routines, actionKind, pauseRoutineIDs, keepRoutinesPaused, time.Now().UTC())
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "room_archive_update",
@@ -413,7 +416,10 @@ func (a *App) deleteAgentRoom(c *gin.Context) {
 			dryRunDiffChange("room_name", room.Name, ""),
 			dryRunDiffChange("action", currentState, "permanent_delete"),
 		}
-		routines := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		routines, routinesErr := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		if a.writeAgentRoomLifecycleError(c, "list room routines for delete dry-run", routinesErr) {
+			return
+		}
 		changes = appendRoomRoutineDryRunChanges(changes, routines, "delete", nil, false, time.Now().UTC())
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "room_delete",
