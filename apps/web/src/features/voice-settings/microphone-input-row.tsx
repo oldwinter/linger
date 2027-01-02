@@ -23,6 +23,23 @@ import { voiceSettingsMessages as m } from "./voice-settings.messages";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
 
+function readRawDeviceStorage(tenantId: string): string | null {
+  try {
+    return window.localStorage.getItem(deviceStorageKey(tenantId));
+  } catch {
+    return null;
+  }
+}
+
+function restoreRawDeviceStorage(tenantId: string, raw: string | null) {
+  const key = deviceStorageKey(tenantId);
+  if (raw === null) {
+    removeStorage(key);
+  } else {
+    writeStorage(key, raw);
+  }
+}
+
 export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   const t = useT();
   const voiceControl = useOptionalVoiceControl();
@@ -31,6 +48,10 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   const [storedDeviceId, setStoredDeviceId] = useState<string>(
     () => readDeviceBinding(tenantId)?.deviceId ?? "",
   );
+  const [rejectedOverride, setRejectedOverride] = useState<{
+    readonly failedDeviceIds: ReadonlySet<string>;
+    readonly fallbackDeviceId: string;
+  } | null>(null);
   const [permissionNeeded, setPermissionNeeded] = useState(false);
   const [grantingAccess, setGrantingAccess] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
@@ -38,6 +59,12 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
   const selectSeqRef = useRef(0);
+  const pendingSelectCountRef = useRef(0);
+  const pendingDeviceIdsRef = useRef(new Set<string>());
+  const lastConfirmedRef = useRef<{
+    deviceId: string;
+    storageRaw: string | null;
+  } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -49,10 +76,25 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   const devices = voiceControl?.devices.length
     ? voiceControl.devices
     : localDevices;
+  const providerDeviceId =
+    voiceControl?.boundDevice?.deviceId || voiceControl?.selectedDeviceId || "";
   const selectedDeviceId =
-    voiceControl?.boundDevice?.deviceId ||
-    voiceControl?.selectedDeviceId ||
-    storedDeviceId;
+    rejectedOverride &&
+    providerDeviceId &&
+    rejectedOverride.failedDeviceIds.has(providerDeviceId)
+      ? rejectedOverride.fallbackDeviceId
+      : providerDeviceId || storedDeviceId;
+
+  useEffect(() => {
+    if (
+      rejectedOverride &&
+      providerDeviceId &&
+      !rejectedOverride.failedDeviceIds.has(providerDeviceId) &&
+      providerDeviceId !== rejectedOverride.fallbackDeviceId
+    ) {
+      setRejectedOverride(null);
+    }
+  }, [providerDeviceId, rejectedOverride]);
 
   const refreshDeviceList = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
@@ -132,6 +174,9 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
     const seq = ++selectSeqRef.current;
     setDeviceError(null);
     if (nextValue === SYSTEM_DEFAULT_DEVICE_VALUE) {
+      pendingDeviceIdsRef.current.clear();
+      lastConfirmedRef.current = { deviceId: "", storageRaw: null };
+      setRejectedOverride(null);
       setStoredDeviceId("");
       removeStorage(deviceStorageKey(tenantId));
       await voiceControl?.clearDeviceBinding?.().catch(() => undefined);
@@ -140,21 +185,55 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
     const chosen = devices.find((item) => item.deviceId === nextValue);
     if (!chosen) return;
     if (voiceControl?.selectDevice) {
+      if (pendingSelectCountRef.current === 0 || !lastConfirmedRef.current) {
+        lastConfirmedRef.current = {
+          deviceId: selectedDeviceId,
+          storageRaw: readRawDeviceStorage(tenantId),
+        };
+      }
+      const previousConfirmed = lastConfirmedRef.current;
+      pendingSelectCountRef.current += 1;
+      pendingDeviceIdsRef.current.add(chosen.deviceId);
       try {
         await voiceControl.selectDevice(chosen.deviceId, { manual: true });
         if (!mountedRef.current || seq !== selectSeqRef.current) return;
+        pendingDeviceIdsRef.current.clear();
+        lastConfirmedRef.current = {
+          deviceId: chosen.deviceId,
+          storageRaw: readRawDeviceStorage(tenantId),
+        };
+        setRejectedOverride(null);
         setStoredDeviceId(chosen.deviceId);
         setDeviceError(null);
       } catch (cause) {
         if (!mountedRef.current || seq !== selectSeqRef.current) return;
+        restoreRawDeviceStorage(tenantId, previousConfirmed.storageRaw);
+        const failedDeviceIds = new Set(pendingDeviceIdsRef.current);
+        failedDeviceIds.add(chosen.deviceId);
+        setStoredDeviceId(previousConfirmed.deviceId);
+        setRejectedOverride({
+          failedDeviceIds,
+          fallbackDeviceId: previousConfirmed.deviceId,
+        });
         setDeviceError(describeVoiceMediaError(cause));
+      } finally {
+        pendingSelectCountRef.current = Math.max(
+          0,
+          pendingSelectCountRef.current - 1,
+        );
+        if (pendingSelectCountRef.current === 0) {
+          pendingDeviceIdsRef.current.clear();
+        }
       }
     } else {
+      const nextRaw = JSON.stringify({ ...chosen, manual: true });
+      setRejectedOverride(null);
       setStoredDeviceId(chosen.deviceId);
-      writeStorage(
-        deviceStorageKey(tenantId),
-        JSON.stringify({ ...chosen, manual: true }),
-      );
+      writeStorage(deviceStorageKey(tenantId), nextRaw);
+      lastConfirmedRef.current = {
+        deviceId: chosen.deviceId,
+        storageRaw: nextRaw,
+      };
     }
   }
 

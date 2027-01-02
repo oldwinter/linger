@@ -1,10 +1,60 @@
 import {
+  DEFAULT_MEETING_CALL_DETECTOR_SETTINGS,
   MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS,
+  MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS,
+  MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS,
+  MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS,
+  detectUiPlatform,
+  normalizeExcludedApps,
   type DetectedMeetingApp,
   type MeetingCallCountdownPayload,
   type MeetingCallDetectorEvent,
+  type MeetingCallDetectorPlatformCapability,
   type MeetingCallDetectorReason,
+  type MeetingCallDetectorSettings,
+  type MeetingCallDetectorState,
+  type MeetingCallDetectorStateSnapshot,
 } from "./desktop-bridges";
+
+/**
+ * Safely reads an own or inherited property from a preload payload so
+ * throwing getters or hostile proxies cannot crash normalization or render.
+ */
+export function safeReadProp(target: unknown, key: string): unknown {
+  if (!target || typeof target !== "object") return undefined;
+  try {
+    return (target as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+export function readSafeString(target: unknown, key: string): string | null {
+  const value = safeReadProp(target, key);
+  return typeof value === "string" ? value : null;
+}
+
+export function readSafeTrimmed(target: unknown, key: string): string {
+  const value = safeReadProp(target, key);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function readSafeBool(
+  target: unknown,
+  key: string,
+  fallback = false,
+): boolean {
+  const value = safeReadProp(target, key);
+  return typeof value === "boolean" ? value : fallback;
+}
+
+export function readSafeFinite(target: unknown, key: string): number | null {
+  const value = safeReadProp(target, key);
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
 
 /**
  * Wraps a desktop preload bridge invocation so synchronous throws and
@@ -16,6 +66,22 @@ export function safeBridgeInvoke<T>(invoke: () => T | Promise<T>): Promise<T> {
   } catch (cause) {
     return Promise.reject(cause);
   }
+}
+
+/**
+ * Wraps a desktop preload bridge subscription callback so throwing getters or
+ * malformed payloads dispatched by preload listeners cannot crash React.
+ */
+export function safeBridgeListener<Args extends unknown[]>(
+  listener: (...args: Args) => void,
+): (...args: Args) => void {
+  return (...args: Args) => {
+    try {
+      listener(...args);
+    } catch {
+      // Ignore exceptions from malformed preload payloads during dispatch.
+    }
+  };
 }
 
 /**
@@ -45,104 +111,90 @@ export function normalizeDetectedMeetingApp(
   raw: unknown,
 ): DetectedMeetingApp | null {
   if (!raw || typeof raw !== "object") return null;
-  const candidate = raw as Partial<DetectedMeetingApp>;
-  const name = typeof candidate.name === "string" ? candidate.name.trim() : "";
-  if (!name) return null;
-  const id =
-    typeof candidate.id === "string" && candidate.id.trim()
-      ? candidate.id.trim()
-      : name.toLowerCase();
-  return {
-    id,
-    name,
-    ...(typeof candidate.bundleId === "string"
-      ? { bundleId: candidate.bundleId }
-      : {}),
-    ...(typeof candidate.executable === "string"
-      ? { executable: candidate.executable }
-      : {}),
-  };
+  try {
+    const name = readSafeTrimmed(raw, "name");
+    if (!name) return null;
+    const id = readSafeTrimmed(raw, "id") || name.toLowerCase();
+    const bundleId = readSafeString(raw, "bundleId");
+    const executable = readSafeString(raw, "executable");
+    return {
+      id,
+      name,
+      ...(bundleId !== null ? { bundleId } : {}),
+      ...(executable !== null ? { executable } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeCallCountdownPayload(
   raw: unknown,
 ): MeetingCallCountdownPayload | null {
   if (!raw || typeof raw !== "object") return null;
-  const candidate = raw as Partial<MeetingCallCountdownPayload>;
-  const countdownId =
-    typeof candidate.countdownId === "string"
-      ? candidate.countdownId.trim()
-      : "";
-  const meetingId =
-    typeof candidate.meetingId === "string" ? candidate.meetingId.trim() : "";
-  const detectedApp = normalizeDetectedMeetingApp(candidate.detected_app);
-  if (!countdownId || !meetingId || !detectedApp) return null;
-  const totalSeconds =
-    typeof candidate.total_countdown_seconds === "number" &&
-    Number.isFinite(candidate.total_countdown_seconds) &&
-    candidate.total_countdown_seconds > 0
-      ? candidate.total_countdown_seconds
-      : MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS;
-  const remainingSeconds =
-    typeof candidate.countdown_seconds === "number" &&
-    Number.isFinite(candidate.countdown_seconds)
-      ? Math.max(0, candidate.countdown_seconds)
-      : totalSeconds;
-  return {
-    countdownId,
-    sessionId:
-      typeof candidate.sessionId === "string" ? candidate.sessionId : "",
-    meetingId,
-    countdown_seconds: remainingSeconds,
-    total_countdown_seconds: totalSeconds,
-    detected_app: detectedApp,
-    transcription_destination:
-      candidate.transcription_destination === "cloud" ? "cloud" : "local",
-    providerLabel:
-      typeof candidate.providerLabel === "string"
-        ? candidate.providerLabel.trim()
-        : "",
-    reason:
-      typeof candidate.reason === "string"
-        ? candidate.reason
-        : "active_call_detected",
-    startedAtMs:
-      typeof candidate.startedAtMs === "number" &&
-      Number.isFinite(candidate.startedAtMs)
-        ? candidate.startedAtMs
-        : 0,
-    expiresAtMs:
-      typeof candidate.expiresAtMs === "number" &&
-      Number.isFinite(candidate.expiresAtMs)
-        ? candidate.expiresAtMs
-        : 0,
-  };
+  try {
+    const countdownId = readSafeTrimmed(raw, "countdownId");
+    const meetingId = readSafeTrimmed(raw, "meetingId");
+    const detectedApp = normalizeDetectedMeetingApp(
+      safeReadProp(raw, "detected_app"),
+    );
+    if (!countdownId || !meetingId || !detectedApp) return null;
+    const rawTotal = readSafeFinite(raw, "total_countdown_seconds");
+    const totalSeconds =
+      rawTotal !== null && rawTotal > 0
+        ? (rawTotal as typeof MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS)
+        : MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS;
+    const rawRemaining = readSafeFinite(raw, "countdown_seconds");
+    const remainingSeconds =
+      rawRemaining !== null ? Math.max(0, rawRemaining) : totalSeconds;
+    const reason = readSafeString(raw, "reason");
+    return {
+      countdownId,
+      sessionId: readSafeString(raw, "sessionId") ?? "",
+      meetingId,
+      countdown_seconds: remainingSeconds,
+      total_countdown_seconds: totalSeconds,
+      detected_app: detectedApp,
+      transcription_destination:
+        safeReadProp(raw, "transcription_destination") === "cloud"
+          ? "cloud"
+          : "local",
+      providerLabel: readSafeTrimmed(raw, "providerLabel"),
+      reason:
+        reason !== null
+          ? (reason as MeetingCallDetectorReason)
+          : "active_call_detected",
+      startedAtMs: readSafeFinite(raw, "startedAtMs") ?? 0,
+      expiresAtMs: readSafeFinite(raw, "expiresAtMs") ?? 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function normalizeAutoStopEvent(
-  event: Record<string, unknown>,
+  raw: unknown,
+  kind: unknown,
   timestampMs: number,
 ): MeetingCallDetectorEvent | null {
-  const kind = event.kind;
   if (kind === "auto_stop_pending") {
-    const sessionId =
-      typeof event.sessionId === "string" ? event.sessionId.trim() : "";
+    const sessionId = readSafeTrimmed(raw, "sessionId");
     if (!sessionId) return null;
+    const rawGrace = readSafeFinite(raw, "graceSecondsRemaining");
     const graceSecondsRemaining =
-      typeof event.graceSecondsRemaining === "number" &&
-      Number.isFinite(event.graceSecondsRemaining)
-        ? Math.max(0, Math.round(event.graceSecondsRemaining))
-        : 0;
+      rawGrace !== null ? Math.max(0, Math.round(rawGrace)) : 0;
+    const rawTotal = readSafeFinite(raw, "totalGraceSeconds");
     const totalGraceSeconds =
-      typeof event.totalGraceSeconds === "number" &&
-      Number.isFinite(event.totalGraceSeconds)
-        ? Math.max(0, Math.round(event.totalGraceSeconds))
+      rawTotal !== null
+        ? Math.max(0, Math.round(rawTotal))
         : graceSecondsRemaining;
     return {
       kind,
       sessionId,
-      meetingId: typeof event.meetingId === "string" ? event.meetingId : null,
-      detected_app: normalizeDetectedMeetingApp(event.detected_app) ?? {
+      meetingId: readSafeString(raw, "meetingId"),
+      detected_app: normalizeDetectedMeetingApp(
+        safeReadProp(raw, "detected_app"),
+      ) ?? {
         id: "unknown",
         name: "",
       },
@@ -153,30 +205,34 @@ function normalizeAutoStopEvent(
     };
   }
   if (kind === "auto_stop_cancelled") {
+    const reason = safeReadProp(raw, "reason");
     return {
       kind,
-      sessionId: typeof event.sessionId === "string" ? event.sessionId : "",
-      meetingId: typeof event.meetingId === "string" ? event.meetingId : null,
-      detected_app: normalizeDetectedMeetingApp(event.detected_app),
+      sessionId: readSafeString(raw, "sessionId") ?? "",
+      meetingId: readSafeString(raw, "meetingId"),
+      detected_app: normalizeDetectedMeetingApp(
+        safeReadProp(raw, "detected_app"),
+      ),
       reason:
-        event.reason === "disabled" ||
-        event.reason === "recording_stopped" ||
-        event.reason === "disposed"
-          ? event.reason
+        reason === "disabled" ||
+        reason === "recording_stopped" ||
+        reason === "disposed"
+          ? reason
           : "active_call_detected",
       timestampMs,
     };
   }
   if (kind === "auto_stop_triggered") {
-    const sessionId =
-      typeof event.sessionId === "string" ? event.sessionId.trim() : "";
+    const sessionId = readSafeTrimmed(raw, "sessionId");
     if (!sessionId) return null;
     return {
       kind,
       autoStopTriggered: true,
       sessionId,
-      meetingId: typeof event.meetingId === "string" ? event.meetingId : null,
-      detected_app: normalizeDetectedMeetingApp(event.detected_app) ?? {
+      meetingId: readSafeString(raw, "meetingId"),
+      detected_app: normalizeDetectedMeetingApp(
+        safeReadProp(raw, "detected_app"),
+      ) ?? {
         id: "unknown",
         name: "",
       },
@@ -191,62 +247,192 @@ export function normalizeCallDetectorEvent(
   raw: unknown,
 ): MeetingCallDetectorEvent | null {
   if (!raw || typeof raw !== "object") return null;
-  const event = raw as Record<string, unknown>;
-  const kind = event.kind;
-  const timestampMs =
-    typeof event.timestampMs === "number" && Number.isFinite(event.timestampMs)
-      ? event.timestampMs
-      : Date.now();
-  if (kind === "countdown_started" || kind === "countdown_tick") {
-    const countdown = normalizeCallCountdownPayload(event.countdown);
-    return countdown ? { kind, countdown, timestampMs } : null;
+  try {
+    const kind = safeReadProp(raw, "kind");
+    const timestampMs = readSafeFinite(raw, "timestampMs") ?? Date.now();
+    if (kind === "countdown_started" || kind === "countdown_tick") {
+      const countdown = normalizeCallCountdownPayload(
+        safeReadProp(raw, "countdown"),
+      );
+      return countdown ? { kind, countdown, timestampMs } : null;
+    }
+    if (kind === "countdown_cancelled") {
+      const countdownId = readSafeTrimmed(raw, "countdownId");
+      if (!countdownId) return null;
+      const reason = readSafeString(raw, "reason");
+      return {
+        kind,
+        countdownId,
+        sessionId: readSafeString(raw, "sessionId") ?? "",
+        meetingId: readSafeString(raw, "meetingId"),
+        detected_app: normalizeDetectedMeetingApp(
+          safeReadProp(raw, "detected_app"),
+        ),
+        transcription_destination:
+          safeReadProp(raw, "transcription_destination") === "cloud"
+            ? "cloud"
+            : "local",
+        reason:
+          reason !== null
+            ? (reason as MeetingCallDetectorReason)
+            : "user_skipped",
+        timestampMs,
+      };
+    }
+    if (kind === "auto_capture_triggered") {
+      const countdownId = readSafeTrimmed(raw, "countdownId");
+      const meetingId = readSafeTrimmed(raw, "meetingId");
+      if (!countdownId || !meetingId) return null;
+      return {
+        kind,
+        countdownId,
+        sessionId: readSafeString(raw, "sessionId") ?? "",
+        meetingId,
+        detected_app: normalizeDetectedMeetingApp(
+          safeReadProp(raw, "detected_app"),
+        ) ?? {
+          id: "unknown",
+          name: "",
+        },
+        transcription_destination:
+          safeReadProp(raw, "transcription_destination") === "cloud"
+            ? "cloud"
+            : "local",
+        providerLabel: readSafeTrimmed(raw, "providerLabel"),
+        reason:
+          safeReadProp(raw, "reason") === "user_started_now"
+            ? "user_started_now"
+            : "countdown_completed",
+        timestampMs,
+      };
+    }
+    return normalizeAutoStopEvent(raw, kind, timestampMs);
+  } catch {
+    return null;
   }
-  if (kind === "countdown_cancelled") {
-    const countdownId =
-      typeof event.countdownId === "string" ? event.countdownId.trim() : "";
-    if (!countdownId) return null;
+}
+
+function clampInteger(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function normalizeCallDetectorSettings(
+  raw: unknown,
+): MeetingCallDetectorSettings {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_MEETING_CALL_DETECTOR_SETTINGS };
+  }
+  try {
     return {
-      kind,
-      countdownId,
-      sessionId: typeof event.sessionId === "string" ? event.sessionId : "",
-      meetingId: typeof event.meetingId === "string" ? event.meetingId : null,
-      detected_app: normalizeDetectedMeetingApp(event.detected_app),
-      transcription_destination:
-        event.transcription_destination === "cloud" ? "cloud" : "local",
-      reason:
-        typeof event.reason === "string"
-          ? (event.reason as MeetingCallDetectorReason)
-          : "user_skipped",
-      timestampMs,
+      enabled: Boolean(safeReadProp(raw, "enabled")),
+      detectDelaySeconds: clampInteger(
+        safeReadProp(raw, "detectDelaySeconds"),
+        MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS,
+        MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS,
+        MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS,
+      ),
+      excludedApps: normalizeExcludedApps(safeReadProp(raw, "excludedApps")),
+      autoStopOnCallEnd: Boolean(safeReadProp(raw, "autoStopOnCallEnd")),
+      autoStopGraceSeconds: clampInteger(
+        safeReadProp(raw, "autoStopGraceSeconds"),
+        MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS,
+        MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS,
+        MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS,
+      ),
+      respectDoNotDisturb: readSafeBool(
+        raw,
+        "respectDoNotDisturb",
+        DEFAULT_MEETING_CALL_DETECTOR_SETTINGS.respectDoNotDisturb,
+      ),
     };
+  } catch {
+    return { ...DEFAULT_MEETING_CALL_DETECTOR_SETTINGS };
   }
-  if (kind === "auto_capture_triggered") {
-    const countdownId =
-      typeof event.countdownId === "string" ? event.countdownId.trim() : "";
-    const meetingId =
-      typeof event.meetingId === "string" ? event.meetingId.trim() : "";
-    if (!countdownId || !meetingId) return null;
+}
+
+export function normalizeCallDetectorCapability(
+  raw: unknown,
+): MeetingCallDetectorPlatformCapability | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  try {
+    const supported = safeReadProp(raw, "supported");
+    if (typeof supported !== "boolean") return undefined;
+    const mode = safeReadProp(raw, "mode");
+    const reason = readSafeString(raw, "reason");
     return {
-      kind,
-      countdownId,
-      sessionId: typeof event.sessionId === "string" ? event.sessionId : "",
-      meetingId,
-      detected_app: normalizeDetectedMeetingApp(event.detected_app) ?? {
-        id: "unknown",
-        name: "",
-      },
-      transcription_destination:
-        event.transcription_destination === "cloud" ? "cloud" : "local",
-      providerLabel:
-        typeof event.providerLabel === "string"
-          ? event.providerLabel.trim()
-          : "",
-      reason:
-        event.reason === "user_started_now"
-          ? "user_started_now"
-          : "countdown_completed",
-      timestampMs,
+      supported,
+      platform: readSafeTrimmed(raw, "platform") || detectUiPlatform(),
+      mode:
+        mode === "native_coreaudio_probe" ||
+        mode === "windows_audio_session_probe" ||
+        mode === "linux_pipewire_pulse_probe" ||
+        mode === "unsupported"
+          ? mode
+          : "unsupported",
+      ...(reason !== null ? { reason } : {}),
     };
+  } catch {
+    return undefined;
   }
-  return normalizeAutoStopEvent(event, timestampMs);
+}
+
+export function normalizeCallDetectorState(
+  raw: unknown,
+): MeetingCallDetectorStateSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  try {
+    const enabled = Boolean(safeReadProp(raw, "enabled"));
+    const state = readSafeString(raw, "state");
+    const countdown = normalizeCallCountdownPayload(
+      safeReadProp(raw, "countdown"),
+    );
+    const platformCapability = normalizeCallDetectorCapability(
+      safeReadProp(raw, "platformCapability"),
+    );
+    const reason = readSafeString(raw, "reason");
+    return {
+      state:
+        state !== null
+          ? (state as MeetingCallDetectorState)
+          : enabled
+            ? "idle"
+            : "disabled",
+      enabled,
+      settings: normalizeCallDetectorSettings(safeReadProp(raw, "settings")),
+      platformCapability:
+        platformCapability ??
+        (undefined as unknown as MeetingCallDetectorPlatformCapability),
+      sessionId: readSafeString(raw, "sessionId"),
+      meetingId: readSafeString(raw, "meetingId"),
+      detected_app: normalizeDetectedMeetingApp(
+        safeReadProp(raw, "detected_app"),
+      ),
+      transcription_destination:
+        safeReadProp(raw, "transcription_destination") === "cloud"
+          ? "cloud"
+          : "local",
+      providerLabel: readSafeTrimmed(raw, "providerLabel"),
+      countdown,
+      countdown_seconds: countdown ? countdown.countdown_seconds : null,
+      autoStopGraceRemainingSeconds: readSafeFinite(
+        raw,
+        "autoStopGraceRemainingSeconds",
+      ),
+      autoStopTriggered: Boolean(safeReadProp(raw, "autoStopTriggered")),
+      dndActive: Boolean(safeReadProp(raw, "dndActive")),
+      screenLocked: Boolean(safeReadProp(raw, "screenLocked")),
+      isRecording: Boolean(safeReadProp(raw, "isRecording")),
+      isUnrecordedNote: Boolean(safeReadProp(raw, "isUnrecordedNote")),
+      reason: reason !== null ? (reason as MeetingCallDetectorReason) : null,
+      updatedAtMs: readSafeFinite(raw, "updatedAtMs") ?? Date.now(),
+    };
+  } catch {
+    return null;
+  }
 }

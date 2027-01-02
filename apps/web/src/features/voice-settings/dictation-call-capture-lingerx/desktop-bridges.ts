@@ -3,19 +3,33 @@ import type { Message } from "@/i18n/messages";
 
 import {
   normalizeCallCountdownPayload,
+  normalizeCallDetectorCapability,
   normalizeCallDetectorEvent,
+  normalizeCallDetectorSettings,
+  normalizeCallDetectorState,
   normalizeDetectedMeetingApp,
+  readSafeBool,
+  readSafeFinite,
+  readSafeString,
+  readSafeTrimmed,
   safeBridgeInvoke,
+  safeBridgeListener,
   safeBridgeSubscribe,
+  safeReadProp,
 } from "./bridge-resilience";
 import { dictationCallCaptureMessages as m } from "./dictation-call-capture-copy";
 
 export {
   normalizeCallCountdownPayload,
+  normalizeCallDetectorCapability,
   normalizeCallDetectorEvent,
+  normalizeCallDetectorSettings,
+  normalizeCallDetectorState,
   normalizeDetectedMeetingApp,
   safeBridgeInvoke,
+  safeBridgeListener,
   safeBridgeSubscribe,
+  safeReadProp,
 };
 
 export const GLOBAL_DICTATION_MAX_DURATION_MS = 300_000;
@@ -407,8 +421,12 @@ interface LingerDesktopBridgeHost {
 
 function readDesktopHost(): LingerDesktopBridgeHost | undefined {
   if (typeof window === "undefined") return undefined;
-  const raw = (window as { lingerDesktop?: unknown }).lingerDesktop;
-  return raw && typeof raw === "object" ? raw : undefined;
+  try {
+    const raw = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    return raw && typeof raw === "object" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -418,20 +436,24 @@ function readDesktopHost(): LingerDesktopBridgeHost | undefined {
 export function desktopGlobalDictation():
   | DesktopGlobalDictationBridge
   | undefined {
-  const candidate = readDesktopHost()?.globalDictation;
-  if (
-    typeof candidate?.getSettings === "function" &&
-    typeof candidate?.updateSettings === "function" &&
-    typeof candidate?.getState === "function" &&
-    typeof candidate?.subscribeState === "function" &&
-    typeof candidate?.startTestSession === "function" &&
-    typeof candidate?.stopTestSession === "function" &&
-    typeof candidate?.cancelSession === "function" &&
-    typeof candidate?.copyLastDictation === "function" &&
-    typeof candidate?.clearLastDictation === "function" &&
-    typeof candidate?.openAccessibilitySettings === "function"
-  ) {
-    return candidate as DesktopGlobalDictationBridge;
+  try {
+    const candidate = readDesktopHost()?.globalDictation;
+    if (
+      typeof candidate?.getSettings === "function" &&
+      typeof candidate?.updateSettings === "function" &&
+      typeof candidate?.getState === "function" &&
+      typeof candidate?.subscribeState === "function" &&
+      typeof candidate?.startTestSession === "function" &&
+      typeof candidate?.stopTestSession === "function" &&
+      typeof candidate?.cancelSession === "function" &&
+      typeof candidate?.copyLastDictation === "function" &&
+      typeof candidate?.clearLastDictation === "function" &&
+      typeof candidate?.openAccessibilitySettings === "function"
+    ) {
+      return candidate as DesktopGlobalDictationBridge;
+    }
+  } catch {
+    return undefined;
   }
   return undefined;
 }
@@ -443,19 +465,23 @@ export function desktopGlobalDictation():
 export function desktopMeetingCallDetector():
   | DesktopMeetingCallDetectorBridge
   | undefined {
-  const candidate = readDesktopHost()?.meetingCallDetector;
-  if (
-    typeof candidate?.getSettings === "function" &&
-    typeof candidate?.updateSettings === "function" &&
-    typeof candidate?.getState === "function" &&
-    typeof candidate?.getCapability === "function" &&
-    typeof candidate?.reportMeetingNoteContext === "function" &&
-    typeof candidate?.startNow === "function" &&
-    typeof candidate?.skipCurrentCall === "function" &&
-    typeof candidate?.subscribeState === "function" &&
-    typeof candidate?.subscribeEvents === "function"
-  ) {
-    return candidate as DesktopMeetingCallDetectorBridge;
+  try {
+    const candidate = readDesktopHost()?.meetingCallDetector;
+    if (
+      typeof candidate?.getSettings === "function" &&
+      typeof candidate?.updateSettings === "function" &&
+      typeof candidate?.getState === "function" &&
+      typeof candidate?.getCapability === "function" &&
+      typeof candidate?.reportMeetingNoteContext === "function" &&
+      typeof candidate?.startNow === "function" &&
+      typeof candidate?.skipCurrentCall === "function" &&
+      typeof candidate?.subscribeState === "function" &&
+      typeof candidate?.subscribeEvents === "function"
+    ) {
+      return candidate as DesktopMeetingCallDetectorBridge;
+    }
+  } catch {
+    return undefined;
   }
   return undefined;
 }
@@ -504,98 +530,19 @@ export function normalizeExcludedApps(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
   const result: string[] = [];
   const seen = new Set<string>();
-  for (const raw of values) {
-    if (typeof raw !== "string") continue;
-    const normalized = normalizeExcludedAppEntry(raw);
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
-    result.push(normalized);
-    if (result.length >= MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS) break;
+  try {
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const normalized = normalizeExcludedAppEntry(raw);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      result.push(normalized);
+      if (result.length >= MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS) break;
+    }
+  } catch {
+    return result;
   }
   return result;
-}
-
-function clampInteger(
-  value: unknown,
-  min: number,
-  max: number,
-  fallback: number,
-): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(value)));
-}
-
-export function normalizeCallDetectorSettings(
-  raw: unknown,
-): MeetingCallDetectorSettings {
-  if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_MEETING_CALL_DETECTOR_SETTINGS };
-  }
-  const source = raw as Partial<MeetingCallDetectorSettings>;
-  return {
-    enabled: Boolean(source.enabled),
-    detectDelaySeconds: clampInteger(
-      source.detectDelaySeconds,
-      MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS,
-      MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS,
-      MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS,
-    ),
-    excludedApps: normalizeExcludedApps(source.excludedApps),
-    autoStopOnCallEnd: Boolean(source.autoStopOnCallEnd),
-    autoStopGraceSeconds: clampInteger(
-      source.autoStopGraceSeconds,
-      MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS,
-      MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS,
-      MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS,
-    ),
-    respectDoNotDisturb:
-      typeof source.respectDoNotDisturb === "boolean"
-        ? source.respectDoNotDisturb
-        : DEFAULT_MEETING_CALL_DETECTOR_SETTINGS.respectDoNotDisturb,
-  };
-}
-
-export function normalizeCallDetectorState(
-  raw: unknown,
-): MeetingCallDetectorStateSnapshot | null {
-  if (!raw || typeof raw !== "object") return null;
-  const snapshot = raw as Partial<MeetingCallDetectorStateSnapshot>;
-  const countdown = normalizeCallCountdownPayload(snapshot.countdown);
-  const detectedApp = normalizeDetectedMeetingApp(snapshot.detected_app);
-  const rawCap = snapshot.platformCapability;
-  const platformCapability: MeetingCallDetectorPlatformCapability | undefined =
-    rawCap &&
-    typeof rawCap === "object" &&
-    typeof rawCap.supported === "boolean"
-      ? {
-          supported: rawCap.supported,
-          platform:
-            typeof rawCap.platform === "string" && rawCap.platform.trim()
-              ? rawCap.platform
-              : detectUiPlatform(),
-          mode: rawCap.mode ?? "unsupported",
-          ...(typeof rawCap.reason === "string"
-            ? { reason: rawCap.reason }
-            : {}),
-        }
-      : undefined;
-  return {
-    ...(snapshot as MeetingCallDetectorStateSnapshot),
-    settings: normalizeCallDetectorSettings(snapshot.settings),
-    ...(platformCapability
-      ? { platformCapability }
-      : {
-          platformCapability:
-            undefined as unknown as MeetingCallDetectorPlatformCapability,
-        }),
-    detected_app: detectedApp,
-    countdown,
-    countdown_seconds: countdown ? countdown.countdown_seconds : null,
-    providerLabel:
-      typeof snapshot.providerLabel === "string"
-        ? snapshot.providerLabel.trim()
-        : "",
-  };
 }
 
 export function normalizeGlobalDictationSettings(
@@ -604,21 +551,22 @@ export function normalizeGlobalDictationSettings(
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_GLOBAL_DICTATION_SETTINGS };
   }
-  const source = raw as Partial<GlobalDictationSettings>;
-  return {
-    enabled: Boolean(source.enabled),
-    mode: source.mode === "hands_free" ? "hands_free" : "hold_to_talk",
-    shortcut:
-      typeof source.shortcut === "string" && source.shortcut.trim()
-        ? source.shortcut.trim()
-        : DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
-    livePreviewEnabled:
-      typeof source.livePreviewEnabled === "boolean"
-        ? source.livePreviewEnabled
-        : true,
-    autoInject:
-      typeof source.autoInject === "boolean" ? source.autoInject : true,
-  };
+  try {
+    return {
+      enabled: Boolean(safeReadProp(raw, "enabled")),
+      mode:
+        safeReadProp(raw, "mode") === "hands_free"
+          ? "hands_free"
+          : "hold_to_talk",
+      shortcut:
+        readSafeTrimmed(raw, "shortcut") ||
+        DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
+      livePreviewEnabled: readSafeBool(raw, "livePreviewEnabled", true),
+      autoInject: readSafeBool(raw, "autoInject", true),
+    };
+  } catch {
+    return { ...DEFAULT_GLOBAL_DICTATION_SETTINGS };
+  }
 }
 
 const VALID_BLOCKED_REASONS = new Set<string>(GLOBAL_DICTATION_BLOCKED_REASONS);
@@ -627,94 +575,87 @@ export function normalizeGlobalDictationState(
   raw: unknown,
 ): GlobalDictationStateSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
-  const snapshot = raw as Partial<GlobalDictationStateSnapshot>;
-  const permissions: GlobalDictationPermissionsState = {
-    platform: snapshot.permissions?.platform ?? detectUiPlatform(),
-    accessibility: snapshot.permissions?.accessibility ?? "unknown",
-    microphone: snapshot.permissions?.microphone ?? "unknown",
-    secureInputProbeSupported: Boolean(
-      snapshot.permissions?.secureInputProbeSupported,
-    ),
-    textInjectionSupported:
-      typeof snapshot.permissions?.textInjectionSupported === "boolean"
-        ? snapshot.permissions.textInjectionSupported
-        : true,
-    accessibilityGuidanceRequired: Boolean(
-      snapshot.permissions?.accessibilityGuidanceRequired,
-    ),
-  };
-  const blockedReason =
-    typeof snapshot.blockedReason === "string" &&
-    VALID_BLOCKED_REASONS.has(snapshot.blockedReason)
-      ? snapshot.blockedReason
-      : null;
-  return {
-    state: snapshot.state ?? (snapshot.enabled ? "idle" : "disabled"),
-    enabled: Boolean(snapshot.enabled),
-    mode: snapshot.mode === "hands_free" ? "hands_free" : "hold_to_talk",
-    shortcut:
-      typeof snapshot.shortcut === "string" && snapshot.shortcut.trim()
-        ? snapshot.shortcut.trim()
-        : DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
-    defaultShortcut:
-      typeof snapshot.defaultShortcut === "string" &&
-      snapshot.defaultShortcut.trim()
-        ? snapshot.defaultShortcut.trim()
-        : DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
-    shortcutRegistered: Boolean(snapshot.shortcutRegistered),
-    shortcutConflict: Boolean(snapshot.shortcutConflict),
-    livePreviewEnabled:
-      typeof snapshot.livePreviewEnabled === "boolean"
-        ? snapshot.livePreviewEnabled
-        : true,
-    autoInject:
-      typeof snapshot.autoInject === "boolean" ? snapshot.autoInject : true,
-    testSession: Boolean(snapshot.testSession),
-    activeSessionId:
-      typeof snapshot.activeSessionId === "string"
-        ? snapshot.activeSessionId
-        : null,
-    previewText:
-      typeof snapshot.previewText === "string" ? snapshot.previewText : "",
-    previewExpanded: Boolean(snapshot.previewExpanded),
-    transcriptionDestination:
-      snapshot.transcriptionDestination === "cloud" ? "cloud" : "local",
-    providerLabel:
-      typeof snapshot.providerLabel === "string" &&
-      snapshot.providerLabel.trim()
-        ? snapshot.providerLabel.trim()
-        : "",
-    elapsedMs:
-      typeof snapshot.elapsedMs === "number" &&
-      Number.isFinite(snapshot.elapsedMs)
-        ? Math.max(0, snapshot.elapsedMs)
-        : 0,
-    maxDurationMs:
-      typeof snapshot.maxDurationMs === "number" &&
-      Number.isFinite(snapshot.maxDurationMs) &&
-      snapshot.maxDurationMs > 0
-        ? snapshot.maxDurationMs
-        : GLOBAL_DICTATION_MAX_DURATION_MS,
-    hasLastDictation: Boolean(snapshot.hasLastDictation),
-    lastDictationCharCount:
-      typeof snapshot.lastDictationCharCount === "number" &&
-      Number.isFinite(snapshot.lastDictationCharCount)
-        ? Math.max(0, Math.round(snapshot.lastDictationCharCount))
-        : 0,
-    blockedReason,
-    stopReason: snapshot.stopReason ?? null,
-    noticeMessage:
-      typeof snapshot.noticeMessage === "string"
-        ? snapshot.noticeMessage
-        : null,
-    permissions,
-    capsuleVisible: Boolean(snapshot.capsuleVisible),
-    updatedAtMs:
-      typeof snapshot.updatedAtMs === "number" &&
-      Number.isFinite(snapshot.updatedAtMs)
-        ? snapshot.updatedAtMs
-        : Date.now(),
-  };
+  try {
+    const rawPerms = safeReadProp(raw, "permissions");
+    const permissions: GlobalDictationPermissionsState = {
+      platform: readSafeString(rawPerms, "platform") ?? detectUiPlatform(),
+      accessibility: (readSafeString(rawPerms, "accessibility") ??
+        "unknown") as GlobalDictationPermissionStatus,
+      microphone: (readSafeString(rawPerms, "microphone") ??
+        "unknown") as Exclude<GlobalDictationPermissionStatus, "not_required">,
+      secureInputProbeSupported: Boolean(
+        safeReadProp(rawPerms, "secureInputProbeSupported"),
+      ),
+      textInjectionSupported: readSafeBool(
+        rawPerms,
+        "textInjectionSupported",
+        true,
+      ),
+      accessibilityGuidanceRequired: Boolean(
+        safeReadProp(rawPerms, "accessibilityGuidanceRequired"),
+      ),
+    };
+    const rawBlocked = readSafeString(raw, "blockedReason");
+    const blockedReason =
+      rawBlocked !== null && VALID_BLOCKED_REASONS.has(rawBlocked)
+        ? (rawBlocked as GlobalDictationBlockedReason)
+        : null;
+    const enabled = Boolean(safeReadProp(raw, "enabled"));
+    const state = readSafeString(raw, "state");
+    const elapsedMs = readSafeFinite(raw, "elapsedMs");
+    const maxDurationMs = readSafeFinite(raw, "maxDurationMs");
+    const lastChars = readSafeFinite(raw, "lastDictationCharCount");
+    const stopReason = readSafeString(raw, "stopReason");
+    return {
+      state:
+        state !== null
+          ? (state as GlobalDictationState)
+          : enabled
+            ? "idle"
+            : "disabled",
+      enabled,
+      mode:
+        safeReadProp(raw, "mode") === "hands_free"
+          ? "hands_free"
+          : "hold_to_talk",
+      shortcut:
+        readSafeTrimmed(raw, "shortcut") ||
+        DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
+      defaultShortcut:
+        readSafeTrimmed(raw, "defaultShortcut") ||
+        DEFAULT_GLOBAL_DICTATION_ACCELERATOR,
+      shortcutRegistered: Boolean(safeReadProp(raw, "shortcutRegistered")),
+      shortcutConflict: Boolean(safeReadProp(raw, "shortcutConflict")),
+      livePreviewEnabled: readSafeBool(raw, "livePreviewEnabled", true),
+      autoInject: readSafeBool(raw, "autoInject", true),
+      testSession: Boolean(safeReadProp(raw, "testSession")),
+      activeSessionId: readSafeString(raw, "activeSessionId"),
+      previewText: readSafeString(raw, "previewText") ?? "",
+      previewExpanded: Boolean(safeReadProp(raw, "previewExpanded")),
+      transcriptionDestination:
+        safeReadProp(raw, "transcriptionDestination") === "cloud"
+          ? "cloud"
+          : "local",
+      providerLabel: readSafeTrimmed(raw, "providerLabel"),
+      elapsedMs: elapsedMs !== null ? Math.max(0, elapsedMs) : 0,
+      maxDurationMs:
+        maxDurationMs !== null && maxDurationMs > 0
+          ? maxDurationMs
+          : GLOBAL_DICTATION_MAX_DURATION_MS,
+      hasLastDictation: Boolean(safeReadProp(raw, "hasLastDictation")),
+      lastDictationCharCount:
+        lastChars !== null ? Math.max(0, Math.round(lastChars)) : 0,
+      blockedReason,
+      stopReason:
+        stopReason !== null ? (stopReason as GlobalDictationStopReason) : null,
+      noticeMessage: readSafeString(raw, "noticeMessage"),
+      permissions,
+      capsuleVisible: Boolean(safeReadProp(raw, "capsuleVisible")),
+      updatedAtMs: readSafeFinite(raw, "updatedAtMs") ?? Date.now(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Exhaustive map for all 13 Section B2 blockedReason enum values so raw enum

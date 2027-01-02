@@ -257,4 +257,88 @@ describe("P2-4: Deferred auto_stop_triggered arriving during starting phase", ()
     });
     expect(leavePage).not.toHaveBeenCalled();
   });
+
+  it("allows retry when auto-stop endRecording fails transiently and deduplicates after success", async () => {
+    const { bridge, emitEvent } = makeCallBridge();
+    defineGlobalProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: { meetingCallDetector: bridge },
+    });
+    openRecordingWindow();
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/voice-captures/{captureSessionId}/questions",
+      () => ({ items: [] }),
+    );
+    const queryClient = new QueryClient();
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: () => void;
+    const leavePage = vi
+      .fn<() => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VoiceControlContext value={makeVoice("recording", leavePage)}>
+              <RecordingWindow />
+            </VoiceControlContext>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await waitFor(() => expect(bridge.subscribeEvents).toHaveBeenCalled());
+
+    const triggerEvent = {
+      kind: "auto_stop_triggered",
+      autoStopTriggered: true,
+      sessionId: "call-sess-retry-1",
+      meetingId: "meeting-1",
+      detected_app: { id: "zoom", name: "Zoom" },
+      reason: "call_ended",
+      timestampMs: 9_000,
+    };
+
+    // First attempt starts; duplicate while in flight is suppressed.
+    act(() => {
+      emitEvent(triggerEvent);
+      emitEvent(triggerEvent);
+    });
+    expect(leavePage).toHaveBeenCalledTimes(1);
+
+    // First attempt rejects -> session is NOT permanently marked handled.
+    await act(async () => {
+      rejectFirst(new Error("transient stop failure"));
+      await Promise.resolve();
+    });
+
+    // Subsequent auto_stop_triggered retries and succeeds.
+    act(() => {
+      emitEvent({ ...triggerEvent, timestampMs: 10_000 });
+    });
+    expect(leavePage).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveSecond();
+      await Promise.resolve();
+    });
+
+    // Once succeeded, further duplicates for the same session are ignored.
+    act(() => {
+      emitEvent({ ...triggerEvent, timestampMs: 11_000 });
+    });
+    expect(leavePage).toHaveBeenCalledTimes(2);
+  });
 });

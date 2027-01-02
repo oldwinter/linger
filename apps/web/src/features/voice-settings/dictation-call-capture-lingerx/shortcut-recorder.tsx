@@ -85,6 +85,12 @@ export function ShortcutRecorder({
       cancelRecording();
     }
 
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden" || document.hidden) {
+        cancelRecording();
+      }
+    }
+
     function onOutsidePointerDown(event: Event) {
       const target = event.target;
       if (target instanceof Node && rootRef.current?.contains(target)) return;
@@ -188,12 +194,14 @@ export function ShortcutRecorder({
     window.addEventListener("pointerdown", onOutsidePointerDown, true);
     window.addEventListener("mousedown", onOutsidePointerDown, true);
     document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("pointerdown", onOutsidePointerDown, true);
       window.removeEventListener("mousedown", onOutsidePointerDown, true);
       document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [disabled, onSaveShortcut, platform, recording]);
 

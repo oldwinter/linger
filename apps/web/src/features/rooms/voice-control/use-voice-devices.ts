@@ -1,5 +1,5 @@
 import type { LocalAudioTrack, Room } from "livekit-client";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { abortVoiceRequest } from "@/features/teamhub/voice-request-scope";
 
@@ -36,12 +36,17 @@ export function useVoiceDevices(
     setSelectedDeviceId,
   } = state;
 
+  const selectionSeqRef = useRef(0);
+
   const discoverDevices = useCallback(async () => {
+    const seq = ++selectionSeqRef.current;
     const result = await discoverVoiceMicrophones({
       preferredDeviceId: refs.bindingRef.current?.deviceId,
     });
-    setDevices(result.devices);
-    setSelectedDeviceId(result.selectedDeviceId);
+    if (refs.mountedRef.current && seq === selectionSeqRef.current) {
+      setDevices(result.devices);
+      setSelectedDeviceId(result.selectedDeviceId);
+    }
     // The browser's chosen microphone comes first so callers taking the first
     // device honor it.
     return [
@@ -56,13 +61,16 @@ export function useVoiceDevices(
 
   const selectDevice = useCallback(
     async (deviceId: string, options?: { manual?: boolean }) => {
+      const seq = ++selectionSeqRef.current;
       let available =
         devices.length > 0 ? devices : await listVoiceMicrophones();
+      if (!refs.mountedRef.current || seq !== selectionSeqRef.current) return;
       let device = available.find(
         (candidate) => candidate.deviceId === deviceId,
       );
       if (!device && devices.length > 0) {
         available = await listVoiceMicrophones();
+        if (!refs.mountedRef.current || seq !== selectionSeqRef.current) return;
         device = available.find((candidate) => candidate.deviceId === deviceId);
       }
       if (!device) throw new VoiceMicrophoneError("unavailable");
@@ -74,17 +82,24 @@ export function useVoiceDevices(
         options?.manual || preserveManual
           ? { ...device, manual: true }
           : device;
+      const track = refs.trackRef.current;
+      if (track) {
+        await track.setDeviceId(binding.deviceId);
+        if (
+          !refs.mountedRef.current ||
+          seq !== selectionSeqRef.current ||
+          refs.bindingRef.current !== existingBinding
+        ) {
+          return;
+        }
+      }
       refs.bindingRef.current = binding;
       setBoundDevice(binding);
       setSelectedDeviceId(binding.deviceId);
       setDevices(available);
       writeStorage(deviceStorageKey(tenantId), JSON.stringify(binding));
-      const track = refs.trackRef.current;
-      if (track) {
-        await track.setDeviceId(binding.deviceId);
-        if (refs.mountedRef.current && refs.trackRef.current === track) {
-          observeTrackSilence?.(track);
-        }
+      if (track && refs.mountedRef.current && refs.trackRef.current === track) {
+        observeTrackSilence?.(track);
       }
     },
     [
@@ -129,6 +144,7 @@ export function useVoiceDevices(
   );
 
   const disable = useCallback(async () => {
+    selectionSeqRef.current += 1;
     refs.manuallyDisabledRef.current = true;
     refs.capturePollGenerationRef.current += 1;
     await cleanupMedia();

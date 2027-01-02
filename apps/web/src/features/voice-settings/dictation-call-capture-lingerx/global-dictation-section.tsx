@@ -23,6 +23,7 @@ import {
   normalizeGlobalDictationSettings,
   normalizeGlobalDictationState,
   safeBridgeInvoke,
+  safeBridgeListener,
   safeBridgeSubscribe,
   type DesktopGlobalDictationBridge,
   type GlobalDictationMode,
@@ -124,20 +125,22 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     const hydrationRevision = mutationRevisionRef.current;
 
     const unsubscribe = safeBridgeSubscribe(() =>
-      bridge.subscribeState((nextRaw) => {
-        const next = normalizeGlobalDictationState(nextRaw);
-        if (cancelled || !mountedRef.current || !next) return;
-        receivedPush = true;
-        mutationRevisionRef.current += 1;
-        setSnapshot(next);
-        if (!next.enabled) {
-          setTestTranscript(null);
-          setCopiedChars(null);
-        }
-        if (!next.hasLastDictation) {
-          setCopiedChars(null);
-        }
-      }),
+      bridge.subscribeState(
+        safeBridgeListener((nextRaw) => {
+          const next = normalizeGlobalDictationState(nextRaw);
+          if (cancelled || !mountedRef.current || !next) return;
+          receivedPush = true;
+          mutationRevisionRef.current += 1;
+          setSnapshot(next);
+          if (!next.enabled) {
+            setTestTranscript(null);
+            setCopiedChars(null);
+          }
+          if (!next.hasLastDictation) {
+            setCopiedChars(null);
+          }
+        }),
+      ),
     );
 
     void Promise.all([

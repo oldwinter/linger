@@ -23,11 +23,13 @@ import {
   MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS,
   MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS,
   detectUiPlatform,
+  normalizeCallDetectorCapability,
   normalizeCallDetectorSettings,
   normalizeCallDetectorState,
   normalizeExcludedAppEntry,
   normalizeExcludedApps,
   safeBridgeInvoke,
+  safeBridgeListener,
   safeBridgeSubscribe,
   type DesktopMeetingCallDetectorBridge,
   type MeetingCallDetectorPlatformCapability,
@@ -187,19 +189,21 @@ function useCallCaptureSettingsController(
     const hydrationRevision = mutationRevisionRef.current;
 
     const unsubscribe = safeBridgeSubscribe(() =>
-      bridge.subscribeState((nextRaw) => {
-        const next = normalizeCallDetectorState(nextRaw);
-        if (cancelled || !mountedRef.current || !next) return;
-        receivedPush = true;
-        mutationRevisionRef.current += 1;
-        setSettings(next.settings);
-        if (!draggingDelayRef.current) {
-          setDraftDelay(next.settings.detectDelaySeconds);
-        }
-        if (next.platformCapability) {
-          setCapability(next.platformCapability);
-        }
-      }),
+      bridge.subscribeState(
+        safeBridgeListener((nextRaw) => {
+          const next = normalizeCallDetectorState(nextRaw);
+          if (cancelled || !mountedRef.current || !next) return;
+          receivedPush = true;
+          mutationRevisionRef.current += 1;
+          setSettings(next.settings);
+          if (!draggingDelayRef.current) {
+            setDraftDelay(next.settings.detectDelaySeconds);
+          }
+          if (next.platformCapability) {
+            setCapability(next.platformCapability);
+          }
+        }),
+      ),
     );
 
     void Promise.all([
@@ -209,12 +213,9 @@ function useCallCaptureSettingsController(
     ]).then(([initialSettingsRaw, initialCap, initialStateRaw]) => {
       if (cancelled || !mountedRef.current || receivedPush) return;
       const normalizedState = normalizeCallDetectorState(initialStateRaw);
-      if (
-        initialCap &&
-        typeof initialCap === "object" &&
-        typeof initialCap.supported === "boolean"
-      ) {
-        setCapability(initialCap);
+      const normalizedCap = normalizeCallDetectorCapability(initialCap);
+      if (normalizedCap) {
+        setCapability(normalizedCap);
       } else if (normalizedState?.platformCapability) {
         setCapability(normalizedState.platformCapability);
       }

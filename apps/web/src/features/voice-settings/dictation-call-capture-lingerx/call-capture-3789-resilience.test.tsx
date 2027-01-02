@@ -18,7 +18,11 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { CallCaptureSettingsSection } from "./call-capture-settings-section";
 import {
   DEFAULT_MEETING_CALL_DETECTOR_SETTINGS,
+  normalizeCallDetectorEvent,
+  normalizeCallDetectorSettings,
   normalizeCallDetectorState,
+  normalizeDetectedMeetingApp,
+  normalizeGlobalDictationState,
   type DesktopMeetingCallDetectorBridge,
   type MeetingCallCountdownPayload,
   type MeetingCallDetectorEvent,
@@ -231,6 +235,96 @@ describe("P1-2 & P1-3: Bridge resilience, null detected_app, and Escape skip", (
 
     fireEvent.keyDown(window, { key: "Escape", code: "Escape" });
     expect(bridge.skipCurrentCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores Escape in editable controls or open popups, exposes aria-keyshortcuts, and handles throwing getters", async () => {
+    const { bridge, emitEvent, emitState } = makeCallBridge();
+    renderBanner(bridge);
+    act(() =>
+      emitEvent({
+        kind: "countdown_started",
+        countdown: makeCountdown({ countdownId: "cd-esc-guard" }),
+        timestampMs: 1_000,
+      }),
+    );
+    expect(
+      await screen.findByTestId("meeting-call-countdown-banner"),
+    ).toBeVisible();
+    expect(screen.getByTestId("meeting-call-countdown-skip")).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Escape",
+    );
+
+    const probeEscape = (
+      tag: string,
+      attrs: Record<string, string>,
+      focusTarget: boolean,
+    ) => {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      document.body.appendChild(el);
+      if (focusTarget) el.focus();
+      fireEvent.keyDown(focusTarget ? el : window, {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+      });
+      el.remove();
+    };
+    probeEscape("input", { type: "text" }, true);
+    probeEscape("input", { type: "search", role: "searchbox" }, true);
+    probeEscape("textarea", {}, true);
+    probeEscape("select", {}, true);
+    probeEscape("div", { contenteditable: "true", tabindex: "0" }, true);
+    probeEscape("div", { role: "combobox", tabindex: "0" }, true);
+    probeEscape("div", { role: "listbox" }, false);
+    probeEscape("div", { role: "menu" }, false);
+    probeEscape("div", { "data-radix-popper-content-wrapper": "" }, false);
+    probeEscape("div", { role: "dialog" }, false);
+    expect(bridge.skipCurrentCall).not.toHaveBeenCalled();
+
+    document.body.focus();
+    fireEvent.keyDown(document.body, {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+    });
+    expect(bridge.skipCurrentCall).toHaveBeenCalledTimes(1);
+    expect(bridge.skipCurrentCall).toHaveBeenCalledWith("cd-esc-guard");
+
+    const boom = (base: Record<string, unknown>, key: string, msg: string) =>
+      Object.defineProperty(base, key, {
+        enumerable: true,
+        get: () => {
+          throw new Error(msg);
+        },
+      });
+    const boomPayload = boom(
+      { ...makeCallState(), state: "countdown" },
+      "detected_app",
+      "getter boom",
+    );
+    const boomApp = boom({}, "name", "name getter boom");
+    expect(normalizeDetectedMeetingApp(boomApp)).toBeNull();
+    expect(normalizeCallDetectorState(boomPayload)?.detected_app).toBeNull();
+    expect(normalizeCallDetectorSettings(boomPayload).enabled).toBe(true);
+    expect(normalizeGlobalDictationState(boomPayload)?.enabled).toBe(true);
+    expect(
+      normalizeCallDetectorEvent({
+        kind: "countdown_started",
+        countdown: { ...makeCountdown(), detected_app: boomApp },
+      }),
+    ).toBeNull();
+    expect(() =>
+      act(() => {
+        emitState(boomPayload);
+        emitEvent({
+          kind: "auto_stop_pending",
+          sessionId: "s-1",
+          detected_app: boomApp,
+        });
+      }),
+    ).not.toThrow();
   });
 });
 

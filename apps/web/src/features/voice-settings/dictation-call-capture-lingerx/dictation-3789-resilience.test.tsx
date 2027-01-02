@@ -234,6 +234,47 @@ describe("P1-1: ShortcutRecorder WCAG 2.1.2 safety and non-hijacking", () => {
     expect(screen.queryByTestId("global-dictation-shortcut-prompt")).toBeNull();
     expect(screen.queryByTestId("global-dictation-shortcut-error")).toBeNull();
   });
+
+  it("cancels recording when document visibilityState becomes hidden", () => {
+    render(
+      <StrictMode>
+        <ShortcutRecorder
+          defaultShortcut={DEFAULT_GLOBAL_DICTATION_ACCELERATOR}
+          onResetShortcut={vi.fn(async () => undefined)}
+          onSaveShortcut={vi.fn(async () => undefined)}
+          platform="darwin"
+          shortcut={DEFAULT_GLOBAL_DICTATION_ACCELERATOR}
+        />
+      </StrictMode>,
+    );
+
+    const changeBtn = screen.getByTestId("global-dictation-shortcut-change");
+    fireEvent.click(changeBtn);
+    expect(
+      screen.getByTestId("global-dictation-shortcut-prompt"),
+    ).toBeVisible();
+
+    const stateSpy = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("visible");
+    const hiddenSpy = vi
+      .spyOn(document, "hidden", "get")
+      .mockReturnValue(false);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(
+      screen.getByTestId("global-dictation-shortcut-prompt"),
+    ).toBeVisible();
+
+    stateSpy.mockReturnValue("hidden");
+    hiddenSpy.mockReturnValue(true);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByTestId("global-dictation-shortcut-prompt")).toBeNull();
+    expect(screen.queryByTestId("global-dictation-shortcut-error")).toBeNull();
+  });
 });
 
 describe("P1-2, P2-1, P2-3: GlobalDictationSection resilience, hydration race, and zh-CN cloud copy", () => {

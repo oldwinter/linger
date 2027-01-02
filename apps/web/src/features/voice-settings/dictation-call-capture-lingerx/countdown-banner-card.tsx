@@ -15,6 +15,52 @@ import {
 } from "./dictation-call-capture-copy";
 import { isImeCompositionEvent } from "./shortcut-format";
 
+const EDITABLE_TARGET_SELECTOR = [
+  "input",
+  "textarea",
+  "select",
+  '[contenteditable=""]',
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[role="combobox"]',
+  '[role="spinbutton"]',
+].join(", ");
+
+const OPEN_OVERLAY_SELECTOR = [
+  '[role="dialog"]:not([hidden])',
+  '[role="alertdialog"]:not([hidden])',
+  "dialog[open]",
+  '[role="menu"]:not([hidden])',
+  '[role="listbox"]:not([hidden])',
+  "[data-select-portal]:not([hidden])",
+  "[data-radix-popper-content-wrapper]:not([hidden])",
+  '[data-slot="popover-content"][data-state="open"]',
+  '[data-slot="dropdown-menu-content"][data-state="open"]',
+  '[data-slot="select-content"][data-state="open"]',
+].join(", ");
+
+function isEditableEscapeTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  const editable = target.closest(EDITABLE_TARGET_SELECTOR);
+  if (!editable) return false;
+  return editable.getAttribute("contenteditable") !== "false";
+}
+
+function hasOpenOverlay(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.querySelector(OPEN_OVERLAY_SELECTOR)) {
+    return true;
+  }
+  try {
+    return Boolean(document.querySelector("[popover]:popover-open"));
+  } catch {
+    return false;
+  }
+}
+
 function useCountdownEscape(starting: boolean, onSkipCall: () => void) {
   const handleEscapeKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (starting) return;
@@ -29,10 +75,15 @@ function useCountdownEscape(starting: boolean, onSkipCall: () => void) {
       return;
     }
     if (event.key !== "Escape" && event.code !== "Escape") return;
+    const activeElement =
+      typeof document !== "undefined" ? document.activeElement : null;
     if (
-      typeof document !== "undefined" &&
-      document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')
+      isEditableEscapeTarget(event.target) ||
+      isEditableEscapeTarget(activeElement)
     ) {
+      return;
+    }
+    if (hasOpenOverlay()) {
       return;
     }
     event.preventDefault();
@@ -68,6 +119,7 @@ function CountdownBannerActions({
         {t(m.countdownStartNow)}
       </Button>
       <Button
+        aria-keyshortcuts="Escape"
         data-testid="meeting-call-countdown-skip"
         data-voice-risk="never"
         disabled={starting}

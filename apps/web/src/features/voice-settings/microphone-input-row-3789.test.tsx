@@ -6,13 +6,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   VoiceControlContext,
   type VoiceControlContextValue,
 } from "@/features/rooms/voice-control/voice-control-context";
+import { deviceStorageKey } from "@/features/rooms/voice-control/voice-control-storage";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { MicrophoneInputRow } from "./microphone-input-row";
@@ -186,5 +187,94 @@ describe("P2-2: MicrophoneInputRow selection ordering, rollback, and unmount gua
       ]);
     });
     expect(enumerateDevices).toHaveBeenCalled();
+  });
+
+  it("rolls back optimistic provider state and localStorage across concurrent rejections", async () => {
+    const tenantId = "tenant-3789";
+    const key = deviceStorageKey(tenantId);
+    const devices = [
+      { deviceId: "mic-a", groupId: "g-a", label: "USB Mic A" },
+      { deviceId: "mic-b", groupId: "g-b", label: "USB Mic B" },
+    ];
+    let rejectMicA!: (reason?: unknown) => void;
+    let rejectMicB!: (reason?: unknown) => void;
+    let shouldSucceedNext = false;
+
+    function DirtyProviderHarness() {
+      const [boundDevice, setBoundDevice] =
+        useState<VoiceControlContextValue["boundDevice"]>(undefined);
+      const [selectedDeviceId, setSelectedDeviceId] = useState("");
+      const voiceControl = makeVoiceControl({
+        boundDevice,
+        devices,
+        selectedDeviceId,
+        selectDevice: (deviceId: string) => {
+          const chosen = devices.find((item) => item.deviceId === deviceId)!;
+          // Simulate a dirty provider mutating context and localStorage before track switch settles.
+          setBoundDevice(chosen);
+          setSelectedDeviceId(chosen.deviceId);
+          window.localStorage.setItem(
+            key,
+            JSON.stringify({ ...chosen, manual: true }),
+          );
+          if (shouldSucceedNext) {
+            return Promise.resolve();
+          }
+          return new Promise<void>((_, reject) => {
+            if (deviceId === "mic-a") rejectMicA = reject;
+            else rejectMicB = reject;
+          });
+        },
+      });
+      return (
+        <StrictMode>
+          <VoiceControlContext value={voiceControl}>
+            <MicrophoneInputRow tenantId={tenantId} />
+          </VoiceControlContext>
+        </StrictMode>
+      );
+    }
+
+    render(<DirtyProviderHarness />);
+    const combobox = screen.getByRole("combobox");
+    expect(combobox).toHaveTextContent("System default");
+
+    // System default -> Mic A pending -> Mic B mutates & rejects -> Mic A late rejects.
+    fireEvent.click(combobox);
+    fireEvent.click(await screen.findByRole("option", { name: "USB Mic A" }));
+    fireEvent.click(combobox);
+    fireEvent.click(await screen.findByRole("option", { name: "USB Mic B" }));
+
+    await act(async () => {
+      rejectMicB(new Error("USB Mic B failed"));
+    });
+    expect(await screen.findByText(/USB Mic B failed/i)).toBeVisible();
+    expect(combobox).toHaveTextContent("System default");
+    expect(window.localStorage.getItem(key)).toBeNull();
+
+    await act(async () => {
+      rejectMicA(new Error("USB Mic A stale failure"));
+    });
+    expect(combobox).toHaveTextContent("System default");
+    expect(window.localStorage.getItem(key)).toBeNull();
+    expect(screen.queryByText(/USB Mic A stale failure/i)).toBeNull();
+
+    // Confirm Mic A, then verify Mic B mutating & rejecting restores confirmed Mic A.
+    shouldSucceedNext = true;
+    fireEvent.click(combobox);
+    fireEvent.click(await screen.findByRole("option", { name: "USB Mic A" }));
+    await waitFor(() => expect(combobox).toHaveTextContent("USB Mic A"));
+    const confirmedRaw = window.localStorage.getItem(key);
+    expect(confirmedRaw).toContain("mic-a");
+
+    shouldSucceedNext = false;
+    fireEvent.click(combobox);
+    fireEvent.click(await screen.findByRole("option", { name: "USB Mic B" }));
+    await act(async () => {
+      rejectMicB(new Error("Mic B hardware error"));
+    });
+    expect(await screen.findByText(/Mic B hardware error/i)).toBeVisible();
+    expect(combobox).toHaveTextContent("USB Mic A");
+    expect(window.localStorage.getItem(key)).toBe(confirmedRaw);
   });
 });

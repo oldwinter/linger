@@ -324,9 +324,13 @@ export default function RecordingWindow({
           canEndRecording={status === "recording"}
           onEndRecording={() => {
             const latestVoice = voiceRef.current;
-            if (latestVoice?.captureState.status === "recording") {
-              void endRecording(latestVoice).catch(() => undefined);
+            if (latestVoice?.captureState.status !== "recording") {
+              return false;
             }
+            return endRecording(latestVoice).then(
+              () => true,
+              () => false,
+            );
           }}
         />
       ) : null}

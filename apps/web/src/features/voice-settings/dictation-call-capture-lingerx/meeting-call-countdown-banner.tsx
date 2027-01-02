@@ -18,6 +18,7 @@ import {
   normalizeCallDetectorEvent,
   normalizeCallDetectorState,
   safeBridgeInvoke,
+  safeBridgeListener,
   safeBridgeSubscribe,
   type DesktopMeetingCallDetectorBridge,
   type MeetingCallCountdownPayload,
@@ -217,42 +218,46 @@ function MeetingCallCountdownBannerActive({
     }
 
     const offEvents = safeBridgeSubscribe(() =>
-      bridge.subscribeEvents((rawEvent) => {
-        if (!mountedRef.current) return;
-        const event = normalizeCallDetectorEvent(rawEvent);
-        if (!event) return;
-        if (
-          event.kind === "countdown_started" ||
-          event.kind === "countdown_tick"
-        ) {
-          if (event.countdown.meetingId !== meetingId) return;
-          applySnapshot(event.countdown);
-          return;
-        }
-        if (
-          event.kind === "countdown_cancelled" ||
-          event.kind === "auto_capture_triggered"
-        ) {
+      bridge.subscribeEvents(
+        safeBridgeListener((rawEvent) => {
+          if (!mountedRef.current) return;
+          const event = normalizeCallDetectorEvent(rawEvent);
+          if (!event) return;
           if (
-            event.kind === "auto_capture_triggered" &&
-            event.meetingId !== meetingId
-          )
+            event.kind === "countdown_started" ||
+            event.kind === "countdown_tick"
+          ) {
+            if (event.countdown.meetingId !== meetingId) return;
+            applySnapshot(event.countdown);
             return;
-          if (!suppressCountdown(bridge, event.countdownId)) return;
-          setCountdown((current) =>
-            current?.countdownId === event.countdownId ? null : current,
-          );
-          if (event.kind === "auto_capture_triggered") startCapture();
-        }
-      }),
+          }
+          if (
+            event.kind === "countdown_cancelled" ||
+            event.kind === "auto_capture_triggered"
+          ) {
+            if (
+              event.kind === "auto_capture_triggered" &&
+              event.meetingId !== meetingId
+            )
+              return;
+            if (!suppressCountdown(bridge, event.countdownId)) return;
+            setCountdown((current) =>
+              current?.countdownId === event.countdownId ? null : current,
+            );
+            if (event.kind === "auto_capture_triggered") startCapture();
+          }
+        }),
+      ),
     );
 
     const offState = safeBridgeSubscribe(() =>
-      bridge.subscribeState((rawState) => {
-        const normalized = normalizeCallDetectorState(rawState);
-        if (!mountedRef.current || !normalized) return;
-        applySnapshot(normalized.countdown);
-      }),
+      bridge.subscribeState(
+        safeBridgeListener((rawState) => {
+          const normalized = normalizeCallDetectorState(rawState);
+          if (!mountedRef.current || !normalized) return;
+          applySnapshot(normalized.countdown);
+        }),
+      ),
     );
 
     void safeBridgeInvoke(() => bridge.getState())
@@ -326,7 +331,7 @@ export default MeetingCallCountdownBanner;
 
 export interface RecordingCallAutoStopNoticeProps {
   readonly canEndRecording?: boolean;
-  readonly onEndRecording: () => void;
+  readonly onEndRecording?: () => void | boolean | Promise<void | boolean>;
 }
 
 export function RecordingCallAutoStopNotice({
@@ -340,15 +345,22 @@ export function RecordingCallAutoStopNotice({
     readonly seconds: number;
   } | null>(null);
   const handledSessionsRef = useRef(new Set<string>());
+  const endingSessionsRef = useRef(new Set<string>());
   const pendingAutoStopSessionRef = useRef<string | null>(null);
   const canEndRecordingRef = useRef(canEndRecording);
   useLayoutEffect(() => {
     canEndRecordingRef.current = canEndRecording;
   }, [canEndRecording]);
-  const endRecording = useEffectEvent(onEndRecording);
+  const endRecording = useEffectEvent(() => onEndRecording?.());
 
   const tryExecuteAutoStop = useEffectEvent((sessionId: string) => {
     if (handledSessionsRef.current.has(sessionId)) {
+      if (pendingAutoStopSessionRef.current === sessionId) {
+        pendingAutoStopSessionRef.current = null;
+      }
+      return;
+    }
+    if (endingSessionsRef.current.has(sessionId)) {
       if (pendingAutoStopSessionRef.current === sessionId) {
         pendingAutoStopSessionRef.current = null;
       }
@@ -359,8 +371,38 @@ export function RecordingCallAutoStopNotice({
       return;
     }
     pendingAutoStopSessionRef.current = null;
-    handledSessionsRef.current.add(sessionId);
-    endRecording();
+    if (!onEndRecording) return;
+    endingSessionsRef.current.add(sessionId);
+    let outcome: void | boolean | Promise<void | boolean>;
+    try {
+      outcome = endRecording();
+    } catch {
+      endingSessionsRef.current.delete(sessionId);
+      return;
+    }
+    const isThenable =
+      outcome !== null &&
+      (typeof outcome === "object" || typeof outcome === "function") &&
+      typeof (outcome as PromiseLike<unknown>).then === "function";
+    if (!isThenable) {
+      endingSessionsRef.current.delete(sessionId);
+      if (outcome !== false) {
+        handledSessionsRef.current.add(sessionId);
+      }
+      return;
+    }
+    void Promise.resolve(outcome)
+      .then(
+        (result) => {
+          if (result !== false) {
+            handledSessionsRef.current.add(sessionId);
+          }
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        endingSessionsRef.current.delete(sessionId);
+      });
   });
 
   useEffect(() => {
@@ -385,35 +427,37 @@ export function RecordingCallAutoStopNotice({
   useEffect(() => {
     if (!bridge) return;
     const offEvents = safeBridgeSubscribe(() =>
-      bridge.subscribeEvents((rawEvent) => {
-        const event = normalizeCallDetectorEvent(rawEvent);
-        if (!event) return;
-        if (event.kind === "auto_stop_pending") {
-          if (pendingAutoStopSessionRef.current === event.sessionId) {
-            pendingAutoStopSessionRef.current = null;
+      bridge.subscribeEvents(
+        safeBridgeListener((rawEvent) => {
+          const event = normalizeCallDetectorEvent(rawEvent);
+          if (!event) return;
+          if (event.kind === "auto_stop_pending") {
+            if (pendingAutoStopSessionRef.current === event.sessionId) {
+              pendingAutoStopSessionRef.current = null;
+            }
+            const appName =
+              typeof event.detected_app?.name === "string" &&
+              event.detected_app.name.trim()
+                ? event.detected_app.name.trim()
+                : null;
+            setGrace({
+              appName,
+              seconds: event.graceSecondsRemaining,
+            });
+          } else if (event.kind === "auto_stop_cancelled") {
+            setGrace(null);
+            if (
+              !event.sessionId ||
+              pendingAutoStopSessionRef.current === event.sessionId
+            ) {
+              pendingAutoStopSessionRef.current = null;
+            }
+          } else if (event.kind === "auto_stop_triggered") {
+            setGrace(null);
+            tryExecuteAutoStop(event.sessionId);
           }
-          const appName =
-            typeof event.detected_app?.name === "string" &&
-            event.detected_app.name.trim()
-              ? event.detected_app.name.trim()
-              : null;
-          setGrace({
-            appName,
-            seconds: event.graceSecondsRemaining,
-          });
-        } else if (event.kind === "auto_stop_cancelled") {
-          setGrace(null);
-          if (
-            !event.sessionId ||
-            pendingAutoStopSessionRef.current === event.sessionId
-          ) {
-            pendingAutoStopSessionRef.current = null;
-          }
-        } else if (event.kind === "auto_stop_triggered") {
-          setGrace(null);
-          tryExecuteAutoStop(event.sessionId);
-        }
-      }),
+        }),
+      ),
     );
     return () => {
       pendingAutoStopSessionRef.current = null;
