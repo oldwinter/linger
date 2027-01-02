@@ -1,21 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
-import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { extractArchiveFallback } from "@linger/local-installation/archive";
-import {
-  removeRetrying,
-  renameRetrying,
-} from "@linger/local-installation/fs-retry";
 import {
   DENYLIST_SCHEMA,
   parseDenylistState,
   parseLocalReleaseDescriptor,
   parseReleasePointer,
-  readJsonIfExists,
   resolveSafeHomePath,
-  writeJsonAtomic,
   type BundleModuleId,
   type ReleaseModuleEntry,
   type OptionalBundleModuleId,
@@ -25,6 +16,22 @@ import {
   type ReleasePointer,
 } from "@linger/local-installation/release-descriptor";
 
+import {
+  ensureConfinedHomeSubdirs,
+  hasConfinedHomeRegularFile,
+  MAX_STORE_STATE_BYTES,
+  pinExistingConfinedHomeDir,
+  promoteConfinedStatePointer,
+  readConfinedExternalText,
+  readConfinedHomeJson,
+  readConfinedHomeJsonByRelPath,
+  removeConfinedHomeFile,
+  writeConfinedHomeJson,
+} from "./bundle-store-confined.js";
+import {
+  hasVerifiedConfinedHomeEntry,
+  stageConfinedHomeExtractedArchive,
+} from "./bundle-store-staging.js";
 import {
   clearLocalmodelsFailure as clearLocalmodelsFailureFile,
   hasExtractedLocalmodelsPython as hasExtractedLocalmodelsPythonOnDisk,
@@ -43,7 +50,9 @@ import {
 } from "./bundle-store-localmodels.js";
 import {
   isSafeSingleBasename,
+  lstatBigIntOrNull,
   openPinnedConfinedDirectory,
+  openRegularFileInPinnedDir,
   readEntryIdentity,
   removeConfinedEntryRecursive,
   type PinnedConfinedDirectory,
@@ -265,12 +274,10 @@ export interface ShellBaselineSeedManifest {
 
 export type SeedManifest = ArchiveSeedManifest | ShellBaselineSeedManifest;
 
-const VERIFIED_MARKER = "verified.json";
 const DEFAULT_GC_MIN_AGE_MS = 24 * 60 * 60_000;
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_SEED_MANIFEST_BYTES = 1 * 1024 * 1024;
-const MAX_VERIFIED_MARKER_BYTES = 64 * 1024;
 const MAX_DENYLIST_ENTRIES = 200;
 
 function assertSafePathSegment(value: string, label: string): string {
@@ -310,43 +317,6 @@ function resolveContainedFile(
     throw new Error(`${label} escapes base directory: ${relativePath}`);
   }
   return resolvedTarget;
-}
-
-async function readBoundedRegularText(
-  filePath: string,
-  maxBytes: number,
-  label: string,
-): Promise<string> {
-  const info = await lstat(filePath);
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new Error(`${label} is not a regular file`);
-  }
-  if (info.size > maxBytes) {
-    throw new Error(`${label} exceeds maximum allowed size`);
-  }
-  return readFile(filePath, "utf8");
-}
-
-async function sha256File(filePath: string): Promise<string> {
-  const info = await lstat(filePath);
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new Error(
-      `Archive is not a regular file: ${path.basename(filePath)}`,
-    );
-  }
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest("hex");
-}
-
-async function extractTarZstArchive(
-  archivePath: string,
-  destinationDir: string,
-): Promise<void> {
-  await mkdir(destinationDir, { recursive: true, mode: 0o700 });
-  await extractArchiveFallback(archivePath, destinationDir, { strip: 0 });
 }
 
 /**
@@ -401,8 +371,7 @@ export class BundleStoreModule implements Module {
   }
 
   async enableUpgradeWriteFence(appVersion: string): Promise<string> {
-    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    await writeJsonAtomic(this.upgradeWriteFencePath, {
+    await writeConfinedHomeJson(this.home, ["state"], "upgrade-write-fence", {
       appVersion,
       createdAt: new Date().toISOString(),
     });
@@ -414,8 +383,11 @@ export class BundleStoreModule implements Module {
   }
 
   async clearUpgradeWriteFence(): Promise<void> {
-    const existed = existsSync(this.upgradeWriteFencePath);
-    await rm(this.upgradeWriteFencePath, { force: true });
+    const existed = await removeConfinedHomeFile(
+      this.home,
+      ["state"],
+      "upgrade-write-fence",
+    );
     if (existed) {
       this.#ctx?.log.info("bundle_store.write_fence_cleared", {
         fenceFile: this.upgradeWriteFencePath,
@@ -438,24 +410,36 @@ export class BundleStoreModule implements Module {
       const pending = await this.readPending();
       if (pending) {
         hasInterruptedPending = true;
+        const writeFenceActive = await hasConfinedHomeRegularFile(
+          this.home,
+          ["state"],
+          "upgrade-write-fence",
+        );
         ctx.log.warn("bundle_store.interrupted_pending_detected", {
           appVersion: pending.appVersion,
           hasDbBackup: Boolean(pending.dbBackupFile),
-          writeFenceActive: existsSync(this.upgradeWriteFencePath),
+          writeFenceActive,
         });
       }
     } catch (error) {
       ctx.log.warn("bundle_store.discarded_corrupt_pending", {
         error: error instanceof Error ? error.message : String(error),
       });
-      await rm(this.#pointerPath("pending"), { force: true });
+      await removeConfinedHomeFile(this.home, ["state"], "pending.json");
     }
 
-    if (!hasInterruptedPending && existsSync(this.upgradeWriteFencePath)) {
+    if (
+      !hasInterruptedPending &&
+      (await hasConfinedHomeRegularFile(
+        this.home,
+        ["state"],
+        "upgrade-write-fence",
+      ))
+    ) {
       ctx.log.warn("bundle_store.discarded_stale_write_fence", {
         fenceFile: this.upgradeWriteFencePath,
       });
-      await rm(this.upgradeWriteFencePath, { force: true });
+      await removeConfinedHomeFile(this.home, ["state"], "upgrade-write-fence");
     }
 
     try {
@@ -464,7 +448,11 @@ export class BundleStoreModule implements Module {
       ctx.log.warn("bundle_store.discarded_corrupt_deferred_seed", {
         error: error instanceof Error ? error.message : String(error),
       });
-      await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+      await removeConfinedHomeFile(
+        this.home,
+        ["state"],
+        "pending-shell-seed.json",
+      );
     }
 
     if (!hasInterruptedPending) {
@@ -482,19 +470,24 @@ export class BundleStoreModule implements Module {
    * awaiting interrupted-pending crash recovery.
    */
   async ensureSeeded(): Promise<boolean> {
-    if (existsSync(this.#pointerPath("pending"))) return false;
+    if (!this.#options.seedDirectory) return false;
     const allowSeed = this.#options.shouldImportSeed
       ? await this.#options.shouldImportSeed()
       : true;
-    if (!allowSeed || !this.#options.seedDirectory) return false;
+    if (!allowSeed) return false;
+    if (
+      await hasConfinedHomeRegularFile(this.home, ["state"], "pending.json")
+    ) {
+      return false;
+    }
     const seedManifestPath = path.join(
       this.#options.seedDirectory,
       "seed-manifest.json",
     );
-    if (!existsSync(seedManifestPath)) return false;
+    if (!(await lstatBigIntOrNull(seedManifestPath))) return false;
 
     const seed = JSON.parse(
-      await readBoundedRegularText(
+      await readConfinedExternalText(
         seedManifestPath,
         MAX_SEED_MANIFEST_BYTES,
         "seed-manifest.json",
@@ -528,32 +521,27 @@ export class BundleStoreModule implements Module {
   }
 
   async #ensureDirectories(): Promise<void> {
-    await Promise.all(
-      [
-        this.stateDir,
-        this.releasesDir,
-        this.storeDir,
-        this.infraDir,
-        this.downloadsDir,
-      ].map((dir) => mkdir(dir, { recursive: true, mode: 0o700 })),
-    );
+    await ensureConfinedHomeSubdirs(this.home, [
+      "state",
+      "releases",
+      "store",
+      "infra",
+      "downloads",
+    ]);
   }
 
   async stop(): Promise<void> {}
-
-  #pointerPath(
-    kind: "current" | "pending" | "previous" | "pending-shell-seed",
-  ): string {
-    return path.join(this.stateDir, `${kind}.json`);
-  }
 
   deferredSeedVersion(): string | undefined {
     return this.#deferredSeedVersion;
   }
 
   async readDeferredSeed(): Promise<ReleasePointer | undefined> {
-    const pointer = await readJsonIfExists(
-      this.#pointerPath("pending-shell-seed"),
+    const pointer = await readConfinedHomeJson(
+      this.home,
+      ["state"],
+      "pending-shell-seed.json",
+      MAX_STORE_STATE_BYTES,
       parseReleasePointer,
     );
     this.#deferredSeedVersion = pointer?.appVersion;
@@ -562,7 +550,11 @@ export class BundleStoreModule implements Module {
 
   async clearDeferredSeed(): Promise<void> {
     this.#deferredSeedVersion = undefined;
-    await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+    await removeConfinedHomeFile(
+      this.home,
+      ["state"],
+      "pending-shell-seed.json",
+    );
   }
 
   /**
@@ -573,33 +565,25 @@ export class BundleStoreModule implements Module {
   async commitDeferredSeed(
     expectedVersion?: string,
   ): Promise<ReleasePointer | undefined> {
-    const deferred = await this.readDeferredSeed();
-    if (!deferred) return undefined;
-    if (expectedVersion && deferred.appVersion !== expectedVersion) {
+    const res = await promoteConfinedStatePointer(
+      this.home,
+      "pending-shell-seed.json",
+      {
+        ...(expectedVersion ? { expectedVersion } : {}),
+        updateTimestamp: true,
+      },
+    );
+    if (res.observedVersion) {
+      this.#deferredSeedVersion = res.observedVersion;
       return undefined;
     }
-    const existingCurrent = await this.readCurrent();
-    if (existingCurrent && existingCurrent.appVersion !== deferred.appVersion) {
-      await writeJsonAtomic(this.#pointerPath("previous"), existingCurrent);
-    }
-    const now = new Date().toISOString();
-    const confirmed: ReleasePointer = {
-      ...deferred,
-      updatedAt: now,
-      confirmedAt: now,
-    };
-    await writeJsonAtomic(this.#pointerPath("current"), confirmed);
-    await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+    if (!res.confirmed) return undefined;
     this.#deferredSeedVersion = undefined;
     this.#ctx?.log.info("bundle_store.deferred_seed_committed", {
-      appVersion: confirmed.appVersion,
-      ...(existingCurrent ? { fromVersion: existingCurrent.appVersion } : {}),
+      appVersion: res.confirmed.appVersion,
+      ...(res.previous ? { fromVersion: res.previous.appVersion } : {}),
     });
-    return confirmed;
-  }
-
-  #denylistPath(): string {
-    return path.join(this.stateDir, "denylist.json");
+    return res.confirmed;
   }
 
   #localmodelsDenylistPath(): string {
@@ -673,55 +657,40 @@ export class BundleStoreModule implements Module {
     );
   }
 
-  async hasVerifiedModule(
+  hasVerifiedModule(
     moduleId: BundleModuleId,
     artifactId: string,
     expectedSha256: string,
   ): Promise<boolean> {
     try {
-      const dir = this.moduleDir(moduleId, artifactId);
-      const dirInfo = await lstat(dir);
-      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return false;
-      const markerPath = path.join(dir, VERIFIED_MARKER);
-      const raw = JSON.parse(
-        await readBoundedRegularText(
-          markerPath,
-          MAX_VERIFIED_MARKER_BYTES,
-          VERIFIED_MARKER,
-        ),
-      ) as {
-        artifactId?: string;
-        sha256?: string;
-      };
-      return raw.artifactId === artifactId && raw.sha256 === expectedSha256;
+      const safeId = assertSafePathSegment(artifactId, "artifactId");
+      return hasVerifiedConfinedHomeEntry(
+        this.home,
+        ["store", moduleId],
+        "artifactId",
+        safeId,
+        expectedSha256,
+      );
     } catch {
-      return false;
+      return Promise.resolve(false);
     }
   }
 
-  async hasVerifiedNodeDeps(
+  hasVerifiedNodeDeps(
     shortId: string,
     expectedSha256?: string,
   ): Promise<boolean> {
     try {
-      const dir = this.nodeDepsDir(shortId);
-      const dirInfo = await lstat(dir);
-      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return false;
-      const markerPath = path.join(dir, VERIFIED_MARKER);
-      const raw = JSON.parse(
-        await readBoundedRegularText(
-          markerPath,
-          MAX_VERIFIED_MARKER_BYTES,
-          VERIFIED_MARKER,
-        ),
-      ) as {
-        shortId?: string;
-        sha256?: string;
-      };
-      if (raw.shortId !== shortId) return false;
-      return expectedSha256 ? raw.sha256 === expectedSha256 : true;
+      const safeId = assertSafePathSegment(shortId, "nodeDeps shortId");
+      return hasVerifiedConfinedHomeEntry(
+        this.home,
+        ["infra", "node-deps"],
+        "shortId",
+        safeId,
+        expectedSha256,
+      );
     } catch {
-      return false;
+      return Promise.resolve(false);
     }
   }
 
@@ -732,33 +701,17 @@ export class BundleStoreModule implements Module {
     expectedSha256: string,
   ): Promise<string> {
     const safeId = assertSafePathSegment(artifactId, "artifactId");
-    if (await this.hasVerifiedModule(moduleId, safeId, expectedSha256)) {
-      return this.moduleDir(moduleId, safeId);
-    }
-    const actualSha = await sha256File(archivePath);
-    if (actualSha !== expectedSha256) {
-      throw new Error(
-        `Archive digest mismatch for ${moduleId}/${safeId}: expected ${expectedSha256}, got ${actualSha}`,
-      );
-    }
     const finalDir = this.moduleDir(moduleId, safeId);
-    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-    await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
-    await rm(stagingDir, { recursive: true, force: true });
-    try {
-      await extractTarZstArchive(archivePath, stagingDir);
-      await writeJsonAtomic(path.join(stagingDir, VERIFIED_MARKER), {
-        artifactId: safeId,
-        sha256: expectedSha256,
-        verifiedAt: new Date().toISOString(),
-      });
-      await removeRetrying(finalDir);
-      await renameRetrying(stagingDir, finalDir);
-      return finalDir;
-    } catch (error) {
-      await removeRetrying(stagingDir).catch(() => undefined);
-      throw error;
-    }
+    await stageConfinedHomeExtractedArchive({
+      home: this.home,
+      relParent: ["store", moduleId],
+      targetName: safeId,
+      idField: "artifactId",
+      archivePath,
+      expectedSha256,
+      mismatchPrefix: `Archive digest mismatch for ${moduleId}/${safeId}`,
+    });
+    return finalDir;
   }
 
   async stageNodeDepsArchive(
@@ -767,33 +720,17 @@ export class BundleStoreModule implements Module {
     expectedSha256: string,
   ): Promise<string> {
     const safeId = assertSafePathSegment(shortId, "nodeDeps shortId");
-    if (await this.hasVerifiedNodeDeps(safeId, expectedSha256)) {
-      return this.nodeDepsDir(safeId);
-    }
-    const actualSha = await sha256File(archivePath);
-    if (actualSha !== expectedSha256) {
-      throw new Error(
-        `node-native-deps digest mismatch for ${safeId}: expected ${expectedSha256}, got ${actualSha}`,
-      );
-    }
     const finalDir = this.nodeDepsDir(safeId);
-    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-    await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
-    await removeRetrying(stagingDir);
-    try {
-      await extractTarZstArchive(archivePath, stagingDir);
-      await writeJsonAtomic(path.join(stagingDir, VERIFIED_MARKER), {
-        shortId: safeId,
-        sha256: expectedSha256,
-        verifiedAt: new Date().toISOString(),
-      });
-      await removeRetrying(finalDir);
-      await renameRetrying(stagingDir, finalDir);
-      return finalDir;
-    } catch (error) {
-      await removeRetrying(stagingDir).catch(() => undefined);
-      throw error;
-    }
+    await stageConfinedHomeExtractedArchive({
+      home: this.home,
+      relParent: ["infra", "node-deps"],
+      targetName: safeId,
+      idField: "shortId",
+      archivePath,
+      expectedSha256,
+      mismatchPrefix: `node-native-deps digest mismatch for ${safeId}`,
+    });
+    return finalDir;
   }
 
   /**
@@ -810,7 +747,7 @@ export class BundleStoreModule implements Module {
   ): Promise<LocalReleaseDescriptor> {
     const manifestPath = path.join(seedDir, "seed-manifest.json");
     const seed = JSON.parse(
-      await readBoundedRegularText(
+      await readConfinedExternalText(
         manifestPath,
         MAX_SEED_MANIFEST_BYTES,
         "seed-manifest.json",
@@ -949,7 +886,12 @@ export class BundleStoreModule implements Module {
       ...(options.deferCommit ? {} : { confirmedAt: now }),
     };
     if (options.deferCommit) {
-      await writeJsonAtomic(this.#pointerPath("pending-shell-seed"), pointer);
+      await writeConfinedHomeJson(
+        this.home,
+        ["state"],
+        "pending-shell-seed.json",
+        pointer,
+      );
       this.#deferredSeedVersion = seed.appVersion;
       this.#ctx?.log.info("bundle_store.seed_staged_deferred", {
         appVersion: seed.appVersion,
@@ -957,7 +899,7 @@ export class BundleStoreModule implements Module {
       });
       return descriptor;
     }
-    await writeJsonAtomic(this.#pointerPath("current"), pointer);
+    await writeConfinedHomeJson(this.home, ["state"], "current.json", pointer);
     await this.clearDeferredSeed().catch(() => undefined);
     this.#ctx?.log.info("bundle_store.seed_imported", {
       appVersion: seed.appVersion,
@@ -1065,7 +1007,11 @@ export class BundleStoreModule implements Module {
     const existing = await this.readPending();
     if (!existing) return false;
     return (
-      existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile)
+      (await hasConfinedHomeRegularFile(
+        this.home,
+        ["state"],
+        "upgrade-write-fence",
+      )) || Boolean(existing.dbBackupFile)
     );
   }
 
@@ -1074,15 +1020,24 @@ export class BundleStoreModule implements Module {
     options?: { readonly allowOverwriteActive?: boolean },
   ): Promise<string> {
     const validated = parseLocalReleaseDescriptor(descriptor);
-    const relFile = `releases/${validated.appVersion}/release.json`;
-    const absFile = resolveSafeHomePath(this.home, relFile);
-    return this.withVersionLock(validated.appVersion, async () => {
+    const safeVersion = assertSafePathSegment(
+      validated.appVersion,
+      "appVersion",
+    );
+    const relFile = `releases/${safeVersion}/release.json`;
+    resolveSafeHomePath(this.home, relFile);
+    return this.withVersionLock(safeVersion, async () => {
       if (!options?.allowOverwriteActive) {
-        if (await this.isVersionInUse(validated.appVersion)) {
-          throw new ReleaseDescriptorInUseError(validated.appVersion);
+        if (await this.isVersionInUse(safeVersion)) {
+          throw new ReleaseDescriptorInUseError(safeVersion);
         }
       }
-      await writeJsonAtomic(absFile, validated);
+      await writeConfinedHomeJson(
+        this.home,
+        ["releases", safeVersion],
+        "release.json",
+        validated,
+      );
       return relFile;
     });
   }
@@ -1116,30 +1071,52 @@ export class BundleStoreModule implements Module {
     appVersion: string,
   ): Promise<LocalReleaseDescriptor | undefined> {
     const safeVersion = assertSafePathSegment(appVersion, "appVersion");
-    const file = resolveSafeHomePath(
+    return readConfinedHomeJson(
       this.home,
-      `releases/${safeVersion}/release.json`,
+      ["releases", safeVersion],
+      "release.json",
+      MAX_STORE_STATE_BYTES,
+      parseLocalReleaseDescriptor,
     );
-    return readJsonIfExists(file, parseLocalReleaseDescriptor);
   }
 
   async readCurrent(): Promise<ReleasePointer | undefined> {
-    return readJsonIfExists(this.#pointerPath("current"), parseReleasePointer);
+    return readConfinedHomeJson(
+      this.home,
+      ["state"],
+      "current.json",
+      MAX_STORE_STATE_BYTES,
+      parseReleasePointer,
+    );
   }
 
   async readPending(): Promise<ReleasePointer | undefined> {
-    return readJsonIfExists(this.#pointerPath("pending"), parseReleasePointer);
+    return readConfinedHomeJson(
+      this.home,
+      ["state"],
+      "pending.json",
+      MAX_STORE_STATE_BYTES,
+      parseReleasePointer,
+    );
   }
 
   async readPrevious(): Promise<ReleasePointer | undefined> {
-    return readJsonIfExists(this.#pointerPath("previous"), parseReleasePointer);
+    return readConfinedHomeJson(
+      this.home,
+      ["state"],
+      "previous.json",
+      MAX_STORE_STATE_BYTES,
+      parseReleasePointer,
+    );
   }
 
   async currentRelease(): Promise<LocalReleaseDescriptor | undefined> {
     const ptr = await this.readCurrent();
     if (!ptr) return undefined;
-    return readJsonIfExists(
-      resolveSafeHomePath(this.home, ptr.releaseFile),
+    return readConfinedHomeJsonByRelPath(
+      this.home,
+      ptr.releaseFile,
+      MAX_STORE_STATE_BYTES,
       parseLocalReleaseDescriptor,
     );
   }
@@ -1165,25 +1142,23 @@ export class BundleStoreModule implements Module {
         this.home,
         release.modules.backend.path,
       );
-      const candidate = path.join(backendDir, "computer-daemon", binaryName);
-      const info = await lstat(candidate).catch(() => undefined);
-      if (!info || info.isSymbolicLink() || !info.isFile()) {
-        return undefined;
-      }
-      const [realHome, realCandidate] = await Promise.all([
-        realpath(this.home),
-        realpath(candidate),
+      const relParts = path
+        .relative(this.home, backendDir)
+        .split(/[\\/]/u)
+        .filter(Boolean);
+      const daemonDir = await pinExistingConfinedHomeDir(this.home, [
+        ...relParts,
+        "computer-daemon",
       ]);
-      const rel = path.relative(realHome, realCandidate);
-      if (
-        !rel ||
-        rel === ".." ||
-        rel.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(rel)
-      ) {
-        return undefined;
+      if (!daemonDir) return undefined;
+      try {
+        const opened = await openRegularFileInPinnedDir(daemonDir, binaryName);
+        if (!opened.ok) return undefined;
+        await opened.handle.close().catch(() => undefined);
+        return path.join(backendDir, "computer-daemon", binaryName);
+      } finally {
+        await daemonDir.close();
       }
-      return candidate;
     } catch {
       return undefined;
     }
@@ -1194,7 +1169,12 @@ export class BundleStoreModule implements Module {
     const existing = await this.readPending();
     if (
       existing &&
-      (existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile))
+      ((await hasConfinedHomeRegularFile(
+        this.home,
+        ["state"],
+        "upgrade-write-fence",
+      )) ||
+        Boolean(existing.dbBackupFile))
     ) {
       const isSameVersionShutdownAnnotation =
         validated.abortedByShutdown === true &&
@@ -1208,11 +1188,16 @@ export class BundleStoreModule implements Module {
         );
       }
     }
-    await writeJsonAtomic(this.#pointerPath("pending"), validated);
+    await writeConfinedHomeJson(
+      this.home,
+      ["state"],
+      "pending.json",
+      validated,
+    );
   }
 
   async clearPending(): Promise<void> {
-    await rm(this.#pointerPath("pending"), { force: true });
+    await removeConfinedHomeFile(this.home, ["state"], "pending.json");
   }
 
   /**
@@ -1222,21 +1207,11 @@ export class BundleStoreModule implements Module {
    *   3. Remove `pending.json`
    */
   async commitPending(): Promise<ReleasePointer> {
-    const pending = await this.readPending();
-    if (!pending) {
+    const res = await promoteConfinedStatePointer(this.home, "pending.json");
+    if (!res.confirmed) {
       throw new Error("No pending release to commit");
     }
-    const existingCurrent = await this.readCurrent();
-    if (existingCurrent && existingCurrent.appVersion !== pending.appVersion) {
-      await writeJsonAtomic(this.#pointerPath("previous"), existingCurrent);
-    }
-    const confirmed: ReleasePointer = {
-      ...pending,
-      confirmedAt: new Date().toISOString(),
-    };
-    await writeJsonAtomic(this.#pointerPath("current"), confirmed);
-    await rm(this.#pointerPath("pending"), { force: true });
-    return confirmed;
+    return res.confirmed;
   }
 
   /**
@@ -1265,7 +1240,7 @@ export class BundleStoreModule implements Module {
       });
     }
     if (!options.keepPending) {
-      await rm(this.#pointerPath("pending"), { force: true });
+      await removeConfinedHomeFile(this.home, ["state"], "pending.json");
     }
     const current = await this.readCurrent();
     if (current && current.appVersion !== failedVersion) {
@@ -1273,7 +1248,7 @@ export class BundleStoreModule implements Module {
     }
     const previous = await this.readPrevious();
     if (previous) {
-      await writeJsonAtomic(this.#pointerPath("current"), {
+      await writeConfinedHomeJson(this.home, ["state"], "current.json", {
         ...previous,
         updatedAt: new Date().toISOString(),
       } satisfies ReleasePointer);
@@ -1283,7 +1258,13 @@ export class BundleStoreModule implements Module {
 
   async readDenylist(): Promise<DenylistState> {
     return (
-      (await readJsonIfExists(this.#denylistPath(), parseDenylistState)) ?? {
+      (await readConfinedHomeJson(
+        this.home,
+        ["state"],
+        "denylist.json",
+        MAX_STORE_STATE_BYTES,
+        parseDenylistState,
+      )) ?? {
         schema: DENYLIST_SCHEMA,
         entries: [],
       }
@@ -1300,7 +1281,7 @@ export class BundleStoreModule implements Module {
     const filtered = existing.entries.filter(
       (item) => item.appVersion !== entry.appVersion,
     );
-    await writeJsonAtomic(this.#denylistPath(), {
+    await writeConfinedHomeJson(this.home, ["state"], "denylist.json", {
       schema: DENYLIST_SCHEMA,
       entries: [...filtered, entry].slice(-MAX_DENYLIST_ENTRIES),
     } satisfies DenylistState);
@@ -1376,8 +1357,10 @@ export class BundleStoreModule implements Module {
 
     for (const ptr of pointers) {
       pinnedReleases.add(ptr.appVersion);
-      const desc = await readJsonIfExists(
-        resolveSafeHomePath(this.home, ptr.releaseFile),
+      const desc = await readConfinedHomeJsonByRelPath(
+        this.home,
+        ptr.releaseFile,
+        MAX_STORE_STATE_BYTES,
         parseLocalReleaseDescriptor,
       ).catch(() => undefined);
       if (!desc) continue;

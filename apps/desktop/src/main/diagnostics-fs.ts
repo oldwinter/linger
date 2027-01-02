@@ -7,6 +7,17 @@ import {
   openConfinedRegularFileAsync,
 } from "./companion/workspace-path-guard.js";
 import {
+  ensureAndPinConfinedDirectory,
+  isSafeSingleBasename,
+  isSingleLinkRegularFile,
+  lstatBigIntOrNull,
+  pinExistingConfinedDirectory,
+  readEntryIdentity,
+  removeConfinedEntryRecursive,
+  writeStreamedFileAtomicInPinnedDir,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
+import {
   isPathWithinRoot,
   normalizePlatformPath,
 } from "./local-models-storage.js";
@@ -248,4 +259,198 @@ export async function listFilesBelow(
 ): Promise<string[]> {
   if (!(await hasNoSymlinkBelow(root, directory))) return [];
   return listFiles(directory, depth, keep, skip);
+}
+
+async function pinExistingOutboxParent(
+  userData: string,
+  targetDir: string,
+): Promise<PinnedConfinedDirectory | null> {
+  const resolvedUserData = path.resolve(userData);
+  const resolvedTarget = path.resolve(targetDir);
+  const rel = path.relative(resolvedUserData, resolvedTarget);
+  const inside =
+    rel === "" ||
+    rel === "." ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  if (!inside) {
+    const parentStat = await lstatBigIntOrNull(resolvedTarget);
+    if (!parentStat) return null;
+    const dir =
+      !parentStat.isSymbolicLink() && parentStat.isDirectory()
+        ? await pinExistingConfinedDirectory(resolvedTarget)
+        : null;
+    if (!dir) {
+      throw new Error("Diagnostics outbox parent failed confinement check");
+    }
+    return dir;
+  }
+  const udStat = await lstatBigIntOrNull(resolvedUserData);
+  if (!udStat) return null;
+  const root =
+    !udStat.isSymbolicLink() && udStat.isDirectory()
+      ? await pinExistingConfinedDirectory(resolvedUserData)
+      : null;
+  if (!root) {
+    throw new Error("Diagnostics userData path failed confinement check");
+  }
+  let cur: PinnedConfinedDirectory = root;
+  const segs =
+    rel === "" || rel === "." ? [] : rel.split(/[\\/]/u).filter(Boolean);
+  for (const seg of segs) {
+    const next = await cur.openChildDirectory(seg);
+    await cur.close();
+    if (next.kind === "missing") return null;
+    if (next.kind !== "ok") {
+      throw new Error("Diagnostics outbox parent failed confinement check");
+    }
+    cur = next.dir;
+  }
+  return cur;
+}
+
+/**
+ * Recursively removes the diagnostics outbox directory through a pinned dirfd
+ * anchored at `userData`, failing closed on static ancestor symlinks, leaf
+ * symlinks, and concurrent `renameat2(RENAME_EXCHANGE)` directory swaps.
+ */
+export async function removeConfinedOutbox(
+  userData: string,
+  outbox: string,
+): Promise<void> {
+  const resolvedUserData = path.resolve(userData);
+  const resolvedOutbox = path.resolve(outbox);
+  const leafName = path.basename(resolvedOutbox);
+  if (resolvedOutbox === resolvedUserData || !isSafeSingleBasename(leafName)) {
+    throw new Error("Diagnostics outbox path is unsafe");
+  }
+  const parent = await pinExistingOutboxParent(
+    resolvedUserData,
+    path.dirname(resolvedOutbox),
+  );
+  if (!parent) return;
+  try {
+    const outboxStat = await parent.lstatEntry(leafName);
+    if (!outboxStat) return;
+    if (outboxStat.isSymbolicLink()) {
+      throw new Error("Diagnostics outbox path must be a regular directory");
+    }
+    const expectedIdentity = readEntryIdentity(outboxStat);
+    if (!expectedIdentity) {
+      throw new Error("Diagnostics outbox failed identity check");
+    }
+    const res = await removeConfinedEntryRecursive(parent, leafName, {
+      expectedIdentity,
+      unlinkTopLevelSymlink: false,
+      unlinkNestedSymlinks: false,
+    });
+    if (res.aborted || res.skippedSymlink) {
+      throw new Error(
+        "Diagnostics outbox cleanup aborted due to symlink or concurrent swap",
+      );
+    }
+  } finally {
+    await parent.close();
+  }
+}
+
+/**
+ * Removes a single prepared diagnostics bundle file inside the confined outbox
+ * directory without following symlinks or crossing directory swaps.
+ */
+export async function removeConfinedOutboxFile(
+  userData: string,
+  outbox: string,
+  file: string,
+): Promise<void> {
+  const resolvedOutbox = path.resolve(outbox);
+  const resolvedFile = path.resolve(file);
+  const leafName = path.basename(resolvedFile);
+  if (
+    path.dirname(resolvedFile) !== resolvedOutbox ||
+    !isSafeSingleBasename(leafName)
+  ) {
+    throw new Error("Diagnostics bundle path escapes outbox");
+  }
+  const pinned = await pinExistingOutboxParent(userData, resolvedOutbox);
+  if (!pinned) return;
+  try {
+    const entryStat = await pinned.lstatEntry(leafName);
+    if (!entryStat) return;
+    const expectedIdentity = isSingleLinkRegularFile(entryStat)
+      ? readEntryIdentity(entryStat)
+      : null;
+    if (!expectedIdentity) {
+      throw new Error("Diagnostics bundle target is not a single-link file");
+    }
+    const res = await removeConfinedEntryRecursive(pinned, leafName, {
+      expectedIdentity,
+      unlinkTopLevelSymlink: false,
+    });
+    if (res.aborted || res.skippedSymlink) {
+      throw new Error("Diagnostics bundle removal failed confinement check");
+    }
+  } finally {
+    await pinned.close();
+  }
+}
+
+/**
+ * Ensures `outputDir` exists without following symlinks in any ancestor or leaf
+ * segment and returns a pinned directory handle.
+ */
+export async function pinDiagnosticsOutputDirectory(
+  outputDir: string,
+  options?: { readonly mode?: number; readonly enforceMode?: boolean },
+): Promise<PinnedConfinedDirectory> {
+  const pinned = await ensureAndPinConfinedDirectory(outputDir, {
+    mode: options?.mode ?? 0o700,
+    enforceMode: options?.enforceMode ?? false,
+  });
+  if (!pinned) {
+    throw new Error("Diagnostics output path must be a regular directory");
+  }
+  return pinned;
+}
+
+/**
+ * Atomically streams a diagnostics archive stream into a confined `0o600`
+ * regular file inside `pinnedOutput` via exclusive `O_CREAT | O_EXCL | O_NOFOLLOW`
+ * staging and BigInt `(dev, ino)` pre/post rename verification.
+ */
+export async function writeConfinedDiagnosticsArchive(
+  pinnedOutput: PinnedConfinedDirectory,
+  filename: string,
+  stream: NodeJS.ReadableStream,
+): Promise<number> {
+  let totalBytes = 0;
+  try {
+    await writeStreamedFileAtomicInPinnedDir(
+      pinnedOutput,
+      filename,
+      async (handle) => {
+        for await (const raw of stream) {
+          const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          let off = 0;
+          while (off < chunk.length) {
+            const { bytesWritten } = await handle.write(
+              chunk,
+              off,
+              chunk.length - off,
+              totalBytes + off,
+            );
+            if (bytesWritten <= 0) throw new Error("Short archive write");
+            off += bytesWritten;
+          }
+          totalBytes += chunk.length;
+        }
+      },
+      { mode: 0o600 },
+    );
+    return totalBytes;
+  } catch (error) {
+    if ("destroy" in stream && typeof stream.destroy === "function") {
+      stream.destroy();
+    }
+    throw error;
+  }
 }
