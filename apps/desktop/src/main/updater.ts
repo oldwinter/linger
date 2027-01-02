@@ -2817,16 +2817,21 @@ export class UpdaterModule implements Module {
       if (!settled) return;
       await run();
       // If an explicit download() joined after this check already took the
-      // autoDownloadUpdates=false deferred return (e.g. inside an announce
-      // listener or microtask), honor the explicit download immediately before
-      // releasing the single-flight check slot.
-      if (
+      // autoDownloadUpdates=false deferred return (e.g. in a microtask between
+      // return and slot release), honor the explicit download immediately
+      // before releasing the single-flight check slot. Bound re-entries
+      // explicitly to guarantee termination.
+      const maxDeferredPromotions = 2;
+      let deferredPromotions = 0;
+      while (
+        deferredPromotions < maxDeferredPromotions &&
         this.#activeCheckForceDownload &&
         this.#activeCheckDeferredForAutoDownload &&
         this.#generation === generation &&
         !this.#stopped &&
         this.#checking === runRef.pending
       ) {
+        deferredPromotions += 1;
         this.#activeCheckBackground = false;
         this.#activeCheckDeferredForAutoDownload = false;
         await run();
@@ -3456,6 +3461,7 @@ export class UpdaterModule implements Module {
         },
       });
     } catch (error) {
+      this.#activeCheckDeferredForAutoDownload = false;
       if (installTookOver()) return;
       if (!isCurrent()) {
         if (
@@ -3646,7 +3652,6 @@ export class UpdaterModule implements Module {
         !effectiveForceDownload &&
         !isAutoDownloadUpdatesEnabled(cfg)
       ) {
-        this.#activeCheckDeferredForAutoDownload = true;
         this.#clearCheckFailures();
         this.#lastSucceededAt = new Date(this.#now()).toISOString();
         if (
@@ -3655,6 +3660,7 @@ export class UpdaterModule implements Module {
           this.#state.downloadPending === true &&
           this.#state.packageSize === selectedPkg.size
         ) {
+          this.#activeCheckDeferredForAutoDownload = true;
           return;
         }
         ctx.log.info("update.available_manual_download", {
@@ -3662,6 +3668,7 @@ export class UpdaterModule implements Module {
           channel,
           bytes_total: selectedPkg.size,
         });
+        this.#activeCheckDeferredForAutoDownload = true;
         this.#announce({
           kind: "available",
           version,
@@ -3669,9 +3676,26 @@ export class UpdaterModule implements Module {
           downloadPending: true,
           packageSize: selectedPkg.size,
         });
-        return;
+        if (checkStopped()) {
+          this.#activeCheckDeferredForAutoDownload = false;
+          return;
+        }
+        if (!this.#activeCheckForceDownload) {
+          return;
+        }
+        // A synchronous listener inside #announce() invoked download(): clear
+        // the defer latch atomically before leaving the defer branch so we
+        // download this already-verified package in-place without a second
+        // manifest fetch or duplicate download pass.
+        this.#activeCheckDeferredForAutoDownload = false;
+        this.#activeCheckBackground = false;
+        if (!priorStaged) {
+          this.#setState({ kind: "checking" });
+          if (checkStopped()) return;
+        }
       }
       if (!staged) {
+        this.#activeCheckDeferredForAutoDownload = false;
         let file = path.join(this.#options.downloadDirectory, selectedPkg.file);
         if (
           priorStaged &&

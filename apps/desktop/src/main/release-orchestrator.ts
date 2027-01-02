@@ -973,6 +973,7 @@ export class ReleaseOrchestratorModule implements Module {
       waitApplyEpoch: this.#waitApplyEpoch,
       stagedVersion: this.#stagedVersion,
       stagedCandidateSeq: this.#stagedCandidateSeq,
+      stagedCandidateFingerprint: this.#stagedCandidateFingerprint,
       hasManualRecovery: this.#hasInMemoryManualRecovery(),
       rollbackInProgress: Boolean(this.#hooks.isRollbackInProgress?.()),
     });
@@ -1016,6 +1017,11 @@ export class ReleaseOrchestratorModule implements Module {
         { force, userInitiated },
         this.#waitApplyEpoch,
         this.#autoWaitApplyEpoch,
+        {
+          version: this.#stagedVersion,
+          seq: this.#stagedCandidateSeq,
+          fingerprint: this.#stagedCandidateFingerprint,
+        },
       )
     ) {
       return active.promise;
@@ -1025,7 +1031,8 @@ export class ReleaseOrchestratorModule implements Module {
       existing &&
       existing.sourceEpoch === this.#sourceEpoch &&
       existing.requestedVersion === this.#stagedVersion &&
-      existing.requestedCandidateSeq === this.#stagedCandidateSeq
+      existing.requestedCandidateSeq === this.#stagedCandidateSeq &&
+      existing.requestedFingerprint === this.#stagedCandidateFingerprint
     ) {
       if (force) {
         existing.force = true;
@@ -1087,7 +1094,11 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#applyingPromise) {
       return this.#joinInFlightApply(force, userInitiated);
     }
-    const initialAttempt = this.#createApplyAttempt(force, userInitiated);
+    const initialAttempt = this.#createApplyAttempt(
+      force,
+      userInitiated,
+      this.#stagedCandidateFingerprint,
+    );
     let appliedVersion: string | undefined;
     let applySucceeded = false;
     let pendingFinalResolve:
@@ -1139,9 +1150,16 @@ export class ReleaseOrchestratorModule implements Module {
         }
         if (pending) {
           this.#pendingApplyUpgrade = undefined;
-          pending.resolve(
-            pending.sourceEpoch === this.#sourceEpoch ? succeeded : false,
-          );
+          const sameCandidate =
+            pending.sourceEpoch === this.#sourceEpoch &&
+            (pending.requestedVersion === undefined ||
+              pending.requestedVersion === currentAttempt.resolvedVersion) &&
+            pending.requestedCandidateSeq ===
+              currentAttempt.requestedCandidateSeq &&
+            (pending.requestedFingerprint === undefined ||
+              pending.requestedFingerprint ===
+                currentAttempt.expectedFingerprint);
+          pending.resolve(sameCandidate ? succeeded : false);
         }
         pendingFinalResolve = {
           resolve: currentAttempt.resolve,
@@ -1316,6 +1334,9 @@ export class ReleaseOrchestratorModule implements Module {
       }
       const version = this.#stagedVersion;
       if (!version) return false;
+      if (attempt.expectedFingerprint === undefined) {
+        attempt.expectedFingerprint = this.#stagedCandidateFingerprint;
+      }
       attempt.resolvedVersion = version;
       delegatedToApplyVersion = true;
       return await this.#applyVersion(version, attempt);
@@ -1472,21 +1493,50 @@ export class ReleaseOrchestratorModule implements Module {
       return cancelled;
     };
 
+    const hasCandidateChanged = (release: LocalReleaseDescriptor): boolean => {
+      if (expectedFingerprint === undefined) return false;
+      if (candidateDescriptorFingerprint(release) !== expectedFingerprint) {
+        return true;
+      }
+      return (
+        this.#stagedVersion === version &&
+        this.#stagedCandidateFingerprint !== undefined &&
+        this.#stagedCandidateFingerprint !== expectedFingerprint
+      );
+    };
+
     const abortForChangedCandidate = (
       release: LocalReleaseDescriptor,
       freshDiff: ReleaseDiff,
     ): false => {
+      attempt.precheckRejection = "candidate_changed";
       const latestFingerprint = candidateDescriptorFingerprint(release);
-      if (this.#stagedVersion === version) {
+      if (
+        this.#stagedVersion === version &&
+        this.#stagedCandidateFingerprint !== latestFingerprint
+      ) {
         this.#stagedCandidateSeq += 1;
         this.#stagedCandidateFingerprint = latestFingerprint;
       }
-      if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+      const pending = this.#pendingApplyUpgrade;
+      if (
+        pending &&
+        (pending.requestedVersion !== version ||
+          pending.requestedCandidateSeq !== this.#stagedCandidateSeq ||
+          pending.requestedFingerprint !== latestFingerprint)
+      ) {
+        this.#cancelPendingApplyUpgrade();
+      }
+      if (!this.#canRunPendingUpgrade("candidate_changed", attempt)) {
         if (
+          !this.#shuttingDown &&
+          sourceEpoch === this.#sourceEpoch &&
           (this.#state.kind === "waiting" || this.#state.kind === "ready") &&
           this.#state.version === version
         ) {
           this.#revertAutoWaitToReady({ version, diff: freshDiff });
+        } else if (sourceEpoch === this.#sourceEpoch) {
+          this.#releaseDrainFence();
         }
       }
       return false;
@@ -1557,10 +1607,7 @@ export class ReleaseOrchestratorModule implements Module {
         return false;
       }
       const diff = diffReleaseModules(current, next);
-      if (
-        expectedFingerprint !== undefined &&
-        candidateDescriptorFingerprint(next) !== expectedFingerprint
-      ) {
+      if (hasCandidateChanged(next)) {
         return abortForChangedCandidate(next, diff);
       }
 
@@ -1731,10 +1778,7 @@ export class ReleaseOrchestratorModule implements Module {
 
       activeRelease = acquired.release;
       activeDiff = diffReleaseModules(current, activeRelease);
-      if (
-        expectedFingerprint !== undefined &&
-        candidateDescriptorFingerprint(activeRelease) !== expectedFingerprint
-      ) {
+      if (hasCandidateChanged(activeRelease)) {
         return abortForChangedCandidate(activeRelease, activeDiff);
       }
       if (activeDiff.scope === "localmodels") {
@@ -1845,11 +1889,14 @@ export class ReleaseOrchestratorModule implements Module {
       if (!enteredApplying) {
         releaseApplying?.();
         const handedOffToPendingUpgrade =
-          attempt.precheckRejection === "wait_cancelled" &&
-          this.#canRunPendingUpgrade("wait_cancelled", attempt);
+          attempt.precheckRejection !== undefined &&
+          this.#canRunPendingUpgrade(attempt.precheckRejection, attempt);
+        const candidateChangedHandled =
+          attempt.precheckRejection === "candidate_changed";
         if (
           !keepWaitingState &&
           !handedOffToPendingUpgrade &&
+          !candidateChangedHandled &&
           !delegatedLocalmodels &&
           sourceEpoch === this.#sourceEpoch
         ) {

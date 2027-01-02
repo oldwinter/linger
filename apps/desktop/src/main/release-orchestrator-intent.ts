@@ -334,7 +334,11 @@ export function createDeferred<T>(): Deferred<T> {
   return { promise, resolve };
 }
 
-export type PrecheckRejectionReason = "cooldown" | "busy" | "wait_cancelled";
+export type PrecheckRejectionReason =
+  | "cooldown"
+  | "busy"
+  | "wait_cancelled"
+  | "candidate_changed";
 
 export interface ApplyRequestOptions {
   readonly force?: boolean;
@@ -351,7 +355,7 @@ export interface ActiveApplyAttempt {
   readonly startedInAutoWait: boolean;
   readonly requestedVersion: string | undefined;
   readonly requestedCandidateSeq: number;
-  readonly expectedFingerprint: string | undefined;
+  expectedFingerprint: string | undefined;
   enteredApplying: boolean;
   precheckRejection: PrecheckRejectionReason | undefined;
   resolvedVersion: string | undefined;
@@ -398,7 +402,23 @@ export function isStrongerApplyRequest(
   incoming: { readonly force: boolean; readonly userInitiated: boolean },
   currentWaitApplyEpoch: number,
   currentAutoWaitApplyEpoch: number,
+  currentCandidate?: {
+    readonly version: string | undefined;
+    readonly seq: number;
+    readonly fingerprint: string | undefined;
+  },
 ): boolean {
+  if (
+    active.precheckRejection === "candidate_changed" &&
+    (incoming.force || incoming.userInitiated) &&
+    currentCandidate !== undefined &&
+    currentCandidate.version !== undefined &&
+    (currentCandidate.seq !== active.requestedCandidateSeq ||
+      (active.expectedFingerprint !== undefined &&
+        currentCandidate.fingerprint !== active.expectedFingerprint))
+  ) {
+    return true;
+  }
   if (incoming.force && !active.force) return true;
   if (incoming.userInitiated && !active.userInitiated) return true;
   if (!incoming.force && !incoming.userInitiated) return false;
@@ -421,6 +441,7 @@ export function canPendingUpgradeOvercome(
     readonly waitApplyEpoch: number;
     readonly stagedVersion: string | undefined;
     readonly stagedCandidateSeq: number;
+    readonly stagedCandidateFingerprint: string | undefined;
     readonly hasManualRecovery: boolean;
     readonly rollbackInProgress: boolean;
   },
@@ -445,7 +466,9 @@ export function canPendingUpgradeOvercome(
   if (pending.requestedVersion !== undefined) {
     if (
       state.stagedVersion !== pending.requestedVersion ||
-      state.stagedCandidateSeq !== pending.requestedCandidateSeq
+      state.stagedCandidateSeq !== pending.requestedCandidateSeq ||
+      (pending.requestedFingerprint !== undefined &&
+        state.stagedCandidateFingerprint !== pending.requestedFingerprint)
     ) {
       return false;
     }
@@ -455,14 +478,27 @@ export function canPendingUpgradeOvercome(
   ) {
     return false;
   }
-  if (rejection === "cooldown") {
-    return pending.userInitiated && !active.userInitiated;
+  switch (rejection) {
+    case "cooldown":
+      return pending.userInitiated && !active.userInitiated;
+    case "busy":
+      return (
+        (pending.force && !active.force) ||
+        (pending.userInitiated && !active.userInitiated)
+      );
+    case "wait_cancelled":
+      return pending.force || pending.userInitiated;
+    case "candidate_changed":
+      return (
+        (pending.force || pending.userInitiated) &&
+        pending.requestedVersion !== undefined &&
+        pending.requestedCandidateSeq === state.stagedCandidateSeq &&
+        (state.stagedCandidateFingerprint === undefined ||
+          pending.requestedFingerprint === state.stagedCandidateFingerprint)
+      );
+    default: {
+      const _exhaustive: never = rejection;
+      return _exhaustive;
+    }
   }
-  if (rejection === "busy") {
-    return (
-      (pending.force && !active.force) ||
-      (pending.userInitiated && !active.userInitiated)
-    );
-  }
-  return pending.force || pending.userInitiated;
 }
