@@ -228,9 +228,8 @@ function setupSteps(
       action:
         status.runtime === "failed" ? (
           <Button
-            onClick={() => {
-              void imessage.act("retry_install");
-            }}
+            disabled={imessage.pending}
+            onClick={() => void imessage.act("retry_install")}
             size="compact"
             tone="subtle"
           >
@@ -249,9 +248,8 @@ function setupSteps(
           : undefined,
       action: (
         <Button
-          onClick={() => {
-            void imessage.act("open_full_disk_settings");
-          }}
+          disabled={imessage.pending}
+          onClick={() => void imessage.act("open_full_disk_settings")}
           size="compact"
           tone="subtle"
         >
@@ -264,13 +262,14 @@ function setupSteps(
       title: t(m.controlMessages),
       action: (
         <Button
-          onClick={() => {
+          disabled={imessage.pending}
+          onClick={() =>
             void imessage.act(
               automationDenied
                 ? "open_automation_settings"
                 : "request_automation",
-            );
-          }}
+            )
+          }
           size="compact"
           tone="subtle"
         >
@@ -371,6 +370,7 @@ function PairingPanel({
         <div className="grid size-40 shrink-0 place-items-center rounded-xl bg-muted">
           {requested ? (
             <Button
+              disabled={imessage.pending}
               onClick={() => {
                 setRequested(false);
                 void imessage.act("start_pairing").finally(() => {
@@ -399,6 +399,7 @@ function PairingPanel({
                 tags={{
                   link: (text) => (
                     <OpenMessagesLink
+                      disabled={imessage.pending}
                       onClick={() => void imessage.act("open_messages")}
                     >
                       {text}
@@ -429,10 +430,12 @@ function PairingPanel({
 function OpenMessagesLink({
   children,
   className,
+  disabled,
   onClick,
 }: {
   children: ReactNode;
   className?: string;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
@@ -441,6 +444,7 @@ function OpenMessagesLink({
         "rounded font-medium underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         className,
       )}
+      disabled={disabled}
       onClick={onClick}
       type="button"
     >
@@ -452,10 +456,12 @@ function OpenMessagesLink({
 // Explains, before anything is set up, why Messages on this Mac needs an
 // Apple ID of Another Me's own and what that costs the person.
 function IMessageIntroDialog({
+  disabled,
   onCancel,
   onContinue,
   onOpenMessages,
 }: {
+  disabled?: boolean;
   onCancel: () => void;
   onContinue: () => void;
   onOpenMessages: () => void;
@@ -464,21 +470,20 @@ function IMessageIntroDialog({
   return (
     <ModalDialog
       description={
-        <>
-          <RichMessage
-            message={m.introBody}
-            tags={{
-              link: (text) => (
-                <OpenMessagesLink
-                  className="text-foreground"
-                  onClick={onOpenMessages}
-                >
-                  {text}
-                </OpenMessagesLink>
-              ),
-            }}
-          />
-        </>
+        <RichMessage
+          message={m.introBody}
+          tags={{
+            link: (text) => (
+              <OpenMessagesLink
+                className="text-foreground"
+                disabled={disabled}
+                onClick={onOpenMessages}
+              >
+                {text}
+              </OpenMessagesLink>
+            ),
+          }}
+        />
       }
       footer={
         <>
@@ -523,15 +528,9 @@ export function DesktopIMessageDetail({
   const [addOpen, setAddOpen] = useState(false);
   const [sendersAddOpen, setSendersAddOpen] = useState(false);
   const [pairingRequested, setPairingRequested] = useState(false);
-  if (addOpen && !status.enabled) {
-    setAddOpen(false);
-  }
-  if (sendersAddOpen && !status.enabled) {
-    setSendersAddOpen(false);
-  }
-  if (pairingRequested && !status.enabled) {
-    setPairingRequested(false);
-  }
+  if (addOpen && !status.enabled) setAddOpen(false);
+  if (sendersAddOpen && !status.enabled) setSendersAddOpen(false);
+  if (pairingRequested && !status.enabled) setPairingRequested(false);
   const handles = safeHandles(status.handles);
   const account =
     typeof status.iMessageAccount === "string"
@@ -682,6 +681,7 @@ export function DesktopIMessageDetail({
 
       {introOpen ? (
         <IMessageIntroDialog
+          disabled={imessage.pending}
           onCancel={() => setIntroOpen(false)}
           onOpenMessages={() => void imessage.act("open_messages")}
           onContinue={() => {

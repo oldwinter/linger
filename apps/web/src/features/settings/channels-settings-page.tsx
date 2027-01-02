@@ -50,8 +50,12 @@ import { writeClipboardText } from "@/lib/clipboard";
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
 import { ChannelPairingView } from "./channel-pairing-view";
 import {
+  assertValidChannelBinding,
+  awaitingPairingConfirmation,
   buildPairedChannelTargets,
   isValidChannelPairingSession,
+  nonEmptyString,
+  normalizeCapabilities,
   normalizeChannelBindings,
   normalizeChannelPlugins,
   normalizeSupportedProviders,
@@ -158,17 +162,6 @@ function bindingErrorHint(
   }
 }
 
-function awaitingConfirmation(
-  status: IMChannelPairingSession["status"] | undefined,
-) {
-  return (
-    status === "waiting" ||
-    status === "waiting_scan" ||
-    status === "scanned" ||
-    status === "waiting_browser"
-  );
-}
-
 function ChannelPairingSessionBody({
   target,
   onConnected,
@@ -260,7 +253,8 @@ function ChannelPairingSessionBody({
 
   const pairingId = session?.pairing_id;
   const pairingStatus = session?.status;
-  const shouldPoll = Boolean(pairingId) && awaitingConfirmation(pairingStatus);
+  const shouldPoll =
+    Boolean(pairingId) && awaitingPairingConfirmation(pairingStatus);
 
   useEffect(() => {
     if (!shouldPoll || !pairingId) return;
@@ -298,7 +292,7 @@ function ChannelPairingSessionBody({
           onConnectedRef.current();
           return;
         }
-        if (awaitingConfirmation(next.status)) {
+        if (awaitingPairingConfirmation(next.status)) {
           timer = setTimeout(() => void poll(), PAIRING_POLL_INTERVAL_MS);
         }
       } catch (pollError) {
@@ -542,7 +536,10 @@ function PairedChannelCard({
   onClearActionError: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
-  onToggle: (enabled: boolean) => void;
+  onToggle: (
+    enabled: boolean,
+    onConfirmed: (confirmed: boolean) => void,
+  ) => void;
   status: ChannelStatusMeta;
   statusError: string | undefined;
 }) {
@@ -569,9 +566,7 @@ function PairedChannelCard({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (copyTimer.current !== undefined) {
-        window.clearTimeout(copyTimer.current);
-      }
+      window.clearTimeout(copyTimer.current);
     };
   }, []);
 
@@ -604,15 +599,8 @@ function PairedChannelCard({
       </div>
     ) : undefined;
 
-  const remoteUserId =
-    typeof binding?.remote_user_id === "string" && binding.remote_user_id.trim()
-      ? binding.remote_user_id
-      : undefined;
-  const capabilities = Array.isArray(target.capabilities)
-    ? target.capabilities.filter(
-        (capability): capability is string => typeof capability === "string",
-      )
-    : [];
+  const remoteUserId = nonEmptyString(binding?.remote_user_id);
+  const capabilities = normalizeCapabilities(target.capabilities) ?? [];
 
   return (
     <ChannelCard
@@ -642,8 +630,9 @@ function PairedChannelCard({
           return;
         }
         const nextEnabled = !binding.enabled;
-        setOpen(nextEnabled);
-        onToggle(nextEnabled);
+        onToggle(nextEnabled, (confirmedEnabled) => {
+          if (mountedRef.current) setOpen(confirmedEnabled);
+        });
       }}
       onToggleExpanded={() => setOpen((current) => !current)}
       statusLabel={status.label}
@@ -883,18 +872,21 @@ export function ChannelsSettingsPage() {
   });
 
   const toggleMutation = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       enabled,
       provider,
     }: {
       enabled: boolean;
       provider: string;
     }) =>
-      teamHubData(
-        client.api.PATCH("/v0/channels/{provider}", {
-          params: { path: { provider } },
-          body: { enabled },
-        }),
+      assertValidChannelBinding(
+        await teamHubData(
+          client.api.PATCH("/v0/channels/{provider}", {
+            params: { path: { provider } },
+            body: { enabled },
+          }),
+        ),
+        { expectedProvider: provider, expectedEnabled: enabled },
       ),
     onMutate: () => setErrorProvider(undefined),
     onSuccess: () =>
@@ -1117,10 +1109,13 @@ export function ChannelsSettingsPage() {
                     actionInFlightRef.current = true;
                     disconnectMutation.mutate(provider);
                   }}
-                  onToggle={(enabled) => {
+                  onToggle={(enabled, onConfirmed) => {
                     if (actionInFlightRef.current) return;
                     actionInFlightRef.current = true;
-                    toggleMutation.mutate({ enabled, provider });
+                    toggleMutation.mutate(
+                      { enabled, provider },
+                      { onSuccess: (res) => onConfirmed(res.enabled) },
+                    );
                   }}
                   status={channelStatusMeta(binding, t)}
                   statusError={

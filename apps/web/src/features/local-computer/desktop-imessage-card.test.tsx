@@ -711,4 +711,78 @@ describe("DesktopIMessageCard", () => {
     ).toBeVisible();
     expect(screen.getByText("Something went wrong. Try again.")).toBeVisible();
   });
+
+  it("disables act() action buttons while set() is pending and applies authoritative toggle-off across mid-flight onStatus push", async () => {
+    const initial: DesktopIMessageStatus = {
+      ...STATUS,
+      enabled: true,
+      handles: ["+15550100"],
+      runtime: "failed",
+      runtimeError: "download_failed",
+      ready: false,
+      bridge: "stopped",
+    };
+    const { api, push } = install(initial);
+    let resolveSet!: (value: DesktopIMessageSetResult) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise<DesktopIMessageSetResult>((resolve) => {
+          resolveSet = resolve;
+        }),
+    );
+
+    render(<DesktopIMessageCard />);
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    const removeBtn = screen.getByRole("button", {
+      name: "Remove +15550100",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    fireEvent.click(removeBtn);
+    expect(retryBtn).toBeDisabled();
+
+    // Even if a queued onStatus arrives mid-IPC, resolving set() applies cleanly.
+    act(() => {
+      push({ ...initial, bridge: "starting" });
+    });
+    await act(async () => {
+      resolveSet({
+        ok: true,
+        status: { ...initial, handles: [] },
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("+15550100")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("disables OpenMessagesLink inside IMessageIntroDialog while imessage.pending is true", () => {
+    const actFn = vi.fn(async () => undefined);
+    const baseIMessage = {
+      status: STATUS,
+      error: undefined,
+      pending: false,
+      set: vi.fn(async () => true),
+      act: actFn,
+      clearError: vi.fn(),
+    };
+    const { rerender } = render(
+      <DesktopIMessageDetail imessage={baseIMessage} status={STATUS} />,
+    );
+
+    fireEvent.click(screen.getByRole("switch", { name: "Use iMessage" }));
+    const messagesBtn = screen.getByRole("button", { name: "Messages" });
+    expect(messagesBtn).toBeEnabled();
+
+    rerender(
+      <DesktopIMessageDetail
+        imessage={{ ...baseIMessage, pending: true }}
+        status={STATUS}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Messages" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Messages" }));
+    expect(actFn).not.toHaveBeenCalled();
+  });
 });
