@@ -1139,3 +1139,336 @@ func TestSlice2BMultiTickConflictingWrapperAndAPIKeyEmptyCatalogNeverCarriesAcco
 		}
 	})
 }
+
+// TestSlice2BNonKeychainSteadyAuthCadenceAndCrossAccountIsolation exercises
+// the Linux/non-Keychain file-store fingerprint path deterministically on all
+// OSes via AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1. It proves both:
+//  1. Unidentified opaque token rotation without LKG/owner retains ready across
+//     a tick-2 transient probe error and retries immediately on tick 3 (matching
+//     TestRuntimeMonitorAntigravitySteadyAuthCadence on Linux).
+//  2. Identified Account A -> Account B file switch blocks both LKG fallback
+//     and transient ready retention immediately on tick 2.
+func TestSlice2BNonKeychainSteadyAuthCadenceAndCrossAccountIsolation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := canonicalExecutable(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setupFileStore := func(t *testing.T, initialToken, mode string) (tokenPath, traceFile, modeFile string, initial DiscoveryResult, discovery DiscoveryOptions) {
+		t.Helper()
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		appData := filepath.Join(home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(appData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tokenPath = filepath.Join(appData, "antigravity-oauth-token")
+		if err := os.WriteFile(tokenPath, []byte(initialToken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		traceFile = filepath.Join(root, "trace.jsonl")
+		modeFile = filepath.Join(root, "mode.txt")
+		if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		versionFile := filepath.Join(root, "version.txt")
+		if err := os.WriteFile(versionFile, []byte("1.5.16"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		discovery = DiscoveryOptions{
+			ConfiguredPaths: map[string]string{"antigravity": executable},
+			Runtimes:        []string{"antigravity"},
+			TempBase:        filepath.Join(root, "operation-tmp"),
+			Timeout:         5 * time.Second,
+			Environment: map[string]string{
+				"HOME":                             home,
+				"USERPROFILE":                      home,
+				"PATH":                             filepath.Dir(executable),
+				"SHELL":                            filepath.Join(root, "no-shell"),
+				"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+				testAgyProtocolHelperEnv:           filepath.Join(root, "meta.json"),
+				testAgyProtocolTraceEnv:            traceFile,
+				testAgyProtocolModeFileEnv:         modeFile,
+				testAgyProtocolVersionFileEnv:      versionFile,
+			},
+		}
+		initial = DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+			Type:           "antigravity",
+			Status:         "ready",
+			Protocol:       "acp",
+			Version:        "1.5.16",
+			ExecutablePath: canonical,
+			EntryPath:      executable,
+			Models: []RuntimeModel{{
+				ID:                     "gemini-pro",
+				Label:                  "Gemini Pro",
+				AllowedReasoningEffort: []string{},
+				Link:                   linkSubscription,
+			}},
+		}}}
+		return tokenPath, traceFile, modeFile, initial, discovery
+	}
+
+	t.Run("non_keychain_opaque_token_transient_error_retains_and_retries_next_tick", func(t *testing.T) {
+		tokenPath, _, modeFile, initial, discovery := setupFileStore(t, "initial-token", "")
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		var ticks atomic.Int32
+		var observedStatus string
+		var detectedOnTick int32
+		err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:                     initial,
+			Discovery:                   discovery,
+			RefreshInterval:             5 * time.Millisecond,
+			FullRefreshEveryTicks:       100,
+			SteadyAuthRefreshEveryTicks: map[string]int{"antigravity": 4},
+			RefreshAllowed: func() bool {
+				n := ticks.Add(1)
+				switch n {
+				case 2:
+					if err := os.WriteFile(modeFile, []byte("auth-error"), 0o600); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(tokenPath, []byte("changed-token"), 0o600); err != nil {
+						t.Error(err)
+					}
+				case 3:
+					if err := os.WriteFile(modeFile, []byte("auth-required"), 0o600); err != nil {
+						t.Error(err)
+					}
+				default:
+					if n >= 4 {
+						cancel()
+						return false
+					}
+				}
+				return true
+			},
+			OnChanged: func(next DiscoveryResult) error {
+				observedStatus = next.Diagnostics[0].Status
+				detectedOnTick = ticks.Load()
+				cancel()
+				return nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("monitor exited with %v", err)
+		}
+		if observedStatus != "authentication_required" || detectedOnTick != 3 {
+			t.Fatalf("status=%q on tick %d, want authentication_required on tick 3", observedStatus, detectedOnTick)
+		}
+	})
+
+	t.Run("non_keychain_opaque_token_rotation_keeps_zero_on_changed_on_identical_recovery", func(t *testing.T) {
+		tokenPath, _, modeFile, _, discovery := setupFileStore(t, "initial-token", "")
+		discovered, discErr := Discover(t.Context(), discovery)
+		if discErr != nil || len(discovered.Diagnostics) != 1 || discovered.Diagnostics[0].Status != "ready" {
+			t.Fatalf("initial Discover = %+v err=%v", discovered, discErr)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		var ticks atomic.Int32
+		var onChangedCalls atomic.Int32
+		var credChangeTicks []int32
+		err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:                     discovered,
+			Discovery:                   discovery,
+			RefreshInterval:             5 * time.Millisecond,
+			FullRefreshEveryTicks:       4,
+			SteadyAuthRefreshEveryTicks: map[string]int{"antigravity": 4},
+			RefreshAllowed: func() bool {
+				n := ticks.Add(1)
+				switch n {
+				case 2:
+					if err := os.WriteFile(modeFile, []byte("auth-error"), 0o600); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(tokenPath, []byte("rotated-token"), 0o600); err != nil {
+						t.Error(err)
+					}
+				case 3:
+					if err := os.WriteFile(modeFile, []byte(""), 0o600); err != nil {
+						t.Error(err)
+					}
+				default:
+					if n > 6 {
+						cancel()
+						return false
+					}
+				}
+				return true
+			},
+			OnAntigravityCredentialsChanged: func() {
+				credChangeTicks = append(credChangeTicks, ticks.Load())
+			},
+			OnChanged: func(DiscoveryResult) error {
+				onChangedCalls.Add(1)
+				return nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("monitor exited with %v", err)
+		}
+		if got := onChangedCalls.Load(); got != 0 {
+			t.Fatalf("OnChanged calls = %d, want 0 when ready diagnostic stays identical", got)
+		}
+		if !reflect.DeepEqual(credChangeTicks, []int32{2}) {
+			t.Fatalf("OnAntigravityCredentialsChanged ticks = %v, want [2]", credChangeTicks)
+		}
+	})
+
+	t.Run("non_keychain_identified_account_A_to_B_switch_fails_closed_on_transient_error", func(t *testing.T) {
+		tokenA, idA := makeSlice2BOAuthToken(t, "sub-file-a", "file-a@example.com")
+		tokenB, _ := makeSlice2BOAuthToken(t, "sub-file-b", "file-b@example.com")
+		tokenPath, _, modeFile, initial, discovery := setupFileStore(t, tokenA, "")
+		initial.Diagnostics[0].AccountEmail = "file-a@example.com"
+		initial.Diagnostics[0].AccountKeyHash = idA.AccountKeyHash
+		initial.Diagnostics[0].AccountIdentityKnown = true
+		initial.Diagnostics[0].AntigravityLoginSource = localworkspace.AntigravityStorageFileStore
+
+		cachePath := filepath.Join(t.TempDir(), "file-switch-lkg.json")
+		cache := NewAntigravityLKGCache(cachePath)
+		if !cache.SaveFromDiagnostic(initial.Diagnostics[0]) {
+			t.Fatal("SaveFromDiagnostic(A) failed")
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		var ticks atomic.Int32
+		var observed RuntimeDiagnostic
+		var detectedOnTick int32
+		err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:                     initial,
+			Discovery:                   discovery,
+			RefreshInterval:             5 * time.Millisecond,
+			FullRefreshEveryTicks:       100,
+			SteadyAuthRefreshEveryTicks: map[string]int{"antigravity": 4},
+			CatalogLKGCache:             cache,
+			RefreshAllowed: func() bool {
+				n := ticks.Add(1)
+				if n == 2 {
+					if err := os.WriteFile(modeFile, []byte("auth-error"), 0o600); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(tokenPath, []byte(tokenB), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+				if n >= 4 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			OnChanged: func(next DiscoveryResult) error {
+				observed = next.Diagnostics[0]
+				detectedOnTick = ticks.Load()
+				cancel()
+				return nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("monitor exited with %v", err)
+		}
+		if detectedOnTick != 2 || observed.Status != "error" || len(observed.Models) != 0 {
+			t.Fatalf("identified A->B switch on file store = (tick=%d, status=%q, models=%+v), want immediate fail-closed error with 0 models on tick 2",
+				detectedOnTick, observed.Status, observed.Models)
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("expected Account A LKG cache to be purged on file-store A->B switch")
+		}
+	})
+}
+
+// TestSlice2BEmptyCatalogDedupAndImmediateCancel proves:
+//  1. canCarryPreviousModelsOnError returns false on conflicting account or
+//     API-key empty-catalog errors while allowing same-account sustained error
+//     hysteresis to keep cached models.
+//  2. sameRuntimeDiagnostics treats nil vs empty Models/AvailableCommands slices
+//     as equal so repeated empty-catalog errors never emit spurious OnChanged.
+//  3. MonitorRuntimeDiagnostics exits immediately when ctx is canceled inside
+//     OnChanged even if ticker.C is already ready at the top of the loop.
+func TestSlice2BEmptyCatalogDedupAndImmediateCancel(t *testing.T) {
+	hashA := "6666666666666666666666666666666666666666666666666666666666666666"
+	hashB := "7777777777777777777777777777777777777777777777777777777777777777"
+	readyA := RuntimeDiagnostic{
+		Type:                   "antigravity",
+		Status:                 "ready",
+		Version:                "1.6.4",
+		ExecutablePath:         "/bin/agy",
+		AccountKeyHash:         hashA,
+		AccountIdentityKnown:   true,
+		AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+		Models:                 []RuntimeModel{{ID: "m1"}},
+	}
+	prev := RuntimeDiagnostic{
+		Type:                   "antigravity",
+		Status:                 "error",
+		Version:                "1.6.4",
+		ExecutablePath:         "/bin/agy",
+		AccountKeyHash:         hashB,
+		AccountIdentityKnown:   true,
+		AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+		Models:                 []RuntimeModel{},
+		Error:                  &DiagnosticError{Code: RuntimeErrorCodeCatalogEmpty, Message: "empty catalog"},
+	}
+	next := prev
+	next.Models = nil
+	next.AvailableCommands = nil
+	if canCarryPreviousModelsOnError(readyA, next, true) {
+		t.Fatal("canCarryPreviousModelsOnError returned true for conflicting account empty catalog")
+	}
+	prev.AvailableCommands = []RuntimeCommand{}
+	if !sameRuntimeDiagnostics([]RuntimeDiagnostic{prev}, []RuntimeDiagnostic{next}) {
+		t.Fatal("sameRuntimeDiagnostics treated nil vs empty Models/AvailableCommands as changed")
+	}
+
+	ready := RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "ready",
+		Version:        "1.6.4",
+		ExecutablePath: "/bin/agy",
+		Models:         []RuntimeModel{{ID: "m1"}},
+	}
+	errDiag := RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "error",
+		Version:        "1.6.4",
+		ExecutablePath: "/bin/agy",
+		Error:          &DiagnosticError{Code: RuntimeErrorCodeCatalogEmpty, Message: "empty"},
+	}
+	var discoverCalls atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+		Initial:               DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}},
+		Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+		RefreshInterval:       2 * time.Millisecond,
+		FullRefreshEveryTicks: 1,
+		Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+			if discoverCalls.Add(1) == 1 {
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}}, nil
+			}
+			return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{errDiag}}, nil
+		},
+		OnChanged: func(DiscoveryResult) error {
+			// Sleep well past RefreshInterval so ticker.C is guaranteed ready
+			// alongside ctx.Done() when returning to the monitor loop.
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+			return nil
+		},
+	})
+	if !errors.Is(monErr, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+	}
+	// Tick 1 returns ready, ticks 2-4 fail (transient threshold = 3) triggering
+	// OnChanged once on tick 4, and cancel() must prevent tick 5+.
+	if got := discoverCalls.Load(); got != 4 {
+		t.Fatalf("Discover calls after cancel in OnChanged = %d, want exactly 4 (no extra ticks after cancel)", got)
+	}
+}

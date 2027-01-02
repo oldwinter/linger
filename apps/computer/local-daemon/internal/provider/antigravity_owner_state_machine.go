@@ -3,6 +3,7 @@ package provider
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -586,12 +587,34 @@ func reconcileAntigravityWithOwner(
 func antigravityHostFallbackDecision(
 	preFP string, hasPre, preInc bool,
 	postFP string, hasPost, postInc bool,
-	credChanged bool,
+	accountCredChanged, retentionBlockedByCred bool,
 ) (fallbackAllowed, retentionAllowed, hostShifted bool) {
 	hostShifted = hasPre && hasPost && preFP != postFP
-	retentionAllowed = !credChanged && !hostShifted
-	fallbackAllowed = retentionAllowed && !preInc && !postInc
+	fallbackAllowed = !accountCredChanged && !hostShifted && !preInc && !postInc
+	retentionAllowed = !retentionBlockedByCred && !hostShifted
 	return fallbackAllowed, retentionAllowed, hostShifted
+}
+
+func antigravityRetentionBlockedByCredentialChange(
+	accountCredChanged, antigravityCredChanged, hasLKG bool,
+	diagnostics []RuntimeDiagnostic,
+) bool {
+	if antigravityCredChanged {
+		return true
+	}
+	if !accountCredChanged {
+		return false
+	}
+	if hasLKG {
+		return true
+	}
+	diag := findRuntimeDiagnostic(diagnostics, "antigravity")
+	if diag == nil {
+		return false
+	}
+	return strings.TrimSpace(diag.AccountKeyHash) != "" ||
+		strings.TrimSpace(diag.AccountEmail) != "" ||
+		diag.AntigravityFileLogin.Independent
 }
 
 func shouldBlockAntigravityRetention(previous, next RuntimeDiagnostic, retentionAllowed bool) bool {
@@ -633,6 +656,20 @@ func canCarryPreviousModelsOnError(previous, next RuntimeDiagnostic, antigravity
 		return false
 	}
 	return true
+}
+
+func sameRuntimeModels(left, right []RuntimeModel) bool {
+	if len(left) == 0 && len(right) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(left, right)
+}
+
+func sameRuntimeCommands(left, right []RuntimeCommand) bool {
+	if len(left) == 0 && len(right) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(left, right)
 }
 
 func clearNonReadyAntigravityCarryOver(diag *RuntimeDiagnostic) {

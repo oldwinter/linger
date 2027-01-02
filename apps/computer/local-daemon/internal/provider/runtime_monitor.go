@@ -330,7 +330,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				backfillFallbackAllowed, _, backfillHostShifted := antigravityHostFallbackDecision(
 					preBackfillFP, hasPreBackfillFP, preBackfillInc,
 					postBackfillFP, hasPostBackfillFP, postBackfillInc,
-					false,
+					false, false,
 				)
 				if backfillHostShifted {
 					sourceOwnerGen = owner.WithdrawAntigravityForCredentialChange(sourceOwnerGen, preBackfillFP, postBackfillFP, true)
@@ -381,6 +381,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	ticker := time.NewTicker(options.RefreshInterval)
 	defer ticker.Stop()
 	for tick := 0; ; {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
 		isTick := false
 		checkCredentialsOnly := false
 		select {
@@ -519,13 +522,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		preBatchFP, hasPreBatchFP, preBatchInc := nextAntigravityCred, hasNextAntigravityCred, antigravityCredInconclusive
 		postBatchFP, hasPostBatchFP, postBatchInc := preBatchFP, hasPreBatchFP, preBatchInc
 		hostShiftedDuringProbe := false
+		antigravityRetentionBlocked := antigravityRetentionBlockedByCredentialChange(accountCredentialChanged, antigravityCredChanged, hasLKG, current.Diagnostics)
 		checkPostBatchHost := func(diags []RuntimeDiagnostic) (fallbackAllowed, retentionAllowed bool) {
 			postBatchFP, hasPostBatchFP, postBatchInc = observeAntigravityCred(diags, activeDiscovery)
 			var shifted bool
 			fallbackAllowed, retentionAllowed, shifted = antigravityHostFallbackDecision(
 				preBatchFP, hasPreBatchFP, preBatchInc,
 				postBatchFP, hasPostBatchFP, postBatchInc,
-				accountCredentialChanged || antigravityCredChanged,
+				accountCredentialChanged, antigravityRetentionBlocked,
 			)
 			if shifted {
 				hostShiftedDuringProbe = true
@@ -620,7 +624,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				if !antigravityProbed && findRuntimeDiagnostic(current.Diagnostics, "antigravity") != nil {
 					skippedAuthRefresh["antigravity"] = true
 				}
-				fallbackAllowed, retentionAllowed := true, !accountCredentialChanged && !antigravityCredChanged
+				fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
 				if !skippedAuthRefresh["antigravity"] {
 					fallbackAllowed, retentionAllowed = checkPostBatchHost(next.Diagnostics)
 				}
@@ -664,7 +668,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					antigravityProbed = slices.Contains(urgentFullTypes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
 					antigravityConclusive = antigravityResultConclusive(found)
 					merged := MergeDiscoveryResult(current, found.Diagnostics)
-					fallbackAllowed, retentionAllowed := true, !accountCredentialChanged && !antigravityCredChanged
+					fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
 					if antigravityProbed {
 						fallbackAllowed, retentionAllowed = checkPostBatchHost(merged.Diagnostics)
 					}
@@ -731,7 +735,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						if !antigravityProbed && findRuntimeDiagnostic(baseResult.Diagnostics, "antigravity") != nil {
 							skippedAuthRefresh["antigravity"] = true
 						}
-						fallbackAllowed, retentionAllowed := true, !accountCredentialChanged && !antigravityCredChanged
+						fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
 						if !skippedAuthRefresh["antigravity"] {
 							fallbackAllowed, retentionAllowed = checkPostBatchHost(next.Diagnostics)
 						}
@@ -1919,8 +1923,8 @@ func sameRuntimeDiagnostics(left, right []RuntimeDiagnostic) bool {
 	}
 	for index := range left {
 		if left[index].Type != right[index].Type || left[index].Status != right[index].Status ||
-			left[index].ModelCatalogError != right[index].ModelCatalogError || !reflect.DeepEqual(left[index].Models, right[index].Models) ||
-			!reflect.DeepEqual(left[index].AvailableCommands, right[index].AvailableCommands) ||
+			left[index].ModelCatalogError != right[index].ModelCatalogError || !sameRuntimeModels(left[index].Models, right[index].Models) ||
+			!sameRuntimeCommands(left[index].AvailableCommands, right[index].AvailableCommands) ||
 			left[index].Protocol != right[index].Protocol || left[index].Version != right[index].Version ||
 			left[index].AvailableVersion != right[index].AvailableVersion ||
 			!sameRuntimeDiagnosticIdentity(left[index], right[index]) ||
