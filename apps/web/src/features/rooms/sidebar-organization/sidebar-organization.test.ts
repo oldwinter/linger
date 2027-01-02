@@ -7,6 +7,10 @@ import { clearAccountPreferenceKeys } from "@/lib/local-preference-keys";
 
 import type { TenantRunningTask } from "../use-room-activity";
 import {
+  reorderCustomSections,
+  shiftCustomSection,
+} from "./custom-section-reorder";
+import {
   BUILTIN_SECTION_IDS,
   assignRoomToCustomSection,
   buildSidebarSections,
@@ -16,10 +20,8 @@ import {
   findRoomCustomSectionId,
   hasDuplicateSectionName,
   renameCustomSection,
-  reorderCustomSections,
   reorderRoomInSection,
   setSidebarSortMode,
-  shiftCustomSection,
   shiftRoomInSection,
   summarizeSectionActivity,
   toggleSidebarSectionCollapsed,

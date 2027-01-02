@@ -1,10 +1,4 @@
-import {
-  type DragEvent,
-  type MouseEvent,
-  useCallback,
-  useMemo,
-  useState,
-} from "react";
+import { type MouseEvent, useCallback, useMemo, useState } from "react";
 
 import { isEditableContextMenuTarget } from "@/components/ui/action-menu";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -23,11 +17,14 @@ import {
   toggleCustomSectionPinned,
 } from "./global-pinned-lingerx";
 import {
+  buildSectionDragBinding,
+  reorderCustomSections,
+  shiftCustomSection,
+} from "./custom-section-reorder";
+import {
   assignRoomToCustomSection,
   BUILTIN_SECTION_IDS,
-  reorderCustomSections,
   reorderRoomInSection,
-  shiftCustomSection,
   shiftRoomInSection,
   type SidebarSection,
 } from "./sidebar-organization";
@@ -413,119 +410,13 @@ export function useGlobalPinnedSidebar({
   );
 
   const getSectionDragBinding = useCallback(
-    (section: SidebarSection, visibleCustomSectionIds: readonly string[]) => {
-      const customId = section.customSectionId;
-      const customIndex = customId
-        ? visibleCustomSectionIds.indexOf(customId)
-        : -1;
-      const reorderable =
-        section.kind === "custom" &&
-        Boolean(customId) &&
-        visibleCustomSectionIds.length > 1 &&
-        customIndex !== -1;
-      const dropIndicator =
-        reorderable &&
-        dragDrop.dropTarget?.kind === "custom-section" &&
-        dragDrop.dropTarget.sectionId === section.id
-          ? dragDrop.dropTarget.position
-          : null;
-      const sectionDropActive =
-        dragDrop.dropTarget?.kind === "section" &&
-        dragDrop.dropTarget.sectionId === section.id;
-
-      const bodyDragProps = reorderable
-        ? {
-            onDragOver: (event: DragEvent<HTMLDivElement>) => {
-              dragDrop.handleCustomSectionDragOver(event, section, "after");
-            },
-            onDrop: (event: DragEvent<HTMLDivElement>) => {
-              dragDrop.handleCustomSectionDrop(event, section, "after");
-            },
-          }
-        : undefined;
-
-      const emptyDropProps = {
-        onDragLeave: (event: DragEvent<HTMLDivElement>) =>
-          dragDrop.handleSectionDragLeave(event, section.id),
-        onDragOver: (event: DragEvent<HTMLDivElement>) => {
-          if (
-            reorderable &&
-            dragDrop.handleCustomSectionDragOver(event, section, "after")
-          ) {
-            return;
-          }
-          dragDrop.handleSectionDragOver(event, section);
-        },
-        onDrop: (event: DragEvent<HTMLDivElement>) => {
-          if (
-            reorderable &&
-            dragDrop.handleCustomSectionDrop(event, section, "after")
-          ) {
-            return;
-          }
-          dragDrop.handleSectionDrop(event, section);
-        },
-      };
-
-      const headerProps = {
-        canMoveDown:
-          reorderable && customIndex < visibleCustomSectionIds.length - 1,
-        canMoveUp: reorderable && customIndex > 0,
-        draggable: reorderable,
-        dropActive: sectionDropActive,
-        onDragEnd: reorderable ? dragDrop.handleDragEnd : undefined,
-        onDragLeave: (event: DragEvent<HTMLDivElement>) =>
-          dragDrop.handleSectionDragLeave(event, section.id),
-        onDragOver: (event: DragEvent<HTMLDivElement>) => {
-          if (
-            reorderable &&
-            dragDrop.handleCustomSectionDragOver(event, section)
-          ) {
-            return;
-          }
-          dragDrop.handleSectionDragOver(event, section);
-        },
-        onDragStart:
-          reorderable && customId
-            ? (event: DragEvent<HTMLDivElement>) =>
-                dragDrop.handleCustomSectionDragStart(event, customId)
-            : undefined,
-        onDrop: (event: DragEvent<HTMLDivElement>) => {
-          if (reorderable && dragDrop.handleCustomSectionDrop(event, section)) {
-            return;
-          }
-          dragDrop.handleSectionDrop(event, section);
-        },
-        onMoveDown:
-          reorderable && customId
-            ? () =>
-                shiftCustomSectionOrder(
-                  customId,
-                  "down",
-                  visibleCustomSectionIds,
-                )
-            : undefined,
-        onMoveUp:
-          reorderable && customId
-            ? () =>
-                shiftCustomSectionOrder(customId, "up", visibleCustomSectionIds)
-            : undefined,
-      };
-
-      return {
-        bodyDragProps,
-        dropIndicator,
-        emptyDropProps,
-        headerProps,
-        isDragging:
-          reorderable && dragDrop.draggingCustomSectionId === customId,
-        sectionDropActive,
-        wrapperOnDragLeave: reorderable
-          ? (event: DragEvent<HTMLDivElement>) =>
-              dragDrop.handleCustomSectionDragLeave(event, section.id)
-          : undefined,
-      };
-    },
+    (section: SidebarSection, visibleCustomSectionIds: readonly string[]) =>
+      buildSectionDragBinding({
+        dragDrop,
+        section,
+        shiftCustomSectionOrder,
+        visibleCustomSectionIds,
+      }),
     [dragDrop, shiftCustomSectionOrder],
   );
 
