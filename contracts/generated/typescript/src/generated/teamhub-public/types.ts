@@ -8007,6 +8007,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/meetings/pre-brief": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Synthesize an on-demand or scheduled pre-meeting brief from prior published series summaries, open action items, and read-only Personal Wiki attendee context.
+     * @description Strictly enforces tenant/user isolation, zero private memo leakage, post-revocation replay authorization checks, untrusted prompt boundaries, and Air-Gap offline safety (never invokes cloud LLMs or external web search when offline).
+     */
+    post: operations["generateMeetingPreBrief"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/meetings/{meetingId}/series": {
     parameters: {
       query?: never;
@@ -27012,6 +27034,66 @@ export interface components {
       items: components["schemas"]["MeetingSeriesHistoryItem"][];
       next_cursor?: string;
       series_defaults?: components["schemas"]["MeetingSeriesTemplateDefault"];
+    };
+    /** @enum {string} */
+    MeetingPreBriefTriggerKind: "on_demand" | "scheduled";
+    GenerateMeetingPreBriefRequest: {
+      calendar_series_id: string;
+      meeting_title?: string;
+      target_meeting_id?: components["schemas"]["Id"];
+      attendees?: string[];
+      scheduled_for?: components["schemas"]["Timestamp"];
+      /** @description Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted). */
+      max_prior_meetings?: number;
+      trigger_kind?: components["schemas"]["MeetingPreBriefTriggerKind"];
+      /** @description Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted). */
+      force_regenerate?: boolean;
+      /** @description Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted). */
+      local_only?: boolean;
+      output_language?: string;
+      idempotency_key?: string;
+    };
+    MeetingPreBriefSection: {
+      heading: string;
+      bullets: string[];
+    };
+    MeetingPreBriefActionItem: {
+      id?: string;
+      source: string;
+      source_meeting_id?: components["schemas"]["Id"];
+      content: string;
+      due_text?: string;
+    };
+    MeetingPreBriefAttendeeContext: {
+      display_name: string;
+      page_key: string;
+      document_id: components["schemas"]["Id"];
+      excerpt: string;
+    };
+    /** @enum {string} */
+    MeetingPreBriefGenerationMode:
+      | "local_llm"
+      | "runtime_llm"
+      | "deterministic";
+    MeetingPreBriefResult: {
+      id: string;
+      calendar_series_id: string;
+      target_meeting_id?: components["schemas"]["Id"];
+      scheduled_for?: components["schemas"]["Timestamp"];
+      headline: string;
+      brief_markdown: string;
+      sections: components["schemas"]["MeetingPreBriefSection"][];
+      suggested_agenda: string[];
+      open_action_items: components["schemas"]["MeetingPreBriefActionItem"][];
+      attendee_context: components["schemas"]["MeetingPreBriefAttendeeContext"][];
+      source_meeting_ids: components["schemas"]["Id"][];
+      generation_mode: components["schemas"]["MeetingPreBriefGenerationMode"];
+      model_name?: string;
+      trigger_kind: components["schemas"]["MeetingPreBriefTriggerKind"];
+      offline_enforced: boolean;
+      skipped: boolean;
+      skip_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
     };
     SetMeetingSeriesRequest: {
       /** @description Recurring calendar series identifier to associate with this meeting; null or empty string clears the association. */
@@ -48482,6 +48564,39 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  generateMeetingPreBrief: {
+    parameters: {
+      query?: never;
+      header?: {
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["GenerateMeetingPreBriefRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated or idempotently replayed pre-meeting brief (or skipped status when scheduled with auto_prepare_meeting_briefs=false). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingPreBriefResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   setMeetingSeries: {

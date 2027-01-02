@@ -8938,6 +8938,8 @@ paths:
     $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesTemplateDefault'
   /v0/tenants/{tenantId}/meetings/series/{seriesId}:
     $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesHistory'
+  /v0/tenants/{tenantId}/meetings/pre-brief:
+    $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingPreBrief'
   /v0/tenants/{tenantId}/meetings/{meetingId}/series:
     $ref: '../paths/teamhub-public-meeting-workspace-lingerx.yaml#/meetingSeriesLink'
   /v0/tenants/{tenantId}/me/meetings/{captureSessionId}:

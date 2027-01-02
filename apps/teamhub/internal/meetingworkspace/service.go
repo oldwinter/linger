@@ -85,6 +85,7 @@ type Service struct {
 	logger            *slog.Logger
 	publishToRoom     RoomMessagePublisher
 	loadMemorySummary SummaryLoader
+	preBrief          preBriefRuntime
 	audioObjectExists AudioObjectChecker
 	confirmLockHook   func(stage string)
 	beginTx           func(ctx context.Context, fn func(pgx.Tx) error) error
@@ -103,11 +104,15 @@ func (s *Service) runTx(ctx context.Context, fn func(pgx.Tx) error) error {
 
 // Config configures a meetingworkspace Service.
 type Config struct {
-	Pool              *pgxpool.Pool
-	Logger            *slog.Logger
-	PublishToRoom     RoomMessagePublisher
-	LoadMemorySummary SummaryLoader
-	AudioObjectExists AudioObjectChecker
+	Pool                       *pgxpool.Pool
+	Logger                     *slog.Logger
+	PublishToRoom              RoomMessagePublisher
+	LoadMemorySummary          SummaryLoader
+	IsAirgapped                func() bool
+	IsCloudBlocked             func(ctx context.Context, tenantID string) bool
+	PreBriefLocalSynthesizer   PreBriefSynthesizer
+	PreBriefRuntimeSynthesizer PreBriefSynthesizer
+	AudioObjectExists          AudioObjectChecker
 }
 
 // New constructs a meetingworkspace Service backed by PostgreSQL.
@@ -126,6 +131,7 @@ func New(cfg Config) *Service {
 		logger:            logger,
 		publishToRoom:     cfg.PublishToRoom,
 		loadMemorySummary: cfg.LoadMemorySummary,
+		preBrief:          newPreBriefRuntime(cfg),
 		audioObjectExists: cfg.AudioObjectExists,
 	}
 }
@@ -1958,14 +1964,6 @@ func templateFromRow(row store.MeetingSummaryTemplate) (Template, error) {
 		tpl.UpdatedAt = &ts
 	}
 	return tpl, nil
-}
-
-func optionalText(v string) pgtype.Text {
-	trimmed := strings.TrimSpace(v)
-	if trimmed == "" {
-		return pgtype.Text{}
-	}
-	return pgtype.Text{String: trimmed, Valid: true}
 }
 
 func normalizeStringSlice(items []string) []string {

@@ -4032,6 +4032,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Meeting Workspace recurring series history and inherited series defaults UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/meetings/pre-brief
+    operation_id: generateMeetingPreBrief
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace on-demand and scheduled pre-meeting brief synthesis UI endpoint.
   - method: PUT
     path: /v0/tenants/{tenantId}/meetings/{meetingId}/series
     operation_id: setMeetingSeries

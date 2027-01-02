@@ -487,6 +487,8 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 	switch {
 	case errors.Is(err, meetingworkspace.ErrNotFound), errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "MEETING_NOT_FOUND", "Meeting workspace resource was not found")
+	case errors.Is(err, meetingworkspace.ErrForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Access to this meeting workspace resource is forbidden")
 	case errors.Is(err, meetingworkspace.ErrMemoConflict):
 		a.writeError(c, http.StatusConflict, "MEETING_MEMO_CONFLICT", "Meeting memo changed on the server; refresh before saving")
 	case errors.Is(err, meetingworkspace.ErrTranscriptConflict):
@@ -497,6 +499,13 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
 	case errors.Is(err, meetingworkspace.ErrMeetingArchived):
 		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyConflict):
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency key was reused with different input")
+	case errors.Is(err, meetingworkspace.ErrIdempotencyInProgress), errors.Is(err, meetingworkspace.ErrIdempotencyOwnershipLost):
+		c.Header("Retry-After", "2")
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "An identical pre-meeting brief request is currently in progress; retry shortly")
+	case errors.Is(err, meetingworkspace.ErrInvalidIdempotencyKey):
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is invalid")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):

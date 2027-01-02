@@ -5,7 +5,7 @@
 
 ---
 
-## Section B1: Meeting Full-Lifecycle Closure (`PR-W2-B1` — Frozen; Slice 1A Landed, Slice 1B & Slice 2 0-SQL Follow-ups)
+## Section B1: Meeting Full-Lifecycle Closure (`PR-W2-B1` — Frozen; Slice 1A & Slice 1B Landed, Slice 2 0-SQL Follow-up)
 
 - **Status**: Frozen for `PR-W2-A1` (AN6: recurring series linkage & history, pre-meeting brief preparation, Resume Listening multi-segment continuation + real `#1937` audio clip export, 6-tier local raw-audio retention with `forever` default and honest failure diagnostics, and confirmed idempotent re-transcription).
 - **3-PR Delivery Breakdown**:
@@ -16,8 +16,8 @@
     - Domain services: [series.go](../apps/teamhub/internal/meetingworkspace/series.go), [summary_config_confirm.go](../apps/teamhub/internal/meetingworkspace/summary_config_confirm.go), [service.go](../apps/teamhub/internal/meetingworkspace/service.go), [agent_preferences_ops.go](../apps/teamhub/internal/meetingworkspace/agent_preferences_ops.go), [agent_template_delete_ops.go](../apps/teamhub/internal/meetingworkspace/agent_template_delete_ops.go)
     - HTTP handlers & routes: [handlers_meeting_lifecycle_lingerx.go](../apps/teamhub/internal/app/handlers_meeting_lifecycle_lingerx.go), [handlers_meeting_workspace_lingerx.go](../apps/teamhub/internal/app/handlers_meeting_workspace_lingerx.go), [feature_meeting_workspace_lingerx.go](../apps/teamhub/internal/app/feature_meeting_workspace_lingerx.go), [routes_public.go](../apps/teamhub/internal/app/routes_public.go)
     - OpenAPI & CLI parity: [meeting-workspace-lingerx.yaml](../contracts/openapi/components/meeting-workspace-lingerx.yaml), [teamhub-public-meeting-workspace-lingerx.yaml](../contracts/openapi/paths/teamhub-public-meeting-workspace-lingerx.yaml), [teamhub-api.openapi.yaml](../contracts/openapi/teamhub-public/teamhub-api.openapi.yaml), [registry.yaml](../contracts/cli-parity/registry.yaml)
-  - **Slice 1B (0-SQL Follow-up PR)**:
-    - On-demand and scheduled pre-meeting brief synthesis (`POST /v0/tenants/{tenantId}/meetings/pre-brief`), read-only Personal Wiki attendee context matching, `<untrusted_meeting_evidence>` prompt boundary neutralization, Air-Gap/local-only enforcement, and idempotent replay re-authorization (`pre_brief_evidence.go`, `pre_brief_reservation.go`, `pre_brief_synthesis.go`, `prompt.go`).
+  - **Slice 1B (Landed in `PR-W2-B1` Slice 1B, 0-SQL)**:
+    - On-demand and scheduled pre-meeting brief synthesis (`POST /v0/tenants/{tenantId}/meetings/pre-brief`), read-only Personal Wiki attendee context matching with unified Go Unicode NFC/whitespace/case normalization over the uncapped owner corpus, `<untrusted_meeting_evidence>` prompt boundary neutralization, Air-Gap/local-only enforcement, lease-bound work context cancellation with fail-closed pre-call revalidation, and idempotent replay re-authorization ([pre_brief_evidence.go](../apps/teamhub/internal/meetingworkspace/pre_brief_evidence.go), [pre_brief_reservation.go](../apps/teamhub/internal/meetingworkspace/pre_brief_reservation.go), [pre_brief_synthesis.go](../apps/teamhub/internal/meetingworkspace/pre_brief_synthesis.go), [prompt.go](../apps/teamhub/internal/meetingworkspace/prompt.go)).
   - **Slice 2 (0-SQL Follow-up PR)**:
     - Resume Listening continuation capture (`resume_capture.go`, `resume_capture_segments.go`, `transcript.go`), `#1937` multi-segment WAV+VTT audio clip export (`audio_export.go`), independent River audio retention sweeper (`audio_retention.go`, `maintenance_jobs.go`), confirmed re-transcription with bounded archive STT chunking (`retranscribe.go`, `voicemedia/retranscribe_blocks.go`), 6-tier `voice-settings` policy mutation (`voice/audio_retention_policy_lingerx.go`, `handlers_voice_settings.go`, `agentpackage/service_workspace.go`), and Memory effective transcript internal fetch (`routes_internal.go`, `contract_server_personal_wiki_worker.go`, `apps/node-services/src/memory/{recording-collector.ts,teamhub-content.ts}`).
 
@@ -38,7 +38,7 @@ Reversible Goose migration (`-- +goose Up` / `-- +goose Down`, sequential after 
 
 ### B1.2 Public HTTP Endpoints (Tenant-Scoped & Authz-Enforced)
 
-Slice 1A JSON write routes that accept arbitrary user text (`PUT .../meetings/{meetingId}/series`, `PUT .../me/meetings/preferences`, `POST/PATCH .../me/meetings/templates`) apply `rejectJSONNUL(1<<20)` middleware (while ID/enum-only write routes such as `PUT .../me/meetings/series-defaults/{calendarSeriesId}` and `PUT .../me/meetings/templates/{templateId}/favorite` enforce strict JSON decoding + schema validation). All routes enforce tenant membership + capture/owner authorization (`404` on cross-tenant or unauthorized access).
+Slice 1A & Slice 1B JSON write routes that accept arbitrary user text (`POST .../meetings/pre-brief`, `PUT .../meetings/{meetingId}/series`, `PUT .../me/meetings/preferences`, `POST/PATCH .../me/meetings/templates`) apply `rejectJSONNUL(1<<20)` middleware (while ID/enum-only write routes such as `PUT .../me/meetings/series-defaults/{calendarSeriesId}` and `PUT .../me/meetings/templates/{templateId}/favorite` enforce strict JSON decoding + schema validation). All routes enforce tenant membership + capture/owner authorization (`404` on cross-tenant or unauthorized access).
 
 | Method & Path                                                                          | OperationId                      | Slice    | Idempotency                                                     | Purpose                                                                                                                                                                                                                                    |
 | -------------------------------------------------------------------------------------- | -------------------------------- | -------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -69,12 +69,11 @@ Backward-compatible optional fields extended on existing Wave 1 / Voice endpoint
 - **Idempotency Key Format (Slice 1B & Slice 2)**: `^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`, accepted via `Idempotency-Key` HTTP header or JSON body `idempotency_key` (if both are supplied they must match, else `400 INVALID_IDEMPOTENCY_KEY`). Keys are atomically reserved in PostgreSQL BEFORE invoking any model/STT provider and transitioned to `completed` atomically inside the business commit transaction. Reusing a key with a differing payload (including differing `scheduled_for` or `output_language` on pre-briefs) returns `409 IDEMPOTENCY_KEY_REUSED`.
 - **Pre-Brief Replay Visibility Invariant (Slice 1B)**: On EVERY idempotent or hash-cache replay of `POST /v0/tenants/{tenantId}/meetings/pre-brief` (both immediate cache hits and concurrent race-winner replays), TeamHub re-authorizes EVERY `source_meeting_ids[]` entry (and `target_meeting_id` when supplied) against the current requester using the unified `#3194` visibility + personal-hide SQL predicate before returning cached output. If ANY source meeting or target meeting is no longer visible (departed room, rejoined after meeting timestamp, room deleted/deleting, personally hidden, or suspended/offboarded actor), TeamHub rejects the replay fail-closed (`403 FORBIDDEN` or `404 MEETING_NOT_FOUND`) with zero additional synthesis calls and zero stale prose leaked.
 - **Canonical Error Status Codes**:
-  - Slice 1A live codes:
+  - Slice 1A & Slice 1B live codes:
+    - `400 INVALID_IDEMPOTENCY_KEY`: missing (where required), malformed, empty/whitespace, multi-header, or mismatched idempotency key.
+    - `403 FORBIDDEN`: post-revocation pre-brief idempotency replay when any cached source meeting is no longer visible to the requester.
     - `404 MEETING_NOT_FOUND`: unknown, cross-tenant, unauthorized, departed/rejoined pre-floor, or hidden target capture/folder.
     - `409 MEETING_ARCHIVED`: attempting to mutate series linkage (or Slice 2 continuation/retranscribe) on an archived/hidden meeting.
-  - Slice 1B additions:
-    - `400 INVALID_IDEMPOTENCY_KEY`: missing (where required), malformed, or mismatched idempotency key.
-    - `403 FORBIDDEN`: post-revocation pre-brief idempotency replay when any cached source meeting is no longer visible to the requester.
     - `409 IDEMPOTENCY_KEY_REUSED`: idempotency key reused with a differing request payload.
     - `409 IDEMPOTENCY_IN_PROGRESS` (with `Retry-After` header): bounded wait expired while an active live worker holds the pre-brief reservation for the same key and request hash.
   - Slice 2 additions: `400 CONFIRMATION_REQUIRED`, `400 INVALID_TRANSCRIPT_EDIT`, `403 AIRGAP_BLOCKED`, `409 MEETING_CAPTURE_IN_PROGRESS`, `409 AUDIO_NOT_RETAINED`, `409 MEETING_TRANSCRIPT_CONFLICT`, `503 STT_PROVIDER_UNAVAILABLE`.
@@ -90,10 +89,9 @@ Backward-compatible optional fields extended on existing Wave 1 / Voice endpoint
 
 ### B1.5 Track A1 (`PR-W2-A1`) Integration Checklist
 
-- **Available in Slice 1A (Live Now)**:
+- **Available in Slice 1A & Slice 1B (Live Now)**:
   - **Settings > Meetings**: Bind `auto_prepare_meeting_briefs` toggle (default `true`) to `GET/PUT /v0/tenants/{tenantId}/me/meetings/preferences` and optional `default_folder_id` on `PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}`.
   - **Meeting Detail & Series Drawer**: Render recurring series history via `GET /v0/tenants/{tenantId}/meetings/series/{seriesId}` and bind series association via `PUT /v0/tenants/{tenantId}/meetings/{meetingId}/series` (template/length defaults inherit even before any explicit summary config row exists).
-- **Follows in Slice 1B (0-SQL)**:
   - **Pre-Meeting Brief Cards**: Render on-demand and scheduled Pre-Meeting Brief cards via `POST /v0/tenants/{tenantId}/meetings/pre-brief` (showing `offline_enforced` badge when local/offline).
 - **Follows in Slice 2 (0-SQL)**:
   - **Settings > Voice**: Bind 6-tier `audio_retention_policy` selector (`dont_save | 1d | 3d | 7d | 30d | forever`, default `forever`) on `GET/PATCH /v0/tenants/{tenantId}/voice-settings`.
