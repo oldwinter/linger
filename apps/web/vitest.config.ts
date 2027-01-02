@@ -1,8 +1,26 @@
 import react from "@vitejs/plugin-react";
+import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 import { hugeiconsPerIconImports } from "./vitest.hugeicons-imports";
 import { partitionWebTestFiles } from "./vitest.isolation";
+
+function resolveVitestMaxWorkers(
+  ciMaxWorkers: number | undefined,
+): number | undefined {
+  const ci = process.env.CI?.trim() ?? "";
+  if (ci !== "" && !/^(?:0|false)$/i.test(ci)) {
+    return ciMaxWorkers;
+  }
+  const raw = process.env.LINGER_LOCAL_MAX_WORKERS?.trim() ?? "";
+  if (/^[1-9]\d*$/.test(raw)) {
+    return Number.parseInt(raw, 10);
+  }
+  const defaultCap = Math.max(1, Math.min(2, availableParallelism()));
+  return ciMaxWorkers === undefined
+    ? defaultCap
+    : Math.min(ciMaxWorkers, defaultCap);
+}
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const { jsdom: domFiles, node: nodeFiles } = partitionWebTestFiles(root);
@@ -32,8 +50,9 @@ export default defineConfig({
     unstubGlobals: true,
     unstubEnvs: true,
     restoreMocks: true,
-    // Four workers leave room for the dev stack.
-    maxWorkers: 4,
+    // Four workers in CI; locally capped to avoid multi-agent jsdom OOM unless
+    // LINGER_LOCAL_MAX_WORKERS overrides it.
+    maxWorkers: resolveVitestMaxWorkers(4),
     // Threads share one process: about half the system CPU of forks.
     pool: "threads",
     // Logic tests skip jsdom; files with `// @vitest-environment jsdom` are

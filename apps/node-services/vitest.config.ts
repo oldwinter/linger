@@ -1,7 +1,25 @@
+import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 
 import { partitionNodeServicesTestFiles } from "./vitest.isolation.js";
+
+function resolveVitestMaxWorkers(
+  ciMaxWorkers: number | undefined,
+): number | undefined {
+  const ci = process.env.CI?.trim() ?? "";
+  if (ci !== "" && !/^(?:0|false)$/i.test(ci)) {
+    return ciMaxWorkers;
+  }
+  const raw = process.env.LINGER_LOCAL_MAX_WORKERS?.trim() ?? "";
+  if (/^[1-9]\d*$/.test(raw)) {
+    return Number.parseInt(raw, 10);
+  }
+  const defaultCap = Math.max(1, Math.min(2, availableParallelism()));
+  return ciMaxWorkers === undefined
+    ? defaultCap
+    : Math.min(ciMaxWorkers, defaultCap);
+}
 
 const AGENT_PROCESS_TEST = "tests/agent/executor/agent-manager-process.test.ts";
 
@@ -14,7 +32,7 @@ export default defineConfig({
     // Real conversion workers run alongside the existing process tests; use 3
     // workers on 4-vCPU CI runners while keeping agent-process isolated via
     // fileParallelism: false and groupOrder.
-    maxWorkers: process.env.CI ? 3 : 2,
+    maxWorkers: resolveVitestMaxWorkers(3),
     slowTestThreshold: 300,
     testTimeout: 15_000,
     hookTimeout: 15_000,
