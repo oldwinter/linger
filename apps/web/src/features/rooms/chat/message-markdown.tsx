@@ -68,8 +68,10 @@ import {
 } from "./chat-external-link";
 import {
   createDeferredComponentLoader,
+  createSingleActiveMenuCoordinator,
   RoomLazyErrorBoundary,
   useDeferredComponent,
+  useDeferredMenuGuards,
 } from "../room-lazy-boundary";
 import type { ChatLinkContextMenuProps } from "./chat-link-context-menu";
 import {
@@ -131,6 +133,8 @@ const chatLinkContextMenuLoader =
     async () => (await import("./chat-link-context-menu")).ChatLinkContextMenu,
   );
 
+const markdownLinkMenuCoordinator = createSingleActiveMenuCoordinator();
+
 export function setChatLinkContextMenuLoaderForTest(
   loader: (() => Promise<ComponentType<ChatLinkContextMenuProps>>) | null,
 ): void {
@@ -142,6 +146,12 @@ function DeferredChatLinkContextMenu(props: ChatLinkContextMenuProps) {
     chatLinkContextMenuLoader,
     { onLoadError: props.onClose },
   );
+  useDeferredMenuGuards({
+    anchor: props.anchor,
+    coordinator: markdownLinkMenuCoordinator,
+    loaded: LoadedContextMenu !== null,
+    onClose: props.onClose,
+  });
   if (!LoadedContextMenu) return null;
   return (
     <RoomLazyErrorBoundary onError={props.onClose}>

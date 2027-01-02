@@ -145,7 +145,70 @@ describe("room-lazy-boundary", () => {
     expect(loaderSpy).toHaveBeenCalledTimes(3);
   });
 
-  it("does not load divider notice chunk for standard notices, and falls back to plain notice text on chunk failure", async () => {
+  it("resolves all concurrent mounts across a render-to-effect race, stops returning stale Component when disabled, and unbinds the online listener after load", async () => {
+    const pending = deferredPromise<ComponentType<{ id: string }>>();
+    const loaderSpy = vi
+      .fn<() => Promise<ComponentType<{ id: string }>>>()
+      .mockReturnValue(pending.promise);
+    const loader = createDeferredComponentLoader(loaderSpy);
+
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    function Row({ enabled = true, id }: { enabled?: boolean; id: string }) {
+      const { Component } = useDeferredComponent(loader, {
+        enabled,
+        retryOnOnline: true,
+      });
+      return Component ? (
+        <Component id={id} />
+      ) : (
+        <span data-testid={`empty-${id}`} />
+      );
+    }
+
+    // Pre-start the shared in-flight load so it can resolve right between
+    // render and passive effects of concurrent sibling mounts.
+    const inFlight = loader.load();
+    const view = render(
+      <>
+        <Row id="a" />
+        <Row id="b" />
+      </>,
+    );
+    expect(loaderSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve(({ id }) => (
+        <span data-testid={`ready-${id}`}>{id}</span>
+      ));
+      await inFlight;
+    });
+
+    expect(await screen.findByTestId("ready-a")).toHaveTextContent("a");
+    expect(await screen.findByTestId("ready-b")).toHaveTextContent("b");
+
+    // Verify all "online" listeners registered during loading were removed once loaded.
+    const addedOnline = addSpy.mock.calls.filter(([type]) => type === "online");
+    const removedOnline = removeSpy.mock.calls.filter(
+      ([type]) => type === "online",
+    );
+    expect(addedOnline.length).toBeGreaterThan(0);
+    expect(removedOnline.length).toBe(addedOnline.length);
+
+    // Transitioning enabled from true -> false must stop returning stale Component.
+    view.rerender(
+      <>
+        <Row enabled={false} id="a" />
+        <Row enabled id="b" />
+      </>,
+    );
+    expect(screen.queryByTestId("ready-a")).toBeNull();
+    expect(screen.getByTestId("empty-a")).toBeInTheDocument();
+    expect(screen.getByTestId("ready-b")).toHaveTextContent("b");
+  });
+
+  it("does not load divider notice chunk for standard notices, and falls back to localized hairline notice on chunk failure", async () => {
     const loaderSpy = vi.fn(async () => {
       throw new Error("chunk unavailable");
     });
@@ -182,20 +245,27 @@ describe("room-lazy-boundary", () => {
               trigger: "auto",
               type: "context_compacted",
             },
-            "Context compacted fallback",
+            "Raw server compaction text",
           )}
           onOpenProfile={vi.fn()}
         />
       </QueryClientProvider>,
     );
 
-    const fallbackRow = await screen.findByRole("note");
+    await waitFor(() => {
+      expect(screen.getByRole("note")).toHaveAttribute(
+        "data-divider-state",
+        "fallback",
+      );
+    });
+    const fallbackRow = screen.getByRole("note");
     expect(loaderSpy).toHaveBeenCalledTimes(1);
     expect(fallbackRow).toHaveAttribute(
       "data-notice-type",
       "context_compacted",
     );
-    expect(fallbackRow).toHaveTextContent("Context compacted fallback");
+    expect(fallbackRow).toHaveTextContent("Context compacted");
+    expect(fallbackRow).not.toHaveTextContent("Raw server compaction text");
   });
 
   it("does not load ChatLinkContextMenu until right-click and closes cleanly if the chunk fails", async () => {
@@ -241,28 +311,66 @@ describe("room-lazy-boundary", () => {
 
     await waitFor(() => expect(loaderSpy).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(getReadAloudSnapshot().status).toBe("idle"));
-    expect(getToastsSnapshot().length).toBeGreaterThanOrEqual(1);
+    expect(getToastsSnapshot()).toHaveLength(1);
   });
 
-  it("preserves fixed-size placeholder for ConnectedAppIcon while loading and degrades cleanly on failure", async () => {
+  it("renders sized loading placeholder and accessible monogram fallback for ConnectedAppIcon on failure, and resets error boundary on appKey change", async () => {
     const pending =
       deferredPromise<ComponentType<ComponentProps<typeof AppLogo>>>();
-    const loaderSpy = vi.fn(() => pending.promise);
+    const loaderSpy = vi
+      .fn<() => Promise<ComponentType<ComponentProps<typeof AppLogo>>>>()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(({ appKey, name }) => {
+        if (appKey === "broken") throw new Error("boom");
+        return <span data-testid="recovered-logo">{name}</span>;
+      });
     setConnectedAppLogoLoaderForTest(loaderSpy);
 
-    const { container, unmount } = render(
-      <ConnectedAppIcon appKey="composio" className="size-4" size={16} />,
+    const view = render(
+      <ConnectedAppIcon
+        appKey="composio"
+        className="object-contain"
+        size={16}
+      />,
     );
     expect(loaderSpy).toHaveBeenCalledTimes(1);
-    const placeholder = container.querySelector('span[aria-hidden="true"]');
-    expect(placeholder).not.toBeNull();
-    expect(placeholder?.getAttribute("style")).toContain("width: 16px");
-    expect(placeholder?.getAttribute("style")).toContain("height: 16px");
+    const loadingPlaceholder = view.container.querySelector(
+      '[data-logo-fallback="loading"]',
+    );
+    expect(loadingPlaceholder).not.toBeNull();
+    expect(loadingPlaceholder).toHaveClass("inline-flex", "shrink-0", "size-4");
+    expect(loadingPlaceholder).toHaveAttribute("aria-hidden", "true");
 
-    unmount();
+    // Reject while mounted: must render accessible monogram fallback with aligned size classes.
     await act(async () => {
-      pending.reject(new Error("unmounted"));
+      pending.reject(new Error("logo chunk failed"));
       await Promise.resolve();
     });
+
+    const fallback = await screen.findByRole("img", { name: "Composio icon" });
+    expect(fallback).toHaveAttribute("data-logo-fallback", "fallback");
+    expect(fallback).toHaveClass("inline-flex", "shrink-0", "size-4");
+    expect(fallback).toHaveTextContent("C");
+
+    // Online recovery loads the component; runtime render error on "broken"
+    // falls back and resets cleanly when switching appKey to "notion".
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    view.rerender(<ConnectedAppIcon appKey="broken" size={16} />);
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: /icon$/ })).toHaveAttribute(
+        "data-logo-fallback",
+        "fallback",
+      ),
+    );
+    view.rerender(<ConnectedAppIcon appKey="notion" size={16} />);
+    expect(await screen.findByTestId("recovered-logo")).toHaveTextContent(
+      "Notion",
+    );
+    consoleErrorSpy.mockRestore();
   });
 });

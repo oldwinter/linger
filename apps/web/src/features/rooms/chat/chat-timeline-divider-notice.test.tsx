@@ -19,7 +19,10 @@ import {
   formatRuntimeSwitchEndpoint,
 } from "./chat-timeline-divider-notice";
 import { isRoomNotice } from "./message-grouping";
-import { RoomNoticeRow } from "./room-notice-row";
+import {
+  RoomNoticeRow,
+  setDividerNoticeLoaderForTest,
+} from "./room-notice-row";
 
 const agentActor: TeamHubActorRef = {
   display_name: "Linger",
@@ -57,20 +60,27 @@ function makeNoticeMessage(
 }
 
 async function renderNotice(message: TeamHubMessage) {
-  const beforeCount = screen.queryAllByRole("note").length;
+  const testId =
+    message.notice?.type === "runtime_switched"
+      ? "chat-divider-runtime-switched"
+      : "chat-divider-context-compacted";
+  const beforeCount = screen.queryAllByTestId(testId).length;
   render(
     <QueryClientProvider client={new QueryClient()}>
       <RoomNoticeRow message={message} onOpenProfile={vi.fn()} />
     </QueryClientProvider>,
   );
   await waitFor(() =>
-    expect(screen.queryAllByRole("note").length).toBeGreaterThan(beforeCount),
+    expect(screen.queryAllByTestId(testId).length).toBeGreaterThan(beforeCount),
   );
-  return screen.getAllByRole("note").at(-1)!;
+  return screen.getAllByTestId(testId).at(-1)!;
 }
 
 describe("ChatTimelineDividerNotice", () => {
-  afterEach(() => resetLanguageForTest());
+  afterEach(() => {
+    setDividerNoticeLoaderForTest(null);
+    resetLanguageForTest();
+  });
 
   it("formats compact token counts accurately without fabricating precision", () => {
     expect(formatDividerTokens(0)).toBe("0");
@@ -288,9 +298,9 @@ describe("ChatTimelineDividerNotice", () => {
         />
       </QueryClientProvider>,
     );
-    expect(await screen.findByRole("note")).toHaveTextContent(
-      "Computer default",
-    );
+    expect(
+      await screen.findByTestId("chat-divider-runtime-switched"),
+    ).toHaveTextContent("Computer default");
     await act(() => setLanguage("zh-CN"));
     expect(screen.getByRole("note")).toHaveTextContent(
       zhCN.chatDividers.noticeRuntimeScopeComputer,
@@ -352,7 +362,9 @@ describe("ChatTimelineDividerNotice", () => {
         </QueryClientProvider>,
       );
       expect(
-        (await screen.findByRole("note")).querySelector("time")?.textContent,
+        (
+          await screen.findByTestId("chat-divider-context-compacted")
+        ).querySelector("time")?.textContent,
       ).toBe("2:15 PM");
 
       rerender(
@@ -420,5 +432,58 @@ describe("ChatTimelineDividerNotice", () => {
       vi.useRealTimers();
       dtfSpy.mockRestore();
     }
+  });
+
+  it("renders a hairline role=note shell while pending and localized fallback without raw_message on chunk failure", async () => {
+    let rejectChunk!: (reason?: unknown) => void;
+    setDividerNoticeLoaderForTest(
+      () =>
+        new Promise((_, reject) => {
+          rejectChunk = reject;
+        }),
+    );
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RoomNoticeRow
+          message={makeNoticeMessage(
+            agentActor,
+            {
+              runtime_type: "codex",
+              trigger: "auto",
+              type: "context_compacted",
+            },
+            "Unlocalized raw compaction text",
+          )}
+          onOpenProfile={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const pendingRow = screen.getByRole("note");
+    expect(pendingRow).toHaveAttribute("data-divider-state", "loading");
+    expect(pendingRow).toHaveAttribute("data-notice-type", "context_compacted");
+
+    await act(async () => {
+      rejectChunk(new Error("offline"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("note")).toHaveAttribute(
+        "data-divider-state",
+        "fallback",
+      ),
+    );
+    const fallbackRow = screen.getByRole("note");
+    expect(fallbackRow).toHaveTextContent("Context compacted");
+    expect(fallbackRow).not.toHaveTextContent(
+      "Unlocalized raw compaction text",
+    );
+
+    await act(() => setLanguage("zh-CN"));
+    expect(fallbackRow).toHaveTextContent(
+      zhCN.chatDividers.noticeContextCompacted,
+    );
   });
 });

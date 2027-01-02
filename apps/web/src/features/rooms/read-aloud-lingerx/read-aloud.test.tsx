@@ -94,6 +94,7 @@ import {
   ReadAloudErrorBoundary,
   ReadAloudRoomDock,
   resolveReadableAssistantText,
+  setReadAloudBarLoaderForTest,
 } from "./read-aloud-slot";
 import {
   cleanMarkdownForReadAloud,
@@ -4057,6 +4058,71 @@ describe("Round 8 blind-review regression (Unicode whitespace footnote identifie
       setReadAloudControllerLoaderForTest(null);
       setReadAloudSessionRunnerForTest(null);
       stopReadAloud();
+    }
+  });
+
+  it("renders a working Stop control during cold bar load and emits only one error toast when inline slot and dock fail together", async () => {
+    try {
+      // 1. Pending cold bar load exposes a working Stop button immediately.
+      let resolveBar!: (comp: typeof ReadAloudBar) => void;
+      setReadAloudBarLoaderForTest(
+        () =>
+          new Promise<typeof ReadAloudBar>((resolve) => {
+            resolveBar = resolve;
+          }),
+      );
+      beginReadAloudSession({
+        messageId: "msg-pending-stop",
+        previewText: "Pending stop check",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      const pendingView = render(
+        <MemoryRouter>
+          <MessageReadAloudSlot messageId="msg-pending-stop" />
+        </MemoryRouter>,
+      );
+      const pendingShell = screen.getByTestId("read-aloud-bar-pending");
+      expect(pendingShell).toHaveAttribute("role", "region");
+      const stopBtn = within(pendingShell).getByRole("button", {
+        name: "Stop reading",
+      });
+      fireEvent.click(stopBtn);
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      resolveBar(ReadAloudBar);
+      pendingView.unmount();
+
+      // 2. Simultaneous inline slot + dock mount emits strictly one error toast on chunk failure.
+      clearToasts();
+      setReadAloudBarLoaderForTest(async () => {
+        throw new Error("bar chunk load failed");
+      });
+      beginReadAloudSession({
+        messageId: "msg-dual-fail",
+        previewText: "Dual mount fail check",
+        roomId: "room-dual",
+        tenantId: "tenant-a",
+      });
+      setReadAloudInlineBarVisible("msg-dual-fail", false);
+
+      const dualView = render(
+        <MemoryRouter>
+          <MessageReadAloudSlot messageId="msg-dual-fail" />
+          <ReadAloudRoomDock roomId="room-dual" tenantId="tenant-a" />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => expect(getReadAloudSnapshot().status).toBe("idle"));
+      expect(getToastsSnapshot()).toHaveLength(1);
+      expect(getToastsSnapshot()[0]?.message).toBe(
+        readAloudMessages.playbackFailedToast.source,
+      );
+      dualView.unmount();
+    } finally {
+      setReadAloudBarLoaderForTest(null);
+      stopReadAloud();
+      clearToasts();
     }
   });
 });

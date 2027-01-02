@@ -1,6 +1,10 @@
 import type { ComponentProps, ComponentType } from "react";
 
+import { appLogoMessages } from "@/features/apps/app-logo.messages";
 import type { AppLogo } from "@/features/apps/app-logo";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+import { firstUnicodeChar } from "@/lib/unicode-slice";
 
 import {
   createDeferredComponentLoader,
@@ -10,6 +14,12 @@ import {
 import { connectedAppDisplayName } from "./connected-app-names";
 
 type AppLogoProps = ComponentProps<typeof AppLogo>;
+
+const LOGO_SIZES = {
+  card: { image: "size-[22px]", text: "text-[11px]" },
+  receipt: { image: "size-4", text: "text-[10px]" },
+  sm: { image: "size-3", text: "text-[9px]" },
+} as const;
 
 const appLogoLoader = createDeferredComponentLoader<AppLogoProps>(
   async () => (await import("@/features/apps/app-logo")).AppLogo,
@@ -38,24 +48,58 @@ export function ConnectedAppIcon({
   logoUrl?: string;
   size?: number;
 }) {
-  const { Component: LoadedAppLogo } = useDeferredComponent(appLogoLoader, {
-    retryOnOnline: true,
-  });
-  const placeholder = (
-    <span
-      aria-hidden="true"
-      className={className}
-      style={{ display: "inline-block", height: size, width: size }}
-    />
+  const t = useT();
+  const { Component: LoadedAppLogo, failed } = useDeferredComponent(
+    appLogoLoader,
+    { retryOnOnline: true },
   );
-
-  if (!LoadedAppLogo) return placeholder;
-
   const logoSize = size >= 20 ? "card" : size >= 16 ? "receipt" : "sm";
+  const sizeSpec = LOGO_SIZES[logoSize];
   const name =
     appKey === "composio" ? "Composio" : connectedAppDisplayName(appKey);
+  const trimmedName = name.trim();
+  const monogram = trimmedName
+    ? firstUnicodeChar(trimmedName).toUpperCase()
+    : "?";
+
+  const failedFallback = (
+    <span
+      aria-label={t(appLogoMessages.appIcon, { name })}
+      className={cn(
+        "relative inline-flex shrink-0 items-center justify-center rounded-md bg-muted font-semibold leading-none text-muted-foreground",
+        sizeSpec.image,
+        className,
+      )}
+      data-logo-fallback="fallback"
+      role="img"
+    >
+      <span aria-hidden="true" className={sizeSpec.text}>
+        {monogram}
+      </span>
+    </span>
+  );
+
+  if (failed) return failedFallback;
+
+  if (!LoadedAppLogo) {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "relative inline-flex shrink-0 items-center justify-center",
+          sizeSpec.image,
+          className,
+        )}
+        data-logo-fallback="loading"
+      />
+    );
+  }
+
   return (
-    <RoomLazyErrorBoundary fallback={placeholder}>
+    <RoomLazyErrorBoundary
+      fallback={failedFallback}
+      key={`${appKey ?? ""}:${logoUrl ?? ""}`}
+    >
       <LoadedAppLogo
         appKey={appKey}
         className={className}

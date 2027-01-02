@@ -1,8 +1,23 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import type { ComponentType } from "react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { MessageMarkdown } from "./message-markdown";
+import {
+  MessageMarkdown,
+  setChatLinkContextMenuLoaderForTest,
+} from "./message-markdown";
+import type { ChatLinkContextMenuProps } from "./chat-link-context-menu";
 import type { TeamHubMessageSegment } from "@/features/teamhub/teamhub-types";
+
+afterEach(() => {
+  setChatLinkContextMenuLoaderForTest(null);
+});
 
 const calendar = {
   id: "calendar",
@@ -1487,5 +1502,103 @@ describe("Message Markdown", () => {
     expect(
       screen.getByRole("button", { name: "@Codex (MacBook-Pro)" }),
     ).toHaveTextContent("Codex(MacBook-Pro)");
+  });
+
+  it("dismisses a pending link context menu on Escape (restoring anchor focus), pointerdown, scroll, and blur without late pop-up", async () => {
+    let resolveMenu!: (comp: ComponentType<ChatLinkContextMenuProps>) => void;
+    const resetPendingLoader = () => {
+      const promise = new Promise<ComponentType<ChatLinkContextMenuProps>>(
+        (resolve) => {
+          resolveMenu = resolve;
+        },
+      );
+      setChatLinkContextMenuLoaderForTest(() => promise);
+    };
+
+    const FakeMenu = ({ url }: ChatLinkContextMenuProps) => (
+      <div data-testid="fake-link-menu" role="menu">
+        {url}
+      </div>
+    );
+
+    resetPendingLoader();
+    render(
+      <MessageMarkdown
+        authorKind="agent"
+        body="[Docs](https://example.com/docs)"
+        onOpenUrl={vi.fn()}
+      />,
+    );
+    const link = screen.getByRole("link", { name: "Docs" });
+
+    // Escape dismisses pending menu and restores focus to the anchor link.
+    fireEvent.contextMenu(link, { clientX: 120, clientY: 140 });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(link);
+
+    // Late resolution must not pop up the dismissed menu.
+    await act(async () => {
+      resolveMenu(FakeMenu);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("fake-link-menu")).toBeNull();
+
+    // Verify pointerdown, scroll, and blur each cancel pending load.
+    for (const dismissEvent of [
+      () => fireEvent.pointerDown(document.body),
+      () => fireEvent.scroll(window),
+      () => fireEvent.blur(window),
+    ]) {
+      resetPendingLoader();
+      fireEvent.contextMenu(link, { clientX: 120, clientY: 140 });
+      dismissEvent();
+      await act(async () => {
+        resolveMenu(FakeMenu);
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId("fake-link-menu")).toBeNull();
+    }
+  });
+
+  it("enforces single-open-menu mutual exclusion when right-clicking a second link while the first menu chunk is still pending", async () => {
+    let resolveMenu!: (comp: ComponentType<ChatLinkContextMenuProps>) => void;
+    const promise = new Promise<ComponentType<ChatLinkContextMenuProps>>(
+      (resolve) => {
+        resolveMenu = resolve;
+      },
+    );
+    setChatLinkContextMenuLoaderForTest(() => promise);
+
+    const FakeMenu = ({ url }: ChatLinkContextMenuProps) => (
+      <div data-testid="fake-link-menu" role="menu">
+        {url}
+      </div>
+    );
+
+    render(
+      <MessageMarkdown
+        authorKind="agent"
+        body="[First](https://example.com/first) and [Second](https://example.com/second)"
+        onOpenUrl={vi.fn()}
+      />,
+    );
+
+    const firstLink = screen.getByRole("link", { name: "First" });
+    const secondLink = screen.getByRole("link", { name: "Second" });
+
+    fireEvent.contextMenu(firstLink, { clientX: 80, clientY: 90 });
+    fireEvent.contextMenu(secondLink, { clientX: 160, clientY: 90 });
+
+    await act(async () => {
+      resolveMenu(FakeMenu);
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.getAllByTestId("fake-link-menu")).toHaveLength(1),
+    );
+    expect(screen.getByTestId("fake-link-menu")).toHaveTextContent(
+      "https://example.com/second",
+    );
   });
 });

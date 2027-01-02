@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
@@ -16,6 +17,7 @@ export interface DeferredComponentLoader<P> {
   setLoaderForTest: (
     nextLoader: (() => Promise<ComponentType<P>>) | null,
   ) => void;
+  subscribe: (listener: () => void) => () => void;
 }
 
 /**
@@ -23,7 +25,8 @@ export interface DeferredComponentLoader<P> {
  * Room UI components.
  *
  * - Never starts importing until a consumer mounts.
- * - Caches the resolved component so subsequent mounts render synchronously.
+ * - Caches the resolved component and notifies subscribers so concurrent mounts
+ *   never miss a render-to-effect resolution window.
  * - Clears in-flight state on rejection so transient offline/chunk errors never
  *   permanently poison future retries.
  * - Integrates with `withLocalPreloadRetry` so optional cold-path load errors
@@ -36,12 +39,20 @@ export function createDeferredComponentLoader<P>(
   let inFlight: Promise<ComponentType<P>> | null = null;
   let overrideLoader: (() => Promise<ComponentType<P>>) | null = null;
   let generation = 0;
+  const listeners = new Set<() => void>();
+
+  const emitChange = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
 
   const resetForTest = () => {
     generation += 1;
     cached = null;
     inFlight = null;
     overrideLoader = null;
+    emitChange();
   };
 
   if (import.meta.env.MODE === "test") {
@@ -73,6 +84,7 @@ export function createDeferredComponentLoader<P>(
           if (generation === activeGeneration) {
             cached = component;
             inFlight = null;
+            emitChange();
           }
           return component;
         },
@@ -95,6 +107,13 @@ export function createDeferredComponentLoader<P>(
       cached = null;
       inFlight = null;
       overrideLoader = nextLoader;
+      emitChange();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }
@@ -110,55 +129,47 @@ export interface DeferredComponentState<P> {
   readonly failed: boolean;
 }
 
-interface DeferredLoadedBox<P> {
-  readonly component: ComponentType<P> | null;
-  readonly failed: boolean;
-  readonly loader: DeferredComponentLoader<P>;
-}
-
 /**
- * Loads a cold-path component on mount while guarding against unmounted
- * setState, React StrictMode double-mount, and permanent rejection caching.
+ * Loads a cold-path component on mount while guarding against render-to-effect
+ * resolution races, unmounted setState, React StrictMode double-mount, stale
+ * disabled state, lingering online listeners, and permanent rejection caching.
  */
 export function useDeferredComponent<P>(
   loader: DeferredComponentLoader<P>,
   options: UseDeferredComponentOptions = {},
 ): DeferredComponentState<P> {
   const { enabled = true, onLoadError, retryOnOnline = false } = options;
-  const [box, setBox] = useState<DeferredLoadedBox<P>>(() => ({
-    component: enabled ? loader.peek() : null,
-    failed: false,
-    loader,
-  }));
+  const cachedComponent = useSyncExternalStore(
+    loader.subscribe,
+    loader.peek,
+    () => null,
+  );
+  const [failedLoader, setFailedLoader] =
+    useState<DeferredComponentLoader<P> | null>(null);
   const onLoadErrorRef = useRef(onLoadError);
 
   useEffect(() => {
     onLoadErrorRef.current = onLoadError;
   }, [onLoadError]);
 
-  const syncedComponent = enabled ? loader.peek() : null;
-  const currentComponent =
-    syncedComponent ?? (box.loader === loader ? box.component : null);
+  const currentComponent = enabled ? cachedComponent : null;
   const currentFailed =
-    currentComponent !== null
-      ? false
-      : box.loader === loader
-        ? box.failed
-        : false;
+    !enabled || currentComponent !== null ? false : failedLoader === loader;
 
   useEffect(() => {
-    if (!enabled || loader.peek() !== null) return;
+    if (!enabled || cachedComponent !== null) return;
 
     let active = true;
     const run = () => {
+      if (!active || loader.peek() !== null) return;
       void loader.load().then(
-        (component) => {
+        () => {
           if (!active) return;
-          setBox({ component, failed: false, loader });
+          setFailedLoader((prev) => (prev === loader ? null : prev));
         },
         (error: unknown) => {
           if (!active) return;
-          setBox({ component: null, failed: true, loader });
+          setFailedLoader(loader);
           onLoadErrorRef.current?.(error);
         },
       );
@@ -177,7 +188,7 @@ export function useDeferredComponent<P>(
     return () => {
       active = false;
     };
-  }, [enabled, loader, retryOnOnline]);
+  }, [cachedComponent, enabled, loader, retryOnOnline]);
 
   return { Component: currentComponent, failed: currentFailed };
 }
@@ -216,4 +227,102 @@ export class RoomLazyErrorBoundary extends Component<
     }
     return this.props.children;
   }
+}
+
+export interface SingleActiveMenuCoordinator {
+  claim: (close: () => void) => () => void;
+}
+
+/**
+ * Coordinates single-open-menu mutual exclusion across cold-loading and
+ * mounted deferred menus so rapid triggers on sibling elements never race.
+ */
+export function createSingleActiveMenuCoordinator(): SingleActiveMenuCoordinator {
+  let activeClose: (() => void) | null = null;
+  return {
+    claim(close) {
+      if (activeClose && activeClose !== close) {
+        activeClose();
+      }
+      activeClose = close;
+      return () => {
+        if (activeClose === close) {
+          activeClose = null;
+        }
+      };
+    },
+  };
+}
+
+/**
+ * Attaches capture-phase dismiss listeners while a deferred menu chunk is still
+ * loading, and enforces single-open-menu mutual exclusion across the full
+ * lifetime of the menu so late-arriving chunks never pop up or steal focus.
+ */
+export function useDeferredMenuGuards({
+  anchor,
+  coordinator,
+  loaded,
+  onClose,
+}: {
+  readonly anchor: HTMLElement | null;
+  readonly coordinator: SingleActiveMenuCoordinator;
+  readonly loaded: boolean;
+  readonly onClose: () => void;
+}): void {
+  const onCloseRef = useRef(onClose);
+  const anchorRef = useRef(anchor);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    anchorRef.current = anchor;
+  }, [anchor, onClose]);
+
+  useEffect(() => {
+    return coordinator.claim(() => onCloseRef.current());
+  }, [coordinator]);
+
+  useEffect(() => {
+    if (loaded || typeof window === "undefined") return;
+
+    const dismiss = () => onCloseRef.current();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        dismiss();
+        const targetAnchor = anchorRef.current;
+        if (targetAnchor?.isConnected) {
+          targetAnchor.focus();
+        }
+        return;
+      }
+      if (
+        event.key === "Shift" ||
+        event.key === "Control" ||
+        event.key === "Alt" ||
+        event.key === "Meta"
+      ) {
+        return;
+      }
+      dismiss();
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", dismiss, true);
+    window.addEventListener("contextmenu", dismiss, true);
+    window.addEventListener("scroll", dismiss, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener("resize", dismiss, { passive: true });
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", dismiss, true);
+      window.removeEventListener("contextmenu", dismiss, true);
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [loaded]);
 }
