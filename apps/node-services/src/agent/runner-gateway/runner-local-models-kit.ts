@@ -91,6 +91,7 @@ export function isLocalModelsKitOutcome(
 export class RunnerLocalModelsKit {
   readonly #waiters = new Map<string, ActionWaiter>();
   readonly #lastStatusJson = new WeakMap<ConnectedRunner, string>();
+  readonly #relayOwners = new Map<string, ConnectedRunner>();
   readonly #statusRelay: RunnerSnapshotRelay<LocalModelsKitStatusReport>;
 
   constructor(
@@ -128,7 +129,7 @@ export class RunnerLocalModelsKit {
       return;
     }
     this.#lastStatusJson.set(connection, serialized);
-    this.#statusRelay.enqueue(connection.runnerId, {
+    this.#enqueueStatus(connection, {
       observedAt: frame.observed_at,
       status: frame.status,
     });
@@ -263,10 +264,31 @@ export class RunnerLocalModelsKit {
   }
 
   disconnected(connection: ConnectedRunner): void {
+    if (this.#relayOwners.get(connection.runnerId) === connection) {
+      this.#relayOwners.delete(connection.runnerId);
+      this.#statusRelay.cancel(connection.runnerId);
+    }
     for (const [commandId, waiter] of this.#waiters) {
       if (waiter.connection !== connection) continue;
       this.#waiters.delete(commandId);
       waiter.reject(new LocalComputerOfflineError());
     }
+  }
+
+  close(): void {
+    this.#relayOwners.clear();
+    this.#statusRelay.close();
+  }
+
+  #enqueueStatus(
+    connection: ConnectedRunner,
+    report: LocalModelsKitStatusReport,
+  ): void {
+    const previousOwner = this.#relayOwners.get(connection.runnerId);
+    if (previousOwner && previousOwner !== connection) {
+      this.#statusRelay.cancel(connection.runnerId);
+    }
+    this.#relayOwners.set(connection.runnerId, connection);
+    this.#statusRelay.enqueue(connection.runnerId, report);
   }
 }

@@ -220,6 +220,9 @@ export class RunnerConnections {
     for (const connection of [...this.#connections.values()]) {
       this.disconnect(connection);
     }
+    this.owners.localModels().close();
+    this.owners.localModelsKit().close();
+    this.owners.localTts().close();
     for (const waiters of [...this.#localComputerReconnectWaiters.values()]) {
       for (const wake of [...waiters]) wake();
     }

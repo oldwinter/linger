@@ -30,6 +30,7 @@ import {
   endpointKey,
   isByokModelId,
 } from "./model-queue-health.js";
+import { ModelQueueLimitCache } from "./model-queue-limit-cache.js";
 export { isByokModelId };
 import {
   findRuntimeModel,
@@ -213,17 +214,16 @@ interface EndpointState {
    * needs to outlive an idle endpoint. */
   readonly occupancy: Occupancy;
   readonly waiting: Waiter[];
+  /** True once rejectWaiters ran for this computer so idle prune evicts its limit. */
+  evictLimitOnPrune?: boolean;
 }
 
 /** Admits the highest ranked eligible waiter on each endpoint. Only active
  * leases contribute to occupancy measurements and preemption decisions. */
 export class ModelQueue {
   readonly #endpoints = new Map<string, EndpointState>();
-  readonly #paused = new Set<string>();
-  /** Outlives idle endpoints, so what was learned is kept. */
-  readonly #limits = new Map<string, AdaptiveLimit>();
-  /** Endpoint descriptor for each cached limit key so runtime-wide refreshes re-evaluate every lane. */
-  readonly #limitEndpoints = new Map<string, ModelEndpoint>();
+  /** Bounded cache of per-endpoint AdaptiveLimit, endpoint descriptors, and pause flags. */
+  readonly #limitCache = new ModelQueueLimitCache<ModelEndpoint>();
   /** Shared BYOK overload cooldown gate per endpoint. */
   readonly #gates = new Map<string, EndpointCooldownGate>();
   readonly #botActive = new Map<string, number>();
@@ -294,7 +294,11 @@ export class ModelQueue {
       now,
     });
     if (state && limit.probing === undefined) state.probeWave = undefined;
-    if (isByokManagedRange(limit.range) && signal.type === "overload") {
+    if (
+      isByokManagedRange(limit.range) &&
+      signal.type === "overload" &&
+      !state?.evictLimitOnPrune
+    ) {
       if (state?.batchCohort) state.batchCohort = undefined;
       this.#recordGateOverload(key, state, endpoint, signal, now);
     }
@@ -386,6 +390,7 @@ export class ModelQueue {
     const queuedAt = this.now();
     const seq = this.#seq++;
     const state = this.#state(endpoint);
+    state.evictLimitOnPrune = false;
     const limit = this.#limit(state.key, endpoint);
     if (limit.range.passthrough) {
       return this.#acquirePassthrough(state, work, queuedAt);
@@ -410,7 +415,7 @@ export class ModelQueue {
           waited_ms: this.now() - queuedAt,
           active: state.active,
           waiting: state.waiting.length,
-          limit: this.#limits.get(state.key)?.value,
+          limit: this.#limitCache.get(state.key)?.value,
           holders: this.describeHolders?.(endpoint) ?? [],
         });
       }, INTERACTIVE_STALL_MS);
@@ -482,7 +487,7 @@ export class ModelQueue {
       for (const [key, state] of this.#endpoints) {
         if (matches(key)) keys.set(key, state.endpoint);
       }
-      for (const [key, cachedEndpoint] of this.#limitEndpoints) {
+      for (const [key, cachedEndpoint] of this.#limitCache.endpoints) {
         if (matches(key) && !keys.has(key)) keys.set(key, cachedEndpoint);
       }
       if (keys.size === 0) keys.set(base, endpoint);
@@ -490,6 +495,7 @@ export class ModelQueue {
     for (const [key, target] of keys) {
       const state = this.#endpoints.get(key);
       if (state) {
+        state.evictLimitOnPrune = false;
         const locality = this.#locality({ ...target, model: state.model });
         const becameLoaded =
           state.locality.hasLoadedModel === false &&
@@ -506,7 +512,7 @@ export class ModelQueue {
         this.#drain(state);
         continue;
       }
-      if (this.#limits.has(key)) {
+      if (this.#limitCache.has(key)) {
         this.#limit(key, target);
       }
     }
@@ -525,27 +531,35 @@ export class ModelQueue {
   pause(endpoint: ModelEndpoint): boolean {
     const key = endpointKey(endpoint);
     if (this.#limit(key, endpoint).range.passthrough) return false;
-    const changed = !this.#paused.has(key);
-    this.#paused.add(key);
+    const changed = !this.#limitCache.paused.has(key);
+    this.#limitCache.paused.add(key);
     const state = this.#endpoints.get(key);
-    if (state) this.#wakeAt(state, Infinity);
-    if (state) this.#notifyQueuePositions(state);
+    if (state) {
+      state.evictLimitOnPrune = false;
+      this.#wakeAt(state, Infinity);
+      this.#notifyQueuePositions(state);
+    }
     return changed;
   }
   resume(endpoint: ModelEndpoint): boolean {
     const key = endpointKey(endpoint);
+    if (!this.#limitCache.paused.has(key)) return false;
     if (this.#limit(key, endpoint).range.passthrough) return false;
-    const changed = this.#paused.delete(key);
+    const changed = this.#limitCache.paused.delete(key);
     const state = this.#endpoints.get(key);
-    if (state && changed) this.#drain(state);
+    if (state) {
+      state.evictLimitOnPrune = false;
+      if (changed) this.#drain(state);
+    }
     return changed;
   }
   cancelWaiting(endpoint: ModelEndpoint, key: string): boolean {
     const endpointKeyValue = endpointKey(endpoint);
-    if (this.#limit(endpointKeyValue, endpoint).range.passthrough) return false;
     const state = this.#endpoints.get(endpointKeyValue);
-    const waiter = state?.waiting.find((candidate) => candidate.key === key);
-    if (!state || !waiter) return false;
+    if (!state) return false;
+    if (this.#limit(endpointKeyValue, endpoint).range.passthrough) return false;
+    const waiter = state.waiting.find((candidate) => candidate.key === key);
+    if (!waiter) return false;
     this.#removeWaiter(state, waiter);
     waiter.reject(new DOMException("Model queue wait canceled", "AbortError"));
     this.#drainAfterAbort(state);
@@ -556,9 +570,9 @@ export class ModelQueue {
       now: this.now(),
       computerId,
       states: this.#endpoints,
-      paused: this.#paused,
-      limits: this.#limits,
-      limitEndpoints: this.#limitEndpoints,
+      paused: this.#limitCache.paused,
+      limits: this.#limitCache.limits,
+      limitEndpoints: this.#limitCache.endpoints,
       gates: this.#gates,
       ...(this.hostAdmission ? { hostAdmission: this.hostAdmission } : {}),
       ...(this.botDesiredConcurrency !== undefined
@@ -581,6 +595,7 @@ export class ModelQueue {
       state.places.invalidate();
       this.#wakeAt(state, Infinity);
       this.#clearGate(state.key);
+      state.evictLimitOnPrune = true;
       this.#prune(state);
     }
     for (const key of [...this.#gates.keys()]) {
@@ -588,6 +603,9 @@ export class ModelQueue {
         this.#clearGate(key);
       }
     }
+    this.#limitCache.disconnectComputer(computerId, this.now(), (key) =>
+      this.#isLimitProtected(key),
+    );
   }
 
   #locality(endpoint: ModelEndpoint): EndpointLocality {
@@ -659,25 +677,21 @@ export class ModelQueue {
     return state;
   }
 
+  #isLimitProtected(key: string): boolean {
+    return this.#endpoints.has(key) || this.#gates.has(key);
+  }
+
   /** The endpoint's limit; it starts over when its models change link. */
   #limit(key: string, endpoint: ModelEndpoint): AdaptiveLimit {
-    this.#limitEndpoints.set(key, endpoint);
-    const range = this.concurrency(endpoint);
-    let limit = this.#limits.get(key);
-    if (
-      !limit ||
-      limit.range.initial !== range.initial ||
-      limit.range.max !== range.max ||
-      Boolean(limit.range.passthrough) !== Boolean(range.passthrough) ||
-      Boolean(limit.range.fixed) !== Boolean(range.fixed) ||
-      Boolean(limit.range.pinned) !== Boolean(range.pinned) ||
-      (limit.range.strategy ?? "latency") !== (range.strategy ?? "latency")
-    ) {
-      limit = new AdaptiveLimit(range);
-      this.#limits.set(key, limit);
-      this.#clearGate(key);
-      if (range.passthrough) this.#paused.delete(key);
-    }
+    const { limit, reset } = this.#limitCache.resolve(
+      key,
+      endpoint,
+      this.concurrency(endpoint),
+      this.now(),
+      (candidateKey) => this.#isLimitProtected(candidateKey),
+      this.#endpoints.size + this.#gates.size,
+    );
+    if (reset) this.#clearGate(key);
     return limit;
   }
 
@@ -841,7 +855,7 @@ export class ModelQueue {
       const gate = this.#gates.get(state.key);
       if (gate?.halfOpenLeaseId === leaseId) gate.halfOpenLeaseId = undefined;
       if (state.batchCohort?.leases.has(leaseId)) {
-        const limit = this.#limits.get(state.key);
+        const limit = this.#limitCache.get(state.key);
         if (limit) this.#abortBatchCohort(state, limit);
         else state.batchCohort = undefined;
       }
@@ -869,7 +883,7 @@ export class ModelQueue {
       } else {
         const now = this.now();
         const limit =
-          this.#limits.get(state.key) ?? this.#limit(state.key, endpoint);
+          this.#limitCache.get(state.key) ?? this.#limit(state.key, endpoint);
         const locality =
           normalizeLocalPiModel(endpoint.model) === state.model
             ? state.locality
@@ -902,7 +916,7 @@ export class ModelQueue {
         result,
         queuedMs,
         this.now() - startedAt,
-        this.#limits.get(state.key)?.value,
+        this.#limitCache.get(state.key)?.value,
       );
       this.#drain(state);
       if (
@@ -1064,7 +1078,7 @@ export class ModelQueue {
   ): number {
     if (this.#gates.has(state.key)) return 0;
     const limit =
-      this.#limits.get(state.key) ?? this.#limit(state.key, endpoint);
+      this.#limitCache.get(state.key) ?? this.#limit(state.key, endpoint);
     const isSingleSlotVoiceLive =
       work.kind === "voice_live" && limit.value === 1;
     const warmOutcome =
@@ -1208,7 +1222,7 @@ export class ModelQueue {
     if (!cohort?.leases.has(leaseId)) return;
     cohort.leases.delete(leaseId);
     cohort.completed += 1;
-    const limit = this.#limits.get(state.key);
+    const limit = this.#limitCache.get(state.key);
     if (
       (outcome !== "completed" && outcome !== "output_limited") ||
       cohort.sampled < cohort.completed
@@ -1334,7 +1348,7 @@ export class ModelQueue {
     if (!state.probeWave) return;
     state.probeWave.leases.delete(leaseId);
     if (state.probeWave.filled && state.probeWave.leases.size === 0) {
-      const limit = this.#limits.get(state.key);
+      const limit = this.#limitCache.get(state.key);
       if (limit) this.#abortProbe(state, limit);
       else state.probeWave = undefined;
     }
@@ -1586,7 +1600,7 @@ export class ModelQueue {
       this.#prune(state);
       return;
     }
-    if (this.#paused.has(state.key)) {
+    if (this.#limitCache.paused.has(state.key)) {
       this.#wakeAt(state, Infinity);
       this.#notifyQueuePositions(state);
       this.#prune(state);
@@ -1754,7 +1768,7 @@ export class ModelQueue {
       state.places.nextExpiry === Infinity &&
       this.#endpoints.get(state.key) === state
     ) {
-      const limit = this.#limits.get(state.key);
+      const limit = this.#limitCache.get(state.key);
       if (limit) {
         if (state.batchCohort) this.#abortBatchCohort(state, limit);
         else this.#abortProbe(state, limit);
@@ -1764,6 +1778,17 @@ export class ModelQueue {
       }
       this.#wakeAt(state, Infinity);
       this.#endpoints.delete(state.key);
+      const isProtected = (key: string) => this.#isLimitProtected(key);
+      if (state.evictLimitOnPrune) {
+        this.#limitCache.disconnectKey(state.key, this.now(), isProtected);
+      } else {
+        this.#limitCache.touch(
+          state.key,
+          this.now(),
+          isProtected,
+          this.#endpoints.size + this.#gates.size,
+        );
+      }
     }
   }
 }
