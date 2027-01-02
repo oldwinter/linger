@@ -802,7 +802,7 @@ function liveRuntime(): TeamHubRuntime {
 }
 
 describe("Room navigation working indicator", () => {
-  it("shows activity only for its Room, keeps unread badges, and clears on completion", () => {
+  it("shows activity only for its Room, keeps 1 quiet signal at rest, and reveals unread on completion", () => {
     const group = room("room-working", 2, 1);
     const direct = { ...deletedDirectRoom(), direct_peer_active: true };
     const renderNavigation = (runningRoomIds: readonly string[]) => (
@@ -841,7 +841,8 @@ describe("Room navigation working indicator", () => {
         .getByRole("link", { name: "room-idle" })
         .querySelector(".row-reveal-hide"),
     ).toBeNull();
-    expect(screen.getByLabelText("1 unread mention")).toBeVisible();
+    // Running outranks unread so the row never stacks spinner + mention pill.
+    expect(screen.queryByLabelText("1 unread mention")).toBeNull();
     rerender(renderNavigation([direct.id]));
     expect(
       within(screen.getByRole("link", { name: group.name })).queryByRole(
@@ -849,7 +850,8 @@ describe("Room navigation working indicator", () => {
         { name: "Thinking\u2026" },
       ),
     ).not.toBeInTheDocument();
-    // An idle unread row keeps its unread pill without reserving a 16px status slot.
+    // Once finished running, the unread mention pill takes the single signal slot.
+    expect(screen.getByLabelText("1 unread mention")).toBeVisible();
     expect(
       screen.getByRole("link", { name: group.name }).querySelector(".size-4"),
     ).toBeNull();
@@ -983,7 +985,7 @@ describe("Room navigation working indicator", () => {
     );
   });
 
-  it("shows a failed mark that yields to a working spinner", () => {
+  it("prioritizes failed over unread and shows working once a retry clears the failure", () => {
     const group = room("room-failed", 1, 0);
     const renderNavigation = (
       runningRoomIds: readonly string[],
@@ -1011,13 +1013,25 @@ describe("Room navigation working indicator", () => {
         name: "Last run failed",
       }),
     ).toBeVisible();
+    expect(screen.queryByLabelText("1 unread message")).toBeNull();
     expect(
       within(screen.getByRole("link", { name: "room-idle" })).queryByRole(
         "img",
         { name: "Last run failed" },
       ),
     ).not.toBeInTheDocument();
+    // Deterministic 1-signal priority: failed > running > unread.
     rerender(renderNavigation([group.id], [group.id]));
+    expect(
+      within(screen.getByRole("link", { name: group.name })).getByRole("img", {
+        name: "Last run failed",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Thinking\u2026" }),
+    ).not.toBeInTheDocument();
+    // Once a retry clears the failure state, running takes the single signal slot.
+    rerender(renderNavigation([group.id], []));
     expect(
       within(screen.getByRole("link", { name: group.name })).getByRole(
         "status",
@@ -1410,6 +1424,16 @@ describe("Another Me before its Computer connects", () => {
     expect(link).toHaveAttribute("href", "/t/tenant-a/settings/my-rules");
     expect(link).toHaveTextContent("would follow up later");
     expect(link).toHaveTextContent("chose to tell now");
+    // Shadow rule preview lives in the compact sidebar footer outside .another-me-card.
+    expect(link.closest(".another-me-card")).toBeNull();
+    expect(screen.getByTestId("another-me-shadow-footer")).toContainElement(
+      link,
+    );
+    // Card remains physically stationary without 3D tilt CSS custom properties.
+    const cardEl = document.querySelector<HTMLElement>(".another-me-card")!;
+    fireEvent.pointerMove(cardEl, { clientX: 80, clientY: 30 });
+    expect(cardEl.style.getPropertyValue("--am-tilt-x")).toBe("");
+    expect(cardEl.style.getPropertyValue("--am-tilt-y")).toBe("");
   });
 });
 
@@ -3270,7 +3294,7 @@ describe("Room navigation draft hint", () => {
   it("preserves the pinned name, draft, quiet hint and original activity time together", () => {
     const now = new Date();
     const rooms = ["Map", "The autumn field trip"].map((name) => {
-      const item = room(name, 1, 0);
+      const item = room(name, 0, 0);
       item.pinned_at = now.toISOString();
       item.latest_message = {
         author: item.created_by,
@@ -4726,14 +4750,11 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       expect(
         screen.getByTestId("agent-new-side-chat-specialist"),
       ).toHaveAccessibleName(translate(roomList.newSideChatFor, { name }));
-      expect(
-        screen.getByTestId("room-running-tasks-badge"),
-      ).toHaveAccessibleName(
-        translate(roomList.runningTasksBadgeAria, { count: 1, name }),
-      );
+      // Deterministic 1-signal priority: failed outranks running so badges never stack.
       expect(screen.getByTestId("room-failure-badge")).toHaveAccessibleName(
         translate(runtimeStatusMessages.failurePopoverAria, { name }),
       );
+      expect(screen.queryByTestId("room-running-tasks-badge")).toBeNull();
 
       fireEvent.click(
         screen.getByRole("button", {
@@ -4961,9 +4982,16 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       expect(actions?.parentElement).toBe(link.parentElement);
       expect(actions?.querySelectorAll("button")).toHaveLength(1);
       expect(link).not.toContainElement(more);
-      expect(within(link).getByTestId(`room-activity-time-${id}`)).toHaveClass(
-        "room-row-time",
-      );
+      if (id === direct.id) {
+        expect(
+          within(link).getByTestId(`room-activity-time-${id}`),
+        ).toHaveClass("room-row-time");
+      } else {
+        // Running row shows only its single running signal at rest (no stacked timestamp or unread pill).
+        expect(
+          within(link).queryByTestId(`room-activity-time-${id}`),
+        ).toBeNull();
+      }
       const row = link.closest("[data-room-row]");
       expect(row?.querySelector(".row-reveal-action")).toBeNull();
       fireEvent.click(more);
@@ -4971,13 +4999,10 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       fireEvent.click(more);
       expect(row).not.toHaveAttribute("data-menu-open");
     }
-    const preview = screen
-      .getByLabelText("3 unread messages")
-      .closest(".room-row-preview");
+    const status = screen.getByRole("status", { name: "Thinking\u2026" });
+    const preview = status.closest(".room-row-preview");
     expect(preview).toHaveTextContent("Latest reply from Design");
-    expect(preview).toContainElement(
-      screen.getByRole("status", { name: "Thinking\u2026" }),
-    );
+    expect(screen.queryByLabelText("3 unread messages")).toBeNull();
   });
 
   it.each(["Room", "Agent"])(
@@ -5042,37 +5067,47 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     },
   );
 
-  it("keeps unread counts and activity with the Room and Agent when neither has a preview", () => {
+  it("keeps single quiet signal with the Room and Agent when neither has a preview", () => {
     const group = room("project", 3, 0);
     const direct = {
       ...makeDirectAgent("dm-a", "Guide"),
       unread_message_count: 3,
       read_through_room_seq: 1,
     };
-    render(
+    const renderView = (runningRoomIds: readonly string[]) => (
       <MemoryRouter>
         <RoomSecondaryNavigation
           onCloseMobile={() => undefined}
           onCreateRoom={() => undefined}
           rooms={[group, direct]}
-          runningRoomIds={[group.id, direct.id]}
+          runningRoomIds={runningRoomIds}
           tenant={{
             created_at: group.created_at,
             id: "tenant-a",
             name: "Studio",
           }}
         />
-      </MemoryRouter>,
+      </MemoryRouter>
     );
+    const { rerender } = render(renderView([group.id, direct.id]));
+    for (const item of [group, direct]) {
+      const link = screen.getByRole("link", { name: item.name });
+      const status = within(link).getByRole("status", {
+        name: "Thinking\u2026",
+      });
+      expect(within(link).queryByLabelText("3 unread messages")).toBeNull();
+      expect(status.closest(".room-row-preview")).not.toBeNull();
+      expect(status.closest(".room-row-preview")).not.toContainElement(
+        within(link).getByText(item.name),
+      );
+      expect(link).toHaveAccessibleName(item.name);
+    }
+    // Once running finishes, unread count appears in the single quiet signal slot.
+    rerender(renderView([]));
     for (const item of [group, direct]) {
       const link = screen.getByRole("link", { name: item.name });
       const unread = within(link).getByLabelText("3 unread messages");
-      expect(unread.parentElement).toContainElement(
-        within(link).getByRole("status", { name: "Thinking\u2026" }),
-      );
-      expect(unread.closest(".room-row-preview")).toBe(
-        unread.parentElement?.parentElement,
-      );
+      expect(unread.closest(".room-row-preview")).not.toBeNull();
       expect(unread.closest(".room-row-preview")).not.toContainElement(
         within(link).getByText(item.name),
       );
@@ -5135,9 +5170,8 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(link).not.toContainElement(create);
     expect(link).not.toContainElement(more);
     expect(within(grid).getAllByRole("button")).toHaveLength(2);
-    expect(
-      within(link).getByTestId("room-activity-time-project"),
-    ).toBeVisible();
+    // Collapsed unread/running signal takes the single resting right-side slot (no duplicate time).
+    expect(within(link).queryByTestId("room-activity-time-project")).toBeNull();
     fireEvent.click(more);
     expect(await screen.findByRole("menu")).toBeVisible();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -5352,7 +5386,7 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       screen.queryByTestId("agent-side-chats-toggle-dm-qa"),
     ).not.toBeInTheDocument();
 
-    // Collapsing hides child rows and rolls freshest child activity (12m) onto the parent row.
+    // Collapsing hides child rows and consolidates running/unread rollup into the single collapsed signal.
     const toggle = screen.getByTestId("agent-side-chats-toggle-dm-ops");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -5360,9 +5394,10 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(
       screen.queryByTestId("agent-side-chats-dm-ops"),
     ).not.toBeInTheDocument();
-    expect(screen.getByTestId("room-activity-time-dm-ops")).toHaveTextContent(
-      "12m",
-    );
+    expect(
+      within(toggle).getByTestId("side-chat-collapsed-signal-dm-ops"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("room-activity-time-dm-ops")).toBeNull();
 
     // Switching to Running filter keeps the parent visible and reveals the running Side Chat.
     fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));

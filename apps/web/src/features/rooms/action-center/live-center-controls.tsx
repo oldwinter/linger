@@ -15,7 +15,9 @@ import type {
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { useLiveAtmosphere } from "@/app/live-atmosphere";
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -23,6 +25,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { navInboxLingerxMessages as nim } from "../nav-inbox-lingerx.messages";
 import { SourceJumpLink } from "../source-jump-link";
 import type { AgentSidebarStatusFilter } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import { formatTaskElapsed, type RecentlyCompletedTask } from "../working-now";
@@ -154,15 +157,25 @@ function computeFilterPopoverLayout(
   };
 }
 
+export interface LiveCenterSecondaryViewOption {
+  readonly count?: number;
+  readonly id: Extract<LiveCenterView, "unreads" | "schedule">;
+  readonly label: string;
+}
+
 export function LiveCenterFilterPopover({
+  activeView,
   agentOptions,
   anchorRef,
   counts,
   filter,
   filterActive,
+  onSelectView,
   popoverRef,
+  secondaryViews = [],
   setFilter,
 }: {
+  activeView?: LiveCenterView;
   agentOptions: readonly LiveCenterAgentOption[];
   anchorRef?: RefObject<HTMLElement | null>;
   counts: {
@@ -175,7 +188,9 @@ export function LiveCenterFilterPopover({
   };
   filter: LiveCenterFilterState;
   filterActive: boolean;
+  onSelectView?: (view: LiveCenterView) => void;
   popoverRef: RefObject<HTMLDivElement | null>;
+  secondaryViews?: readonly LiveCenterSecondaryViewOption[];
   setFilter: Dispatch<SetStateAction<LiveCenterFilterState>>;
 }) {
   const { t } = useTranslation();
@@ -261,6 +276,41 @@ export function LiveCenterFilterPopover({
       role="dialog"
       style={style}
     >
+      {secondaryViews.length > 0 && onSelectView ? (
+        <>
+          <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+            {t(nim.liveCenterFilterViewHeading)}
+          </p>
+          <div className="flex flex-col gap-0.5">
+            {secondaryViews.map((option) => {
+              const selected = activeView === option.id;
+              return (
+                <button
+                  aria-pressed={selected}
+                  className={cn(
+                    LIVE_CENTER_FILTER_ITEM_BTN,
+                    selected
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  data-testid={`live-center-filter-view-${option.id}`}
+                  key={option.id}
+                  onClick={() => onSelectView(selected ? "all" : option.id)}
+                  type="button"
+                >
+                  <span>{option.label}</span>
+                  {option.count !== undefined && option.count > 0 ? (
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
+                      {option.count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+          <div className="my-2 border-t border-border/70" />
+        </>
+      ) : null}
       <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
         {t(tm.filterStatusHeading)}
       </p>
@@ -601,10 +651,10 @@ export function LiveCenterLoadingSkeleton() {
       data-testid="live-center-loading"
       role="status"
     >
-      <div className="h-4 w-24 rounded bg-muted motion-safe:animate-pulse" />
-      <div className="h-14 rounded-xl border border-border/60 bg-app-surface-soft/50 motion-safe:animate-pulse" />
-      <div className="h-10 rounded-lg bg-muted/60 motion-safe:animate-pulse" />
-      <div className="h-10 w-5/6 rounded-lg bg-muted/50 motion-safe:animate-pulse" />
+      <Skeleton className="h-4 w-24 rounded-md" />
+      <Skeleton className="h-14 w-full rounded-xl" />
+      <Skeleton className="h-10 w-full rounded-lg" />
+      <Skeleton className="h-10 w-5/6 rounded-lg" />
     </div>
   );
 }
@@ -645,30 +695,71 @@ export function LiveCenterErrorState({
 
 export function LiveCenterEmptyState({
   actionLabel,
+  avatarSeed = "lingerx-inbox-zero",
   description,
   onAction,
   onClearFilter,
+  quiet = false,
   title,
 }: {
   actionLabel?: string;
-  description: string;
+  avatarSeed?: string;
+  description?: string;
   onAction?: () => void;
   onClearFilter?: () => void;
-  title: string;
+  quiet?: boolean;
+  title?: string;
 }) {
   const { t } = useTranslation();
+  const { phase } = useLiveAtmosphere();
+
+  if (quiet && !onClearFilter) {
+    const solarGreeting =
+      phase === "dawn"
+        ? t(nim.inboxZeroMorning)
+        : phase === "noon"
+          ? t(nim.inboxZeroAfternoon)
+          : phase === "dusk"
+            ? t(nim.inboxZeroEvening)
+            : t(nim.inboxZeroNight);
+    return (
+      <div
+        className="my-6 flex flex-col items-center justify-center px-5 py-8 text-center"
+        data-atmosphere-phase={phase}
+        data-inbox-zero="quiet"
+        data-testid="live-center-empty-state"
+      >
+        <ActorAvatar
+          actorId={avatarSeed}
+          kind="agent"
+          name="LingerX"
+          showTitle={false}
+          size="rail"
+        />
+        <p className="mt-3 text-sm font-medium text-foreground">
+          {title ?? t(nim.inboxZeroTitle)}
+        </p>
+        <p className="mt-1 max-w-64 text-xs leading-5 text-muted-foreground">
+          {solarGreeting}
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div
-      className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/80 bg-app-surface-soft/35 px-4 py-8 text-center"
+      className="my-2 flex flex-col items-center justify-center rounded-xl border border-border/70 bg-app-surface-soft/35 px-4 py-7 text-center"
       data-testid="live-center-empty-state"
     >
-      <div className="flex size-9 items-center justify-center rounded-full bg-app-surface-soft text-muted-foreground">
-        <Icon icon={Pulse01Icon} size={16} />
+      <div className="flex size-8 items-center justify-center rounded-lg bg-app-surface-soft text-muted-foreground">
+        <Icon icon={Pulse01Icon} size={15} />
       </div>
       <p className="mt-2.5 text-sm font-medium text-foreground">{title}</p>
-      <p className="mt-1 max-w-64 text-xs leading-5 text-muted-foreground">
-        {description}
-      </p>
+      {description ? (
+        <p className="mt-1 max-w-64 text-xs leading-5 text-muted-foreground">
+          {description}
+        </p>
+      ) : null}
       {onClearFilter ? (
         <button
           className="mt-3 inline-flex h-7 items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
@@ -710,6 +801,7 @@ export function LiveCenterTabBar({
 }) {
   const { t } = useTranslation();
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasSelectedTab = tabs.some((tab) => tab.id === view);
 
   const handleTabKeyDown = (
     event: ReactKeyboardEvent<HTMLButtonElement>,
@@ -735,7 +827,7 @@ export function LiveCenterTabBar({
   return (
     <div
       aria-label={t(m.tabsLabel)}
-      className="flex items-center gap-0.5 rounded-lg bg-app-surface-soft p-0.5"
+      className="-mx-3 flex items-center gap-4 border-b border-border px-3"
       role="tablist"
     >
       {tabs.map((tab, index) => {
@@ -744,13 +836,10 @@ export function LiveCenterTabBar({
           <button
             aria-selected={selected}
             className={cn(
-              "inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              tabs.length <= 3
-                ? "flex-1 px-2 text-xs"
-                : "flex-auto px-1.5 text-[11px]",
+              "relative inline-flex h-8 min-w-0 items-center justify-center gap-1.5 border-b-2 pb-0.5 text-xs font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring -mb-px",
               selected
-                ? "bg-card text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
+                ? "border-foreground text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground",
             )}
             data-testid={`live-center-tab-${tab.id}`}
             id={`${titleId}-tab-${tab.id}`}
@@ -761,7 +850,7 @@ export function LiveCenterTabBar({
               tabButtonRefs.current[index] = node;
             }}
             role="tab"
-            tabIndex={selected ? 0 : -1}
+            tabIndex={selected || (!hasSelectedTab && index === 0) ? 0 : -1}
             title={
               tab.count !== undefined && tab.count > 0
                 ? `${tab.label} ${tab.count}`
@@ -774,14 +863,7 @@ export function LiveCenterTabBar({
             ) : null}
             <span className="truncate">{tab.label}</span>
             {tab.count !== undefined && tab.count > 0 ? (
-              <span
-                className={cn(
-                  "shrink-0 text-[10px] tabular-nums",
-                  selected
-                    ? "text-muted-foreground"
-                    : "text-muted-foreground/75",
-                )}
-              >
+              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                 {tab.count}
               </span>
             ) : null}

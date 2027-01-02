@@ -1,6 +1,7 @@
 import "@/app/library-surface.css";
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 
+import { isDesktopShell } from "@/app/desktop-shell";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { jumpPath } from "@/features/jump/jump-path";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
@@ -12,12 +13,20 @@ import {
   settledResultKind,
 } from "./global-search-kind-filter";
 import {
+  HIGHLIGHT_MAX_LENGTH,
+  resultTarget,
   SCOPES,
   type GlobalSearchTab,
   type ResultSection,
+  type SearchResult,
 } from "./global-search-model";
 import { searchMessages as m } from "./global-search.messages";
-import { removeGlobalSearchQuery } from "./global-search-recent";
+import {
+  recordGlobalSearchQuery,
+  removeGlobalSearchQuery,
+} from "./global-search-recent";
+
+const LazyGlobalSearchPeek = lazy(() => import("./global-search-peek"));
 import type { SearchRoomScope } from "./room-search-scope";
 import {
   GlobalSearchField,
@@ -180,12 +189,62 @@ export function GlobalSearchDialog({
     targetContext,
     tenantId,
   });
+  const allowSecondaryTab = !isDesktopShell();
+  const openSecondaryResult = useCallback(
+    async (result: SearchResult) => {
+      if (
+        !allowSecondaryTab ||
+        result.kind === "query" ||
+        result.kind === "scope" ||
+        result.kind === "agent"
+      ) {
+        await openResult(result);
+        return;
+      }
+      if (result.kind === "command") {
+        if (!result.command.path) {
+          await openResult(result);
+          return;
+        }
+        onClose();
+        window.open(result.command.path, "_blank", "noopener,noreferrer");
+        return;
+      }
+      const target = resultTarget(result, targetContext);
+      const destination = target.path;
+      if (!destination) {
+        await openResult(result);
+        return;
+      }
+      const keyword = query.trim().slice(0, HIGHLIGHT_MAX_LENGTH);
+      const path =
+        result.kind === "message" && keyword
+          ? `${destination}&highlight=${encodeURIComponent(keyword)}`
+          : destination;
+      if (debounced.raw) {
+        setStore(recordGlobalSearchQuery(tenantId, debounced.raw));
+      }
+      onClose();
+      window.open(path, "_blank", "noopener,noreferrer");
+    },
+    [
+      allowSecondaryTab,
+      debounced.raw,
+      onClose,
+      openResult,
+      query,
+      setStore,
+      targetContext,
+      tenantId,
+    ],
+  );
   const activeRow = useActiveRow({
     layoutKey: effectiveLayoutKey,
     onClearScope: roomScope ? clearRoomScope : () => setTab("all"),
     onClose,
     onRemoveRecentQuery: forgetRecentQuery,
     openResult,
+    openSecondaryResult,
     query,
     rows: effectiveRows,
     rowsKey: effectiveRowsKey,
@@ -228,6 +287,24 @@ export function GlobalSearchDialog({
     !showingStart &&
     kindOptions.length > 2 &&
     (debouncedQuery !== "" || rows.length > 0);
+
+  const selectedResult = effectiveRows[activeRow.activeIndex];
+  const showSplitPeek = !showingStart;
+  const peekPane = showSplitPeek ? (
+    <Suspense fallback={<div className="global-search-peek" aria-hidden />}>
+      <LazyGlobalSearchPeek
+        onOpen={(result) => void openResult(result)}
+        onOpenSecondary={
+          allowSecondaryTab
+            ? (result) => void openSecondaryResult(result)
+            : undefined
+        }
+        query={debouncedQuery}
+        result={selectedResult}
+        targetContext={targetContext}
+      />
+    </Suspense>
+  ) : undefined;
 
   return (
     <ModalDialog
@@ -280,6 +357,7 @@ export function GlobalSearchDialog({
         onListScroll={onListScroll}
         onRemoveRecent={activeRow.removeRecentQuery}
         openResult={openResult}
+        peek={peekPane}
         roomScoped={roomScope !== undefined}
         scope={scope}
         sections={effectiveSections}
@@ -290,7 +368,8 @@ export function GlobalSearchDialog({
         jumpHref={interfaceMode?.simple ? undefined : jumpPath(tenantId)}
         onOpenJumpPage={onClose}
         openError={openError}
-        recentSelected={effectiveRows[activeRow.activeIndex]?.kind === "query"}
+        recentSelected={selectedResult?.kind === "query"}
+        showSecondaryHint={allowSecondaryTab}
       />
     </ModalDialog>
   );

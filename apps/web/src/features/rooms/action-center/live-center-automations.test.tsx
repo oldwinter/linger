@@ -937,7 +937,7 @@ describe("LiveCenterAutomationsSection", () => {
         page: { has_more: false },
       }));
 
-    // 1. Zero automations: Schedule tab hides the count badge (consistent with other tabs).
+    // 1. Zero automations: Schedule option inside Filter popover hides the count badge.
     const emptyQueryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -957,10 +957,11 @@ describe("LiveCenterAutomationsSection", () => {
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
     await waitFor(() =>
-      expect(screen.getByTestId("live-center-tab-schedule")).toHaveTextContent(
-        /^Schedule$/,
-      ),
+      expect(
+        screen.getByTestId("live-center-filter-view-schedule"),
+      ).toHaveTextContent(/^Schedule$/),
     );
     emptyView.unmount();
 
@@ -990,30 +991,37 @@ describe("LiveCenterAutomationsSection", () => {
       </QueryClientProvider>,
     );
 
-    const scheduleTab = screen.getByTestId("live-center-tab-schedule");
-    await waitFor(() => expect(scheduleTab).toHaveTextContent("Schedule10"));
+    const readScheduleFilterText = () => {
+      fireEvent.click(screen.getByTestId("live-center-filter-button"));
+      const text =
+        screen.getByTestId("live-center-filter-view-schedule").textContent ??
+        "";
+      fireEvent.click(screen.getByTestId("live-center-filter-button"));
+      return text;
+    };
 
     // All view shows 6 preview items with header count 10 and a "View 4 more" jump button.
     const automationsSection = await screen.findByTestId(
       "live-center-automations-section",
     );
     expect(within(automationsSection).getByText("10")).toBeVisible();
+    expect(readScheduleFilterText()).toBe("Schedule10");
     expect(within(automationsSection).getAllByRole("listitem")).toHaveLength(6);
     const viewMoreBtn = screen.getByTestId("live-center-automations-view-all");
     expect(viewMoreBtn).toHaveTextContent("View 4 more");
 
-    // Switching to Needs you or Live tabs preserves the Schedule tab count of 10.
+    // Switching to Needs you or Live tabs preserves the Schedule count of 10 in the filter popover.
     fireEvent.click(screen.getByTestId("live-center-tab-needs-you"));
-    expect(scheduleTab).toHaveTextContent("Schedule10");
+    expect(readScheduleFilterText()).toBe("Schedule10");
     fireEvent.click(screen.getByTestId("live-center-tab-live"));
-    expect(scheduleTab).toHaveTextContent("Schedule10");
+    expect(readScheduleFilterText()).toBe("Schedule10");
 
-    // Filtering narrows section entries while keeping the top tab badge at workspace total (10).
+    // Filtering narrows section entries while keeping the workspace total (10) in the filter popover.
     fireEvent.click(screen.getByTestId("live-center-tab-all"));
     fireEvent.change(screen.getByTestId("live-center-search"), {
       target: { value: "Atlas" },
     });
-    expect(scheduleTab).toHaveTextContent("Schedule10");
+    expect(readScheduleFilterText()).toBe("Schedule10");
     expect(
       within(
         screen.getByTestId("live-center-automations-section"),
@@ -1023,12 +1031,16 @@ describe("LiveCenterAutomationsSection", () => {
       screen.queryByTestId("live-center-automations-view-all"),
     ).not.toBeInTheDocument();
 
-    // Clearing search restores the preview button; clicking it opens the full Schedule tab (all 10 items).
+    // Clearing search restores the preview button; clicking it opens the full Schedule view (all 10 items).
     fireEvent.change(screen.getByTestId("live-center-search"), {
       target: { value: "" },
     });
     fireEvent.click(screen.getByTestId("live-center-automations-view-all"));
-    expect(scheduleTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    expect(
+      screen.getByTestId("live-center-filter-view-schedule"),
+    ).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
     expect(
       within(
         screen.getByTestId("live-center-automations-section"),
@@ -1038,7 +1050,7 @@ describe("LiveCenterAutomationsSection", () => {
       screen.queryByTestId("live-center-automations-view-all"),
     ).not.toBeInTheDocument();
 
-    // Verify zh-CN localization of the tab count and preview button.
+    // Verify zh-CN localization of the Schedule count and preview button.
     await setLanguage("zh-CN");
     fireEvent.click(screen.getByTestId("live-center-tab-all"));
     view.rerender(
@@ -1057,7 +1069,7 @@ describe("LiveCenterAutomationsSection", () => {
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
-    expect(screen.getByTestId("live-center-tab-schedule")).toHaveTextContent(
+    expect(readScheduleFilterText()).toBe(
       `${zhCN.actionCenter.viewSchedule}10`,
     );
     expect(

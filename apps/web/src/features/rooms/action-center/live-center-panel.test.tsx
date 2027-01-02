@@ -446,7 +446,8 @@ describe("LiveCenterPanel", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(screen.getByTestId("live-center-filter-view-schedule"));
 
     expect(await screen.findByText("Morning PR digest")).toBeVisible();
     expect(await screen.findByText("Triage flaky E2E test")).toBeVisible();
@@ -593,7 +594,8 @@ describe("LiveCenterPanel", () => {
     fireEvent.keyDown(searchInput, { key: "Escape" });
     expect(searchInput.value).toBe("");
 
-    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(screen.getByTestId("live-center-filter-view-schedule"));
     expect(
       await screen.findByTestId("live-center-automations-section"),
     ).toBeVisible();
@@ -762,7 +764,8 @@ describe("LiveCenterPanel", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(screen.getByTestId("live-center-filter-view-schedule"));
 
     const ownCard = await screen.findByTestId(
       "live-center-suggestion-sug-mine",
@@ -1068,7 +1071,8 @@ describe("LiveCenterPanel", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(screen.getByTestId("live-center-filter-view-schedule"));
     expect(await screen.findByText("Morning PR digest")).toBeVisible();
     expect(await screen.findByText("Triage flaky CI")).toBeVisible();
 
@@ -1257,7 +1261,7 @@ describe("LiveCenterPanel", () => {
     expect(screen.queryByText(/All clear for today/i)).toBeNull();
   });
 
-  it("shows 3 focused tabs and omits LivePanelsDock in Everyday Mode while preserving 5 tabs in Engineering Mode (S1-19)", async () => {
+  it("keeps 3 clean underline tabs in both modes and exposes Unreads and Schedule inside the Filter popover in Engineering Mode", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
     const ownerActor = runtime.seed.identity.actors[0]!;
@@ -1313,12 +1317,22 @@ describe("LiveCenterPanel", () => {
 
     const everydayTabs = await screen.findAllByRole("tab");
     expect(everydayTabs).toHaveLength(3);
-    expect(screen.getByTestId("live-center-tab-all")).toBeVisible();
     expect(screen.getByTestId("live-center-tab-needs-you")).toBeVisible();
     expect(screen.getByTestId("live-center-tab-live")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-all")).toBeVisible();
     expect(screen.queryByTestId("live-center-tab-unreads")).toBeNull();
     expect(screen.queryByTestId("live-center-tab-schedule")).toBeNull();
     expect(screen.queryByTestId("live-center-live-panels-dock")).toBeNull();
+
+    // Calm Inbox Zero empty state renders solar greeting + 24px avatar with zero clutter buttons.
+    const emptyState = await screen.findByTestId("live-center-empty-state");
+    expect(emptyState).toHaveAttribute("data-inbox-zero", "quiet");
+    expect(within(emptyState).queryAllByRole("button")).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    expect(screen.queryByTestId("live-center-filter-view-unreads")).toBeNull();
+    expect(screen.queryByTestId("live-center-filter-view-schedule")).toBeNull();
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
 
     view.rerender(
       <QueryClientProvider client={queryClient}>
@@ -1345,9 +1359,12 @@ describe("LiveCenterPanel", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findAllByRole("tab")).toHaveLength(5);
-    expect(screen.getByTestId("live-center-tab-unreads")).toBeVisible();
-    expect(screen.getByTestId("live-center-tab-schedule")).toBeVisible();
+    expect(await screen.findAllByRole("tab")).toHaveLength(3);
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    expect(screen.getByTestId("live-center-filter-view-unreads")).toBeVisible();
+    expect(
+      screen.getByTestId("live-center-filter-view-schedule"),
+    ).toBeVisible();
     // LivePanelsDock remains hidden unless tear-off-pinned-cards experimental flag is enabled.
     expect(screen.queryByTestId("live-center-live-panels-dock")).toBeNull();
   });
@@ -1469,5 +1486,180 @@ describe("LiveCenterPanel", () => {
     expect(
       overlayPanel.querySelector("[data-chat-list-toggle-slot]"),
     ).toBeNull();
+  });
+
+  it("omits the quiet Inbox Zero greeting on Live view while Needs you still has pending items", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const room: TeamHubRoomListItem = {
+      created_at: "2026-12-01T00:00:00Z",
+      created_by: ownerActor,
+      id: "room-needs-you",
+      kind: "room",
+      latest_room_seq: 2,
+      name: "Release Ops",
+      read_through_room_seq: 2,
+      tenant_id: tenantId,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              actions: [{ id: "approve", label: "Approve", style: "primary" }],
+              decision_id: "dec-pending-live",
+              decision_owner: ownerActor,
+              kind: "decision_requested",
+              requester: {
+                display_name: "Codex",
+                id: "actor-codex",
+                kind: "agent" as const,
+                tenant_id: tenantId,
+              },
+              status: "pending",
+              summary: "Approve staging deploy?",
+              title: "Approve staging deploy",
+            },
+            created_at: "2026-12-12T11:00:00Z",
+            decision_id: "dec-pending-live",
+            message_id: "msg-dec-live",
+            room_id: room.id,
+            room_kind: "room",
+            room_name: room.name,
+            snoozed: false,
+          },
+        ],
+        due_tracking_items: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[room]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("live-center-decision-dec-pending-live"),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("live-center-tab-live"));
+    const emptyState = await screen.findByTestId("live-center-empty-state");
+    expect(emptyState).not.toHaveAttribute("data-inbox-zero", "quiet");
+    expect(within(emptyState).getByText("No active runs")).toBeVisible();
+    expect(
+      within(emptyState).getByText(
+        "Live Agent runs across your Rooms will appear here while they work.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(emptyState).queryByText(/Nothing waiting on you/i),
+    ).toBeNull();
+  });
+
+  it("keeps the tablist keyboard-reachable via roving tabIndex=0 when Unreads or Schedule view is active", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("live-center-tab-all");
+
+    for (const viewId of ["unreads", "schedule"] as const) {
+      fireEvent.click(screen.getByTestId("live-center-filter-button"));
+      fireEvent.click(screen.getByTestId(`live-center-filter-view-${viewId}`));
+
+      const tabs = within(
+        screen.getByRole("tablist", { name: "Inbox sections" }),
+      ).getAllByRole("tab");
+      expect(tabs).toHaveLength(3);
+      for (const tab of tabs) {
+        expect(tab).toHaveAttribute("aria-selected", "false");
+      }
+      expect(tabs[0]).toHaveAttribute("tabindex", "0");
+      expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+      expect(tabs[2]).toHaveAttribute("tabindex", "-1");
+
+      tabs[0]!.focus();
+      fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
+      expect(tabs[1]).toHaveFocus();
+      expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    }
   });
 });
