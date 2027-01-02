@@ -396,6 +396,121 @@ describe("resolvePushBase", { timeout: 30_000 }, () => {
     }
   });
 
+  it("retries GitHub HTTP 403 rate-limit responses with bounded backoff and fails closed when exhausted", async () => {
+    const fixture = createRepoFixture([
+      { file: "README.md", content: "v1\n", message: "feat: A" },
+      { file: "docs/note.md", content: "v2\n", message: "docs: B" },
+    ]);
+    try {
+      const [shaA, shaB] = fixture.commits;
+
+      // Recovers after HTTP 403 with Retry-After and HTTP 403 with X-RateLimit-Remaining: 0.
+      const recoverySleeps: number[] = [];
+      let recoveryAttempts = 0;
+      const recovered = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaA,
+        fetchImpl: async () => {
+          recoveryAttempts += 1;
+          if (recoveryAttempts === 1) {
+            return new Response("secondary rate limit", {
+              status: 403,
+              headers: { "Retry-After": "2" },
+            });
+          }
+          if (recoveryAttempts === 2) {
+            return new Response("primary rate limit", {
+              status: 403,
+              headers: { "X-RateLimit-Remaining": "0" },
+            });
+          }
+          return jsonResponse({
+            workflow_runs: [{ id: 10, head_sha: shaA, conclusion: "success" }],
+          });
+        },
+        git: fixture.git,
+        headSha: shaB,
+        maxRetryDelayMs: 5000,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 250,
+        runId: "11",
+        sleep: async (ms) => {
+          recoverySleeps.push(ms);
+        },
+        token: "test-token",
+      });
+      expect(recovered).toEqual({ mode: "diff", base: shaA });
+      expect(recoveryAttempts).toBe(3);
+      expect(recoverySleeps).toEqual([2000, 500]);
+
+      // Exhausted HTTP 403 secondary rate-limit clamps huge Retry-After and fails closed to mode=all under fallbackAll.
+      const fallbackSleeps: number[] = [];
+      let fallbackAttempts = 0;
+      const fallback = await resolvePushBase({
+        apiUrl: "https://api.github.test",
+        before: shaA,
+        fallbackAll: true,
+        fetchImpl: async () => {
+          fallbackAttempts += 1;
+          return new Response("secondary rate limit", {
+            status: 403,
+            headers: { "Retry-After": "120" },
+          });
+        },
+        git: fixture.git,
+        headSha: shaB,
+        maxRetryDelayMs: 4000,
+        refName: "main",
+        repo: "oldwinter/linger",
+        retryDelayMs: 250,
+        runId: "11",
+        sleep: async (ms) => {
+          fallbackSleeps.push(ms);
+        },
+        token: "test-token",
+      });
+      expect(fallback).toMatchObject({
+        mode: "all",
+        base: shaA,
+        fallbackReason: expect.stringContaining("HTTP 403"),
+      });
+      expect(fallbackAttempts).toBe(3);
+      expect(fallbackSleeps).toEqual([4000, 4000]);
+
+      // Exhausted HTTP 403 rate-limit without fallbackAll rejects after bounded retries.
+      let strictAttempts = 0;
+      await expect(
+        resolvePushBase({
+          apiUrl: "https://api.github.test",
+          before: shaA,
+          fetchImpl: async () => {
+            strictAttempts += 1;
+            return new Response("primary rate limit", {
+              status: 403,
+              headers: { "X-RateLimit-Remaining": "0" },
+            });
+          },
+          git: fixture.git,
+          headSha: shaB,
+          refName: "main",
+          repo: "oldwinter/linger",
+          retryDelayMs: 0,
+          runId: "11",
+          token: "test-token",
+        }),
+      ).rejects.toThrow("HTTP 403");
+      expect(strictAttempts).toBe(3);
+    } finally {
+      rmSync(fixture.root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+    }
+  });
+
   it("returns mode=all with base=HEAD when before has no ancestor, and preserves before when no prior ancestor success exists", async () => {
     const fixture = createRepoFixture([
       { file: "README.md", content: "v1\n", message: "feat: A" },

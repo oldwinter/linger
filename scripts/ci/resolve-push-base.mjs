@@ -7,6 +7,46 @@ import { pathToFileURL } from "node:url";
 
 export const ZERO_SHA = "0000000000000000000000000000000000000000";
 export const SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const DEFAULT_MAX_RETRY_DELAY_MS = 15_000;
+
+function isRetryableHttpResponse(response) {
+  if (response.status >= 500 || response.status === 429) {
+    return true;
+  }
+  if (response.status !== 403) {
+    return false;
+  }
+  const retryAfter = response.headers?.get?.("retry-after")?.trim();
+  if (retryAfter) {
+    return true;
+  }
+  const remaining = response.headers?.get?.("x-ratelimit-remaining")?.trim();
+  return remaining === "0";
+}
+
+function computeRetryDelayMs(response, attempt, retryDelayMs, maxRetryDelayMs) {
+  if (retryDelayMs <= 0) {
+    return 0;
+  }
+  const backoffMs = retryDelayMs * attempt;
+  const retryAfter = response.headers?.get?.("retry-after")?.trim();
+  if (!retryAfter) {
+    return Math.min(maxRetryDelayMs, backoffMs);
+  }
+  let headerMs = Number.NaN;
+  if (/^\d+(?:\.\d+)?$/.test(retryAfter)) {
+    headerMs = Math.ceil(Number(retryAfter) * 1000);
+  } else {
+    const parsedDate = Date.parse(retryAfter);
+    if (Number.isFinite(parsedDate)) {
+      headerMs = Math.max(0, parsedDate - Date.now());
+    }
+  }
+  if (!Number.isFinite(headerMs) || headerMs <= 0) {
+    return Math.min(maxRetryDelayMs, backoffMs);
+  }
+  return Math.min(maxRetryDelayMs, Math.max(backoffMs, headerMs));
+}
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -36,6 +76,7 @@ export async function resolvePushBase({
   headSha,
   maxAttempts = 3,
   maxPages = 5,
+  maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
   perPage = 100,
   refName,
   repo,
@@ -121,11 +162,10 @@ export async function resolvePushBase({
         );
       }
 
-      if (
-        (response.status >= 500 || response.status === 429) &&
-        attempt < attempts
-      ) {
-        await sleep(retryDelayMs * attempt);
+      if (isRetryableHttpResponse(response) && attempt < attempts) {
+        await sleep(
+          computeRetryDelayMs(response, attempt, retryDelayMs, maxRetryDelayMs),
+        );
         continue;
       }
       break;

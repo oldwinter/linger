@@ -1188,6 +1188,25 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       "${{ steps.filter.outputs.formal }}",
     );
 
+    // repository-gate depends on changes and must fail closed as its very first
+    // step if the path filter did not succeed, preventing a green required check
+    // from bypassing downstream app gates or dropping cumulative main diff base.
+    const repoGate = ci.jobs?.["repository-gate"];
+    expect(repoGate?.needs).toBe("changes");
+    expect(String(repoGate?.if ?? "")).toContain("!cancelled()");
+    expect(String(repoGate?.if ?? "")).toContain("draft != true");
+    const repoGateFailClosedStep = repoGate?.steps?.[0];
+    expect(repoGateFailClosedStep?.name).toBe(
+      "Fail when the path filter failed",
+    );
+    expect(repoGateFailClosedStep?.if).toBe(
+      "needs.changes.result != 'success'",
+    );
+    expect(repoGateFailClosedStep?.env?.CHANGES_RESULT).toBe(
+      "${{ needs.changes.result }}",
+    );
+    expect(String(repoGateFailClosedStep?.run ?? "")).toContain("exit 1");
+
     // Lightweight / backend / gate ci.yml jobs stay on CI_LINUX_RUNNER.
     for (const jobId of [
       "node_services_static",
