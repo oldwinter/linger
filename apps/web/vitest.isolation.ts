@@ -7,6 +7,22 @@ import { join } from "node:path";
 // means a new mocking file can never land in a shared project by omission.
 const MODULE_MOCK_PATTERN = /\bvi\.(mock|doMock|resetModules)\(/;
 
+// motion-dom keeps module-level singletons that cannot be reset cleanly inside
+// a shared jsdom worker (`isolate: false`): mounting full `motion.*` / `domMax`
+// attaches a permanent DocumentProjectionNode window `"resize"` listener whose
+// 250 ms keepAlive delay can leave `runNextFrame` wedged at teardown, and
+// `render-step.mjs` lacks try/finally around throwing step callbacks. Isolate
+// tests that touch MotionGlobalConfig (including real non-reduced-motion
+// animation assertions) or motion-dom / full-motion / frame / delay APIs so
+// neither poisoners leak nor real-animation tests share a wedged frame loop.
+const MOTION_GLOBAL_CONFIG_PATTERN = /\bMotionGlobalConfig\b/;
+const MOTION_DOM_IMPORT_PATTERN =
+  /\b(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["'](?:motion-dom|framer-motion)(?:\/[^"']*)?["']/;
+const MOTION_PACKAGE_IMPORT_PATTERN =
+  /\b(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["']motion(?:\/[^"']*)?["']/;
+const MOTION_SINGLETON_API_PATTERN =
+  /\b(?:domMax|animateLayout|DocumentProjectionNode|HTMLProjectionNode|cancelFrame|frameData|frameSteps|delayInSeconds)\b|\bmotion\.[a-zA-Z_$]|\bframe\.(?:setup|read|resolveKeyframes|update|preRender|render|postRender)\b|\bdelay\s*\(|\b(?:import|const|let|var)\s*\{[^}]*\b(?:motion|frame|delay)\b/;
+
 // Vitest only reuses a non-isolated worker when consecutive tasks match on
 // project, environment name, and environment options. Grouping files by their
 // declared @vitest-environment pragma (and isolating custom environment
@@ -16,6 +32,19 @@ const ENV_OPTIONS_PRAGMA_PATTERN = /^\s*\/\/\s*@vitest-environment-options\b/m;
 
 export function usesModuleMocks(source: string): boolean {
   return MODULE_MOCK_PATTERN.test(source);
+}
+
+export function usesMotionSingletonState(source: string): boolean {
+  if (
+    MOTION_GLOBAL_CONFIG_PATTERN.test(source) ||
+    MOTION_DOM_IMPORT_PATTERN.test(source)
+  ) {
+    return true;
+  }
+  return (
+    MOTION_PACKAGE_IMPORT_PATTERN.test(source) &&
+    MOTION_SINGLETON_API_PATTERN.test(source)
+  );
 }
 
 export interface TestFilePartition {
@@ -46,7 +75,9 @@ export function partitionWebTestFiles(root: string): WebTestPartitions {
     const environment =
       pragmaMatch?.[1] ?? (file.endsWith(".tsx") ? "jsdom" : "node");
     const isolated =
-      usesModuleMocks(source) || ENV_OPTIONS_PRAGMA_PATTERN.test(header);
+      usesModuleMocks(source) ||
+      usesMotionSingletonState(source) ||
+      ENV_OPTIONS_PRAGMA_PATTERN.test(header);
     const bucket = environment === "jsdom" ? jsdom : node;
     (isolated ? bucket.isolated : bucket.shared).push(file);
   }
