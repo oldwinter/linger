@@ -120,6 +120,11 @@ describe("isBacktickCheckedDoc", () => {
     expect(
       isBacktickCheckedDoc(".agents/skills/linger-perf-audit/SKILL.md"),
     ).toBe(true);
+    expect(
+      isBacktickCheckedDoc(
+        ".agents/skills/linger-perf-audit/references/ci-and-benchmarks.md",
+      ),
+    ).toBe(true);
     expect(isBacktickCheckedDoc("README.md")).toBe(false);
     expect(isBacktickCheckedDoc("docs/manual/01-quickstart.md")).toBe(false);
   });
@@ -172,14 +177,30 @@ describe("findBrokenBacktickPaths", () => {
     expect(checkBackticks(markdown)).toEqual([]);
   });
 
-  it("resolves ./ paths relative to a preceding cd directory in inline commands", () => {
+  it("resolves paths with and without ./ relative to a preceding cd directory in inline commands", () => {
     expect(
       checkBackticks(
-        "Run `cd apps/desktop && node ./scripts/build-daemon.mjs` and `cd apps/desktop && node ./scripts/missing.mjs`.",
+        "Run `cd apps/desktop && node ./scripts/build-daemon.mjs`, `cd apps/desktop && node scripts/build-daemon.mjs --all`, and `cd apps/desktop && node ./scripts/missing.mjs`.",
       ),
     ).toEqual(["scripts/missing.mjs"]);
     expect(
+      checkBackticks(
+        "Run `cd apps/desktop && node scripts/missing-no-dot.mjs --all`.",
+      ),
+    ).toEqual(["scripts/missing-no-dot.mjs"]);
+    expect(
       checkBackticks("Run `cd apps/nonexistent && node ./scripts/run.mjs`."),
     ).toEqual(["apps/nonexistent", "scripts/run.mjs"]);
+  });
+
+  it("strips single line, line:column, and line-range suffixes and skips trailing ellipsis wildcards", () => {
+    expect(
+      checkBackticks(
+        "Inspect `scripts/ci/check-agent-context-budget.mjs:193`, `scripts/ci/check-agent-context-budget.mjs:193:5`, `scripts/ci/check-agent-context-budget.mjs:193-197`, and `cd apps/desktop && go test ./scripts/missing/...`.",
+      ),
+    ).toEqual([]);
+    expect(
+      checkBackticks("Missing range `scripts/ci/missing.mjs:10-20`."),
+    ).toEqual(["scripts/ci/missing.mjs"]);
   });
 });

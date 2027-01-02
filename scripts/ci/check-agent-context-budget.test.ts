@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,6 +10,10 @@ import {
 } from "./check-agent-context-budget.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+const CLI_PATH = path.join(
+  REPO_ROOT,
+  "scripts/ci/check-agent-context-budget.mjs",
+);
 
 function makeFixtureRepo() {
   const dir = mkdtempSync(path.join(tmpdir(), "linger-context-budget-"));
@@ -90,5 +95,17 @@ describe("check-agent-context-budget", () => {
     const res = checkAgentContextBudget(REPO_ROOT);
     expect(res.violations).toEqual([]);
     expect(res.ok).toBe(true);
+  });
+
+  it("executes the CLI entrypoint cross-platform and prints budget metrics", () => {
+    const run = spawnSync(process.execPath, [CLI_PATH], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    expect(run.stderr).toBe("");
+    expect(run.stdout).toMatch(
+      /^Agent context budget OK: root AGENTS\.md=\d+B, nested\(\d+\)=\d+B \(max \d+B\), skills\(\d+\) desc=\d+B \(max \d+B\), scoped rules=\d+\.\r?\n$/,
+    );
   });
 });

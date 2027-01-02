@@ -128,6 +128,9 @@ describe("check-root-cleanliness pure evaluators", () => {
     });
     expect(() => parseArgs(["--bogus"])).toThrow(/Unknown argument/);
     expect(() => parseArgs(["--base"])).toThrow(/requires a value/);
+    expect(() => parseArgs(["--head", "HEAD"])).toThrow(
+      /--head requires --base/,
+    );
   });
 });
 
@@ -234,5 +237,37 @@ describe("check-root-cleanliness git integration", () => {
     };
     expect(parsed.ok).toBe(true);
     expect(parsed.violations).toEqual([]);
+  });
+
+  it("rejects --head without --base and fails closed without stack traces on invalid git refs", () => {
+    expect(() =>
+      checkRootCleanliness({ rootDir: REPO_ROOT, head: "HEAD" }),
+    ).toThrow(/head requires base/);
+
+    const missingBase = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", REPO_ROOT, "--head", "HEAD"],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    expect(missingBase.status).toBe(2);
+    expect(missingBase.stderr).toContain("--head requires --base");
+    expect(missingBase.stdout).toBe("");
+
+    const badRef = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "--root",
+        REPO_ROOT,
+        "--base",
+        "refs/heads/does-not-exist-9f8e7d",
+        "--head",
+        "HEAD",
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    expect(badRef.status).toBe(1);
+    expect(badRef.stderr).toContain("Root cleanliness check error:");
+    expect(badRef.stderr).not.toMatch(/^\s+at\s+/m);
   });
 });

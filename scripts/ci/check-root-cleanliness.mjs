@@ -110,12 +110,22 @@ function topLevelEntryName(filePath) {
 }
 
 function runGit(rootDir, args) {
-  return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
-    cwd: rootDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: GIT_MAX_BUFFER,
-  });
+  try {
+    return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: GIT_MAX_BUFFER,
+    });
+  } catch (error) {
+    const stderr =
+      error && typeof error === "object" && "stderr" in error
+        ? String(error.stderr ?? "").trim()
+        : "";
+    const detail =
+      stderr || (error instanceof Error ? error.message : String(error));
+    throw new Error(`git ${args[0] ?? ""} failed: ${detail}`, { cause: error });
+  }
 }
 
 function splitNulRecords(raw) {
@@ -305,6 +315,9 @@ export function checkRootCleanliness({
   blockedExtensions = BLOCKED_PR_MEDIA_EXTENSIONS,
   includeUntracked = !head,
 } = {}) {
+  if (head && !base) {
+    throw new Error("head requires base to check PR media additions");
+  }
   const resolvedRoot = path.resolve(rootDir);
   const rootEntries = head
     ? listTrackedRootEntriesAtCommit(resolvedRoot, head)
@@ -358,7 +371,9 @@ export function parseArgs(argv) {
     const arg = argv[i];
     const nextValue = () => {
       i += 1;
-      if (i >= argv.length) throw new Error(`${arg} requires a value`);
+      if (i >= argv.length || !argv[i].trim()) {
+        throw new Error(`${arg} requires a value`);
+      }
       return argv[i];
     };
     if (arg === "--root") options.rootDir = nextValue();
@@ -367,6 +382,9 @@ export function parseArgs(argv) {
     else if (arg === "--json") options.json = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (!options.help && options.head && !options.base) {
+    throw new Error("--head requires --base to check PR media additions");
   }
   return options;
 }
@@ -388,25 +406,31 @@ function main() {
     process.stdout.write(USAGE);
     return;
   }
-  const result = checkRootCleanliness({
-    rootDir: options.rootDir ?? resolveDefaultRepoRoot(),
-    base: options.base,
-    head: options.head,
-  });
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } else if (!result.ok) {
-    process.stderr.write(
-      "Root cleanliness check failed:\n" +
-        result.violations.map((v) => `  - ${v}`).join("\n") +
-        "\n",
-    );
-  } else {
-    process.stdout.write(
-      `Root cleanliness OK (${result.mode} mode): ${result.checkedRootEntryCount} root entries verified, 0 blocked PR media additions.\n`,
-    );
+  try {
+    const result = checkRootCleanliness({
+      rootDir: options.rootDir ?? resolveDefaultRepoRoot(),
+      base: options.base,
+      head: options.head,
+    });
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (!result.ok) {
+      process.stderr.write(
+        "Root cleanliness check failed:\n" +
+          result.violations.map((v) => `  - ${v}`).join("\n") +
+          "\n",
+      );
+    } else {
+      process.stdout.write(
+        `Root cleanliness OK (${result.mode} mode): ${result.checkedRootEntryCount} root entries verified, 0 blocked PR media additions.\n`,
+      );
+    }
+    if (!result.ok) process.exit(1);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`Root cleanliness check error: ${message}\n`);
+    process.exit(1);
   }
-  if (!result.ok) process.exit(1);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();

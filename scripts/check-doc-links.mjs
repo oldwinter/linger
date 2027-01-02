@@ -72,7 +72,9 @@ export function isBacktickCheckedDoc(file) {
     /^\.claude\/rules\/[^/]+\.md$/.test(normalized) ||
     /^docs\/architecture\/.+\.md$/.test(normalized) ||
     /^docs\/agents-md-refs\/[^/]+\.md$/.test(normalized) ||
-    /^\.agents\/skills\/[^/]+\/SKILL\.md$/.test(normalized)
+    /^\.agents\/skills\/[^/]+\/(?:SKILL\.md|references\/.+\.md)$/.test(
+      normalized,
+    )
   );
 }
 
@@ -184,7 +186,11 @@ export function findBrokenLinks(
 }
 
 function stripSurroundingPunctuation(token) {
-  let value = token.replace(/^['"]+|['",.;:)]+$/g, "");
+  let value = token.replace(/^['"]+|['",;:)]+$/g, "");
+  // Strip a single sentence-ending period without eating `..` or `...`.
+  if (value.endsWith(".") && !value.endsWith("..")) {
+    value = value.slice(0, -1);
+  }
   if (value.startsWith("(") && !value.includes(")")) {
     value = value.slice(1);
   }
@@ -209,7 +215,7 @@ function extractBacktickPathCandidate(token, topLevelDirs, hasCdBase) {
   const normalized = cleanedToken
     .replace(/^\.\//, "")
     .replace(/[#?].*$/, "")
-    .replace(/:\d+(?::\d+)?$/, "")
+    .replace(/:\d+(?:-\d+|:\d+)?$/, "")
     .replace(/\/+$/, "");
   if (!normalized || !normalized.includes("/")) return null;
   const parts = normalized.split("/");
@@ -236,6 +242,9 @@ function resolveBacktickCandidate(
     return false;
   }
   if (exists(path.resolve(root, candidate.normalized))) return true;
+  if (cdDir && exists(path.resolve(root, cdDir, candidate.normalized))) {
+    return true;
+  }
   const docDir = path.posix.dirname(normalizedFile);
   if (
     docDir &&
