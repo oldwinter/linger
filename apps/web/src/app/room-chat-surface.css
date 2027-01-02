@@ -5196,6 +5196,13 @@ button.question-choice:focus-visible {
 
 .room-message-card[data-reading-mode="direct-borderless"]
   .room-message-bubble[data-borderless="true"]
+  .message-row-body
+  > :not(pre):not(table):not(figure):not(.agent-status-card) {
+  max-width: 100%;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
   .message-markdown
   > :not(.agent-status-card) {
   max-width: min(100%, 720px);
