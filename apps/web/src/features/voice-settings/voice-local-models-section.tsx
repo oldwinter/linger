@@ -89,6 +89,7 @@ import {
   formatSpeechSize,
   resolveSelectedSpeechModel,
   speechActionErrorCopy,
+  speechModelErrorCopy,
   speechUnavailableMessages,
   useSteadyModelDownload,
 } from "./voice-speech-copy";
@@ -1065,7 +1066,7 @@ function SpeechModelRow({
           </Button>
         ) : undefined
       }
-      alert={isFailed ? model.error?.message : undefined}
+      alert={isFailed ? speechModelErrorCopy(model.error, t) : undefined}
       attributes={{ "data-speech-model": model.id }}
       checked={isInUse}
       danger={isFailed || isLoadFailed}
@@ -1136,7 +1137,7 @@ function RuntimeFailureCard({
   retrying: boolean;
 }) {
   const t = useT();
-  const detail = model?.error?.message;
+  const detail = speechModelErrorCopy(model?.error, t);
   return (
     <div
       className="rounded-2xl border border-[var(--app-status-danger-border)] bg-card p-5 shadow-xs"
