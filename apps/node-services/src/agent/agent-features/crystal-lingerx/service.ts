@@ -288,7 +288,9 @@ export async function scanSeedsSemantically(
   turn: Occurrence,
   misses: Crystal[],
   provider?: HotEmbeddings,
+  isStopped?: () => boolean,
 ) {
+  if (isStopped?.()) return;
   const active = activeSeeds(misses);
   if (
     !active.length ||
@@ -300,11 +302,11 @@ export async function scanSeedsSemantically(
     turn.excerpt,
     ...active.map((s) => s.name),
   ]);
-  if (!input) return;
+  if (isStopped?.() || !input) return;
   const hits = active.filter((_, i) => cosine(input, vectors[i] ?? []) >= 0.62);
   if (hits.length)
     await store.locked(() => {
-      if (store.config().semanticScanEnabled)
+      if (!isStopped?.() && store.config().semanticScanEnabled)
         attachSeedMatches(
           store,
           hits.map((h) => h.id),
