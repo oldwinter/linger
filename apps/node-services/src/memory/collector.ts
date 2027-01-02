@@ -3,8 +3,10 @@ import path from "node:path";
 import type postgres from "postgres";
 import { isNodeError } from "@linger/service-kit";
 import { memoryDatabase } from "./database.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import {
   fetchTeamHubDocumentVersionContent,
+  TeamHubContentHttpError,
   teamHubContentAccess,
 } from "./teamhub-content.js";
 import { localDateWindow, localTimeZone } from "./date.js";
@@ -113,6 +115,7 @@ export async function collectDaily(
     const messages = await loadRoomMessages(
       sql,
       room.agent_management_id,
+      room.represented_human_actor_id,
       room.room_id,
       startIso,
       endIso,
@@ -258,12 +261,14 @@ export async function loadMemoryRooms(
   }));
 }
 
-async function loadRoomMessages(
+export async function loadRoomMessages(
   sql: postgres.Sql,
   agentManagementId: string,
+  representedHumanActorId: string,
   roomId: string,
   startIso: string,
   endIso: string,
+  contentAccess?: ReturnType<typeof teamHubContentAccess>,
 ): Promise<RoomMessage[]> {
   const rows = await sql<MessageRow[]>`
     SELECT id, room_id, author_actor_id, author_display_name, author_kind,
@@ -277,7 +282,10 @@ async function loadRoomMessages(
   `;
   const attachments = await loadMessageAttachments(
     sql,
+    agentManagementId,
+    representedHumanActorId,
     rows.map((row) => row.id),
+    contentAccess,
   );
   // Use the same (instant, id) order as the checkpoint, including timestamp ties.
   return rows
@@ -295,21 +303,43 @@ async function loadRoomMessages(
     .sort(compareSessionlyMessages);
 }
 
-async function loadMessageAttachments(
+export async function loadMessageAttachments(
   sql: postgres.Sql,
+  agentManagementId: string,
+  representedHumanActorId: string,
   messageIds: readonly string[],
+  contentAccess?: ReturnType<typeof teamHubContentAccess>,
 ): Promise<Map<string, RoomMessage["attachments"]>> {
   const result = new Map<string, RoomMessage["attachments"]>();
   if (messageIds.length === 0) return result;
-  const rows = await sql<MessageAttachmentRow[]>`
-    SELECT message_id, tenant_id, document_version_id, document_id, filename,
-      representation_format, media_type, size_bytes, sha256
-    FROM memory_source.message_attachments
-    WHERE message_id IN ${sql(messageIds)}
-      AND NOT is_recording_transcript
-    ORDER BY message_id, position
-  `;
-  let teamHub: ReturnType<typeof teamHubContentAccess> | undefined;
+  let rows: MessageAttachmentRow[];
+  try {
+    rows = await sql<MessageAttachmentRow[]>`
+      SELECT message_id, tenant_id, document_version_id, document_id, filename,
+        representation_format, media_type, size_bytes, sha256
+      FROM memory_source.subject_message_attachments
+      WHERE agent_management_id = ${agentManagementId}
+        AND represented_human_actor_id = ${representedHumanActorId}
+        AND message_id IN ${sql(messageIds)}
+        AND NOT is_recording_transcript
+      ORDER BY message_id, position
+    `;
+  } catch (error: unknown) {
+    // Fail closed during a rolling upgrade before migration 01065 installs
+    // memory_source.subject_message_attachments rather than falling back to
+    // the unscoped legacy view.
+    if (!isNodeError(error, "42P01")) throw error;
+    memoryLogger().log(
+      "warn",
+      "memory.subject_message_attachments_unavailable",
+      {
+        code: "42P01",
+        message_count: messageIds.length,
+      },
+    );
+    return result;
+  }
+  let teamHub = contentAccess;
   for (const row of rows) {
     if (
       row.representation_format !== "markdown" &&
@@ -328,11 +358,31 @@ async function loadMessageAttachments(
       throw new Error(`Unsupported Memory attachment: ${row.filename}`);
     }
     teamHub ??= teamHubContentAccess();
-    const content = await fetchTeamHubDocumentVersionContent(
-      teamHub,
-      row.tenant_id,
-      row.document_version_id,
-    );
+    let content: Uint8Array;
+    try {
+      content = await fetchTeamHubDocumentVersionContent(
+        teamHub,
+        row.tenant_id,
+        row.document_version_id,
+        1_000_000,
+        undefined,
+        representedHumanActorId,
+      );
+    } catch (error) {
+      if (
+        error instanceof TeamHubContentHttpError &&
+        (error.status === 404 || error.status === 403)
+      ) {
+        writeMemoryLog("memory.attachment_content_skipped", {
+          tenant_id: row.tenant_id,
+          message_id: row.message_id,
+          document_id: row.document_id,
+          status: error.status,
+        });
+        continue;
+      }
+      throw error;
+    }
     if (
       content.byteLength !== sizeBytes ||
       crypto.createHash("sha256").update(content).digest("hex") !== row.sha256

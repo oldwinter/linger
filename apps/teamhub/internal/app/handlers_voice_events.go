@@ -77,6 +77,15 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 		return
 	}
 	defer writer.Close()
+	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
+	defer expiry.Stop()
+	if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
+		return
+	}
+	var streamsDoneCh <-chan struct{}
+	if a.streamsDone != nil {
+		streamsDoneCh = a.streamsDone.Done()
+	}
 	write := func(name, id string, value any) bool {
 		return writer.writeEvent(name, id, value)
 	}
@@ -132,7 +141,7 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 			select {
 			case <-c.Request.Context().Done():
 				return false
-			case <-a.streamsDone.Done():
+			case <-streamsDoneCh:
 				return false
 			default:
 			}
@@ -168,16 +177,18 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 	// collapse into one latest snapshot without blocking the ASR write path.
 	coalesce := time.NewTicker(100 * time.Millisecond)
 	defer coalesce.Stop()
-	heartbeat := time.NewTicker(min(a.cfg.SSEHeartbeatInterval, 5*time.Second))
+	heartbeatInterval := a.cfg.SSEHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 5 * time.Second
+	}
+	heartbeat := time.NewTicker(min(heartbeatInterval, 5*time.Second))
 	defer heartbeat.Stop()
-	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
-	defer expiry.Stop()
 	eventsDirty, partialDirty := false, false
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
-		case <-a.streamsDone.Done():
+		case <-streamsDoneCh:
 			return
 		case <-subscription.Done():
 			return
@@ -204,7 +215,7 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 			// Revalidate the login session and membership, and recover
 			// notifications missed during a listener outage: the snapshot
 			// sends only what changed, the partial only when it moved.
-			if !a.ensureStreamSession(c, writer, principal.Token) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
 			partialAt, stateErr := a.voice.VoiceStreamState(c.Request.Context(), store.GetVoiceStreamStateParams{
@@ -228,14 +239,20 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 				return
 			}
 		case ev, ok := <-tokenRevokedCh:
+			if !ok {
+				tokenRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}
 		case ev, ok := <-accountRevokedCh:
+			if !ok {
+				accountRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}

@@ -298,4 +298,81 @@ describe("useChannelRuntimeStatusMap desktop iMessage IPC guards", () => {
       "connected:connected",
     );
   });
+
+  it("discards stale out-of-order getStatus() after onStatus(signed_out) across hook and Room header (no split-brain)", async () => {
+    const pendingResolvers: Array<(value: unknown) => void> = [];
+    const listeners = new Set<(next: unknown) => void>();
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      imessage: {
+        getStatus: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              pendingResolvers.push(resolve);
+            }),
+        ),
+        onStatus: vi.fn((callback: (next: unknown) => void) => {
+          listeners.add(callback);
+          return () => {
+            listeners.delete(callback);
+          };
+        }),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = { client: { api: {} } } as unknown as TeamHubRuntime;
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <StatusProbe />
+            <ChannelRoomHeaderBreadcrumb
+              channel="imessage"
+              roomName="iMessage"
+              tenantId="ten_1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(pendingResolvers.length).toBeGreaterThanOrEqual(2);
+
+    // Live onStatus pushes signed_out BEFORE earlier getStatus() promises resolve.
+    const signedOut: DesktopIMessageStatus = {
+      ...VALID_CONNECTED_STATUS,
+      bridge: "signed_out",
+      iMessageSignedIn: "no",
+      ready: false,
+    };
+    act(() => {
+      for (const listener of listeners) listener(signedOut);
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "danger:signed_out",
+    );
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveAttribute(
+      "data-channel-header-status",
+      "danger",
+    );
+
+    // Now every stale getStatus() resolves with old connected state -> must be discarded!
+    await act(async () => {
+      while (pendingResolvers.length > 0) {
+        pendingResolvers.shift()!(VALID_CONNECTED_STATUS);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "danger:signed_out",
+    );
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveAttribute(
+      "data-channel-header-status",
+      "danger",
+    );
+  });
 });

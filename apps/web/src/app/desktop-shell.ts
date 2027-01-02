@@ -406,9 +406,17 @@ export function focusDesktopWindow(): void {
   const wake =
     desktop?.window?.showAndFocus ?? desktop?.voiceWindow?.showMainWindow;
   if (typeof wake === "function") {
-    void Promise.resolve(wake()).catch(() => undefined);
+    try {
+      void Promise.resolve(wake()).catch(() => undefined);
+    } catch {
+      // Ignore synchronous preload bridge failures so callers still complete.
+    }
   }
-  window.focus();
+  try {
+    window.focus();
+  } catch {
+    // Ignore focus restrictions from embedded webviews or browsers.
+  }
 }
 
 /** Configurable global desktop shortcuts bridge when running in LingerX Desktop. */

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import type { TeamHubRuntimePresentationEventRecord } from "@/features/teamhub/teamhub-types";
 
-import { projectRuntimeChatPresentation } from "./runtime-presentation-events";
+import { commandFromActivityEntries } from "./runtime-activity-command";
+import { normalizeRuntimePresentationEventRecord } from "./runtime-presentation-events-query";
+import {
+  projectRuntimeChatPresentation,
+  type RuntimeActivityEntry,
+} from "./runtime-presentation-events";
 
 describe("Runtime presentation events", () => {
   it("restores queued status from persisted events and clears it when execution starts", () => {
@@ -850,4 +855,82 @@ it("allocates 6,000 colliding normalized thinking keys in linear amortized O(1) 
     expect(keys[5_999]).toBe("thinking:1#6000");
   }
   expect(elapsedMs).toBeLessThan(200);
+});
+
+it("sanitizes null/object activity content blocks at ingest and guards commandFromActivityEntries (#3760 P1-2)", () => {
+  const presentation = projectRuntimeChatPresentation(
+    [
+      statusRecord("1", "working"),
+      {
+        event: {
+          activity_id: "act-malformed",
+          content: [
+            null,
+            { content: null, format: "code", label: "command" },
+            { content: { bad: 1 }, format: "json", label: { bad: 2 } },
+            { content: "echo healthy", format: "code", label: "command" },
+          ],
+          kind: "command",
+          title: { bad: 3 },
+          type: "activity.started",
+        },
+        event_ordinal: "2",
+        segment_id: "seg-malformed",
+      } as unknown as TeamHubRuntimePresentationEventRecord,
+      {
+        event: {
+          activity_id: "act-malformed",
+          detail: { bad: 4 },
+          type: "activity.updated",
+        },
+        event_ordinal: "3",
+        segment_id: "seg-malformed",
+      } as unknown as TeamHubRuntimePresentationEventRecord,
+      {
+        event: {
+          activity_id: "act-malformed",
+          content: [{ content: null, format: "text", label: "Result" }],
+          outcome: "succeeded",
+          type: "activity.finished",
+        },
+        event_ordinal: "4",
+        segment_id: "seg-malformed",
+      } as unknown as TeamHubRuntimePresentationEventRecord,
+    ].map(normalizeRuntimePresentationEventRecord),
+  );
+
+  const statusItem = presentation.items.find(
+    (item) => item.type === "status" && item.segmentId === "seg-malformed",
+  );
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    const activity = statusItem.activities?.[0];
+    expect(activity?.title).toBe("");
+    expect(activity?.entries).toEqual([
+      {
+        block: { content: "echo healthy", format: "code", label: "command" },
+        type: "content",
+      },
+      { detail: "", type: "progress" },
+    ]);
+    expect(commandFromActivityEntries(activity?.entries)).toBe("echo healthy");
+  }
+
+  // Direct unsanitized entries passed to commandFromActivityEntries must never throw.
+  const rawMalformedEntries = [
+    null,
+    {
+      block: { content: null, format: "code", label: "command" },
+      type: "content",
+    },
+    {
+      block: { content: { bad: 1 }, format: "json", label: { bad: 2 } },
+      type: "content",
+    },
+    {
+      block: { content: "ls -la", format: "code", label: "command" },
+      type: "content",
+    },
+  ] as unknown as RuntimeActivityEntry[];
+  expect(commandFromActivityEntries(rawMalformedEntries)).toBe("ls -la");
 });

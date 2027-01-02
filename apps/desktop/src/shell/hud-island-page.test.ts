@@ -138,6 +138,7 @@ function mountHudIsland(options: MountOptions = {}) {
   expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
 
   document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
   const json = document.createElement("script");
   json.type = "application/json";
   json.id = "linger-messages";
@@ -163,6 +164,9 @@ function mountHudIsland(options: MountOptions = {}) {
     pushState: (snap: HudSnapshot) => stateListener?.(snap),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(hudIslandMessages, nextLang));
+    },
+    pushRawLanguage: (payload: unknown) => {
+      langListener?.(payload as ResolvedPageMessages);
     },
   };
 }
@@ -1554,6 +1558,215 @@ describe("#3672 nested malformed HUD dropTargets and worldRadio hardening", () =
       expect(
         (document.getElementById("radio-card-city") as HTMLElement).hidden,
       ).toBe(false);
+    },
+  );
+});
+
+describe("#3710 BCP-47 and non-empty catalog hardening in hud-island.html", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN partial catalogs, empty catalogs, and malformed entries without degrading HUD labels (%s)",
+    async (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          blockedTerminalsCount: 2,
+        }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const expected =
+        language === "zh-CN"
+          ? {
+              two: zhCN.hudIsland.blockedBadge.replace("{count}", "2"),
+              five: zhCN.hudIsland.blockedBadge.replace("{count}", "5"),
+              expand: zhCN.hudIsland.expandHud,
+              openDrop: zhCN.hudIsland.openDropPanel,
+              hide: zhCN.hudIsland.hideHud,
+              openInLinger: zhCN.hudIsland.openInLinger,
+            }
+          : {
+              two: "2 blocked",
+              five: "5 blocked",
+              expand: "Expand",
+              openDrop: "Drop files",
+              hide: "Hide HUD",
+              openInLinger: "Open in LingerX",
+            };
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expected.two,
+      );
+
+      const badPayloads: unknown[] = [
+        null,
+        undefined,
+        // P1-2: POSIX zh_CN partial catalog
+        {
+          language: "zh_CN",
+          messages: {
+            blockedBadge: ["zh_CN", "{count} blocked"],
+            ambientIdle: ["zh_CN", "Idle"],
+          },
+        },
+        // P1-3: empty and null-proto empty catalogs
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        // Malformed entries
+        { language: otherLanguage, messages: { bogus: 123 } },
+        {
+          language: otherLanguage,
+          messages: { expandHud: ["zh_CN", "Expand"] },
+        },
+      ];
+
+      for (const bad of badPayloads) {
+        expect(() => hud.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(expected.expand);
+      expect(
+        document
+          .getElementById("toggle-expand-btn")
+          ?.getAttribute("aria-label"),
+      ).toBe(expected.expand);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("title"),
+      ).toBe(expected.openDrop);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.openDrop);
+      expect(document.getElementById("hide-btn")?.getAttribute("title")).toBe(
+        expected.hide,
+      );
+      expect(
+        document.getElementById("hide-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.hide);
+      expect(
+        document.querySelector('[data-t="openInLinger"]')?.textContent,
+      ).toBe(expected.openInLinger);
+
+      for (const rawKey of [
+        "expandHud",
+        "openDropPanel",
+        "openInLinger",
+        "hideHud",
+        "blockedBadge",
+      ]) {
+        expect(
+          document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.getElementById("hide-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.querySelector('[data-t="openInLinger"]')?.textContent,
+        ).not.toBe(rawKey);
+      }
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({ state: "ambient", blockedTerminalsCount: 5 }),
+        ),
+      ).not.toThrow();
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expected.five,
+      );
+
+      // Subsequent valid canonicalizable BCP-47 payload still switches cleanly.
+      const validOther = resolvePageMessages(hudIslandMessages, otherLanguage);
+      hud.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "en-US",
+        messages: validOther.messages,
+      });
+      expect(document.documentElement.lang).toBe(
+        otherLanguage === "zh-CN" ? "zh-CN" : "en-US",
+      );
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(otherLanguage === "zh-CN" ? zhCN.hudIsland.expandHud : "Expand");
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.hudIsland.blockedBadge.replace("{count}", "5")
+          : "5 blocked",
+      );
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "rejects sparse, partial, and prototype-key catalogs atomically and recovers on full catalog (%s)",
+    async (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          blockedTerminalsCount: 3,
+        }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const expectedExpand =
+        language === "zh-CN" ? zhCN.hudIsland.expandHud : "Expand";
+      const expectedOpenInLinger =
+        language === "zh-CN" ? zhCN.hudIsland.openInLinger : "Open in LingerX";
+      const validOther = resolvePageMessages(
+        hudIslandMessages,
+        otherLanguage,
+      ).messages;
+      const partialMissingOne = { ...validOther } as Record<string, unknown>;
+      delete partialMissingOne.expandHud;
+      const protoOnly = JSON.parse(
+        `{"__proto__":["${otherLanguage}","x"],"constructor":["${otherLanguage}","x"]}`,
+      ) as Record<string, unknown>;
+      const fullWithProto = JSON.parse(
+        JSON.stringify(validOther).replace(
+          /^\{/u,
+          `{"__proto__":["${otherLanguage}","x"],`,
+        ),
+      ) as Record<string, unknown>;
+
+      for (const badMessages of [
+        { bogusKey: [otherLanguage, "x"] },
+        protoOnly,
+        fullWithProto,
+        partialMissingOne,
+      ]) {
+        expect(() =>
+          hud.pushRawLanguage({
+            language: otherLanguage,
+            messages: badMessages,
+          }),
+        ).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(expectedExpand);
+      expect(
+        document.querySelector('[data-t="openInLinger"]')?.textContent,
+      ).toBe(expectedOpenInLinger);
+
+      hud.pushRawLanguage({ language: otherLanguage, messages: validOther });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(otherLanguage === "zh-CN" ? zhCN.hudIsland.expandHud : "Expand");
+      expect(
+        document.querySelector('[data-t="openInLinger"]')?.textContent,
+      ).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.hudIsland.openInLinger
+          : "Open in LingerX",
+      );
     },
   );
 });

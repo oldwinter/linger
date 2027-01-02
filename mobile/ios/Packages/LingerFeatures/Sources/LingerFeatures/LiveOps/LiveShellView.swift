@@ -31,7 +31,8 @@ public struct LiveShellView: View {
             TownUnderlineTabItem(
                 id: LiveTabKey.needsYou.rawValue,
                 label: TownL10n.string("ios_live_tab_needs_you", language: language),
-                count: needsCount > 0 ? needsCount : nil
+                count: needsCount > 0 ? needsCount : nil,
+                isAttention: true
             ),
             TownUnderlineTabItem(
                 id: LiveTabKey.runs.rawValue,

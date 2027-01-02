@@ -53,7 +53,10 @@ WHERE capture.id = sqlc.arg(capture_session_id)::text
             SELECT 1
             FROM public.enterprise_memberships em
             WHERE em.tenant_id = owner_actor.tenant_id
-              AND em.account_id = owner_actor.account_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
               AND em.status IN ('suspended', 'offboarded')
         )
   )
@@ -108,9 +111,13 @@ WHERE capture.id = sqlc.arg(capture_session_id)::text
                 (
                     coalesce(parent_floor.floor_room_seq, 0) = 0
                     AND coalesce(room_floor.floor_room_seq, 0) = 0
+                    AND parent_floor.updated_at IS NULL
+                    AND room_floor.updated_at IS NULL
                 )
                 OR (
-                    NOT EXISTS (
+                    parent_floor.updated_at IS NULL
+                    AND room_floor.updated_at IS NULL
+                    AND NOT EXISTS (
                         SELECT 1
                         FROM public.room_member_states prior_departure
                         WHERE prior_departure.room_id = membership.room_id
@@ -163,10 +170,50 @@ WHERE capture.id = sqlc.arg(capture_session_id)::text
                                     ORDER BY cap_ev.room_seq ASC
                                     LIMIT 1
                                 ),
-                                capture.created_at >= membership.joined_at
+                                capture.created_at >= GREATEST(
+                                    membership.joined_at,
+                                    COALESCE(parent_floor.updated_at, membership.joined_at),
+                                    COALESCE(room_floor.updated_at, membership.joined_at),
+                                    COALESCE(
+                                        (
+                                            SELECT MAX(rejoin_ev.occurred_at)
+                                            FROM public.room_events rejoin_ev
+                                            WHERE rejoin_ev.room_id = membership.room_id
+                                              AND rejoin_ev.tenant_id = membership.tenant_id
+                                              AND rejoin_ev.resource_id = membership.actor_id
+                                              AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                              AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                              AND (
+                                                  rejoin_ev.event_type <> 'room.participation.changed'::text
+                                                  OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                              )
+                                        ),
+                                        membership.joined_at
+                                    )
+                                )
                             )
                         ELSE
-                            capture.created_at >= membership.joined_at
+                            capture.created_at >= GREATEST(
+                                membership.joined_at,
+                                COALESCE(parent_floor.updated_at, membership.joined_at),
+                                COALESCE(room_floor.updated_at, membership.joined_at),
+                                COALESCE(
+                                    (
+                                        SELECT MAX(rejoin_ev.occurred_at)
+                                        FROM public.room_events rejoin_ev
+                                        WHERE rejoin_ev.room_id = membership.room_id
+                                          AND rejoin_ev.tenant_id = membership.tenant_id
+                                          AND rejoin_ev.resource_id = membership.actor_id
+                                          AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                          AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                          AND (
+                                              rejoin_ev.event_type <> 'room.participation.changed'::text
+                                              OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                          )
+                                    ),
+                                    membership.joined_at
+                                )
+                            )
                     END
                 )
             )
@@ -763,7 +810,10 @@ WHERE capture.id = sqlc.arg(id)::text
             SELECT 1
             FROM public.enterprise_memberships em
             WHERE em.tenant_id = owner_actor.tenant_id
-              AND em.account_id = owner_actor.account_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
               AND em.status IN ('suspended', 'offboarded')
         )
   )
@@ -818,9 +868,13 @@ WHERE capture.id = sqlc.arg(id)::text
                 (
                     coalesce(parent_floor.floor_room_seq, 0) = 0
                     AND coalesce(room_floor.floor_room_seq, 0) = 0
+                    AND parent_floor.updated_at IS NULL
+                    AND room_floor.updated_at IS NULL
                 )
                 OR (
-                    NOT EXISTS (
+                    parent_floor.updated_at IS NULL
+                    AND room_floor.updated_at IS NULL
+                    AND NOT EXISTS (
                         SELECT 1
                         FROM public.room_member_states prior_departure
                         WHERE prior_departure.room_id = membership.room_id
@@ -873,10 +927,50 @@ WHERE capture.id = sqlc.arg(id)::text
                                     ORDER BY cap_ev.room_seq ASC
                                     LIMIT 1
                                 ),
-                                capture.created_at >= membership.joined_at
+                                capture.created_at >= GREATEST(
+                                    membership.joined_at,
+                                    COALESCE(parent_floor.updated_at, membership.joined_at),
+                                    COALESCE(room_floor.updated_at, membership.joined_at),
+                                    COALESCE(
+                                        (
+                                            SELECT MAX(rejoin_ev.occurred_at)
+                                            FROM public.room_events rejoin_ev
+                                            WHERE rejoin_ev.room_id = membership.room_id
+                                              AND rejoin_ev.tenant_id = membership.tenant_id
+                                              AND rejoin_ev.resource_id = membership.actor_id
+                                              AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                              AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                              AND (
+                                                  rejoin_ev.event_type <> 'room.participation.changed'::text
+                                                  OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                              )
+                                        ),
+                                        membership.joined_at
+                                    )
+                                )
                             )
                         ELSE
-                            capture.created_at >= membership.joined_at
+                            capture.created_at >= GREATEST(
+                                membership.joined_at,
+                                COALESCE(parent_floor.updated_at, membership.joined_at),
+                                COALESCE(room_floor.updated_at, membership.joined_at),
+                                COALESCE(
+                                    (
+                                        SELECT MAX(rejoin_ev.occurred_at)
+                                        FROM public.room_events rejoin_ev
+                                        WHERE rejoin_ev.room_id = membership.room_id
+                                          AND rejoin_ev.tenant_id = membership.tenant_id
+                                          AND rejoin_ev.resource_id = membership.actor_id
+                                          AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                          AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                          AND (
+                                              rejoin_ev.event_type <> 'room.participation.changed'::text
+                                              OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                          )
+                                    ),
+                                    membership.joined_at
+                                )
+                            )
                     END
                 )
             )

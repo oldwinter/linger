@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,21 +159,150 @@ func isOfficialAntigravityExecutableName(path string) bool {
 	return base == "agy" || base == "agy.exe"
 }
 
+var (
+	// ErrNotRegularExecutable reports that an executable path refers to a
+	// non-regular object (such as a symlink, directory, FIFO, pipe, or device).
+	ErrNotRegularExecutable = errors.New("executable path is not a regular file")
+	// ErrExecutableModifiedDuringDigest reports that the opened executable file
+	// changed size, modification time, or identity while streaming its digest.
+	ErrExecutableModifiedDuringDigest = errors.New("executable file was modified while computing digest")
+)
+
+// ExecutableDigest captures single-handle streaming SHA-256 metadata for a
+// regular executable file.
+type ExecutableDigest struct {
+	SHA256     string
+	Size       int64
+	Info       os.FileInfo
+	HasShebang bool
+}
+
+// Fingerprint formats the cryptographic SHA-256 digest with a versioned
+// algorithm prefix, or returns "" when SHA256 is empty.
+func (d ExecutableDigest) Fingerprint() string {
+	if d.SHA256 == "" {
+		return ""
+	}
+	return "sha256:" + d.SHA256
+}
+
+// AntigravityExecutableInspection captures single-handle, non-blocking
+// regular-file inspection metadata for an Antigravity executable path.
+type AntigravityExecutableInspection struct {
+	CustomWrapper bool
+	Fingerprint   string
+	Info          os.FileInfo
+	RegularFile   bool
+	NotExist      bool
+}
+
+// DigestRegularExecutable opens path once without following symlinks and
+// without blocking on FIFOs or special devices, validates regular-file type
+// on the opened descriptor, streams a full-file SHA-256 digest in O(1) memory
+// via io.Copy (with no size or mtime shortcut), and re-stats the exact same
+// descriptor after reading to fail closed if the file mutated mid-hash.
+func DigestRegularExecutable(path string) (ExecutableDigest, error) {
+	return digestRegularExecutableWithHook(path, nil)
+}
+
+func digestRegularExecutableWithHook(path string, afterHeaderRead func()) (ExecutableDigest, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ExecutableDigest{}, os.ErrNotExist
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return ExecutableDigest{}, ErrNotRegularExecutable
+	}
+
+	file, beforeInfo, err := openNonBlockingRegularExecutable(trimmed, true)
+	if err != nil {
+		return ExecutableDigest{}, err
+	}
+	defer func() { _ = file.Close() }()
+
+	var header [4]byte
+	n, readErr := io.ReadFull(file, header[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return ExecutableDigest{}, readErr
+	}
+	if afterHeaderRead != nil {
+		afterHeaderRead()
+	}
+
+	hasher := sha256.New()
+	if n > 0 {
+		_, _ = hasher.Write(header[:n])
+	}
+	copied, copyErr := io.Copy(hasher, file)
+	if copyErr != nil {
+		return ExecutableDigest{}, copyErr
+	}
+	totalRead := int64(n) + copied
+
+	afterInfo, statErr := file.Stat()
+	if statErr != nil {
+		return ExecutableDigest{}, statErr
+	}
+	if !afterInfo.Mode().IsRegular() || !os.SameFile(beforeInfo, afterInfo) ||
+		afterInfo.Size() != totalRead || afterInfo.Size() != beforeInfo.Size() ||
+		!afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		return ExecutableDigest{}, ErrExecutableModifiedDuringDigest
+	}
+
+	return ExecutableDigest{
+		SHA256:     hex.EncodeToString(hasher.Sum(nil)),
+		Size:       totalRead,
+		Info:       afterInfo,
+		HasShebang: bytes.HasPrefix(header[:n], []byte("#!")),
+	}, nil
+}
+
+// InspectAntigravityExecutable opens the canonical executable once using a
+// single non-blocking, symlink-refusing regular-file handle and derives both
+// custom-wrapper detection and a full-file cryptographic SHA-256 fingerprint
+// from that exact handle. Non-regular targets (such as symlinks, FIFOs, or
+// directories) and files mutated mid-hash fail closed without blocking.
+func InspectAntigravityExecutable(canonicalPath, overridePath string) AntigravityExecutableInspection {
+	trimmedOverride := strings.TrimSpace(overridePath)
+	executable := strings.TrimSpace(canonicalPath)
+	if executable == "" {
+		executable = trimmedOverride
+	}
+	if executable == "" {
+		return AntigravityExecutableInspection{NotExist: true}
+	}
+	nonOfficialName := trimmedOverride != "" && !isOfficialAntigravityExecutableName(executable)
+
+	digest, err := DigestRegularExecutable(executable)
+	if err != nil {
+		return AntigravityExecutableInspection{
+			CustomWrapper: nonOfficialName,
+			NotExist:      errors.Is(err, os.ErrNotExist),
+		}
+	}
+	return AntigravityExecutableInspection{
+		CustomWrapper: nonOfficialName || digest.HasShebang,
+		Fingerprint:   digest.Fingerprint(),
+		Info:          digest.Info,
+		RegularFile:   true,
+	}
+}
+
 func isAntigravityScriptWrapperFile(path string) bool {
-	file, err := os.Open(path)
+	file, _, err := openNonBlockingRegularExecutable(path, false)
 	if err != nil {
 		return false
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	var header [4]byte
-	n, err := file.Read(header[:])
-	if err != nil || n < 2 {
+	n, err := io.ReadFull(file, header[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return false
 	}
 	// Shebang scripts (`#!`) wrapping `agy` under the same basename are custom
 	// wrappers, whereas compiled native binaries (Mach-O, ELF, PE) are treated
 	// as official `agy` binaries.
-	return strings.HasPrefix(string(header[:n]), "#!")
+	return bytes.HasPrefix(header[:n], []byte("#!"))
 }
 
 // AntigravityPublicIdentity holds strictly non-secret identity metadata

@@ -95,56 +95,11 @@ func extractPosixAppendAssignment(tok string) (name string, val string, ok bool)
 }
 
 // extractPosixArithMutatedVars extracts variable names mutated by arithmetic
-// assignments (`a=1`, `a+=1`, `a++`, `++a`, `a--`, `--a`) in `let` / `((...))`.
+// assignments (`a=1`, `a+=1`, `a[0]=1`, `a++`, `++a`, `a--`, `--a`) in
+// `let` / `((...))` / `$((...))`.
 func extractPosixArithMutatedVars(expr string) []string {
-	var out []string
-	n := len(expr)
-	for i := 0; i < n; i++ {
-		c := expr[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
-			continue
-		}
-		j := i + 1
-		for j < n && isASCIIIdentChar(expr[j]) {
-			j++
-		}
-		name := expr[i:j]
-		prev := i - 1
-		for prev >= 0 && (expr[prev] == ' ' || expr[prev] == '\t') {
-			prev--
-		}
-		preIncDec := prev >= 1 && ((expr[prev] == '+' && expr[prev-1] == '+') || (expr[prev] == '-' && expr[prev-1] == '-'))
-		next := j
-		for next < n && (expr[next] == ' ' || expr[next] == '\t') {
-			next++
-		}
-		mut := preIncDec
-		if !mut && next < n {
-			switch expr[next] {
-			case '=':
-				if next+1 >= n || expr[next+1] != '=' {
-					mut = true
-				}
-			case '+', '-':
-				if next+1 < n && (expr[next+1] == expr[next] || expr[next+1] == '=') {
-					mut = true
-				}
-			case '*', '/', '%', '&', '|', '^':
-				if next+1 < n && expr[next+1] == '=' {
-					mut = true
-				}
-			case '<', '>':
-				if next+2 < n && expr[next+1] == expr[next] && expr[next+2] == '=' {
-					mut = true
-				}
-			}
-		}
-		if mut && isValidPosixVarName(name) {
-			out = append(out, name)
-		}
-		i = j - 1
-	}
-	return out
+	vars, _ := extractPosixArithMutatedVarsDetailed(expr)
+	return vars
 }
 
 // extractPosixVarMutations classifies POSIX segments that mutate variables via
@@ -470,6 +425,11 @@ func decodePosixAnsiCQuoted(raw string, start int) (string, int, bool) {
 			b.WriteByte('\v')
 		case 'e', 'E':
 			b.WriteByte(0x1b)
+		case 'c':
+			if i+1 < len(raw) {
+				i++
+				b.WriteByte(raw[i] & 0x1f)
+			}
 		case 'x':
 			val := byte(0)
 			digits := 0

@@ -154,6 +154,7 @@ export function fetchTeamHubSession(options: {
   fetch?: TeamHubAgentCallbackFetch;
   serviceToken: string;
   signal?: AbortSignal;
+  subjectActorId?: string;
   tenantId: string;
 }): Promise<Response> {
   const url = createTeamHubUrl(options.baseUrl);
@@ -161,6 +162,27 @@ export function fetchTeamHubSession(options: {
   url.pathname =
     `${basePath}/v0/memory/fetch_session/tenants/${segment(options.tenantId)}` +
     `/document-versions/${segment(options.documentVersionId)}`;
+  if (options.subjectActorId) {
+    url.searchParams.set("subject_actor_id", options.subjectActorId);
+  }
+  return getTeamHubResource(url, options);
+}
+
+export function fetchTeamHubEffectiveMeetingTranscript(options: {
+  baseUrl: string;
+  captureSessionId: string;
+  fetch?: TeamHubAgentCallbackFetch;
+  ownerActorId: string;
+  serviceToken: string;
+  signal?: AbortSignal;
+  tenantId: string;
+}): Promise<Response> {
+  const url = createTeamHubUrl(options.baseUrl);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  url.pathname =
+    `${basePath}/v0/memory/fetch_session/tenants/${segment(options.tenantId)}` +
+    `/captures/${segment(options.captureSessionId)}/transcript`;
+  url.searchParams.set("owner_actor_id", options.ownerActorId);
   return getTeamHubResource(url, options);
 }
 

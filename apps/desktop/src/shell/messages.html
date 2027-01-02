@@ -4,8 +4,140 @@ script in front of the page's own, with the messages in a JSON block. -->
   const MESSAGES = JSON.parse(
     document.getElementById("linger-messages").textContent,
   );
+  const FORBIDDEN_CATALOG_KEYS = new Set([
+    "__proto__",
+    "constructor",
+    "prototype",
+  ]);
   const isPlainMessageObject = (value) =>
     Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const hasOwnMessageKey = (object, key) =>
+    object != null &&
+    (typeof object === "object" || typeof object === "function") &&
+    Object.prototype.hasOwnProperty.call(object, key);
+  const REQUIRED_MESSAGE_KEYS =
+    isPlainMessageObject(MESSAGES) && isPlainMessageObject(MESSAGES.messages)
+      ? Object.freeze(
+          Object.keys(MESSAGES.messages).filter(
+            (key) => !FORBIDDEN_CATALOG_KEYS.has(key),
+          ),
+        )
+      : Object.freeze([]);
+  const safeMessageString = (value) => {
+    if (typeof value === "string") return value;
+    if (typeof value === "symbol") return String(value);
+    try {
+      return String(value);
+    } catch {
+      return "";
+    }
+  };
+  const canonicalBcp47Tag = (tag) => {
+    if (typeof tag !== "string") return null;
+    const trimmed = tag.trim();
+    if (trimmed === "") return null;
+    try {
+      const canonical = Intl.getCanonicalLocales(trimmed);
+      return canonical.length > 0 ? canonical[0] : null;
+    } catch {
+      return null;
+    }
+  };
+  const isValidBcp47Tag = (tag) => canonicalBcp47Tag(tag) !== null;
+  const isValidMessageSource = (source) => {
+    if (typeof source === "string") return true;
+    if (!isPlainMessageObject(source)) return false;
+    for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(source, forbidden)) return false;
+    }
+    const keys = Object.keys(source);
+    return (
+      keys.length > 0 && keys.every((key) => typeof source[key] === "string")
+    );
+  };
+  const isValidMessageEntry = (entry) =>
+    Array.isArray(entry) &&
+    entry.length >= 2 &&
+    isValidBcp47Tag(entry[0]) &&
+    isValidMessageSource(entry[1]);
+  const isValidMessageCatalog = (messages) => {
+    if (!isPlainMessageObject(messages)) return false;
+    for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+        return false;
+      }
+    }
+    const keys = Object.keys(messages);
+    if (keys.length === 0) return false;
+    for (const key of keys) {
+      if (
+        FORBIDDEN_CATALOG_KEYS.has(key) ||
+        !isValidMessageEntry(messages[key])
+      ) {
+        return false;
+      }
+    }
+    for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+      if (
+        !Object.prototype.hasOwnProperty.call(messages, requiredKey) ||
+        !Object.prototype.propertyIsEnumerable.call(messages, requiredKey) ||
+        !isValidMessageEntry(messages[requiredKey])
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const cloneMessageCatalog = (messages) => {
+    if (!isPlainMessageObject(messages)) return null;
+    try {
+      for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+          return null;
+        }
+      }
+      const keys = Object.keys(messages);
+      if (keys.length === 0) return null;
+      const clean = Object.create(null);
+      for (const key of keys) {
+        if (FORBIDDEN_CATALOG_KEYS.has(key)) return null;
+        const entry = messages[key];
+        if (!Array.isArray(entry) || entry.length < 2) return null;
+        const language = canonicalBcp47Tag(entry[0]);
+        if (!language) return null;
+        const source = entry[1];
+        if (typeof source === "string") {
+          clean[key] = [language, source];
+        } else if (isPlainMessageObject(source)) {
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+              return null;
+            }
+          }
+          const forms = Object.keys(source);
+          if (forms.length === 0) return null;
+          const pluralClean = Object.create(null);
+          for (const form of forms) {
+            if (FORBIDDEN_CATALOG_KEYS.has(form)) return null;
+            const text = source[form];
+            if (typeof text !== "string") return null;
+            pluralClean[form] = text;
+          }
+          clean[key] = [language, pluralClean];
+        } else {
+          return null;
+        }
+      }
+      for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(clean, requiredKey)) {
+          return null;
+        }
+      }
+      return clean;
+    } catch {
+      return null;
+    }
+  };
   // A message's text in the language it resolved to, its plural form picked
   // by `count`.
   const pickMessage = (name, values) => {
@@ -18,16 +150,26 @@ script in front of the page's own, with the messages in a JSON block. -->
     );
     const entry = hasMessage ? messages[name] : ["en", name];
     const language =
-      Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : "en";
+      (Array.isArray(entry) && canonicalBcp47Tag(entry[0])) || "en";
     const source = Array.isArray(entry) ? entry[1] : "";
+    const countValue = hasOwnMessageKey(values, "count")
+      ? values.count
+      : undefined;
     const text =
       typeof source === "string"
         ? source
-        : source && typeof source === "object"
+        : isPlainMessageObject(source)
           ? (() => {
-              const plural = new Intl.PluralRules(language).select(
-                values.count,
-              );
+              let plural = "other";
+              try {
+                plural = new Intl.PluralRules(language).select(countValue);
+              } catch {
+                try {
+                  plural = new Intl.PluralRules("en").select(countValue);
+                } catch {
+                  plural = "other";
+                }
+              }
               return Object.prototype.hasOwnProperty.call(source, plural)
                 ? source[plural]
                 : Object.prototype.hasOwnProperty.call(source, "other")
@@ -38,17 +180,27 @@ script in front of the page's own, with the messages in a JSON block. -->
     return { language, text: typeof text === "string" ? text : "" };
   };
   // Fills each {name}; numbers are grouped the way the language writes them.
-  const fillMessage = ({ language, text }, values) =>
-    (typeof text === "string" ? text : "").replace(
+  const fillMessage = ({ language, text }, values) => {
+    const safeLanguage = canonicalBcp47Tag(language) || "en";
+    return (typeof text === "string" ? text : "").replace(
       /\{(\w+)\}/gu,
       (placeholder, key) => {
+        if (!hasOwnMessageKey(values, key)) return placeholder;
         const value = values[key];
         if (value === undefined) return placeholder;
-        return typeof value === "number"
-          ? new Intl.NumberFormat(language).format(value)
-          : value;
+        if (typeof value !== "number") return safeMessageString(value);
+        try {
+          return new Intl.NumberFormat(safeLanguage).format(value);
+        } catch {
+          try {
+            return new Intl.NumberFormat("en").format(value);
+          } catch {
+            return String(value);
+          }
+        }
       },
     );
+  };
   const t = (name, values = {}) =>
     fillMessage(pickMessage(name, values), values);
   // The message as nodes, each <name>…</name> span as <span class="name"> so
@@ -72,22 +224,36 @@ script in front of the page's own, with the messages in a JSON block. -->
   };
   // Static text names its message: data-t for the text, data-t-<attribute>
   // for an attribute.
-  const renderStaticMessages = (payload) => {
-    if (
-      isPlainMessageObject(payload) &&
-      typeof payload.language === "string" &&
-      payload.language.trim() !== "" &&
-      isPlainMessageObject(payload.messages)
-    ) {
-      MESSAGES.language = payload.language;
-      MESSAGES.messages = payload.messages;
-      document.documentElement.lang = payload.language;
-    }
+  const applyStaticDomMessages = () => {
     for (const el of document.querySelectorAll("[data-t]"))
       el.textContent = t(el.dataset.t);
     for (const attribute of ["title", "aria-label", "placeholder", "alt"])
       for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
         el.setAttribute(attribute, t(el.getAttribute(`data-t-${attribute}`)));
   };
-  renderStaticMessages();
+  const renderStaticMessages = (payload) => {
+    if (!isPlainMessageObject(payload)) {
+      return false;
+    }
+    let language;
+    let cleanMessages;
+    try {
+      language = canonicalBcp47Tag(payload.language);
+      if (!language || !isValidMessageCatalog(payload.messages)) {
+        return false;
+      }
+      cleanMessages = cloneMessageCatalog(payload.messages);
+    } catch {
+      return false;
+    }
+    if (!cleanMessages) {
+      return false;
+    }
+    MESSAGES.language = language;
+    MESSAGES.messages = cleanMessages;
+    document.documentElement.lang = language;
+    applyStaticDomMessages();
+    return true;
+  };
+  applyStaticDomMessages();
 </script>

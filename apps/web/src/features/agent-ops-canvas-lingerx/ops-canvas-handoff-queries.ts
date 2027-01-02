@@ -1,26 +1,40 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useRef, type RefObject } from "react";
 
 import { needsYouInboxQueryKey } from "@/features/rooms/action-center/use-needs-you-inbox";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
 
 import {
   generateHandoffOperationId,
   normalizeHandoffWire,
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
-import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
+import {
+  extractOpsCanvasError,
+  opsCanvasSnapshotQueryKey,
+} from "./ops-canvas-queries";
+import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   CreateOpsCanvasHandoffWireRequest,
   DeleteOpsCanvasHandoffWireResponse,
+  OpsCanvasActionError,
   OpsCanvasHandoffWire,
   OpsCanvasHandoffWireDecisionRequest,
   OpsCanvasHandoffWireDecisionResponse,
   OpsCanvasHandoffWireMutationResponse,
+  OpsCanvasHandoffWireSendBackRequest,
+  OpsCanvasHandoffWireSendBackResponse,
   OpsCanvasHandoffWireUpdateResponse,
   OpsCanvasSnapshotResponse,
   UpdateOpsCanvasHandoffWireRequest,
 } from "./ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import {
+  generateSendBackOperationId,
+  isActionableReviewOrApprovalRun,
+} from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 function safePendingRuns(
   wire: OpsCanvasHandoffWire | null | undefined,
@@ -70,7 +84,7 @@ function pruneApprovalNodes(
   return next;
 }
 
-function upsertWireInSnapshot(
+export function upsertWireInSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   wire: OpsCanvasHandoffWire | null | undefined,
 ): OpsCanvasSnapshotResponse {
@@ -93,7 +107,7 @@ function upsertWireInSnapshot(
   const activeApprovalIds = new Set<string>();
   for (const w of nextWires) {
     for (const run of safePendingRuns(w)) {
-      if (run.status === "awaiting_approval" && run.approvalRequestId) {
+      if (isActionableReviewOrApprovalRun(run) && run.approvalRequestId) {
         activeApprovalIds.add(`approval:${run.approvalRequestId}`);
       }
     }
@@ -210,7 +224,11 @@ export function useCreateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -265,7 +283,11 @@ export function useUpdateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -428,7 +450,11 @@ export function useApproveOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -482,10 +508,300 @@ export function useRejectOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
     },
   });
+}
+
+export interface HandoffWireSendBackVariables {
+  readonly tenantId: string;
+  readonly wireId: string;
+  readonly body: OpsCanvasHandoffWireSendBackRequest;
+}
+
+export function useSendBackOpsCanvasHandoffWire(defaultTenantId: string) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+
+  return useMutation<
+    OpsCanvasHandoffWireSendBackResponse,
+    unknown,
+    HandoffWireSendBackVariables
+  >({
+    mutationFn: async (variables) => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime is unavailable.");
+      }
+      const targetTenantId = variables.tenantId || defaultTenantId;
+      const sendBackOperationId =
+        variables.body.sendBackOperationId?.trim() ||
+        generateSendBackOperationId();
+      return await teamHubData(
+        runtime.client.api.POST(
+          "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back",
+          {
+            body: {
+              ...variables.body,
+              sendBackOperationId,
+            },
+            params: {
+              header: {
+                "Idempotency-Key": sendBackOperationId,
+              },
+              path: {
+                tenantId: targetTenantId,
+                wireId: variables.wireId,
+              },
+            },
+          },
+        ),
+      );
+    },
+    onSettled: (_data, _error, variables) => {
+      const targetTenantId = variables.tenantId || defaultTenantId;
+      void Promise.all([
+        queryClient.invalidateQueries({
+          exact: true,
+          queryKey: opsCanvasSnapshotQueryKey(targetTenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: needsYouInboxQueryKey(targetTenantId),
+        }),
+      ]);
+    },
+    onSuccess: (res, variables) => {
+      const targetTenantId = variables.tenantId || defaultTenantId;
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(targetTenantId),
+        (current) =>
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
+            ? upsertWireInSnapshot(current, res.wire)
+            : current,
+      );
+    },
+  });
+}
+
+export interface HandoffDecisionSessionTarget {
+  readonly wireId: string;
+  readonly operationId: string;
+}
+
+export interface HandoffSendBackInput {
+  readonly feedback: string;
+  readonly reason?: string;
+  readonly sendBackOperationId: string;
+}
+
+export interface UseOpsCanvasHandoffDecisionHandlersOptions {
+  readonly tenantId: string;
+  readonly readOnly: boolean;
+  readonly sessionTarget: HandoffDecisionSessionTarget | null;
+  readonly mountedRef: RefObject<boolean>;
+  readonly activeTenantRef: RefObject<string>;
+  readonly onSetError: (error: OpsCanvasActionError | null) => void;
+  readonly onCloseApproval: () => void;
+  readonly onStatusNotice: (notice: string) => void;
+}
+
+/**
+ * Coordinates approve / reject / send-back handoff run mutations behind a
+ * single in-flight latch and tenant-staleness guard.
+ */
+export function useOpsCanvasHandoffDecisionHandlers({
+  activeTenantRef,
+  mountedRef,
+  onCloseApproval,
+  onSetError,
+  onStatusNotice,
+  readOnly,
+  sessionTarget,
+  tenantId,
+}: UseOpsCanvasHandoffDecisionHandlersOptions) {
+  const t = useT();
+  const approveHandoffMutation = useApproveOpsCanvasHandoffWire(tenantId);
+  const rejectHandoffMutation = useRejectOpsCanvasHandoffWire(tenantId);
+  const sendBackHandoffMutation = useSendBackOpsCanvasHandoffWire(tenantId);
+  const decisionWireInFlightRef = useRef(false);
+
+  const handleApproveHandoffRun = useCallback(
+    (reason?: string) => {
+      if (readOnly || !sessionTarget || decisionWireInFlightRef.current) return;
+      decisionWireInFlightRef.current = true;
+      const { operationId, wireId } = sessionTarget;
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      onSetError(null);
+      approveHandoffMutation.mutate(
+        {
+          body: {
+            operationId,
+            ...(reason ? { reason } : {}),
+          },
+          tenantId: requestedTenantId,
+          wireId,
+        },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            onSetError(extractOpsCanvasError(err));
+          },
+          onSettled: () => {
+            decisionWireInFlightRef.current = false;
+          },
+          onSuccess: () => {
+            if (!isStillCurrent()) return;
+            onCloseApproval();
+            onStatusNotice(t(m.handoffNoticeApproved));
+          },
+        },
+      );
+    },
+    [
+      activeTenantRef,
+      approveHandoffMutation,
+      mountedRef,
+      onCloseApproval,
+      onSetError,
+      onStatusNotice,
+      readOnly,
+      sessionTarget,
+      t,
+      tenantId,
+    ],
+  );
+
+  const handleRejectHandoffRun = useCallback(
+    (reason?: string) => {
+      if (readOnly || !sessionTarget || decisionWireInFlightRef.current) return;
+      decisionWireInFlightRef.current = true;
+      const { operationId, wireId } = sessionTarget;
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      onSetError(null);
+      rejectHandoffMutation.mutate(
+        {
+          body: {
+            operationId,
+            ...(reason ? { reason } : {}),
+          },
+          tenantId: requestedTenantId,
+          wireId,
+        },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            onSetError(extractOpsCanvasError(err));
+          },
+          onSettled: () => {
+            decisionWireInFlightRef.current = false;
+          },
+          onSuccess: () => {
+            if (!isStillCurrent()) return;
+            onCloseApproval();
+            onStatusNotice(t(m.handoffNoticeRejected));
+          },
+        },
+      );
+    },
+    [
+      activeTenantRef,
+      mountedRef,
+      onCloseApproval,
+      onSetError,
+      onStatusNotice,
+      readOnly,
+      rejectHandoffMutation,
+      sessionTarget,
+      t,
+      tenantId,
+    ],
+  );
+
+  const handleSendBackHandoffRun = useCallback(
+    (input: HandoffSendBackInput, onSent?: () => void) => {
+      if (readOnly || !sessionTarget || decisionWireInFlightRef.current) return;
+      decisionWireInFlightRef.current = true;
+      const { operationId, wireId } = sessionTarget;
+      const requestedTenantId = tenantId;
+      const isStillCurrent = () =>
+        mountedRef.current && activeTenantRef.current === requestedTenantId;
+      onSetError(null);
+      sendBackHandoffMutation.mutate(
+        {
+          body: {
+            feedback: input.feedback,
+            operationId,
+            ...(input.reason ? { reason: input.reason } : {}),
+            sendBackOperationId: input.sendBackOperationId,
+          },
+          tenantId: requestedTenantId,
+          wireId,
+        },
+        {
+          onError: (err) => {
+            if (!isStillCurrent()) return;
+            onSetError(extractOpsCanvasError(err));
+          },
+          onSettled: () => {
+            decisionWireInFlightRef.current = false;
+          },
+          onSuccess: (res) => {
+            if (!isStillCurrent()) return;
+            if (
+              !res ||
+              typeof res !== "object" ||
+              typeof res.sendBackCount !== "number" ||
+              !Number.isFinite(res.sendBackCount) ||
+              typeof res.sendBackLimit !== "number" ||
+              !Number.isFinite(res.sendBackLimit)
+            ) {
+              onSetError({ code: "OPS_CANVAS_UNAVAILABLE" });
+              return;
+            }
+            onSent?.();
+            onStatusNotice(
+              t(p3.sendBackNoticeSuccess, {
+                count: res.sendBackCount,
+                limit: res.sendBackLimit,
+              }),
+            );
+          },
+        },
+      );
+    },
+    [
+      activeTenantRef,
+      mountedRef,
+      onSetError,
+      onStatusNotice,
+      readOnly,
+      sendBackHandoffMutation,
+      sessionTarget,
+      t,
+      tenantId,
+    ],
+  );
+
+  return {
+    approving: approveHandoffMutation.isPending,
+    handleApproveHandoffRun,
+    handleRejectHandoffRun,
+    handleSendBackHandoffRun,
+    rejecting: rejectHandoffMutation.isPending,
+    sendingBack: sendBackHandoffMutation.isPending,
+  };
 }

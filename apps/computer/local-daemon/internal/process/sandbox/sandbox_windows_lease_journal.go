@@ -414,7 +414,11 @@ func restoreJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windowsAC
 }
 
 func deriveWindowsSealedSDDLsFromHandle(handle windows.Handle, isDir bool) (readOnlySDDL, parentPinSDDL string, err error) {
-	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
 	if err != nil {
 		return "", "", err
 	}
@@ -428,12 +432,16 @@ func deriveWindowsSealedSDDLsFromHandle(handle windows.Handle, isDir bool) (read
 	if dacl == nil {
 		return "", "", errNilWindowsDACL
 	}
-	readOnlySDDL, err = buildReadOnlySealedSDDL(dacl, isDir)
+	preserveCallerWriteDAC, err := shouldPreserveCallerWriteDAC(sd, dacl)
+	if err != nil {
+		return "", "", fmt.Errorf("check windows owner: %w", err)
+	}
+	readOnlySDDL, err = buildReadOnlySealedSDDL(dacl, isDir, preserveCallerWriteDAC)
 	if err != nil {
 		return "", "", fmt.Errorf("build read-only DACL: %w", err)
 	}
 	if isDir {
-		parentPinSDDL, err = buildParentPinSealedSDDL(dacl)
+		parentPinSDDL, err = buildParentPinSealedSDDL(dacl, preserveCallerWriteDAC)
 		if err != nil {
 			return "", "", fmt.Errorf("build parent-pin DACL: %w", err)
 		}
@@ -610,7 +618,7 @@ func verifyHandleMatchesBaseline(handle windows.Handle, isDir bool, origSDDL str
 		return fmt.Errorf("protection bit changed (got protected=%v, want %v)", curProtected, wasProtected)
 	}
 	if wasProtected {
-		if sd.String() != origSDDL {
+		if extractWindowsSDDLDACLSection(sd.String()) != extractWindowsSDDLDACLSection(origSDDL) {
 			return errors.New("protected DACL differs from baseline")
 		}
 		return nil

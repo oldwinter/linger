@@ -4,6 +4,12 @@ import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  localSkillsScanQueryOptions,
+  skillManifestsQueryOptions,
+  useRoomLocalSkillOptions,
+} from "@/features/skills/skills-queries";
+import { createLocalModelMetricsResolver } from "./local-model-message-metrics";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubMessage,
@@ -12,6 +18,10 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
+import {
+  tenantAgentsQueryOptions,
+  tenantRoomsQueryOptions,
+} from "../bootstrap-queries";
 import * as roomDrafts from "../room-drafts";
 import {
   clearRoomDrafts,
@@ -118,6 +128,220 @@ describe("useRoomComposerOptions", () => {
         structured: true,
       },
     ]);
+  });
+
+  it("normalizes [null, { bad: 1 }, []] skill-manifests at skillManifestsQueryOptions and guards useRoomComposerOptions (#3688 P1-7)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+      items: [
+        null,
+        { bad: 1 },
+        [],
+        {
+          description: "Healthy skill",
+          manifest_version: "1.0.0",
+          name: "healthy",
+          skill_id: "skill-healthy",
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = testQueryClient();
+    const fetched = await queryClient.fetchQuery(
+      skillManifestsQueryOptions(runtime.client, runtime.seed.tenant.id),
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0]?.skill_id).toBe("skill-healthy");
+
+    const { result } = renderHook(() =>
+      useRoomComposerOptions(
+        [],
+        [],
+        [],
+        [null, { bad: 1 }, []] as never,
+        [],
+        "tenant-1",
+      ),
+    );
+    expect(result.current.skillOptions).toEqual([]);
+  });
+
+  it("guards malformed skill_bindings, skill-scans candidate.name, and agent.runtime:null without crashing Room Chat (#3760 P1-1)", async () => {
+    const owner = {
+      display_name: "Owner",
+      id: "actor-owner",
+      kind: "human" as const,
+      tenant_id: "tenant-1",
+    };
+    const agentActor = {
+      display_name: "Pi Agent",
+      id: "agent-pi",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    const members: TeamHubRoomMember[] = [
+      {
+        actor: agentActor,
+        added_by: owner,
+        joined_at: "2026-12-08T00:00:00Z",
+        role: "member",
+        room_id: "room-1",
+        updated_at: "2026-12-08T00:00:00Z",
+      },
+    ];
+    const malformedAgents = [
+      {
+        actor: agentActor,
+        agent_management_id: "am-1",
+        created_by: owner,
+        runtime: null,
+        skill_bindings: [
+          {
+            manifest_version: "1.0.0",
+            name: { toString: null },
+            skill_id: "skill_bad",
+          },
+          {
+            description: { bad: 1 },
+            manifest_version: "1.0.0",
+            name: "safe-skill",
+            skill_id: "skill_safe",
+          },
+        ],
+      },
+    ] as unknown as TeamHubTenantAgent[];
+
+    const { result: composerResult } = renderHook(() =>
+      useRoomComposerOptions([], malformedAgents, members, [], [], "tenant-1"),
+    );
+    expect(composerResult.current.skillOptions).toHaveLength(1);
+    expect(composerResult.current.skillOptions[0]?.name).toBe("safe-skill");
+    expect(composerResult.current.skillOptions[0]?.description).toBeUndefined();
+
+    // agent.runtime: null owned by currentActorId must not throw in local-model-message-metrics
+    const resolver = createLocalModelMetricsResolver({
+      agents: malformedAgents,
+      computers: [],
+      currentActorId: owner.id,
+    });
+    expect(
+      resolver({
+        attachments: [],
+        author: agentActor,
+        created_at: "2026-12-08T00:00:00Z",
+        id: "msg-1",
+        message_kind: "conversation",
+        raw_message: "hi",
+        room_id: "room-1",
+        segments: [{ content: "hi", type: "text" }],
+        tenant_id: "tenant-1",
+      }),
+    ).toBeUndefined();
+
+    // POST .../skill-scans returning non-string candidate.name must not crash query or hook
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      () => ({
+        items: [
+          null,
+          { name: { bad: 1 }, native_enabled: true },
+          {
+            candidate_ref: "ref-good",
+            description: "Healthy local skill",
+            name: "good-local",
+            native_enabled: true,
+          },
+        ],
+      }),
+    );
+
+    const queryClient = testQueryClient();
+    const scanData = await queryClient.fetchQuery(
+      localSkillsScanQueryOptions(
+        runtime.client,
+        "tenant-1",
+        "comp-1",
+        "codex",
+      ),
+    );
+    expect(scanData.items.map((item) => item.name)).toEqual(["good-local"]);
+
+    const localAgent = {
+      actor: agentActor,
+      runtime: {
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "codex",
+          type: "local",
+        },
+      },
+      skill_bindings: [
+        { manifest_version: "1.0.0", name: { toString: null }, skill_id: "s1" },
+      ],
+    } as unknown as TeamHubTenantAgent;
+    const computers = [
+      { computer_id: "comp-1", status: "online" },
+    ] as unknown as Parameters<typeof useRoomLocalSkillOptions>[0]["computers"];
+
+    const { result: localSkillsResult } = renderHook(
+      () =>
+        useRoomLocalSkillOptions({
+          agents: [localAgent],
+          client: runtime.client,
+          computers,
+          members,
+          tenantId: "tenant-1",
+        }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+    expect(localSkillsResult.current.map((opt) => opt.name)).toEqual([
+      "good-local",
+    ]);
+
+    // tenantAgentsQueryOptions normalizes runtime:null and tenantRoomsQueryOptions normalizes object room.name (#3760 P1-1 & P1-3)
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          ...runtime.seed.tenantAgents[0]!,
+          runtime: null,
+        },
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [
+        {
+          ...runtime.seed.rooms[0]!,
+          direct_peer: {
+            display_name: { bad: 2 },
+            id: "peer-1",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          name: { bad: 1 },
+        },
+      ],
+      page: { has_more: false },
+    }));
+    const agentsPage = await queryClient.fetchQuery(
+      tenantAgentsQueryOptions(runtime.client, tenantId),
+    );
+    expect(agentsPage.items[0]?.runtime).toEqual({ model: "" });
+    const roomsPage = await queryClient.fetchQuery(
+      tenantRoomsQueryOptions(runtime.client, tenantId),
+    );
+    expect(roomsPage.items[0]?.name).toBe(runtime.seed.rooms[0]!.id);
+    expect(roomsPage.items[0]?.direct_peer?.display_name).toBe("peer-1");
   });
 });
 

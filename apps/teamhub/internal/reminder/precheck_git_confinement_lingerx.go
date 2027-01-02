@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,10 +14,13 @@ import (
 const (
 	maxGitMetadataFileBytes   = 4 << 10
 	maxGitAlternatesFileBytes = 16 << 10
+	maxGitInfoPacksBytes      = 256 << 10
 	maxGitAlternatesDepth     = 8
 	maxGitDirWalkDepth        = 32
 	maxGitDirWalkEntries      = 131072
 )
+
+var gitCommitGraphHeader = []byte{'C', 'G', 'P', 'H', 1}
 
 type parsedReadOnlyGitInvocation struct {
 	subcommandIdx      int
@@ -42,10 +44,11 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		case "--no-pager":
 			idx++
 		case "-C":
-			if idx+2 >= len(args) {
+			rest := args[idx:]
+			if len(rest) < 3 {
 				return parsedReadOnlyGitInvocation{}, false
 			}
-			dir := args[idx+1]
+			dir := rest[1]
 			if dir == "" || strings.HasPrefix(dir, "-") || !validateGitPathOperandLexical(dir) {
 				return parsedReadOnlyGitInvocation{}, false
 			}
@@ -272,16 +275,7 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 		if dir == "" || dir != strings.TrimSpace(dir) || !validateGitPathOperandLexical(dir) {
 			return fmt.Errorf("git -C path %q rejected: invalid path", dir)
 		}
-		relEffective, err := filepath.Rel(resolvedRoot, effectiveDir)
-		if err != nil || !isWithinPrecheckRel(relEffective) {
-			return errors.New("git -C directory escapes confined workspace")
-		}
-		candidateRel := filepath.Join(relEffective, dir)
-		confinedDir, err := confineServerPrecheckPath(resolvedRoot, candidateRel)
-		if err != nil {
-			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
-		}
-		resolvedDir, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, confinedDir)
+		resolvedDir, err := resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, effectiveDir, dir)
 		if err != nil {
 			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
 		}
@@ -459,9 +453,6 @@ func findConfinedGitRepoRoot(resolvedRoot, effectiveDir string) (repoRoot, gitDi
 		case linfo.IsDir():
 			gitDir = dotGit
 		case linfo.Mode().IsRegular():
-			if err := rejectHardLinkPrecheckFile(dotGit); err != nil {
-				return "", "", errors.New("gitdir pointer file hardlink is forbidden")
-			}
 			resolvedTarget, ptrErr := resolveConfinedGitDirPointer(resolvedRoot, cur, dotGit)
 			if ptrErr != nil {
 				return "", "", ptrErr
@@ -510,7 +501,7 @@ func parseSingleLineGitMetadata(raw []byte) (string, bool) {
 }
 
 func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (string, error) {
-	raw, err := readBoundedFile(dotGitFile, maxGitMetadataFileBytes)
+	raw, err := readBoundedRegularSingleLinkFile(dotGitFile, maxGitMetadataFileBytes)
 	if err != nil {
 		return "", errors.New("gitdir pointer file cannot be read safely")
 	}
@@ -526,12 +517,9 @@ func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (str
 	if !hasPrefix || target == "" || target != strings.TrimSpace(target) {
 		return "", errors.New("gitdir pointer target is invalid")
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(repoDir, target)
-	}
-	resolvedTarget, err := resolveDirectoryInsideRoot(resolvedRoot, target)
+	resolvedTarget, err := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, repoDir, target)
 	if err != nil {
-		return "", fmt.Errorf("gitdir pointer escapes confined workspace: %w", err)
+		return "", errors.New("gitdir pointer cannot be resolved safely inside confined workspace")
 	}
 	return resolvedTarget, nil
 }
@@ -550,6 +538,9 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 	if err := verifyConfinedGitDirTree(gitDir, false, visited); err != nil {
 		return err
 	}
+	if err := verifyConfinedGitReftableTablesList(resolvedRoot, gitDir); err != nil {
+		return err
+	}
 	if err := verifyConfinedGitAlternates(resolvedRoot, gitDir, visited); err != nil {
 		return err
 	}
@@ -560,6 +551,9 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 	}
 	if hasCommon {
 		if err := verifyConfinedGitDirTree(resolvedCommon, false, visited); err != nil {
+			return err
+		}
+		if err := verifyConfinedGitReftableTablesList(resolvedRoot, resolvedCommon); err != nil {
 			return err
 		}
 		if err := verifyConfinedGitAlternates(resolvedRoot, resolvedCommon, visited); err != nil {
@@ -573,8 +567,8 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 // using os.Lstat and os.ReadDir without following symlinks, rejecting any
 // symlink, reparse point, special file, excessive nesting/size, or multi-link
 // hardlink on mutable metadata files (while permitting immutable content-
-// addressed object files under objects/pack/* and objects/<2-hex>/<hex> so
-// `git clone --local` source and clone repositories continue to work).
+// addressed packfiles/loose objects and format-verified objects/info/packs and
+// objects/info/commit-graph files produced by `git gc` + `git clone --local`).
 func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[string]struct{}) error {
 	cleanRoot := filepath.Clean(rootDir)
 	if _, seen := visited[cleanRoot]; seen {
@@ -626,14 +620,24 @@ func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[st
 				if cur.depth+1 > maxGitDirWalkDepth {
 					return errors.New("git metadata directory nesting exceeds safety depth")
 				}
+				if !isObjectsRoot && isGitReftableDirRelPath(childRel, childPath) {
+					if err := verifyConfinedGitReftableDir(childPath); err != nil {
+						return err
+					}
+				}
 				stack = append(stack, walkItem{dir: childPath, rel: childRel, depth: cur.depth + 1})
 			case linfo.Mode().IsRegular():
 				if isAllowedHardLinkedGitObjectRelPath(childRel, isObjectsRoot) {
 					continue
 				}
 				links, linkErr := precheckFileLinkCount(childPath, linfo)
-				if linkErr != nil || links != 1 {
+				if linkErr != nil {
 					return errors.New("git metadata hardlink is forbidden")
+				}
+				if links != 1 {
+					if err := verifyFormatValidatedHardLinkedGitObjectsInfoFile(childPath, childRel, isObjectsRoot); err != nil {
+						return err
+					}
 				}
 			default:
 				return errors.New("git metadata special file is forbidden")
@@ -652,20 +656,80 @@ func isAllowedHardLinkedGitObjectRelPath(rel string, isObjectsRoot bool) bool {
 			return false
 		}
 	}
-	if trimmed == "info/packs" || trimmed == "info/commit-graph" {
-		return true
-	}
-	if rest, ok := strings.CutPrefix(trimmed, "info/commit-graphs/"); ok {
-		return rest != "" && !strings.ContainsRune(rest, '/')
-	}
 	dir, file, ok := strings.Cut(trimmed, "/")
 	if !ok || file == "" || strings.ContainsRune(file, '/') {
 		return false
 	}
 	if dir == "pack" {
-		return true
+		return isAllowedHardLinkedGitPackFileName(file)
 	}
-	return len(dir) == 2 && isLowerHexString(dir) && len(file) >= 38 && isLowerHexString(file)
+	return len(dir) == 2 && isLowerHexString(dir) &&
+		(len(file) == 38 || len(file) == 62) && isLowerHexString(file)
+}
+
+func isAllowedHardLinkedGitPackFileName(name string) bool {
+	rest, ok := strings.CutPrefix(name, "pack-")
+	if !ok {
+		return false
+	}
+	hash, ext, hasDot := strings.Cut(rest, ".")
+	if !hasDot || (len(hash) != 40 && len(hash) != 64) || !isLowerHexString(hash) {
+		return false
+	}
+	switch ext {
+	case "pack", "idx", "rev", "bitmap", "keep", "promisor", "mtimes":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyFormatValidatedHardLinkedGitObjectsInfoFile(filePath, rel string, isObjectsRoot bool) error {
+	trimmed := rel
+	if !isObjectsRoot {
+		var ok bool
+		trimmed, ok = strings.CutPrefix(trimmed, "objects/")
+		if !ok {
+			return errors.New("git metadata hardlink is forbidden")
+		}
+	}
+	switch trimmed {
+	case "info/packs":
+		return verifyHardLinkedGitInfoPacksFile(filePath)
+	case "info/commit-graph":
+		return verifyHardLinkedGitCommitGraphFile(filePath)
+	default:
+		return errors.New("git metadata hardlink is forbidden")
+	}
+}
+
+func verifyHardLinkedGitInfoPacksFile(filePath string) error {
+	raw, err := readBoundedRegularFile(filePath, maxGitInfoPacksBytes)
+	if err != nil {
+		return errors.New("git metadata hardlink is forbidden")
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "P pack-")
+		if !ok {
+			return errors.New("git metadata hardlink is forbidden")
+		}
+		hash, hasSuffix := strings.CutSuffix(rest, ".pack")
+		if !hasSuffix || (len(hash) != 40 && len(hash) != 64) || !isLowerHexString(hash) {
+			return errors.New("git metadata hardlink is forbidden")
+		}
+	}
+	return nil
+}
+
+func verifyHardLinkedGitCommitGraphFile(filePath string) error {
+	prefix, err := readRegularFilePrefix(filePath, len(gitCommitGraphHeader))
+	if err != nil || !bytes.Equal(prefix, gitCommitGraphHeader) {
+		return errors.New("git metadata hardlink is forbidden")
+	}
+	return nil
 }
 
 func isLowerHexString(s string) bool {
@@ -727,19 +791,12 @@ func verifyConfinedGitObjectsAlternates(
 	}
 
 	altPath := filepath.Join(infoDir, "alternates")
-	info, err := os.Lstat(altPath)
+	raw, err := readBoundedRegularSingleLinkFile(altPath, maxGitAlternatesFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(altPath, info) || !info.Mode().IsRegular() {
-		return errors.New("git alternates metadata is unsafe")
-	}
-	if err := rejectHardLinkPrecheckFile(altPath); err != nil {
-		return errors.New("git alternates hardlink is forbidden")
-	}
-	raw, err := readBoundedFile(altPath, maxGitAlternatesFileBytes)
 	if err != nil {
-		return errors.New("git alternates metadata cannot be read")
+		return errors.New("git alternates metadata is unsafe")
 	}
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return errors.New("git alternates entry is invalid")
@@ -754,11 +811,7 @@ func verifyConfinedGitObjectsAlternates(
 		if strings.ContainsRune(line, '\r') || strings.HasPrefix(line, "\"") || line != strings.TrimSpace(line) {
 			return errors.New("git alternates entry is invalid")
 		}
-		target := line
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(cleanObjectsDir, target)
-		}
-		resolvedAlt, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
+		resolvedAlt, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, cleanObjectsDir, line)
 		if dirErr != nil {
 			return errors.New("git alternates target escapes confined workspace")
 		}
@@ -776,35 +829,11 @@ func verifyConfinedGitObjectsAlternates(
 }
 
 func resolveDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(target))
-	if err != nil {
-		return "", err
-	}
-	resolved = filepath.Clean(resolved)
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || !isWithinPrecheckRel(rel) {
-		return "", errors.New("target escapes confined workspace")
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
-		return "", errors.New("target is not a directory")
-	}
-	return resolved, nil
+	return resolveConfinedDirectoryNoLexicalClean(resolvedRoot, resolvedRoot, target)
 }
 
 func resolveNonProtectedDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
-	resolved, err := resolveDirectoryInsideRoot(resolvedRoot, target)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || !isWithinPrecheckRel(rel) {
-		return "", errors.New("target escapes confined workspace")
-	}
-	if rel != "." && isProtectedPrecheckPath(rel) {
-		return "", errors.New("target enters protected workspace directory")
-	}
-	return resolved, nil
+	return resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, resolvedRoot, target)
 }
 
 func resolveConfinedGitEffectiveDir(resolvedRoot, workDir string, globalCDirs []string) (string, error) {
@@ -816,30 +845,13 @@ func resolveConfinedGitEffectiveDir(resolvedRoot, workDir string, globalCDirs []
 		if cDir == "" || cDir != strings.TrimSpace(cDir) || strings.HasPrefix(cDir, "-") || !validateGitPathOperandLexical(cDir) {
 			return "", errors.New("git -C path rejected")
 		}
-		stepDir := filepath.Join(effectiveDir, filepath.FromSlash(cDir))
-		resolvedStep, stepErr := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, stepDir)
+		resolvedStep, stepErr := resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, effectiveDir, cDir)
 		if stepErr != nil {
 			return "", stepErr
 		}
 		effectiveDir = resolvedStep
 	}
 	return effectiveDir, nil
-}
-
-func readBoundedFile(filePath string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New("metadata file exceeds size limit")
-	}
-	return data, nil
 }
 
 func gitProtectedExcludePathspecs() []string {

@@ -123,6 +123,29 @@ interface SwitchMutationVariables {
   tenantId: string;
 }
 
+function extractBusyAgentNames(details: unknown): string[] {
+  if (!Array.isArray(details)) return [];
+  const names: string[] = [];
+  for (const detail of details) {
+    if (detail === null || typeof detail !== "object") continue;
+    const entry = detail as { field?: unknown; reason?: unknown };
+    if (
+      entry.field !== undefined &&
+      typeof entry.field === "string" &&
+      entry.field !== "" &&
+      entry.field !== "agent"
+    ) {
+      continue;
+    }
+    if (typeof entry.reason !== "string") continue;
+    const trimmed = entry.reason.trim();
+    if (trimmed && !names.includes(trimmed)) {
+      names.push(trimmed);
+    }
+  }
+  return names;
+}
+
 /**
  * Switching may take minutes while the Computer installs a Runtime or starts
  * its gateway. When Agents are working, the owner chooses whether to end
@@ -252,7 +275,7 @@ export function useModelSourceSwitch({
       ) {
         setFailureError(null);
         setBusy({
-          agents: (error.details ?? []).map((detail) => detail.reason),
+          agents: extractBusyAgentNames(error.details),
           body: vars.body,
         });
       } else {

@@ -4022,3 +4022,119 @@ describe("#3600 point-chat malformed payloads", () => {
     },
   );
 });
+
+describe("#3710 point-chat overlay & card BCP-47 and non-empty catalog hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs in point-chat-card.html (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      let pushLanguage: ((payload: unknown) => void) | undefined;
+      Object.defineProperty(window, "lingerPointChatCard", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          regionLabels,
+          getState: vi.fn(async () => null),
+          onState: () => () => undefined,
+          onLanguageChanged: (cb: (payload: unknown) => void) => {
+            pushLanguage = cb;
+            return () => undefined;
+          },
+          setInteractionState: vi.fn(),
+          resize: vi.fn(),
+        },
+      });
+      mountShellHtml(rawCard, language);
+
+      const expectedClose =
+        language === "zh-CN" ? zhCN.pointChat.close : "Close";
+      const validOther = resolvePageMessages(
+        pointChatMessages,
+        otherLanguage,
+      ).messages;
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        { language: otherLanguage, messages: { close: ["zh_CN", "Close"] } },
+      ]) {
+        expect(() => pushLanguage?.(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.querySelector('[data-t-title="close"]')?.getAttribute("title"),
+      ).toBe(expectedClose);
+
+      pushLanguage?.({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(
+        document.querySelector('[data-t-title="close"]')?.getAttribute("title"),
+      ).toBe(otherLanguage === "zh-CN" ? zhCN.pointChat.close : "Close");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs in point-chat-overlay.html (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      let pushLanguage: ((payload: unknown) => void) | undefined;
+      Object.defineProperty(window, "lingerPointChatOverlay", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          getState: vi.fn(async () => null),
+          onState: () => () => undefined,
+          onLanguageChanged: (cb: (payload: unknown) => void) => {
+            pushLanguage = cb;
+            return () => undefined;
+          },
+        },
+      });
+      mountShellHtml(rawOverlay, language);
+
+      const expectedHint =
+        language === "zh-CN"
+          ? zhCN.pointChat.overlayBottomHint
+          : "Click an element or drag a region · ↑↓ adjust scope · Esc cancel";
+      const validOther = resolvePageMessages(
+        pointChatMessages,
+        otherLanguage,
+      ).messages;
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        {
+          language: otherLanguage,
+          messages: { overlayBottomHint: ["zh_CN", "Hint"] },
+        },
+      ]) {
+        expect(() => pushLanguage?.(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.querySelector('[data-t="overlayBottomHint"]')?.textContent,
+      ).toBe(expectedHint);
+
+      pushLanguage?.({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(
+        document.querySelector('[data-t="overlayBottomHint"]')?.textContent,
+      ).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.pointChat.overlayBottomHint
+          : "Click an element or drag a region · ↑↓ adjust scope · Esc cancel",
+      );
+    },
+  );
+});

@@ -1028,6 +1028,35 @@ func (s *Service) importVoiceSettings(
 	targetComputerID string,
 	policy string,
 ) (string, string, error) {
+	if s.pool == nil {
+		return importVoiceSettingsTx(ctx, queries, accountID, tenantID, imported, targetComputerID, policy)
+	}
+	var action, warn string
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		// Serialize on the same per-(tenant, account) advisory lock as
+		// voice.Service.UpdateVoiceSettings and SweepAudioRetention so a
+		// concurrent retention switch (e.g. to 'forever') can never race.
+		// store.UpsertVoiceSettings omits audio_retention_policy from UPDATE
+		// and relies on the table DEFAULT 'forever' for new rows.
+		if lockErr := q.AcquireAdvisoryTransactionLock(ctx, "voice_audio_retention_policy:"+tenantID+":"+accountID); lockErr != nil {
+			return lockErr
+		}
+		var txErr error
+		action, warn, txErr = importVoiceSettingsTx(ctx, q, accountID, tenantID, imported, targetComputerID, policy)
+		return txErr
+	})
+	return action, warn, err
+}
+
+func importVoiceSettingsTx(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID string,
+	imported WorkspaceVoiceSettings,
+	targetComputerID string,
+	policy string,
+) (string, string, error) {
 	existing, err := queries.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
 		AccountID: accountID,
 		TenantID:  tenantID,

@@ -1,0 +1,49 @@
+name: PR Contract
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+      - ready_for_review
+      - converted_to_draft
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-contract-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-contract:
+    name: PR Contract
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Check concise PR sections
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CONTRACT_ENFORCE: ${{ vars.PR_CONTRACT_ENFORCE }}
+        run: |
+          set -euo pipefail
+          mode="advisory"
+          if [ "${PR_CONTRACT_ENFORCE:-}" = "true" ]; then
+            mode="blocking"
+          fi
+          node scripts/ci/check-pr-sections.mjs \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --fetch-pr-files \
+            --mode "$mode" \
+            --github-annotations \
+            --summary-file "$GITHUB_STEP_SUMMARY"

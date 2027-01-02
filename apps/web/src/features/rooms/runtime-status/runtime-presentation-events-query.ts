@@ -2,7 +2,11 @@ import { queryOptions } from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubRuntimePresentationEventPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRuntimePresentationEventPage,
+  TeamHubRuntimePresentationEventRecord,
+} from "@/features/teamhub/teamhub-types";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 import { roomRuntimePresentationEventsQueryKey } from "../room-queries";
 
 type SequenceErrorReason =
@@ -21,6 +25,74 @@ export class RuntimePresentationSequenceError extends Error {
   ) {
     super(message);
   }
+}
+
+function normalizeActivityContentBlocks(raw: unknown) {
+  if (!Array.isArray(raw)) return [];
+  const blocks: Array<{
+    content: string;
+    format: "code" | "json" | "text";
+    label?: string;
+  }> = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item) || typeof item.content !== "string") continue;
+    const format: "code" | "json" | "text" =
+      item.format === "code" || item.format === "json" ? item.format : "text";
+    blocks.push({
+      content: item.content,
+      format,
+      ...(typeof item.label === "string" ? { label: item.label } : {}),
+    });
+  }
+  return blocks;
+}
+
+/** Sanitizes runtime presentation activity blocks at ingest so malformed content never reaches React or command parsers. */
+export function normalizeRuntimePresentationEventRecord(
+  record: TeamHubRuntimePresentationEventRecord,
+): TeamHubRuntimePresentationEventRecord {
+  const event = record?.event;
+  if (!isPlainRecord(event)) return record;
+  if (event.type === "activity.started") {
+    return {
+      ...record,
+      event: {
+        ...event,
+        ...(event.content !== undefined
+          ? { content: normalizeActivityContentBlocks(event.content) }
+          : {}),
+        kind: typeof event.kind === "string" ? event.kind : "tool",
+        ...(event.progress !== undefined && !isPlainRecord(event.progress)
+          ? { progress: undefined }
+          : {}),
+        title: safeString(event.title),
+      },
+    };
+  }
+  if (event.type === "activity.updated") {
+    return {
+      ...record,
+      event: {
+        ...event,
+        detail: safeString(event.detail),
+        ...(event.progress !== undefined && !isPlainRecord(event.progress)
+          ? { progress: undefined }
+          : {}),
+      },
+    };
+  }
+  if (event.type === "activity.finished") {
+    return {
+      ...record,
+      event: {
+        ...event,
+        ...(event.content !== undefined
+          ? { content: normalizeActivityContentBlocks(event.content) }
+          : {}),
+      },
+    };
+  }
+  return record;
 }
 
 function parseOrdinal(value: string): bigint {
@@ -102,7 +174,7 @@ export async function collectRuntimePresentationEvents(
         );
       }
       cursor = ordinal;
-      items.push(record);
+      items.push(normalizeRuntimePresentationEventRecord(record));
     }
 
     const last = page.items.at(-1)?.event_ordinal;

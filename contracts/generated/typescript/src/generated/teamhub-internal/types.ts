@@ -1407,9 +1407,32 @@ export interface paths {
     };
     /**
      * Fetch one exact TeamHub Document Version for the trusted Memory service.
-     * @description TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. The Memory service never receives a physical filesystem path.
+     * @description TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. When subject_actor_id is supplied, TeamHub enforces memory_source.human_can_read_document for that Human actor. The Memory service never receives a physical filesystem path.
      */
     get: operations["fetchSession"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/memory/fetch_session/tenants/{tenantId}/captures/{captureSessionId}/transcript": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Fetch the effective owner transcript Markdown for one meeting capture for the trusted Memory service.
+     * @description Returns the owner's authoritative effective meeting transcript including Resume Listening continuations, non-destructive transcript edits, speaker labels, and confirmed re-transcriptions.
+     */
+    get: operations["fetchEffectiveMeetingTranscript"];
     put?: never;
     post?: never;
     delete?: never;
@@ -8336,7 +8359,10 @@ export interface operations {
   };
   fetchSession: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Optional represented Human actor ID to authorize document read access against. */
+        subject_actor_id?: string;
+      };
       header?: never;
       path: {
         tenantId: components["parameters"]["TenantId"];
@@ -8358,6 +8384,38 @@ export interface operations {
           "application/octet-stream": string;
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  fetchEffectiveMeetingTranscript: {
+    parameters: {
+      query: {
+        owner_actor_id: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective meeting transcript Markdown bytes and SHA-256 digest. */
+      200: {
+        headers: {
+          /** @description Strong quoted SHA-256 digest. */
+          ETag?: string;
+          "X-Content-SHA256"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "text/markdown": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];

@@ -123,6 +123,46 @@ export type OpsCanvasMobileOutlineZoneGroup =
 export type OpsCanvasMobileOutlineResponse =
   components["schemas"]["OpsCanvasMobileOutlineResponse"];
 
+// Phase 3 Declarative Workflow, Review Send-Back & Risk-Tiered Diff generated schemas (19 types)
+export type OpsCanvasHandoffSendBackRecord =
+  components["schemas"]["OpsCanvasHandoffSendBackRecord"];
+export type OpsCanvasHandoffWireSendBackRequest =
+  components["schemas"]["OpsCanvasHandoffWireSendBackRequest"];
+export type OpsCanvasHandoffWireSendBackResponse =
+  components["schemas"]["OpsCanvasHandoffWireSendBackResponse"];
+export type OpsCanvasWorkflowHandInKind =
+  components["schemas"]["OpsCanvasWorkflowHandInKind"];
+export type OpsCanvasWorkflowDiffRiskLevel =
+  components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+export type OpsCanvasWorkflowStep =
+  components["schemas"]["OpsCanvasWorkflowStep"];
+export type OpsCanvasWorkflowHandoff =
+  components["schemas"]["OpsCanvasWorkflowHandoff"];
+export type OpsCanvasWorkflowTemplate =
+  components["schemas"]["OpsCanvasWorkflowTemplate"];
+export type OpsCanvasWorkflowExportResponse =
+  components["schemas"]["OpsCanvasWorkflowExportResponse"];
+export type OpsCanvasWorkflowValidationIssue =
+  components["schemas"]["OpsCanvasWorkflowValidationIssue"];
+export type OpsCanvasWorkflowValidateRequest =
+  components["schemas"]["OpsCanvasWorkflowValidateRequest"];
+export type OpsCanvasWorkflowValidateResponse =
+  components["schemas"]["OpsCanvasWorkflowValidateResponse"];
+export type OpsCanvasWorkflowImportRequest =
+  components["schemas"]["OpsCanvasWorkflowImportRequest"];
+export type OpsCanvasWorkflowImportResponse =
+  components["schemas"]["OpsCanvasWorkflowImportResponse"];
+export type OpsCanvasWorkflowDiffRequest =
+  components["schemas"]["OpsCanvasWorkflowDiffRequest"];
+export type OpsCanvasWorkflowDiffReason =
+  components["schemas"]["OpsCanvasWorkflowDiffReason"];
+export type OpsCanvasWorkflowDiffChange =
+  components["schemas"]["OpsCanvasWorkflowDiffChange"];
+export type OpsCanvasWorkflowDiffSummary =
+  components["schemas"]["OpsCanvasWorkflowDiffSummary"];
+export type OpsCanvasWorkflowDiffResponse =
+  components["schemas"]["OpsCanvasWorkflowDiffResponse"];
+
 export type OpsCanvasLens = "topology" | "lanes" | "focus";
 
 export type OpsCanvasErrorCode =
@@ -159,7 +199,11 @@ export type OpsCanvasErrorCode =
   | "OPS_CANVAS_ZONE_ARCHIVED"
   | "OPS_CANVAS_ZONE_PAUSED"
   | "OPS_CANVAS_ZONE_LIMIT_EXCEEDED"
-  | "OPS_CANVAS_WIKI_REF_NOT_FOUND";
+  | "OPS_CANVAS_WIKI_REF_NOT_FOUND"
+  // Phase 3 Review Send-Back & Declarative Workflow error codes
+  | "OPS_CANVAS_SEND_BACK_LIMIT_REACHED"
+  | "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_REVIEW"
+  | "OPS_CANVAS_WORKFLOW_INVALID";
 
 export interface OpsCanvasStageSize {
   readonly width: number;

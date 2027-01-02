@@ -1,5 +1,3 @@
-import { constants as fsConstants } from "node:fs";
-import fsp from "node:fs/promises";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -9,9 +7,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import {
-  isValidOpenedRegularFileIdentity,
-  isValidPreOpenRegularFileIdentity,
-} from "../companion/workspace-path-guard.js";
+  pinExistingConfinedDirectory,
+  readRegularFileInPinnedDir,
+} from "../confined-dirfd-fs.js";
 import type { DaemonControlRequester } from "../local-vaults.js";
 import { isSseStreamClosed, MAX_ACTIVE_SSE_STREAMS } from "./events-sse.js";
 
@@ -22,7 +20,6 @@ export const VALID_TOOL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 
 const DEFAULT_STREAM_INTERVAL_MS = 350;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_IMAGE_BYTES_BIG = BigInt(MAX_IMAGE_BYTES);
 
 export interface ConversationPageV2 {
   readonly supported: boolean;
@@ -103,6 +100,7 @@ export function resolveHerdrCoreImagesDir(
 export async function readLocalImageStoreFile(
   name: string,
   imagesDir: string,
+  options?: { readonly rootDir?: string },
 ): Promise<
   | { readonly ok: true; readonly data: Buffer; readonly mime: string }
   | {
@@ -131,17 +129,28 @@ export async function readLocalImageStoreFile(
       message: "Invalid image path.",
     };
   }
+  const pinnedDir = await pinExistingConfinedDirectory(
+    resolvedRoot,
+    options?.rootDir,
+  );
+  if (!pinnedDir) {
+    return {
+      ok: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: "Image not found.",
+    };
+  }
   try {
-    const linfo = await fsp.lstat(fullPath, { bigint: true });
-    if (!isValidPreOpenRegularFileIdentity(linfo)) {
-      return {
-        ok: false,
-        status: 404,
-        code: "NOT_FOUND",
-        message: "Image not found.",
-      };
+    const result = await readRegularFileInPinnedDir(
+      pinnedDir,
+      name,
+      MAX_IMAGE_BYTES,
+    );
+    if (result.ok) {
+      return { ok: true, data: result.data, mime };
     }
-    if (linfo.size > MAX_IMAGE_BYTES_BIG) {
+    if (result.reason === "too_large") {
       return {
         ok: false,
         status: 413,
@@ -149,38 +158,14 @@ export async function readLocalImageStoreFile(
         message: "Image exceeds maximum allowed size.",
       };
     }
-    const flags =
-      fsConstants.O_RDONLY |
-      (typeof fsConstants.O_NOFOLLOW === "number"
-        ? fsConstants.O_NOFOLLOW
-        : 0) |
-      (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-    const handle = await fsp.open(fullPath, flags);
-    try {
-      const finfo = await handle.stat({ bigint: true });
-      if (
-        !isValidOpenedRegularFileIdentity(linfo, finfo) ||
-        finfo.size > MAX_IMAGE_BYTES_BIG
-      ) {
-        return {
-          ok: false,
-          status: 404,
-          code: "NOT_FOUND",
-          message: "Image not found.",
-        };
-      }
-      const data = await handle.readFile();
-      return { ok: true, data, mime };
-    } finally {
-      await handle.close();
-    }
-  } catch {
     return {
       ok: false,
       status: 404,
       code: "NOT_FOUND",
       message: "Image not found.",
     };
+  } finally {
+    await pinnedDir.close();
   }
 }
 

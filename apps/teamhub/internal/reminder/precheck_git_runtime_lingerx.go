@@ -533,10 +533,7 @@ func verifyConfinedSubmoduleWorktree(
 		if target == "" || target != strings.TrimSpace(target) || strings.ContainsRune(target, '\x00') {
 			return false, false, false
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(subGitDir, target)
-		}
-		resolvedTarget, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
+		resolvedTarget, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, subGitDir, target)
 		if dirErr != nil || resolvedTarget != subDir {
 			return false, false, false
 		}

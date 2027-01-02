@@ -17,7 +17,7 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { ActivityPureCard } from "./runtime-activity-entries";
+import { CalmProgressRing } from "../chat/reading-flow-lingerx/collapsible-user-prompt";
 import { runtimeActivityOutcomeLabel } from "./runtime-live-status";
 import type { RuntimeActivityPresentation } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
@@ -58,9 +58,10 @@ const GLYPHS = {
 };
 
 /**
- * One `teamhub task …` step of a Meta's activity: rendered as a single-row
- * pure white hairline card with a 24px rounded tile icon, calm title/summary,
- * and plain-text status on the right (no pill badges).
+ * One `teamhub task …` step of an Agent's activity: rendered as a quiet
+ * borderless 13px timeline node aligned to the unified 1px vertical rail,
+ * reserving a 10px lightweight surface inset strictly for delegated payload
+ * subtitles.
  */
 export function TaskActivityBlock({
   active = false,
@@ -130,45 +131,44 @@ export function TaskActivityBlock({
         : undefined;
   const isRunningState =
     !unsuccessful && (execution.data?.status === "running" || active);
-  const row = (
-    <div className="flex w-full items-center justify-between gap-2.5 px-4 py-3 text-left">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-app-surface-soft text-app-activity-muted-hover">
-          <Icon icon={glyph} size={14} />
+  const headerRow = (
+    <div className="flex min-h-7 w-full items-center justify-between gap-2 py-1 pr-1.5 pl-0 text-left">
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          aria-hidden="true"
+          className="inline-flex size-4 shrink-0 items-center justify-center text-app-muted"
+          data-timeline-node-icon="true"
+        >
+          {isRunningState ? (
+            <CalmProgressRing />
+          ) : (
+            <Icon icon={glyph} size={14} />
+          )}
         </span>
-        <div className="min-w-0">
-          <div className="flex min-w-0 items-baseline gap-1.5 text-[13px] leading-[1.4]">
-            <span
-              className={cn(
-                "shrink-0 text-app-activity-muted",
-                active && "activity-shimmer",
-              )}
-            >
-              {verb ? t(verb) : String(command.operation)}
-            </span>
-            {title ? (
-              <span className="min-w-0 truncate text-app-activity-muted">
-                {title}
-              </span>
-            ) : null}
-          </div>
-          {subtitle ? (
-            <p className="mt-0.5 line-clamp-2 text-[12px] leading-[1.4] text-app-activity-muted">
-              {subtitle}
-            </p>
+        <div className="flex min-w-0 items-baseline gap-1.5 text-[13px] leading-5">
+          <span
+            className={cn(
+              "shrink-0 text-app-muted",
+              active && "activity-shimmer",
+            )}
+          >
+            {verb ? t(verb) : String(command.operation)}
+          </span>
+          {title ? (
+            <span className="min-w-0 truncate text-app-ink">{title}</span>
           ) : null}
         </div>
       </div>
       {stateLabel ? (
         <span
           className={cn(
-            "shrink-0 text-[12px] whitespace-nowrap",
+            "shrink-0 text-xs whitespace-nowrap tabular-nums",
             unsuccessful === "failed" ||
               (!unsuccessful && execution.data?.status === "failed")
               ? "text-app-danger"
               : isRunningState
                 ? "activity-shimmer"
-                : "text-app-activity-muted",
+                : "text-app-muted",
           )}
         >
           {stateLabel}
@@ -178,21 +178,30 @@ export function TaskActivityBlock({
   );
 
   return (
-    <li className="activity-stage-enter mb-5 last:mb-0">
-      <ActivityPureCard>
-        {open ? (
-          <button
-            aria-label={t(m.openTask, { title: title ?? "" })}
-            className="block w-full cursor-pointer text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus"
-            onClick={open}
-            type="button"
-          >
-            {row}
-          </button>
-        ) : (
-          row
-        )}
-      </ActivityPureCard>
+    <li
+      className="activity-stage-enter mb-3 last:mb-0"
+      data-timeline-node="task"
+    >
+      {open ? (
+        <button
+          aria-label={t(m.openTask, { title: title ?? "" })}
+          className="block w-full cursor-pointer rounded-md text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus"
+          onClick={open}
+          type="button"
+        >
+          {headerRow}
+        </button>
+      ) : (
+        headerRow
+      )}
+      {subtitle ? (
+        <div
+          className="mt-1 ml-6 rounded-[10px] border border-app-border bg-app-surface px-3 py-2 text-xs leading-5 text-app-muted"
+          data-timeline-payload-card="true"
+        >
+          <p className="line-clamp-2">{subtitle}</p>
+        </div>
+      ) : null}
     </li>
   );
 }

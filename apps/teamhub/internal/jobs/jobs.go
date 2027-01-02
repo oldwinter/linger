@@ -188,6 +188,52 @@ func InsertTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.In
 	return err
 }
 
+// maxInsertManyBatchSize bounds each River InsertManyTx statement so large job
+// slices stay well within PostgreSQL wire-message and array-parameter budgets.
+const maxInsertManyBatchSize = 1000
+
+// InsertManyTx enqueues params in the caller's transaction through River's
+// transactional batch insert (never COPY-based InsertManyFastTx), preserving
+// unique-job conflict, notification, and rollback semantics. An empty slice is
+// a no-op, and slices exceeding maxInsertManyBatchSize are split into bounded
+// chunks in the same transaction. Every entry is forwarded without dropping
+// legitimate duplicates; callers using UniqueOpts must keep unique keys
+// distinct within each batch so PostgreSQL ON CONFLICT DO UPDATE does not
+// update the same row twice.
+func InsertManyTx(ctx context.Context, tx pgx.Tx, params []river.InsertManyParams) error {
+	if len(params) == 0 {
+		return nil
+	}
+	client, err := inserter()
+	if err != nil {
+		return err
+	}
+	return insertManyTxChunked(ctx, params, maxInsertManyBatchSize, func(ctx context.Context, chunk []river.InsertManyParams) error {
+		_, err := client.InsertManyTx(ctx, tx, chunk)
+		return err
+	})
+}
+
+func insertManyTxChunked(
+	ctx context.Context,
+	params []river.InsertManyParams,
+	chunkSize int,
+	insertFn func(context.Context, []river.InsertManyParams) error,
+) error {
+	if len(params) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = maxInsertManyBatchSize
+	}
+	for chunk := range slices.Chunk(params, chunkSize) {
+		if err := insertFn(ctx, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // InsertOrWakeTx enqueues a unique job like InsertTx. When an equivalent job is
 // already scheduled, retryable, or available only later, it is made available
 // now: River leaves a job snoozed for less than its scheduler interval

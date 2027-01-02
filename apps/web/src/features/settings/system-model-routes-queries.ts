@@ -9,8 +9,8 @@ import {
 import { runtimeLabels } from "@/features/rooms/members/agent-move-target";
 import {
   confirmSystemModelRoute,
+  confirmSystemModelRoutePreset,
   normalizeSystemModelRouteList,
-  normalizeSystemModelRoutePresetResponse,
 } from "@/features/teamhub/teamhub-agent-client";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -195,10 +195,13 @@ export function useApplySystemModelRoutePreset(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: TeamHubApplySystemModelRoutePresetRequest) =>
-      normalizeSystemModelRoutePresetResponse(
-        await client.applySystemModelRoutePreset(tenantId, input),
-      ),
+    mutationFn: async (input: TeamHubApplySystemModelRoutePresetRequest) => {
+      const response = await client.applySystemModelRoutePreset(
+        tenantId,
+        input,
+      );
+      return confirmSystemModelRoutePreset(response, input);
+    },
     onMutate: (input) => {
       const affected = new Set(affectedPresetWorkloads(input));
       const seqByKind = new Map<TeamHubSystemWorkloadKind, number>();
@@ -207,6 +210,10 @@ export function useApplySystemModelRoutePreset(tenantId: string) {
       }
       return { affected, seqByKind };
     },
+    onError: () =>
+      queryClient.invalidateQueries({
+        queryKey: systemModelRoutesQueryKey(tenantId),
+      }),
     onSuccess: (
       response: TeamHubApplySystemModelRoutePresetResponse,
       _input,

@@ -1,9 +1,7 @@
 import {
-  Delete02Icon,
   QrCodeIcon,
   RefreshIcon,
   Shield01Icon,
-  SmartPhone01Icon,
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -15,12 +13,6 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { StatusDot } from "@/features/local-computer/computer-row";
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
-import {
-  pairedPhoneLabel,
-  PairedPhoneName,
-  pairedPhoneRows,
-} from "@/features/settings/paired-phone-label";
-import { pairedPhoneMessages as labels } from "@/features/settings/paired-phone-label.messages";
 import { PhonePairingDialog } from "@/features/settings/phone-pairing-dialog";
 import {
   approvePairedPhone,
@@ -35,13 +27,13 @@ import {
 } from "@/features/teamhub/network-observation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
+import { CompanionPairedDevicesCard } from "./companion-paired-devices-card";
 import { IntranetTunnelCard } from "./intranet-tunnel-card-lingerx";
 import {
   formatCompanionBytes,
@@ -57,6 +49,12 @@ import {
   CompanionSection,
   CompanionSwitchRow,
 } from "./companion-ui";
+import {
+  deviceAuditQueryKey,
+  getDeviceAuditDesktopBridge,
+  type DeviceAuditResult,
+  type DeviceInactivityStatus,
+} from "./device-audit-lingerx/device-audit-bridge";
 
 const phonesListPollMs = 3_000;
 
@@ -64,6 +62,12 @@ const phonesListPollMs = 3_000;
 const LazyRelayChainCard = lazy(async () => ({
   default: (await import("./relay-chain-lingerx/relay-chain-card-lingerx"))
     .RelayChainCard,
+}));
+
+// Keep the zero-privacy paired-device behavioral audit card code-split too.
+const LazyDeviceAuditCard = lazy(async () => ({
+  default: (await import("./device-audit-lingerx/device-audit-card-lingerx"))
+    .DeviceAuditCard,
 }));
 
 function RoutingTierCard({
@@ -132,6 +136,19 @@ export function CompanionRemoteSection({
     refetchInterval: (query) => (query.state.data ? phonesListPollMs : false),
   });
   const localClient = isLocalClient(client.api);
+  const deviceAuditBridge = localClient
+    ? getDeviceAuditDesktopBridge()
+    : undefined;
+  const deviceAuditQuery = useQuery({
+    enabled: Boolean(deviceAuditBridge),
+    gcTime: 0,
+    queryFn: async (): Promise<DeviceAuditResult> =>
+      deviceAuditBridge
+        ? deviceAuditBridge.get()
+        : { ok: false, reason: "hostOnly" },
+    queryKey: deviceAuditQueryKey(tenantId),
+    retry: false,
+  });
   const relayTrafficQuery = useQuery({
     enabled: localClient,
     queryFn: ({ signal }) =>
@@ -179,8 +196,12 @@ export function CompanionRemoteSection({
 
   const approvePhoneMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
+      void queryClient.invalidateQueries({
+        queryKey: deviceAuditQueryKey(tenantId),
+      });
+    },
     onSettled: (_data, _error, phoneId) => {
       approvingPhoneIdsRef.current.delete(phoneId);
     },
@@ -192,6 +213,9 @@ export function CompanionRemoteSection({
       setConfirmRevokeId(null);
       setDeviceNotice(t(m.remoteDeviceRevoked));
       void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
+      void queryClient.invalidateQueries({
+        queryKey: deviceAuditQueryKey(tenantId),
+      });
     },
     onSettled: (_data, _error, phoneId) => {
       revokingPhoneIdsRef.current.delete(phoneId);
@@ -227,12 +251,37 @@ export function CompanionRemoteSection({
   const spkiPins = Array.isArray(relay?.spki_pins)
     ? relay.spki_pins.filter((pin): pin is string => typeof pin === "string")
     : [];
-  const phones = Array.isArray(phonesQuery.data?.items)
-    ? phonesQuery.data.items.filter(
-        (phone): phone is NonNullable<typeof phone> =>
-          isPlainRecord(phone) && Boolean(phone.id),
-      )
-    : [];
+  const phones = useMemo(
+    () =>
+      Array.isArray(phonesQuery.data?.items)
+        ? phonesQuery.data.items.filter(
+            (phone): phone is NonNullable<typeof phone> =>
+              isPlainRecord(phone) && Boolean(phone.id),
+          )
+        : [],
+    [phonesQuery.data?.items],
+  );
+
+  const auditDevicesById = useMemo(() => {
+    const map = new Map<string, DeviceInactivityStatus>();
+    if (deviceAuditQuery.data?.ok) {
+      for (const dev of deviceAuditQuery.data.snapshot.devices) {
+        map.set(dev.deviceId, dev);
+      }
+    }
+    return map;
+  }, [deviceAuditQuery.data]);
+
+  const pairedDevicesLite = useMemo(
+    () =>
+      phones.map((phone) => ({
+        connected: Boolean(phone.connected),
+        id: phone.id,
+        name: safeString(phone.name),
+        pending: phone.status === "pending",
+      })),
+    [phones],
+  );
 
   const relaySwitchDisabled =
     status.air_gapped ||
@@ -268,6 +317,7 @@ export function CompanionRemoteSection({
         <LazyRelayChainCard
           airGapped={status.air_gapped}
           localClient={localClient}
+          pairedDevices={pairedDevicesLite}
           tenantId={tenantId}
         />
       </Suspense>
@@ -459,123 +509,37 @@ export function CompanionRemoteSection({
         </CompanionRow>
       </CompanionCard>
 
-      <CompanionCard>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Icon
-              className="text-muted-foreground"
-              icon={SmartPhone01Icon}
-              size={16}
-            />
-            <h3 className="text-sm font-medium text-foreground">
-              {t(m.remoteDevicesHeading)}
-            </h3>
-          </div>
-          {deviceNotice ? (
-            <FormFeedback tone="success">{deviceNotice}</FormFeedback>
-          ) : null}
-        </div>
+      <CompanionPairedDevicesCard
+        approvePending={approvePhoneMutation.isPending}
+        auditDevicesById={auditDevicesById}
+        confirmRevokeId={confirmRevokeId}
+        deviceNotice={deviceNotice}
+        onApprove={(phoneId) => {
+          if (approvingPhoneIdsRef.current.has(phoneId)) {
+            return;
+          }
+          approvingPhoneIdsRef.current.add(phoneId);
+          approvePhoneMutation.mutate(phoneId);
+        }}
+        onConfirmRevoke={(phoneId) => {
+          if (revokingPhoneIdsRef.current.has(phoneId)) {
+            return;
+          }
+          revokingPhoneIdsRef.current.add(phoneId);
+          revokePhoneMutation.mutate(phoneId);
+        }}
+        onToggleConfirmRevoke={setConfirmRevokeId}
+        phones={phones}
+        revokePending={revokePhoneMutation.isPending}
+      />
 
-        {phones.length === 0 ? (
-          <p className="px-4 py-4 text-xs text-muted-foreground">
-            {t(m.remoteDevicesEmpty)}
-          </p>
-        ) : (
-          <ul
-            aria-label={t(m.remoteDevicesHeading)}
-            className="divide-y divide-border"
-          >
-            {pairedPhoneRows(phones).map(({ phone, code }) => {
-              const confirming = confirmRevokeId === phone.id;
-              const { pairing, target } = pairedPhoneLabel(t, phone, code);
-              return (
-                <li
-                  aria-label={target}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                  key={phone.id}
-                >
-                  <div className="min-w-0 flex-[1_1_9rem]">
-                    <PairedPhoneName name={phone.name} pairing={pairing} />
-                    <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <StatusDot
-                        tone={phone.connected ? "success" : "neutral"}
-                      />
-                      {phone.status === "pending"
-                        ? t(m.remoteDevicePending, {
-                            code: phone.confirmation_code ?? "",
-                          })
-                        : phone.connected
-                          ? t(m.remoteDeviceConnected)
-                          : t(m.remoteDeviceOffline)}
-                    </p>
-                  </div>
-                  <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-                    {phone.status === "pending" ? (
-                      <Button
-                        aria-label={t(labels.approve, { target })}
-                        data-voice-risk="confirm"
-                        loading={approvePhoneMutation.isPending}
-                        onClick={() => {
-                          if (approvingPhoneIdsRef.current.has(phone.id)) {
-                            return;
-                          }
-                          approvingPhoneIdsRef.current.add(phone.id);
-                          approvePhoneMutation.mutate(phone.id);
-                        }}
-                        size="compact"
-                        tone="primary"
-                      >
-                        {t(m.remoteDeviceApproveAction)}
-                      </Button>
-                    ) : null}
-                    <Button
-                      aria-label={
-                        confirming
-                          ? t(labels.cancelRevoke, { target })
-                          : t(labels.revoke, { target })
-                      }
-                      data-voice-risk={confirming ? undefined : "confirm"}
-                      disabled={confirming && revokePhoneMutation.isPending}
-                      onClick={() =>
-                        setConfirmRevokeId(confirming ? null : phone.id)
-                      }
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {confirming ? (
-                        t(commonMessages.cancel)
-                      ) : (
-                        <>
-                          <Icon icon={Delete02Icon} size={13} />
-                          <span>{t(m.remoteDeviceRevokeAction)}</span>
-                        </>
-                      )}
-                    </Button>
-                    {confirming ? (
-                      <Button
-                        aria-label={t(labels.confirmRevoke, { target })}
-                        data-voice-risk="confirm"
-                        loading={revokePhoneMutation.isPending}
-                        onClick={() => {
-                          if (revokingPhoneIdsRef.current.has(phone.id)) {
-                            return;
-                          }
-                          revokingPhoneIdsRef.current.add(phone.id);
-                          revokePhoneMutation.mutate(phone.id);
-                        }}
-                        size="compact"
-                        tone="danger"
-                      >
-                        {t(m.remoteDeviceRevokeConfirm)}
-                      </Button>
-                    ) : null}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </CompanionCard>
+      <Suspense fallback={null}>
+        <LazyDeviceAuditCard
+          airGapped={status.air_gapped}
+          localClient={localClient}
+          tenantId={tenantId}
+        />
+      </Suspense>
 
       {pairingOpen ? (
         <PhonePairingDialog

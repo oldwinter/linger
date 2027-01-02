@@ -1,5 +1,6 @@
 // Typed bridge adapter for window.lingerDesktop.mobileCompanion.
 // Absent in browsers and older desktop builds; callers fall back gracefully.
+import { isPlainRecord } from "@/lib/payload-records";
 
 export interface DesktopMobileCompanionConfigState {
   readonly enabled: boolean;
@@ -235,6 +236,7 @@ export function desktopMobileCompanion():
       normalizeDesktopMobileCompanionState(await candidate.getState()),
     onState: (callback) =>
       candidate.onState((rawNext) => {
+        if (!isPlainRecord(rawNext)) return;
         callback(normalizeDesktopMobileCompanionState(rawNext));
       }),
     run: async (command) =>

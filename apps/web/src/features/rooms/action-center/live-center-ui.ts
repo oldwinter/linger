@@ -34,7 +34,7 @@ export const LIVE_CENTER_HOVER_ACTION_TRAY = [
 ].join(" ");
 
 export const LIVE_CENTER_HOVER_ICON_BTN = [
-  "flex size-6 items-center justify-center rounded-[5px] text-muted-foreground",
+  "flex size-6 items-center justify-center rounded-md text-muted-foreground",
   "[@media(hover:none),(pointer:coarse)]:size-11",
   "transition-colors hover:bg-secondary hover:text-foreground",
   "focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",

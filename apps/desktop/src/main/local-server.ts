@@ -378,6 +378,13 @@ export interface SourceDependencies {
 }
 // A file every complete source tree has.
 const SOURCE_MARKER = "scripts/source-native.mjs";
+const validByokContextWindow = (v: unknown): number | undefined =>
+  typeof v === "number" &&
+  Number.isFinite(v) &&
+  v >= 1 &&
+  v <= Number.MAX_SAFE_INTEGER
+    ? Math.trunc(v)
+    : undefined;
 // Where scripts/source-native.mjs looks for that store in the checkout.
 const DEPENDENCY_STORE = ".linger-runtime/pnpm-store";
 
@@ -2872,6 +2879,7 @@ export class LocalServerModule implements Module {
   // a test in flight by itself.
   async checkByok(byok: SetupByokConfig): Promise<void> {
     const out = await this.#byokCommand("--check-byok", byok, 50_000);
+    const contextWindow = validByokContextWindow(out.contextWindow);
     this.#byokCheck =
       out.ok === true &&
       isByokProtocol(out.protocol) &&
@@ -2882,10 +2890,7 @@ export class LocalServerModule implements Module {
             url: out.url,
             modelId:
               typeof out.modelId === "string" ? out.modelId : byok.modelId,
-            contextWindow:
-              typeof out.contextWindow === "number"
-                ? out.contextWindow
-                : 131_072,
+            contextWindow: contextWindow ?? 131_072,
           }
         : {
             state: "failed",
@@ -2958,8 +2963,6 @@ export class LocalServerModule implements Module {
     this.#ctx?.bus.emit("local-server.changed");
   }
 
-  // Lists the models the endpoint serves at its base URL + path + /models,
-  // read back like a test from byokModels.
   async listByokModels(endpoint: SetupByokEndpoint): Promise<void> {
     const out = await this.#byokCommand("--list-byok-models", endpoint, 35_000);
     this.#byokModels =
@@ -2968,21 +2971,18 @@ export class LocalServerModule implements Module {
             state: "ready",
             url: out.url,
             models: (out.models as unknown[]).flatMap((row) => {
-              const { id, name, contextWindow } = (row ?? {}) as Record<
-                string,
-                unknown
-              >;
-              return typeof id === "string" && id
-                ? [
-                    {
-                      id,
-                      ...(typeof name === "string" && name ? { name } : {}),
-                      ...(typeof contextWindow === "number"
-                        ? { contextWindow }
-                        : {}),
-                    },
-                  ]
-                : [];
+              const r = (row ?? {}) as Record<string, unknown>;
+              if (typeof r.id !== "string" || !r.id) return [];
+              const cw = validByokContextWindow(r.contextWindow);
+              return [
+                {
+                  id: r.id,
+                  ...(typeof r.name === "string" && r.name
+                    ? { name: r.name }
+                    : {}),
+                  ...(cw !== undefined ? { contextWindow: cw } : {}),
+                },
+              ];
             }),
           }
         : {

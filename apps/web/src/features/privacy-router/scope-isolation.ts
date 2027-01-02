@@ -1,3 +1,5 @@
+import { formatSafeUiError } from "@/lib/safe-error-detail";
+
 import type { PrivacyClassifierCompareResponse } from "./api";
 
 export function buildPrivacyRouterScopeKey(
@@ -52,6 +54,36 @@ export function createPrivacyRouterScopeLocks(): PrivacyRouterScopeLocks {
     purge: new Set<string>(),
     referenceModel: new Set<string>(),
   };
+}
+
+export function runScopedPrivacyWrite(options: {
+  readonly lockSet: Set<string>;
+  readonly lockKey: string;
+  readonly fallbackMessage: string;
+  readonly isStillCurrent: () => boolean;
+  readonly onStart?: () => void;
+  readonly task: () => Promise<unknown>;
+  readonly onSuccess?: () => void;
+  readonly onError: (safeMessage: string) => void;
+}): boolean {
+  if (options.lockSet.has(options.lockKey)) return false;
+  options.lockSet.add(options.lockKey);
+  options.onStart?.();
+  void (async () => {
+    try {
+      await options.task();
+      if (options.isStillCurrent()) {
+        options.onSuccess?.();
+      }
+    } catch (err) {
+      if (options.isStillCurrent()) {
+        options.onError(formatSafeUiError(err, options.fallbackMessage));
+      }
+    } finally {
+      options.lockSet.delete(options.lockKey);
+    }
+  })();
+  return true;
 }
 
 export function isEmptyPrivacyScopeUiState(

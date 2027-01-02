@@ -4,6 +4,7 @@ package reminder
 
 import (
 	"errors"
+	"io"
 	"os"
 	"syscall"
 )
@@ -55,4 +56,96 @@ func precheckVerifyRegularSingleLinkControlFile(target string, info os.FileInfo)
 		return false
 	}
 	return precheckStatNlinkUint64(fst.Nlink) == 1
+}
+
+func verifyExistingRegularSingleLinkFile(target string) error {
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+
+	var fst syscall.Stat_t
+	if err := syscall.Fstat(fd, &fst); err != nil {
+		return err
+	}
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return errors.New("not a regular file")
+	}
+	if precheckStatNlinkUint64(fst.Nlink) != 1 {
+		return errors.New("hard-link file is forbidden")
+	}
+	return nil
+}
+
+func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, true)
+}
+
+func readBoundedRegularFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, false)
+}
+
+func readBoundedRegularFileInternal(target string, maxBytes int64, requireSingleLink bool) ([]byte, error) {
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var fst syscall.Stat_t
+	if err := syscall.Fstat(fd, &fst); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, errors.New("not a regular file")
+	}
+	if requireSingleLink && precheckStatNlinkUint64(fst.Nlink) != 1 {
+		_ = syscall.Close(fd)
+		return nil, errors.New("hard-link file is forbidden")
+	}
+	if fst.Size < 0 || fst.Size > maxBytes {
+		_ = syscall.Close(fd)
+		return nil, errors.New("metadata file exceeds size limit")
+	}
+	f := os.NewFile(uintptr(fd), target)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("metadata file exceeds size limit")
+	}
+	return data, nil
+}
+
+func readRegularFilePrefix(target string, prefixLen int) ([]byte, error) {
+	if prefixLen <= 0 {
+		return nil, errors.New("invalid prefix length")
+	}
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var fst syscall.Stat_t
+	if err := syscall.Fstat(fd, &fst); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, errors.New("not a regular file")
+	}
+	if fst.Size < int64(prefixLen) {
+		_ = syscall.Close(fd)
+		return nil, errors.New("metadata file shorter than required header")
+	}
+	f := os.NewFile(uintptr(fd), target)
+	defer f.Close()
+	buf := make([]byte, prefixLen)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }

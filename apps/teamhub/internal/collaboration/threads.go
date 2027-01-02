@@ -30,7 +30,17 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 		return httpapi.ThreadRoom{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	queries := s.queries.WithTx(tx)
+	thread, created, err := createOrGetMessageThreadTx(ctx, s.queries.WithTx(tx), accountID, parentRoomID, rootMessageID)
+	if err != nil {
+		return httpapi.ThreadRoom{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpapi.ThreadRoom{}, false, err
+	}
+	return thread, created, nil
+}
+
+func createOrGetMessageThreadTx(ctx context.Context, queries *store.Queries, accountID, parentRoomID, rootMessageID string) (httpapi.ThreadRoom, bool, error) {
 	if err := roomcreation.LockMembership(ctx, queries, parentRoomID); err != nil {
 		return httpapi.ThreadRoom{}, false, err
 	}
@@ -48,6 +58,12 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 		return httpapi.ThreadRoom{}, false, err
 	} else if isThread {
 		return httpapi.ThreadRoom{}, false, ErrThreadNested
+	}
+	if !roomParticipationAllowed(ctx, queries, accountID, parent.ID) {
+		return httpapi.ThreadRoom{}, false, ErrRoomParticipationLeft
+	}
+	if parent.SideChatOfRoomID.Valid && !roomParticipationAllowed(ctx, queries, accountID, parent.SideChatOfRoomID.String) {
+		return httpapi.ThreadRoom{}, false, ErrRoomParticipationLeft
 	}
 	root, err := queries.GetMessageInRoom(ctx, store.GetMessageInRoomParams{ID: rootMessageID, RoomID: parent.ID})
 	if err != nil {
@@ -77,7 +93,7 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 			archivedAt := parent.ArchivedAt.Time
 			thread.Room.ArchivedAt = &archivedAt
 		}
-		return thread, false, tx.Commit(ctx)
+		return thread, false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return httpapi.ThreadRoom{}, false, err
@@ -126,7 +142,7 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 	}); err != nil {
 		return httpapi.ThreadRoom{}, false, err
 	}
-	return httpapi.ThreadRoom{Room: threadModel}, true, tx.Commit(ctx)
+	return httpapi.ThreadRoom{Room: threadModel}, true, nil
 }
 
 func existingThreadRoom(ctx context.Context, queries *store.Queries, roomID, parentRoomID, rootMessageID string) (httpapi.ThreadRoom, error) {

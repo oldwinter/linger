@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 )
 
 func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenClaims) {
@@ -26,6 +27,20 @@ func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenCl
 	p := currentPrincipal(c)
 	watch := a.watchSessionRevocation(p.Token, p.Session.AccountID)
 	defer watch.Close()
+	if a.herdrCoreWSOptionsOverride == nil && (a.sessions != nil || a.streamSessionChecker != nil) && len(p.Token) > 0 {
+		session, code, err := a.validateStreamSession(streamCtx, p.Token)
+		if err != nil {
+			a.internalError(c, "validate herdr-core stream session", err)
+			return
+		}
+		if code != "" {
+			a.writeError(c, http.StatusUnauthorized, code, "session expired")
+			return
+		}
+		if session.ExpiresAt.Valid {
+			p.Session.ExpiresAt = session.ExpiresAt
+		}
+	}
 	opts := a.herdrCoreWSOptions(p, watch).withDefaults()
 	token, err := SignHerdrCoreAttachToken(claims, a.cfg.NodeServicesInternalToken)
 	if err != nil {
@@ -108,13 +123,8 @@ func (a *App) forwardHerdrCoreEvents(ctx context.Context, c *gin.Context, conn *
 	token, account := opts.sessionRevoked.Channels()
 	checks, stopChecks := opts.sessionTicks()
 	defer stopChecks()
-	var timer *time.Timer
-	var expiry <-chan time.Time
-	if !opts.sessionExpiresAt.IsZero() {
-		timer = time.NewTimer(time.Until(opts.sessionExpiresAt))
-		defer timer.Stop()
-		expiry = timer.C
-	}
+	expiry := newStreamExpiryTimer(opts.sessionExpiresAt)
+	defer expiry.Stop()
 	writer, ok := a.newSSEWriter(c)
 	if !ok {
 		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Streaming is unavailable")
@@ -145,16 +155,30 @@ func (a *App) forwardHerdrCoreEvents(ctx context.Context, c *gin.Context, conn *
 		select {
 		case <-ctx.Done():
 			return
-		case <-token:
-			return
-		case <-account:
-			return
-		case <-expiry:
-			if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+		case ev, ok := <-token:
+			if !ok {
+				token = nil
+			}
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
+					return
+				}
+			}
+		case ev, ok := <-account:
+			if !ok {
+				account = nil
+			}
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
+					return
+				}
+			}
+		case <-expiry.C():
+			if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
 				return
 			}
 		case <-checks:
-			if !opts.validateSession(ctx, timer) {
+			if !opts.validateSession(ctx, expiry) {
 				return
 			}
 		case frame, open := <-frames:

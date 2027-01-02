@@ -566,11 +566,13 @@ async function defaultDetectPr(
   env?: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform = process.platform,
   probeSession?: GitHardeningSession,
+  trustedWorktreesBase?: string,
 ): Promise<WorktreePRInfo | null> {
   const hardened = await buildHardenedGitSubprocessEnv(dirReal, {
     platform,
     env,
     probeSession,
+    trustedWorktreesBase,
   });
   if (!hardened.ok) return null;
   try {
@@ -893,7 +895,13 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     this.#detectPr =
       options.detectPr ??
       ((dirReal, probeSession) =>
-        defaultDetectPr(dirReal, this.#env, this.#platform, probeSession));
+        defaultDetectPr(
+          dirReal,
+          this.#env,
+          this.#platform,
+          probeSession,
+          this.#stateDir,
+        ));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
   }
@@ -941,6 +949,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       env: this.#env,
       probeSession,
       extraProbeDir,
+      trustedWorktreesBase: this.#stateDir,
     });
   }
 
@@ -1053,6 +1062,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       topReal,
       rawMain,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!repoReal) {
       return unsafeGitConfigError(
@@ -1065,6 +1075,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const mainBoundary = await validateRepoDotGitBoundary(
       repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (
       !mainBoundary.ok ||
@@ -1407,6 +1418,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const preAddCheck = await validateRepoDotGitBoundary(
       repo.repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!preAddCheck.ok) return unsafeGitConfigError(preAddCheck.reason);
 
@@ -1599,6 +1611,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const mainCheck = await validateRepoDotGitBoundary(
       repo.repoReal,
       this.#platform,
+      { trustedWorktreesBase: this.#stateDir },
     );
     if (!mainCheck.ok) return unsafeGitConfigError(mainCheck.reason);
     const adminCheck = await verifyConfinedLinkedWorktreeAdmin({

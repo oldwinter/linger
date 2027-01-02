@@ -314,7 +314,7 @@ func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testin
 	if _, err := buildUnprotectedRestoreSDDL(nil, false); !errors.Is(err, errNilWindowsDACL) {
 		t.Fatalf("buildUnprotectedRestoreSDDL(nil) = %v, want errNilWindowsDACL", err)
 	}
-	if _, err := buildReadOnlySealedSDDL(nil, false); !errors.Is(err, errNilWindowsDACL) {
+	if _, err := buildReadOnlySealedSDDL(nil, false, false); !errors.Is(err, errNilWindowsDACL) {
 		t.Fatalf("buildReadOnlySealedSDDL(nil) = %v, want errNilWindowsDACL", err)
 	}
 
@@ -346,7 +346,7 @@ func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testin
 	if err != nil || emptyDACL == nil {
 		t.Fatalf("emptySD.DACL: dacl=%v err=%v", emptyDACL, err)
 	}
-	if _, err := buildReadOnlySealedSDDL(emptyDACL, false); !errors.Is(err, errEmptyDenyAllDACL) {
+	if _, err := buildReadOnlySealedSDDL(emptyDACL, false, false); !errors.Is(err, errEmptyDenyAllDACL) {
 		t.Fatalf("buildReadOnlySealedSDDL(0-ACE) = %v, want errEmptyDenyAllDACL", err)
 	}
 	if _, err := buildUnprotectedRestoreSDDL(emptyDACL, false); !errors.Is(err, errEmptyDenyAllDACL) {
@@ -361,7 +361,7 @@ func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testin
 	if err != nil || denyOnlyDACL == nil {
 		t.Fatalf("denyOnlySD.DACL: dacl=%v err=%v", denyOnlyDACL, err)
 	}
-	if _, err := buildReadOnlySealedSDDL(denyOnlyDACL, false); !errors.Is(err, errNoAllowACEs) {
+	if _, err := buildReadOnlySealedSDDL(denyOnlyDACL, false, false); !errors.Is(err, errNoAllowACEs) {
 		t.Fatalf("buildReadOnlySealedSDDL(deny-only) = %v, want errNoAllowACEs", err)
 	}
 

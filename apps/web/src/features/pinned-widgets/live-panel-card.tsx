@@ -61,7 +61,11 @@ import {
   type LivePanelTodoItem,
 } from "./live-panels-api";
 import { livePanelsMessages as m } from "./live-panels.messages";
-import { normalizeLivePanelSpec } from "./pinned-widget-normalize";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  normalizeLivePanelSpec,
+} from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
   pinnedWidgetsQueryKey,
@@ -369,7 +373,18 @@ export function LivePanelCard({
     webFloatingTarget?.widgetId === widget.id;
   const isFloating = desktopAvailable ? desktopFloating : isWebFloating;
 
-  const boundRoutine = routines.find(
+  const safeRoutines = useMemo(
+    () =>
+      Array.isArray(routines)
+        ? routines.filter(
+            (routine): routine is TeamHubRoutine =>
+              isPlainRecord(routine) && Boolean(nonEmptyString(routine.id)),
+          )
+        : [],
+    [routines],
+  );
+
+  const boundRoutine = safeRoutines.find(
     (routine) => routine.id === widget.bound_routine_id,
   );
 
@@ -434,6 +449,7 @@ export function LivePanelCard({
     item: LivePanelTodoItem,
     nextDone: boolean,
   ) {
+    if (persistPendingRef.current) return;
     const targetBlock = spec.blocks.find((block) => block.id === blockId);
     if (!targetBlock) return;
     const nextBlock: LivePanelBlock = {
@@ -509,8 +525,10 @@ export function LivePanelCard({
         mode: input.mode,
         operation: input.operation,
       });
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
     } catch (error) {
       if (error instanceof TeamHubError && error.status === 409) {
         setReplyError(t(m.errorConflict));
@@ -536,8 +554,10 @@ export function LivePanelCard({
         trigger_routine: Boolean(widget.bound_routine_id),
         sync_work_items: true,
       });
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
@@ -567,9 +587,14 @@ export function LivePanelCard({
           room_id: action.room_id || rooms[0]?.id || undefined,
         },
       );
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
-      if (response.status === "approval_required" && response.preview) {
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
+      if (
+        response.status === "approval_required" &&
+        isPlainRecord(response.preview)
+      ) {
         setPendingApproval({
           actionId: action.id,
           blockId,
@@ -577,7 +602,7 @@ export function LivePanelCard({
         });
       } else {
         setPendingApproval(null);
-        if (response.message) {
+        if (typeof response.message === "string" && response.message) {
           setActionStatusMessage(response.message);
         }
       }
@@ -791,7 +816,9 @@ export function LivePanelCard({
               </span>
               {boundRoutine ? (
                 <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                  {t(m.automationBoundPrefix, { name: boundRoutine.name })}
+                  {t(m.automationBoundPrefix, {
+                    name: nonEmptyString(boundRoutine.name) ?? boundRoutine.id,
+                  })}
                 </span>
               ) : null}
               {busyOp === "save" ? (
@@ -1053,7 +1080,7 @@ export function LivePanelCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {routines.length > 0 ? (
+          {safeRoutines.length > 0 ? (
             <Select
               aria-label={t(m.automationLabel)}
               className="max-w-40 text-[11px]"
@@ -1063,9 +1090,9 @@ export function LivePanelCard({
               variant="subtle"
             >
               <SelectItem value="">{t(m.automationUnbound)}</SelectItem>
-              {routines.map((routine) => (
+              {safeRoutines.map((routine) => (
                 <SelectItem key={routine.id} value={routine.id}>
-                  {routine.name}
+                  {nonEmptyString(routine.name) ?? routine.id}
                 </SelectItem>
               ))}
             </Select>

@@ -1296,15 +1296,16 @@ WHERE message.tenant_id=$2::text
   AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
   AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
   AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
-  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
-    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0 AND parent_floor.updated_at IS NULL AND room_floor.updated_at IS NULL)
+    OR (parent_floor.updated_at IS NULL AND room_floor.updated_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
       AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
       AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
       AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
     OR CASE
       WHEN coalesce(room_floor.floor_room_seq,0)>0 AND message.room_seq IS NOT NULL THEN message.room_seq>coalesce(room_floor.floor_room_seq,0)
-      WHEN coalesce(room_floor.floor_room_seq,0)>0 AND message.room_seq IS NULL THEN COALESCE((SELECT ev.room_seq>coalesce(room_floor.floor_room_seq,0) FROM public.room_events ev WHERE ev.tenant_id=message.tenant_id AND ev.room_id=message.room_id AND ev.event_type='message.created' AND ev.resource_id=message.id ORDER BY ev.room_seq ASC LIMIT 1),message.created_at>=membership.joined_at)
-      ELSE message.created_at>=membership.joined_at
+      WHEN coalesce(room_floor.floor_room_seq,0)>0 AND message.room_seq IS NULL THEN COALESCE((SELECT ev.room_seq>coalesce(room_floor.floor_room_seq,0) FROM public.room_events ev WHERE ev.tenant_id=message.tenant_id AND ev.room_id=message.room_id AND ev.event_type='message.created' AND ev.resource_id=message.id ORDER BY ev.room_seq ASC LIMIT 1),message.created_at>=GREATEST(membership.joined_at,COALESCE(parent_floor.updated_at,membership.joined_at),COALESCE(room_floor.updated_at,membership.joined_at),COALESCE((SELECT MAX(rejoin_ev.occurred_at) FROM public.room_events rejoin_ev WHERE rejoin_ev.room_id=membership.room_id AND rejoin_ev.tenant_id=membership.tenant_id AND rejoin_ev.resource_id=membership.actor_id AND rejoin_ev.room_seq<=coalesce(parent_floor.floor_room_seq,0) AND rejoin_ev.event_type=ANY(ARRAY['room.member.removed'::text,'room.participation.changed'::text,'room.member.added'::text]) AND (rejoin_ev.event_type<>'room.participation.changed'::text OR rejoin_ev.payload->>'status' IN ('left','joined'))),membership.joined_at)))
+      ELSE message.created_at>=GREATEST(membership.joined_at,COALESCE(parent_floor.updated_at,membership.joined_at),COALESCE(room_floor.updated_at,membership.joined_at),COALESCE((SELECT MAX(rejoin_ev.occurred_at) FROM public.room_events rejoin_ev WHERE rejoin_ev.room_id=membership.room_id AND rejoin_ev.tenant_id=membership.tenant_id AND rejoin_ev.resource_id=membership.actor_id AND rejoin_ev.room_seq<=coalesce(parent_floor.floor_room_seq,0) AND rejoin_ev.event_type=ANY(ARRAY['room.member.removed'::text,'room.participation.changed'::text,'room.member.added'::text]) AND (rejoin_ev.event_type<>'room.participation.changed'::text OR rejoin_ev.payload->>'status' IN ('left','joined'))),membership.joined_at))
     END)
   AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs withdrawn WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE))
   AND NOT EXISTS (SELECT 1 FROM work_item_room_links work WHERE work.room_id IN (room.id, access_room.id) AND work.link_type='work')
@@ -1542,9 +1543,13 @@ WHERE c.tenant_id=$2::text
       (
           coalesce(parent_floor.floor_room_seq, 0) = 0
           AND coalesce(room_floor.floor_room_seq, 0) = 0
+          AND parent_floor.updated_at IS NULL
+          AND room_floor.updated_at IS NULL
       )
       OR (
-          NOT EXISTS (
+          parent_floor.updated_at IS NULL
+          AND room_floor.updated_at IS NULL
+          AND NOT EXISTS (
               SELECT 1
               FROM public.room_member_states prior_departure
               WHERE prior_departure.room_id = member.room_id
@@ -1597,10 +1602,50 @@ WHERE c.tenant_id=$2::text
                           ORDER BY cap_ev.room_seq ASC
                           LIMIT 1
                       ),
-                      c.created_at >= member.joined_at
+                      c.created_at >= GREATEST(
+                          member.joined_at,
+                          COALESCE(parent_floor.updated_at, member.joined_at),
+                          COALESCE(room_floor.updated_at, member.joined_at),
+                          COALESCE(
+                              (
+                                  SELECT MAX(rejoin_ev.occurred_at)
+                                  FROM public.room_events rejoin_ev
+                                  WHERE rejoin_ev.room_id = member.room_id
+                                    AND rejoin_ev.tenant_id = member.tenant_id
+                                    AND rejoin_ev.resource_id = member.actor_id
+                                    AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                    AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                    AND (
+                                        rejoin_ev.event_type <> 'room.participation.changed'::text
+                                        OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                    )
+                              ),
+                              member.joined_at
+                          )
+                      )
                   )
               ELSE
-                  c.created_at >= member.joined_at
+                  c.created_at >= GREATEST(
+                      member.joined_at,
+                      COALESCE(parent_floor.updated_at, member.joined_at),
+                      COALESCE(room_floor.updated_at, member.joined_at),
+                      COALESCE(
+                          (
+                              SELECT MAX(rejoin_ev.occurred_at)
+                              FROM public.room_events rejoin_ev
+                              WHERE rejoin_ev.room_id = member.room_id
+                                AND rejoin_ev.tenant_id = member.tenant_id
+                                AND rejoin_ev.resource_id = member.actor_id
+                                AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                                AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                                AND (
+                                    rejoin_ev.event_type <> 'room.participation.changed'::text
+                                    OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                                )
+                          ),
+                          member.joined_at
+                      )
+                  )
           END
       )
   )
@@ -1679,7 +1724,28 @@ WITH cursor_bound AS MATERIALIZED (
   WHERE $1::text <> '' AND id = $1::text
 ),
 caller_rejoin_floors AS MATERIALIZED (
-  SELECT f.membership_epoch_id, f.room_id, f.floor_room_seq, rm.joined_at
+  SELECT f.membership_epoch_id, f.room_id, f.floor_room_seq,
+         GREATEST(
+           rm.joined_at,
+           COALESCE(pf.updated_at, rm.joined_at),
+           COALESCE(f.updated_at, rm.joined_at),
+           COALESCE(
+             (
+               SELECT MAX(rejoin_ev.occurred_at)
+               FROM public.room_events rejoin_ev
+               WHERE rejoin_ev.room_id = rm.room_id
+                 AND rejoin_ev.tenant_id = rm.tenant_id
+                 AND rejoin_ev.resource_id = rm.actor_id
+                 AND rejoin_ev.room_seq <= COALESCE(pf.floor_room_seq, 0::bigint)
+                 AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                 AND (
+                   rejoin_ev.event_type <> 'room.participation.changed'::text
+                   OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                 )
+             ),
+             rm.joined_at
+           )
+         ) AS joined_at
   FROM public.room_membership_event_floors f
   JOIN public.room_members rm
     ON rm.membership_epoch_id = f.membership_epoch_id
@@ -1689,23 +1755,26 @@ caller_rejoin_floors AS MATERIALIZED (
    AND a.tenant_id = rm.tenant_id
    AND a.account_id = $3::text
    AND a.kind = 'human'
-  WHERE f.floor_room_seq > 0
+  LEFT JOIN public.room_membership_event_floors pf
+    ON pf.membership_epoch_id = rm.membership_epoch_id
+   AND pf.room_id = rm.room_id
+  WHERE (f.floor_room_seq > 0 OR f.updated_at IS NOT NULL OR pf.updated_at IS NOT NULL)
     AND (
-      EXISTS (
+      f.updated_at IS NOT NULL
+      OR pf.updated_at IS NOT NULL
+      OR EXISTS (
         SELECT 1 FROM public.room_member_states ps
         WHERE ps.room_id = rm.room_id AND ps.actor_id = rm.actor_id
-          AND (
-            (ps.left_at IS NOT NULL AND ps.participation_epoch_id IS DISTINCT FROM rm.membership_epoch_id)
-            OR (ps.participation_epoch_id IS NOT NULL AND EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id = rm.room_id AND pl.tenant_id = rm.tenant_id AND pl.event_type = 'room.participation.changed' AND pl.resource_id = rm.actor_id AND pl.payload ->> 'status' = 'left' AND pl.room_seq <= COALESCE((SELECT pf.floor_room_seq FROM public.room_membership_event_floors pf WHERE pf.membership_epoch_id = rm.membership_epoch_id AND pf.room_id = rm.room_id), 0)))
-          )
+          AND ps.left_at IS NOT NULL AND ps.participation_epoch_id IS DISTINCT FROM rm.membership_epoch_id
       )
       OR EXISTS (
         SELECT 1 FROM public.room_events pe
         WHERE pe.room_id = rm.room_id AND pe.tenant_id = rm.tenant_id
-          AND pe.event_type = ANY (ARRAY['room.member.added'::text, 'room.member.removed'::text])
+          AND pe.event_type = ANY (ARRAY['room.member.added'::text, 'room.member.removed'::text, 'room.participation.changed'::text])
           AND pe.resource_id = rm.actor_id
         HAVING count(*) FILTER (WHERE pe.event_type = 'room.member.added') >= 2
-            OR bool_or(pe.event_type = 'room.member.removed' AND pe.room_seq <= COALESCE((SELECT pf.floor_room_seq FROM public.room_membership_event_floors pf WHERE pf.membership_epoch_id = rm.membership_epoch_id AND pf.room_id = rm.room_id), 0))
+            OR bool_or(pe.event_type = 'room.member.removed' AND pe.room_seq <= COALESCE(pf.floor_room_seq, 0))
+            OR bool_or(pe.event_type = 'room.participation.changed' AND pe.payload ->> 'status' = 'left' AND pe.room_seq <= COALESCE(pf.floor_room_seq, 0))
       )
     )
 ),
@@ -1760,9 +1829,9 @@ page_candidates AS (
          SELECT 1 FROM caller_rejoin_floors crf
          WHERE crf.membership_epoch_id = tr.membership_epoch_id AND crf.room_id IN (tr.access_room_id, tr.room_id)
            AND CASE
-             WHEN crf.room_id = tr.room_id AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
-             WHEN crf.room_id = tr.room_id AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = tr.tenant_id AND ev.room_id = tr.room_id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
-             ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = tr.membership_epoch_id AND crf_r.room_id = tr.room_id) AND m.created_at < crf.joined_at
+             WHEN crf.room_id = tr.room_id AND crf.floor_room_seq > 0 AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
+             WHEN crf.room_id = tr.room_id AND crf.floor_room_seq > 0 AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = tr.tenant_id AND ev.room_id = tr.room_id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
+             ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = tr.membership_epoch_id AND crf_r.room_id = tr.room_id AND crf_r.floor_room_seq > 0) AND m.created_at < crf.joined_at
            END
        )
      ORDER BY m.created_at DESC, m.id DESC LIMIT $6::int
@@ -1784,9 +1853,9 @@ page_candidates AS (
          SELECT 1 FROM caller_rejoin_floors crf
          WHERE crf.membership_epoch_id = tr.membership_epoch_id AND crf.room_id IN (tr.access_room_id, tr.room_id)
            AND CASE
-             WHEN crf.room_id = tr.room_id AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
-             WHEN crf.room_id = tr.room_id AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = tr.tenant_id AND ev.room_id = tr.room_id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
-             ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = tr.membership_epoch_id AND crf_r.room_id = tr.room_id) AND m.created_at < crf.joined_at
+             WHEN crf.room_id = tr.room_id AND crf.floor_room_seq > 0 AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
+             WHEN crf.room_id = tr.room_id AND crf.floor_room_seq > 0 AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = tr.tenant_id AND ev.room_id = tr.room_id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
+             ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = tr.membership_epoch_id AND crf_r.room_id = tr.room_id AND crf_r.floor_room_seq > 0) AND m.created_at < crf.joined_at
            END
        )
      ORDER BY m.created_at DESC, m.id DESC LIMIT $6::int
@@ -1819,9 +1888,9 @@ page_candidates AS (
        SELECT 1 FROM caller_rejoin_floors crf
        WHERE crf.membership_epoch_id = membership.membership_epoch_id AND crf.room_id IN (membership.room_id, r.id)
          AND CASE
-           WHEN crf.room_id = r.id AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
-           WHEN crf.room_id = r.id AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = r.tenant_id AND ev.room_id = r.id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
-           ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = membership.membership_epoch_id AND crf_r.room_id = r.id) AND m.created_at < crf.joined_at
+           WHEN crf.room_id = r.id AND crf.floor_room_seq > 0 AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
+           WHEN crf.room_id = r.id AND crf.floor_room_seq > 0 AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = r.tenant_id AND ev.room_id = r.id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
+           ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = membership.membership_epoch_id AND crf_r.room_id = r.id AND crf_r.floor_room_seq > 0) AND m.created_at < crf.joined_at
          END
      )
      AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
@@ -1858,9 +1927,9 @@ page_candidates AS (
        SELECT 1 FROM caller_rejoin_floors crf
        WHERE crf.membership_epoch_id = membership.membership_epoch_id AND crf.room_id IN (membership.room_id, r.id)
          AND CASE
-           WHEN crf.room_id = r.id AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
-           WHEN crf.room_id = r.id AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = r.tenant_id AND ev.room_id = r.id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
-           ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = membership.membership_epoch_id AND crf_r.room_id = r.id) AND m.created_at < crf.joined_at
+           WHEN crf.room_id = r.id AND crf.floor_room_seq > 0 AND m.room_seq IS NOT NULL THEN m.room_seq <= crf.floor_room_seq
+           WHEN crf.room_id = r.id AND crf.floor_room_seq > 0 AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq > crf.floor_room_seq FROM public.room_events ev WHERE ev.tenant_id = r.tenant_id AND ev.room_id = r.id AND ev.event_type = 'message.created' AND ev.resource_id = m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at >= crf.joined_at)
+           ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = membership.membership_epoch_id AND crf_r.room_id = r.id AND crf_r.floor_room_seq > 0) AND m.created_at < crf.joined_at
          END
      )
      AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
@@ -1906,8 +1975,8 @@ SELECT page.id, page.tenant_id, page.room_id, page.author_actor_id, page.body, p
             SELECT 1 FROM caller_rejoin_floors crf
             WHERE crf.membership_epoch_id = page.membership_epoch_id AND crf.room_id IN (page.access_room_id, page.room_id)
               AND CASE
-                WHEN crf.room_id = page.room_id THEN NOT COALESCE((SELECT cap_ev.room_seq > crf.floor_room_seq FROM public.room_events cap_ev WHERE cap_ev.room_id = capture.room_id AND cap_ev.tenant_id = capture.tenant_id AND cap_ev.event_type = 'capture.session.changed' AND cap_ev.payload ->> 'status' = 'starting' AND cap_ev.resource_id = capture.id ORDER BY cap_ev.room_seq ASC LIMIT 1), capture.created_at >= crf.joined_at)
-                ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = page.membership_epoch_id AND crf_r.room_id = page.room_id) AND capture.created_at < crf.joined_at
+                WHEN crf.room_id = page.room_id AND crf.floor_room_seq > 0 THEN NOT COALESCE((SELECT cap_ev.room_seq > crf.floor_room_seq FROM public.room_events cap_ev WHERE cap_ev.room_id = capture.room_id AND cap_ev.tenant_id = capture.tenant_id AND cap_ev.event_type = 'capture.session.changed' AND cap_ev.payload ->> 'status' = 'starting' AND cap_ev.resource_id = capture.id ORDER BY cap_ev.room_seq ASC LIMIT 1), capture.created_at >= crf.joined_at)
+                ELSE NOT EXISTS (SELECT 1 FROM caller_rejoin_floors crf_r WHERE crf_r.membership_epoch_id = page.membership_epoch_id AND crf_r.room_id = page.room_id AND crf_r.floor_room_seq > 0) AND capture.created_at < crf.joined_at
               END
           )
         LIMIT 1),'null'::jsonb)::jsonb AS meeting_summary

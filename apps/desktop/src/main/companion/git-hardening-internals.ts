@@ -3,7 +3,6 @@ import * as fsp from "node:fs/promises";
 import path from "node:path";
 
 import {
-  isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isPathWithinRoot,
   isWindowsDeviceNamespacePath,
@@ -25,6 +24,12 @@ import {
   validateObjectsSubtree,
   validateReftableTablesList,
 } from "./git-hardening-metadata.js";
+import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+  validateWorktreeAdminGitDirPointer,
+} from "./git-hardening-pointer-resolve.js";
 import {
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
@@ -40,8 +45,17 @@ const MAX_PACK_SCAN_DEPTH = 2;
 const MAX_PACK_SCAN_ENTRIES = 4096;
 const MAX_REFTABLE_SCAN_DEPTH = 0;
 const MAX_REFTABLE_SCAN_ENTRIES = 4096;
+const MAX_STATE_SUBTREE_SCAN_DEPTH = 2;
+const MAX_STATE_SUBTREE_SCAN_ENTRIES = 1024;
 export { MAX_LOOSE_OBJECTS_SCAN_ENTRIES };
 export const MAX_WORKTREES_SCAN_ENTRIES = 1024;
+
+const GIT_STATE_SUBTREES: readonly string[] = [
+  "rebase-merge",
+  "rebase-apply",
+  "sequencer",
+  "rr-cache",
+];
 
 export interface GitInternalsFailure {
   readonly ok: false;
@@ -55,6 +69,7 @@ export type GitInternalsCheckResult =
 export interface ValidateGitDirInternalsOptions {
   readonly allowedAlternateObjectDirs?: readonly string[];
   readonly maxLooseObjectEntries?: number;
+  readonly trustedWorktreesBase?: string;
 }
 
 const INTERNAL_OPTIONAL_DIRS: readonly (readonly string[])[] = [
@@ -361,6 +376,7 @@ async function validateWorktreesSubdir(
   dirReal: string,
   commonDirReal: string,
   platform: NodeJS.Platform,
+  trustedWorktreesBase?: string,
 ): Promise<GitInternalsCheckResult> {
   const wtDirCheck = await checkContainedOptionalDirectory(
     dirReal,
@@ -461,20 +477,19 @@ async function validateWorktreesSubdir(
             "Refusing to run Git: git worktree commondir pointer is invalid.",
           );
         }
-        const resolvedCommon = isAbsolutePlatformPath(rawCommon, platform)
-          ? rawCommon
-          : pathApi.resolve(adminReal, rawCommon);
-        let targetCommonReal: string;
-        try {
-          targetCommonReal = normalizePlatformPath(
-            await fsp.realpath(resolvedCommon),
-            platform,
-          );
-        } catch {
+        const resolvedCommon = await resolvePointerPathNoLexicalCollapseAsync(
+          adminReal,
+          rawCommon,
+          platform,
+        );
+        if (!resolvedCommon.ok) {
           return failInternal(
-            "Refusing to run Git: git worktree commondir target cannot be resolved.",
+            isDotDotCollapseRejection(resolvedCommon)
+              ? resolvedCommon.reason
+              : "Refusing to run Git: git worktree commondir target cannot be resolved.",
           );
         }
+        const targetCommonReal = resolvedCommon.resolvedReal;
         if (!sameCanon(targetCommonReal, commonDirReal, platform)) {
           return failInternal(
             "Refusing to run Git: git worktree commondir escapes verified repository common gitdir.",
@@ -493,6 +508,16 @@ async function validateWorktreesSubdir(
           return failInternal(
             "Refusing to run Git: git worktree gitdir pointer is invalid.",
           );
+        }
+        const gitdirValid = await validateWorktreeAdminGitDirPointer(
+          adminReal,
+          commonDirReal,
+          rawGitdir,
+          platform,
+          trustedWorktreesBase,
+        );
+        if (!gitdirValid.ok) {
+          return failInternal(gitdirValid.reason);
         }
       }
     }
@@ -557,6 +582,27 @@ async function validateWorktreesSubdir(
         if (!tablesCheck.ok) return tablesCheck;
       }
     }
+
+    for (const stateDir of GIT_STATE_SUBTREES) {
+      const stateCheck = await checkContainedOptionalDirectory(
+        adminReal,
+        [stateDir],
+        `git worktree ${stateDir}`,
+        platform,
+      );
+      if (!stateCheck.ok) return stateCheck;
+      if (stateCheck.present) {
+        const walked = await validateContainedSubtreeFiles(
+          adminReal,
+          stateCheck.dirReal,
+          `git worktree ${stateDir}`,
+          platform,
+          MAX_STATE_SUBTREE_SCAN_DEPTH,
+          MAX_STATE_SUBTREE_SCAN_ENTRIES,
+        );
+        if (!walked.ok) return walked;
+      }
+    }
   }
   return { ok: true };
 }
@@ -614,27 +660,39 @@ async function validateAlternatesFiles(
           "Refusing to run Git: git objects/info/alternates contains an invalid entry.",
         );
       }
-      const candidate = isAbsolutePlatformPath(line, platform)
-        ? line
-        : pathApi.resolve(objectsDirReal, line);
+      const resolvedAlt = await resolvePointerPathNoLexicalCollapseAsync(
+        objectsDirReal,
+        line,
+        platform,
+      );
+      if (!resolvedAlt.ok) {
+        return failInternal(
+          isDotDotCollapseRejection(resolvedAlt)
+            ? resolvedAlt.reason
+            : "Refusing to run Git: git objects/info/alternates target cannot be verified.",
+        );
+      }
+      if (resolvedAlt.leafWasSymlink) {
+        return failInternal(
+          "Refusing to run Git: git objects/info/alternates target must be a real directory.",
+        );
+      }
       let candidateLstat: BigIntStats;
-      let targetReal: string;
       try {
-        candidateLstat = await fsp.lstat(candidate, { bigint: true });
+        candidateLstat = await fsp.lstat(resolvedAlt.resolvedReal, {
+          bigint: true,
+        });
         if (candidateLstat.isSymbolicLink() || !candidateLstat.isDirectory()) {
           return failInternal(
             "Refusing to run Git: git objects/info/alternates target must be a real directory.",
           );
         }
-        targetReal = normalizePlatformPath(
-          await fsp.realpath(candidate),
-          platform,
-        );
       } catch {
         return failInternal(
           "Refusing to run Git: git objects/info/alternates target cannot be verified.",
         );
       }
+      const targetReal = resolvedAlt.resolvedReal;
       if (
         !allowedAlternateObjectDirs.some((allowed) =>
           sameCanon(allowed, targetReal, platform),
@@ -845,9 +903,40 @@ export async function validateGitDirInternals(
         MAX_PACK_SCAN_ENTRIES,
       );
       if (!packWalk.ok) return packWalk;
+      const midxCheck = await validateMultiPackIndexFiles(
+        packDirReal,
+        platform,
+      );
+      if (!midxCheck.ok) return midxCheck;
     }
 
-    const wtCheck = await validateWorktreesSubdir(dir, normCommon, platform);
+    for (const stateDir of GIT_STATE_SUBTREES) {
+      const stateCheck = await checkContainedOptionalDirectory(
+        dir,
+        [stateDir],
+        `git ${stateDir}`,
+        platform,
+      );
+      if (!stateCheck.ok) return stateCheck;
+      if (stateCheck.present) {
+        const stateWalk = await validateContainedSubtreeFiles(
+          dir,
+          stateCheck.dirReal,
+          `git ${stateDir}`,
+          platform,
+          MAX_STATE_SUBTREE_SCAN_DEPTH,
+          MAX_STATE_SUBTREE_SCAN_ENTRIES,
+        );
+        if (!stateWalk.ok) return stateWalk;
+      }
+    }
+
+    const wtCheck = await validateWorktreesSubdir(
+      dir,
+      normCommon,
+      platform,
+      options?.trustedWorktreesBase,
+    );
     if (!wtCheck.ok) return wtCheck;
 
     const altCheck = await validateAlternatesFiles(dir, allowedAlts, platform);

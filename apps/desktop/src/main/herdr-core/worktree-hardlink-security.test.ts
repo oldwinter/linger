@@ -856,17 +856,35 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
       fn: () => Promise<T>,
     ): Promise<{ readonly result: T; readonly closedCount: number }> => {
       let closedCount = 0;
+      const targetDirReal = fs.realpathSync(path.dirname(targetPath));
+      const targetLeaf = path.basename(targetPath);
+      const matchesTarget = (p: fs.PathLike): boolean => {
+        const raw = String(p);
+        if (path.resolve(raw) === targetPath) return true;
+        if (
+          process.platform === "linux" &&
+          raw.startsWith("/proc/self/fd/") &&
+          path.basename(raw) === targetLeaf
+        ) {
+          try {
+            return fs.readlinkSync(path.dirname(raw)) === targetDirReal;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      };
       const lstatSpy = vi
         .spyOn(fsp, "lstat")
         .mockImplementation(
           (p: fs.PathLike, opts?: { readonly bigint?: boolean }) =>
-            opts?.bigint && path.resolve(String(p)) === targetPath
+            opts?.bigint && matchesTarget(p)
               ? Promise.resolve(makeBigIntFileStat(baseStat, pre))
               : origFspLstat(p, opts as never),
         );
       const openSpy = vi.spyOn(fsp, "open").mockImplementation(async (p, f) => {
         const realHandle = await origFspOpen(p, f);
-        if (path.resolve(String(p)) !== targetPath) return realHandle;
+        if (!matchesTarget(p)) return realHandle;
         const origStat = realHandle.stat.bind(realHandle);
         const origClose = realHandle.close.bind(realHandle);
         realHandle.stat = ((opts?: { readonly bigint?: boolean }) =>

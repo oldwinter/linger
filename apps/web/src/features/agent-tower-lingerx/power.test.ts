@@ -88,6 +88,68 @@ describe("Studio scheduling", () => {
     loop.show(false);
   });
 
+  it("drops to true 0-FPS still sleep after extended calm and wakes across every wake path", () => {
+    vi.useFakeTimers();
+    const paint = vi.fn();
+    const loop = new PowerLoop(paint);
+    loop.show(true);
+    loop.setBusy(false, true);
+
+    // Past 9s calm without interaction enters 0-FPS still state with 0 timers.
+    vi.advanceTimersByTime(9_100);
+    expect(loop.state()).toBe("still");
+    expect(loop.cadence()).toBe(0);
+    paint.mockClear();
+    vi.advanceTimersByTime(5_000);
+    expect(paint).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Passive invalidate() does NOT disturb still sleep.
+    loop.invalidate(false);
+    vi.advanceTimersByTime(1_000);
+    expect(paint).not.toHaveBeenCalled();
+
+    // Wake path 1: wake() paints one immediate frame and returns to still.
+    loop.wake();
+    vi.advanceTimersByTime(20);
+    expect(paint).toHaveBeenCalledTimes(1);
+    expect(loop.state()).toBe("still");
+    paint.mockClear();
+    vi.advanceTimersByTime(2_000);
+    expect(paint).not.toHaveBeenCalled();
+
+    // Wake path 2: allowStill=false (e.g. needs_you approval pulse) resumes 12fps idle.
+    loop.setBusy(false, false);
+    expect(loop.state()).toBe("idle");
+    expect(loop.cadence()).toBe(12);
+    vi.advanceTimersByTime(1_000);
+    expect(paint.mock.calls.length).toBeGreaterThanOrEqual(11);
+
+    // Clearing approval pulse returns cleanly to 0-FPS still.
+    loop.setBusy(false, true);
+    expect(loop.state()).toBe("still");
+    paint.mockClear();
+    vi.advanceTimersByTime(2_000);
+    expect(paint).not.toHaveBeenCalled();
+
+    // Wake path 3: interact() resumes 60fps live immediately.
+    loop.interact();
+    expect(loop.state()).toBe("live");
+    expect(loop.cadence()).toBe(60);
+
+    // Wake path 4: show(false) -> show(true) after returning to still paints fresh frame.
+    loop.setBusy(false, true);
+    vi.advanceTimersByTime(14_100);
+    expect(loop.state()).toBe("still");
+    loop.show(false);
+    paint.mockClear();
+    loop.show(true);
+    vi.advanceTimersByTime(20);
+    expect(paint).toHaveBeenCalledTimes(1);
+
+    loop.show(false);
+  });
+
   it("ignores form fields and modifier shortcuts for resetKey and nextApprovalKey", () => {
     for (const options of [
       { shiftKey: true },

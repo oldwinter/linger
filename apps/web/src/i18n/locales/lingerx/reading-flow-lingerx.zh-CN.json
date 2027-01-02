@@ -1,0 +1,11 @@
+{
+  "readingFlowLingerx": {
+    "showMore": "展开全文",
+    "showLess": "收起",
+    "expandPromptAria": "展开完整消息",
+    "collapsePromptAria": "收起消息",
+    "toolCallsCount": {
+      "other": "调用了 {count} 次工具"
+    }
+  }
+}

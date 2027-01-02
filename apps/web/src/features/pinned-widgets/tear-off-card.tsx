@@ -21,6 +21,11 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
+import {
+  normalizeBriefing,
+  normalizePinnedBriefingResponse,
+} from "./pinned-widget-normalize";
 import {
   createPinnedWidget,
   deletePinnedWidget,
@@ -47,7 +52,7 @@ type Rooms = TeamHubRoomListItem[];
 type Outline = components["schemas"]["PinnedBriefingResponse"];
 type Card = PinnedWidget & { summary_json: { briefing: Briefing } };
 
-function renderBriefing(
+async function renderBriefing(
   client: TeamHubClient,
   card: PinnedWidget,
   body: Omit<
@@ -56,14 +61,16 @@ function renderBriefing(
   >,
   signal: AbortSignal,
 ) {
-  return teamHubData(
-    client.api.POST(
-      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
-      {
-        params: { path: { tenantId: card.tenant_id, widgetId: card.id } },
-        body: { expected_updated_at: card.updated_at, ...body },
-        signal,
-      },
+  return normalizePinnedBriefingResponse(
+    await teamHubData(
+      client.api.POST(
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
+        {
+          params: { path: { tenantId: card.tenant_id, widgetId: card.id } },
+          body: { expected_updated_at: card.updated_at, ...body },
+          signal,
+        },
+      ),
     ),
   );
 }
@@ -182,7 +189,7 @@ export default function TearOffCard({
     refetchIntervalInBackground: isPopoutWindow,
   });
   const card = list.data?.items.find((item) => item.id === id);
-  const title = card?.title ?? t(m.title);
+  const title = safeString(card?.title).trim() || t(m.title);
   useEffect(() => {
     const doc = ref.current?.ownerDocument;
     if (doc && doc !== document) doc.title = title;
@@ -356,8 +363,17 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
       mountedRef.current = false;
     };
   }, []);
-  const settings = draft?.settings ?? card.summary_json.briefing;
-  const title = draft?.title ?? card.title;
+  const baseBriefing = useMemo<Briefing>(
+    () =>
+      normalizeBriefing(card.summary_json?.briefing) ?? {
+        days: 1,
+        room_ids: [],
+        seconds: 60,
+      },
+    [card.summary_json?.briefing],
+  );
+  const settings = draft?.settings ?? baseBriefing;
+  const title = draft?.title ?? safeString(card.title);
   const stale = draft && draft.version !== card.updated_at;
   const valid = !!title.trim() && settings.room_ids.length > 0;
   const { days, seconds, room_ids: ids } = settings;
@@ -413,17 +429,35 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
       queryKey: pinnedWidgetsQueryKey(card.tenant_id),
     });
   }
-  const roomsById = new Map(rooms.map((room) => [room.id, room]));
-  const choices = rooms.filter(isBriefingSourceRoomEligible).map((r) => ({
+  const safeRooms = Array.isArray(rooms)
+    ? rooms.filter(
+        (room): room is TeamHubRoomListItem =>
+          isPlainRecord(room) &&
+          typeof room.id === "string" &&
+          room.id.trim().length > 0,
+      )
+    : [];
+  const roomDisplayName = (
+    room: TeamHubRoomListItem | undefined,
+    fallbackId: string,
+  ) => {
+    const peerName =
+      room && isPlainRecord(room.direct_peer)
+        ? safeString(room.direct_peer.display_name).trim()
+        : "";
+    return peerName || (room ? safeString(room.name).trim() : "") || fallbackId;
+  };
+  const roomsById = new Map(safeRooms.map((room) => [room.id, room]));
+  const choices = safeRooms.filter(isBriefingSourceRoomEligible).map((r) => ({
     id: r.id,
-    name: r.direct_peer?.display_name || r.name,
+    name: roomDisplayName(r, r.id),
   }));
   for (const id of ids) {
     if (!choices.some((r) => r.id === id)) {
       const existing = roomsById.get(id);
       choices.push({
         id,
-        name: existing?.direct_peer?.display_name || existing?.name || id,
+        name: roomDisplayName(existing, id),
       });
     }
   }

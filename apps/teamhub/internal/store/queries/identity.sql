@@ -33,6 +33,13 @@ JOIN accounts a ON a.id = s.account_id
 JOIN actors human ON human.account_id = a.id AND human.kind = 'human'
 WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now();
 
+-- name: GetAuthSessionBoundsByID :one
+-- Reads a Session's creation, expiry, and revocation timestamps by primary key
+-- and owning account for session-bound capability verification.
+SELECT created_at, expires_at, revoked_at
+FROM auth_sessions
+WHERE id = $1 AND account_id = $2;
+
 -- name: RenewSession :one
 UPDATE auth_sessions
 SET expires_at = LEAST(clock_timestamp() + sqlc.arg(idle_ttl)::interval, created_at + sqlc.arg(max_lifetime)::interval)
@@ -56,6 +63,81 @@ UPDATE auth_sessions
 SET revoked_at = coalesce(revoked_at, now()),
     revoked_reason = CASE WHEN revoked_at IS NULL THEN 'logout' ELSE revoked_reason END
 WHERE token_hash = $1;
+
+-- name: ClampAuthSessionExpiry :one
+-- Lowers an active Session's expires_at to its policy maximum lifetime from
+-- created_at (bounded by now() + max_lifetime when created_at is mildly ahead
+-- of now() due to clock skew, while always preserving expires_at > created_at).
+UPDATE auth_sessions
+SET expires_at = CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > created_at
+        THEN LEAST(expires_at, created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE LEAST(expires_at, created_at + sqlc.arg(max_lifetime)::interval)
+    END
+WHERE token_hash = sqlc.arg(token_hash)
+  AND sqlc.arg(max_lifetime)::interval > interval '0'
+  AND revoked_at IS NULL
+  AND expires_at > now()
+  AND expires_at > CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > created_at
+        THEN LEAST(created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE created_at + sqlc.arg(max_lifetime)::interval
+    END
+RETURNING expires_at;
+
+-- name: ClampTenantAuthSessions :many
+-- Atomically clamps active auth_sessions (browser and paired-phone) for every
+-- active member or non-inactive actor account in tenant_id when
+-- max_session_ttl_hours is tightened. Rows are locked in deterministic ID
+-- order so concurrent policy updates across overlapping tenants cannot deadlock.
+WITH target_accounts AS (
+    SELECT m.account_id
+    FROM enterprise_memberships m
+    WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+      AND m.status = 'active'
+    UNION
+    SELECT a.account_id
+    FROM actors a
+    WHERE a.tenant_id = sqlc.arg(tenant_id)::text
+      AND a.account_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships m
+          WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+            AND m.account_id = a.account_id
+            AND m.status <> 'active'
+      )
+),
+to_clamp AS (
+    SELECT s.id
+    FROM auth_sessions s
+    JOIN target_accounts ta ON ta.account_id = s.account_id
+    WHERE sqlc.arg(max_lifetime)::interval > interval '0'
+      AND s.revoked_at IS NULL
+      AND s.expires_at > now()
+      AND s.expires_at > CASE
+          WHEN now() + sqlc.arg(max_lifetime)::interval > s.created_at
+            THEN LEAST(s.created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+          ELSE s.created_at + sqlc.arg(max_lifetime)::interval
+      END
+    ORDER BY s.id ASC
+    FOR UPDATE OF s
+)
+UPDATE auth_sessions s
+SET expires_at = CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > s.created_at
+        THEN LEAST(s.expires_at, s.created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE LEAST(s.expires_at, s.created_at + sqlc.arg(max_lifetime)::interval)
+    END
+FROM to_clamp
+WHERE s.id = to_clamp.id
+  AND s.revoked_at IS NULL
+  AND s.expires_at > CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > s.created_at
+        THEN LEAST(s.created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE s.created_at + sqlc.arg(max_lifetime)::interval
+    END
+RETURNING s.id, s.account_id, s.token_hash, s.expires_at, (s.expires_at <= now())::boolean AS expired_now;
 
 -- name: ListActorsForAccount :many
 SELECT actors.id,actors.tenant_id,actors.kind,actors.display_name,

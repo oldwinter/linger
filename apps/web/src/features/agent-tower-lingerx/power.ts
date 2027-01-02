@@ -1,7 +1,8 @@
-export type Power = "live" | "ambient" | "idle" | "hidden";
+export type Power = "live" | "ambient" | "idle" | "still" | "hidden";
 
 const LIVE_WINDOW_MS = 4000;
 const AMBIENT_SETTLE_MS = 8000;
+const STILL_SETTLE_MS = 9000;
 const AMBIENT_FPS = 30;
 const IDLE_FPS = 12;
 const BLURRED_IDLE_FPS = 6;
@@ -17,17 +18,21 @@ export class PowerLoop {
   private reduced = false;
   private busy = false;
   private settled = false;
+  private stillAllowed = true;
 
   constructor(private paint: (time: number) => void) {}
 
   invalidate(reduced = this.reduced) {
     this.reduced = reduced;
+    const mode = this.state();
+    if (mode === "still") return;
     this.schedule();
   }
 
   /**
-   * Immediately paint one animation frame without waiting for the 12 FPS idle
-   * timer, used for hover rings and approval badge/state updates.
+   * Immediately paint one animation frame without waiting for the idle timer
+   * or waking permanently out of `still` sleep. Used for hover rings, SSE
+   * state updates, and approval badge changes.
    */
   wake() {
     if (!this.visible) return;
@@ -40,17 +45,43 @@ export class PowerLoop {
     }
   }
 
-  setBusy(value: boolean) {
+  setBusy(value: boolean, allowStill = !value) {
+    const wasStill = this.state() === "still";
     this.busy = value;
     this.settled = !value;
+    this.stillAllowed = allowStill;
+    const next = this.state();
+    if (next === "still") {
+      this.cancel();
+    } else if (wasStill) {
+      this.schedule();
+    }
   }
 
   state(now = performance.now()): Power {
     if (!this.visible) return "hidden";
-    if (this.blurred) return this.busy ? "ambient" : "idle";
+    if (this.blurred) {
+      if (this.busy) return "ambient";
+      if (
+        this.settled &&
+        this.stillAllowed &&
+        now - this.interaction >= STILL_SETTLE_MS &&
+        now >= this.activeUntil
+      ) {
+        return "still";
+      }
+      return "idle";
+    }
     if (now - this.interaction < LIVE_WINDOW_MS || now < this.activeUntil)
       return "live";
     if (this.busy) return "ambient";
+    if (
+      this.settled &&
+      this.stillAllowed &&
+      now - this.interaction >= STILL_SETTLE_MS
+    ) {
+      return "still";
+    }
     if (this.settled || now - this.interaction >= AMBIENT_SETTLE_MS)
       return "idle";
     return "ambient";
@@ -58,7 +89,7 @@ export class PowerLoop {
 
   cadence(now = performance.now()): number {
     const mode = this.state(now);
-    if (mode === "hidden") return 0;
+    if (mode === "hidden" || mode === "still") return 0;
     if (mode === "live") return 60;
     if (mode === "ambient") return this.blurred ? IDLE_FPS : AMBIENT_FPS;
     return this.blurred ? BLURRED_IDLE_FPS : IDLE_FPS;
@@ -68,7 +99,13 @@ export class PowerLoop {
     if (visible === this.visible) return;
     this.visible = visible;
     this.cancel();
-    if (visible) this.schedule();
+    if (visible) {
+      if (this.state() === "still") {
+        this.wake();
+      } else {
+        this.schedule();
+      }
+    }
   }
 
   blur(value: boolean) {
@@ -87,7 +124,12 @@ export class PowerLoop {
   private schedule() {
     const now = performance.now();
     const state = this.state(now);
-    if (state === "hidden" || this.frame !== null || this.timer !== null)
+    if (
+      state === "hidden" ||
+      state === "still" ||
+      this.frame !== null ||
+      this.timer !== null
+    )
       return;
     if (state === "live") {
       this.frame = requestAnimationFrame(this.tick);

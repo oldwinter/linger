@@ -16,7 +16,7 @@ import {
   useNeedsYouInbox,
 } from "@/features/rooms/action-center/use-needs-you-inbox";
 import { isCliActionConfirmationCard } from "@/features/rooms/cards/cli-action-confirmation";
-import { diffStats } from "@/features/rooms/cards/decision-runtime-permission-view";
+import { diffStats } from "@/features/rooms/cards/diff-stats";
 import { resolveAgentAvatarKey } from "@/features/rooms/members/agent-avatar";
 import { useAgentAvatarRecord } from "@/features/rooms/members/actor-avatar-image";
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";

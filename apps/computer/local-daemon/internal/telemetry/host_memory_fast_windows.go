@@ -17,7 +17,7 @@ func readHostPhysicalRAMBytes() int64 {
 }
 
 func sampleHostMemoryFastPlatform() HostMemorySnapshot {
-	var snap HostMemorySnapshot
+	snap := HostMemorySnapshot{Platform: "windows"}
 	var mem memoryStatusEx
 	mem.Length = uint32(unsafe.Sizeof(mem))
 	r1, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&mem))) //nolint:gosec // Win32 GlobalMemoryStatusEx fills a fixed-size MEMORYSTATUSEX struct

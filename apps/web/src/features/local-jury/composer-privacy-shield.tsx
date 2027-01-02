@@ -7,7 +7,6 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
@@ -45,6 +44,9 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   createPrivacyRouterClient,
   ENTITY_CATEGORIES,
+  normalizeAirlockAuditEvents,
+  normalizeSavingsCockpitSnapshot,
+  normalizeSessionAuditSummary,
   type EntityCategory,
   type GlossaryEntry,
   type PrivacyPolicyMode,
@@ -67,6 +69,12 @@ import {
   useUpdatePrivacyPolicyMutation,
 } from "@/features/privacy-router/queries";
 import { formatUsdAmount } from "@/features/privacy-router/savings-cockpit-card";
+import {
+  buildPrivacyRouterScopeKey,
+  createPrivacyRouterScopeLocks,
+  runScopedPrivacyWrite,
+  type PrivacyRouterScopeLocks,
+} from "@/features/privacy-router/scope-isolation";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
@@ -633,9 +641,6 @@ export function ComposerPrivacyShield({
   const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
     useState<GlossaryEntry | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
-  const submittingDecisionIdsRef = useRef(new Set<string>());
-  const purgeInFlightRef = useRef(false);
-
   const activeComputer = useActiveComputer({
     tenantIdOverride: tenantId,
     computerIdOverride: computerIdProp,
@@ -645,13 +650,30 @@ export function ComposerPrivacyShield({
     activeComputer.computerId ??
     (clientOverride ? "injected" : undefined);
   const queryComputerScope = computerId ?? "";
+  const scopeKey = buildPrivacyRouterScopeKey(tenantId, queryComputerScope);
+  const mountedRef = useRef(true);
+  const activeScopeKeyRef = useRef(`${scopeKey}\0${roomId}`);
+  const writeLocksRef = useRef<PrivacyRouterScopeLocks | null>(null);
+  const decisionLocksRef = useRef<Set<string> | null>(null);
+  const getWriteLocks = () =>
+    (writeLocksRef.current ??= createPrivacyRouterScopeLocks());
+  const getDecisionLocks = () =>
+    (decisionLocksRef.current ??= new Set<string>());
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeScopeKeyRef.current = `${scopeKey}\0${roomId}`;
     setMutationError(null);
     setLastRemovedGlossaryEntry(null);
     setPendingDowngradeMode(null);
     setConfirmPurgeOpen(false);
-  }, [queryComputerScope, tenantId]);
+  }, [roomId, scopeKey]);
 
   const enterprisePolicyQuery = useQuery({
     ...(teamHubClient && tenantId
@@ -892,17 +914,7 @@ export function ComposerPrivacyShield({
     max_high_risk_before_block: 0,
     local_classifier_enabled: false,
   };
-  const sessionAudit = overview.session_audit ?? {
-    entity_counts: {},
-    session_id: "",
-    total_masked: 0,
-    total_rehydrated: 0,
-    total_requests: 0,
-    pseudonymized_count: 0,
-    blocked_count: 0,
-    allowed_count: 0,
-    last_activity: "",
-  };
+  const sessionAudit = normalizeSessionAuditSummary(overview.session_audit);
   const pendingCount = pendingDecisions.length;
   const isOff = policy.mode === "off";
   const isDirect = channel.kind === "direct";
@@ -923,18 +935,20 @@ export function ComposerPrivacyShield({
   }
 
   const effectiveDraftOriginal = draftShowOriginal || draftHovered;
-  const recentBackendEvents = Array.isArray(overview.recent_events)
-    ? overview.recent_events
-    : [];
+  const recentBackendEvents = normalizeAirlockAuditEvents(
+    overview.recent_events,
+  );
   const activeSessionCategories = ENTITY_CATEGORIES.filter(
     (category) => (sessionAudit.entity_counts?.[category] ?? 0) > 0,
   );
   const hasSessionHistory =
     sessionAudit.total_masked > 0 ||
     sessionAudit.total_rehydrated > 0 ||
+    activeSessionCategories.length > 0 ||
     recentBackendEvents.length > 0 ||
     recentSent.length > 0;
-  const monthSavedUsd = overview.savings?.month_saved_usd ?? 0;
+  const monthSavedUsd =
+    normalizeSavingsCockpitSnapshot(overview.savings)?.month_saved_usd ?? 0;
 
   const triggerTooltip = isPausedOnProtected
     ? t(m.shieldTriggerTooltipOff)
@@ -1016,35 +1030,32 @@ export function ComposerPrivacyShield({
     return orgLockedTerms.has(term.toLowerCase());
   }
 
-  function handleSelectPolicyMode(next: PrivacyPolicyMode) {
-    if (next === policy.mode) return;
-    setMutationError(null);
-    if (isModeLockedByOrg(next)) {
-      setMutationError(
-        t(enterpriseMessages.privacyLockDowngradeBlocked, {
-          floor: enterpriseLock?.minMode ?? "strict",
-        }),
-      );
-      return;
-    }
-    if (isPolicyDowngrade(policy.mode, next)) {
-      setPendingDowngradeMode(next);
-      return;
-    }
-    updatePolicy.mutate(
-      { mode: next },
-      {
-        onError: (err) =>
-          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
+  function runScopedWrite(
+    lockSet: Set<string>,
+    lockKey: string,
+    fallbackMessage: string,
+    task: () => Promise<unknown>,
+    onSuccess?: () => void,
+    onAfterError?: () => void,
+  ) {
+    const targetContextKey = `${scopeKey}\0${roomId}`;
+    runScopedPrivacyWrite({
+      fallbackMessage,
+      isStillCurrent: () =>
+        mountedRef.current && activeScopeKeyRef.current === targetContextKey,
+      lockKey,
+      lockSet,
+      onError: (safeMessage) => {
+        onAfterError?.();
+        setMutationError(safeMessage);
       },
-    );
+      onStart: () => setMutationError(null),
+      onSuccess,
+      task,
+    });
   }
 
-  function handleConfirmPolicyDowngrade() {
-    if (!pendingDowngradeMode) return;
-    const targetMode = pendingDowngradeMode;
-    setPendingDowngradeMode(null);
-    setMutationError(null);
+  function submitPolicyMode(targetMode: PrivacyPolicyMode) {
     if (isModeLockedByOrg(targetMode)) {
       setMutationError(
         t(enterpriseMessages.privacyLockDowngradeBlocked, {
@@ -1053,111 +1064,121 @@ export function ComposerPrivacyShield({
       );
       return;
     }
-    updatePolicy.mutate(
-      { mode: targetMode },
-      {
-        onError: (err) =>
-          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
-      },
+    runScopedWrite(
+      getWriteLocks().policy,
+      scopeKey,
+      t(uxm.shieldMutationFailed),
+      () => updatePolicy.mutateAsync({ mode: targetMode }),
     );
+  }
+
+  function handleSelectPolicyMode(next: PrivacyPolicyMode) {
+    if (next === policy.mode || getWriteLocks().policy.has(scopeKey)) return;
+    setMutationError(null);
+    if (!isModeLockedByOrg(next) && isPolicyDowngrade(policy.mode, next)) {
+      setPendingDowngradeMode(next);
+      return;
+    }
+    submitPolicyMode(next);
+  }
+
+  function handleConfirmPolicyDowngrade() {
+    if (!pendingDowngradeMode || getWriteLocks().policy.has(scopeKey)) return;
+    const targetMode = pendingDowngradeMode;
+    setPendingDowngradeMode(null);
+    submitPolicyMode(targetMode);
   }
 
   function handleAddGlossaryTerm() {
     const trimmed = newTerm.trim();
-    if (trimmed.length < 2) return;
+    if (trimmed.length < 2 || getWriteLocks().glossary.has(scopeKey)) return;
     setMutationError(null);
-    const exists = glossary.some(
-      (entry) => entry.term.toLowerCase() === trimmed.toLowerCase(),
-    );
-    if (exists) {
+    const lower = trimmed.toLowerCase();
+    if (glossary.some((entry) => entry.term.toLowerCase() === lower)) {
       setNewTerm("");
       return;
     }
-    if (
-      lastRemovedGlossaryEntry?.term.toLowerCase() === trimmed.toLowerCase()
-    ) {
+    if (lastRemovedGlossaryEntry?.term.toLowerCase() === lower) {
       setLastRemovedGlossaryEntry(null);
     }
-    updateGlossary.mutate(
-      [...glossary, { term: trimmed, category: newCategory, whole_word: true }],
-      {
-        onSuccess: () => setNewTerm(""),
-        onError: (err) =>
-          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
-      },
+    runScopedWrite(
+      getWriteLocks().glossary,
+      scopeKey,
+      t(uxm.shieldMutationFailed),
+      () =>
+        updateGlossary.mutateAsync([
+          ...glossary,
+          { term: trimmed, category: newCategory, whole_word: true },
+        ]),
+      () => setNewTerm(""),
     );
   }
 
   function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
+    if (getWriteLocks().glossary.has(scopeKey)) return;
     setMutationError(null);
     if (isGlossaryTermLockedByOrg(entry.term)) {
       setMutationError(t(enterpriseMessages.privacyLockGlossaryLockedHint));
       return;
     }
-    updateGlossary.mutate(
-      glossary.filter((current) => current.term !== entry.term),
-      {
-        onSuccess: () => setLastRemovedGlossaryEntry(entry),
-        onError: (err) =>
-          setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
-      },
+    runScopedWrite(
+      getWriteLocks().glossary,
+      scopeKey,
+      t(uxm.shieldMutationFailed),
+      () =>
+        updateGlossary.mutateAsync(
+          glossary.filter((current) => current.term !== entry.term),
+        ),
+      () => setLastRemovedGlossaryEntry(entry),
     );
   }
 
   function handleUndoRemoveGlossaryTerm() {
-    if (!lastRemovedGlossaryEntry) return;
+    if (!lastRemovedGlossaryEntry || getWriteLocks().glossary.has(scopeKey))
+      return;
     const restored = lastRemovedGlossaryEntry;
     setMutationError(null);
-    const alreadyPresent = glossary.some(
-      (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
-    );
-    if (alreadyPresent) {
+    if (
+      glossary.some((e) => e.term.toLowerCase() === restored.term.toLowerCase())
+    ) {
       setLastRemovedGlossaryEntry(null);
       return;
     }
-    updateGlossary.mutate([...glossary, restored], {
-      onSuccess: () => setLastRemovedGlossaryEntry(null),
-      onError: (err) =>
-        setMutationError(errorMessage(err) || t(uxm.shieldMutationFailed)),
-    });
+    runScopedWrite(
+      getWriteLocks().glossary,
+      scopeKey,
+      t(uxm.shieldMutationFailed),
+      () => updateGlossary.mutateAsync([...glossary, restored]),
+      () => setLastRemovedGlossaryEntry(null),
+    );
   }
 
   function handleSubmitDecision(
     decisionId: string,
     choice: "pseudonymize_and_send" | "fallback_local" | "abort",
   ) {
-    if (submittingDecisionIdsRef.current.has(decisionId)) return;
-    submittingDecisionIdsRef.current.add(decisionId);
-    setMutationError(null);
-    submitDecision.mutate(
-      { decisionId, choice },
-      {
-        onError: (err) =>
-          setMutationError(errorMessage(err) || t(uxm.shieldDecisionFailed)),
-        onSettled: () => {
-          submittingDecisionIdsRef.current.delete(decisionId);
-        },
-      },
+    runScopedWrite(
+      getDecisionLocks(),
+      `${scopeKey}:${decisionId}`,
+      t(uxm.shieldDecisionFailed),
+      () => submitDecision.mutateAsync({ decisionId, choice }),
     );
   }
 
   function handleConfirmPurgeSession() {
-    if (purgeInFlightRef.current || purgeSession.isPending) return;
-    purgeInFlightRef.current = true;
-    setMutationError(null);
-    purgeSession.mutate(sessionAudit.session_id, {
-      onSuccess: () => {
-        purgeVolatileAirlockMessages();
+    if (purgeSession.isPending) return;
+    const targetRoomId = roomId;
+    runScopedWrite(
+      getWriteLocks().purge,
+      scopeKey,
+      t(uxm.shieldPurgeFailed),
+      () => purgeSession.mutateAsync(sessionAudit.session_id),
+      () => {
+        purgeVolatileAirlockMessages(targetRoomId);
         setConfirmPurgeOpen(false);
       },
-      onError: (err) => {
-        setConfirmPurgeOpen(false);
-        setMutationError(errorMessage(err) || t(uxm.shieldPurgeFailed));
-      },
-      onSettled: () => {
-        purgeInFlightRef.current = false;
-      },
-    });
+      () => setConfirmPurgeOpen(false),
+    );
   }
 
   const quickPolicyModes: readonly PrivacyPolicyMode[] =

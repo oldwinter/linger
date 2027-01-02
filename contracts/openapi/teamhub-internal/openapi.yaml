@@ -941,10 +941,19 @@ paths:
       operationId: fetchSession
       summary: Fetch one exact TeamHub Document Version for the trusted Memory service.
       description:
-        TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. The
-        Memory service never receives a physical filesystem path.
+        TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. When
+        subject_actor_id is supplied, TeamHub enforces memory_source.human_can_read_document for that Human actor.
+        The Memory service never receives a physical filesystem path.
       security:
         - memoryServiceBearer: []
+      parameters:
+        - name: subject_actor_id
+          in: query
+          required: false
+          description: Optional represented Human actor ID to authorize document read access against.
+          schema:
+            type: string
+            minLength: 1
       responses:
         "200":
           description: Exact immutable Document Version bytes.
@@ -962,6 +971,55 @@ paths:
               schema:
                 type: string
                 format: binary
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+  /v0/memory/fetch_session/tenants/{tenantId}/captures/{captureSessionId}/transcript:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - name: captureSessionId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    get:
+      tags:
+        - Personal Knowledge Projection
+      operationId: fetchEffectiveMeetingTranscript
+      summary: Fetch the effective owner transcript Markdown for one meeting capture for the trusted Memory service.
+      description:
+        Returns the owner's authoritative effective meeting transcript including Resume Listening continuations,
+        non-destructive transcript edits, speaker labels, and confirmed re-transcriptions.
+      security:
+        - memoryServiceBearer: []
+      parameters:
+        - name: owner_actor_id
+          in: query
+          required: true
+          schema:
+            $ref: ../components/common.yaml#/components/schemas/Id
+      responses:
+        "200":
+          description: Effective meeting transcript Markdown bytes and SHA-256 digest.
+          headers:
+            ETag:
+              description: Strong quoted SHA-256 digest.
+              schema:
+                type: string
+            X-Content-SHA256:
+              schema:
+                type: string
+                pattern: ^[a-f0-9]{64}$
+          content:
+            text/markdown:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
         "401":
           $ref: ../components/common.yaml#/components/responses/Unauthenticated
         "404":

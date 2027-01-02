@@ -2,10 +2,10 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   Download04Icon,
+  File01Icon,
   PauseIcon,
   PlayIcon,
   Route01Icon,
-  Scissor01Icon,
   Settings02Icon,
 } from "@hugeicons/core-free-icons";
 import { Link, useLocation } from "react-router";
@@ -18,14 +18,11 @@ import { useT } from "@/i18n/use-translation";
 
 import { opsCanvasEntryMessages as cm } from "./ops-canvas-entry.messages";
 import {
-  deriveHandoffWireVisualState,
   findPendingHandoffByApprovalId,
   formatConflictReason,
   formatHandoffReasonCode,
   formatOpsCanvasError,
-  resolveWireEndpointNodeId,
   safeWirePendingRuns,
-  type HandoffWireVisualState,
 } from "./ops-canvas-handoff-model";
 import {
   isCompletableNodeKind,
@@ -49,41 +46,13 @@ import type {
   OpsCanvasQueueRule,
 } from "./ops-canvas-types";
 import { normalizeZoneColor } from "./ops-canvas-zone-model";
-
-function mobileWireTone(
-  state: HandoffWireVisualState,
-): "danger" | "info" | "neutral" | "success" | "warning" {
-  switch (state) {
-    case "awaiting_approval":
-      return "warning";
-    case "blocked":
-    case "failed":
-      return "danger";
-    case "paused":
-      return "neutral";
-    case "dispatched":
-      return "success";
-    case "active":
-      return "info";
-  }
-}
-
-function mobileWireLabelMessage(state: HandoffWireVisualState) {
-  switch (state) {
-    case "awaiting_approval":
-      return m.handoffStateAwaitingApproval;
-    case "blocked":
-      return m.handoffStateBlocked;
-    case "failed":
-      return m.handoffStateFailed;
-    case "paused":
-      return m.handoffStatePaused;
-    case "dispatched":
-      return m.handoffStateDispatched;
-    case "active":
-      return m.handoffStateActive;
-  }
-}
+import { MobileAutoHandoffsSection } from "./workflow-phase3-lingerx/ops-canvas-mobile-handoff-section";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import {
+  isActionableReviewOrApprovalRun,
+  isAwaitingReviewRun,
+  isEscalatedHandoffRun,
+} from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 export interface OpsCanvasMobileOutlineProps {
   readonly mobileOutline: OpsCanvasMobileOutlineResponse;
@@ -119,6 +88,7 @@ export interface OpsCanvasMobileOutlineProps {
   readonly onQueueAfter: (waitForNodeId: string, queuedNodeId: string) => void;
   readonly onCancelQueueRule: (ruleId: string) => void;
   readonly onExportCanvas: () => void;
+  readonly onOpenWorkflowDrawer?: () => void;
   readonly onInspectZone: (zoneId: string) => void;
   readonly onRequestPauseZone: (zone: OpsCanvasProjectZone) => void;
   readonly onResumeZone: (zone: OpsCanvasProjectZone) => void;
@@ -170,13 +140,15 @@ function MobileNeedsYouSection({
                       ? safeWirePendingRuns(w).find(
                           (run) =>
                             run.operationId === item.operationId &&
-                            run.status === "awaiting_approval",
+                            isActionableReviewOrApprovalRun(run),
                         )
                       : undefined;
                     return w && r ? { run: r, wire: w } : null;
                   })()
                 : null;
             const projected = projectedById.get(item.nodeId);
+            const runIsEscalated = isEscalatedHandoffRun(handoffMatch?.run);
+            const runIsReview = isAwaitingReviewRun(handoffMatch?.run);
             const reasonSummary = handoffMatch
               ? formatHandoffReasonCode(
                   handoffMatch.run.reasonCode,
@@ -187,22 +159,40 @@ function MobileNeedsYouSection({
 
             return (
               <li
-                className="flex items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border) bg-app-surface p-3"
+                className={
+                  runIsEscalated
+                    ? "flex items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-app-surface p-3"
+                    : "flex items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border) bg-app-surface p-3"
+                }
                 data-testid={`ops-canvas-mobile-approval-${item.nodeId}`}
                 key={item.nodeId}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <CalmStatusDot size="xs" tone="attention" />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <CalmStatusDot
+                      size="xs"
+                      tone={runIsEscalated ? "error" : "attention"}
+                    />
                     <span className="truncate text-sm font-medium text-app-ink">
                       {projected?.title ?? item.title}
                     </span>
+                    {runIsEscalated ? (
+                      <StatusPill tone="danger">
+                        {t(p3.mobileEscalatedTag)}
+                      </StatusPill>
+                    ) : runIsReview ? (
+                      <StatusPill tone="warning">
+                        {t(p3.mobileReviewTag)}
+                      </StatusPill>
+                    ) : null}
                   </div>
                   <p
                     className={
-                      handoffMatch
-                        ? "mt-1 line-clamp-2 text-xs text-(--app-status-warning-text)"
-                        : "mt-1 line-clamp-2 text-xs text-app-muted"
+                      runIsEscalated
+                        ? "mt-1 line-clamp-2 text-xs text-(--app-status-danger-text)"
+                        : handoffMatch
+                          ? "mt-1 line-clamp-2 text-xs text-(--app-status-warning-text)"
+                          : "mt-1 line-clamp-2 text-xs text-app-muted"
                     }
                     data-testid={`ops-canvas-mobile-approval-reason-${item.nodeId}`}
                   >
@@ -223,9 +213,15 @@ function MobileNeedsYouSection({
                     }
                   }}
                   size="compact"
-                  tone="primary"
+                  tone={runIsEscalated ? "danger" : "primary"}
                 >
-                  {t(m.handleNow)}
+                  {t(
+                    runIsEscalated
+                      ? p3.pillEscalatedAction
+                      : runIsReview
+                        ? p3.pillReviewAction
+                        : m.handleNow,
+                  )}
                 </Button>
               </li>
             );
@@ -537,180 +533,6 @@ function MobileActiveItemsSection({
   );
 }
 
-function MobileAutoHandoffsSection({
-  geometries,
-  handoffWires,
-  nodes,
-  onOpenHandoffApproval,
-  onRequestCutHandoffWire,
-  onToggleHandoffWireEnabled,
-  projectedById,
-  readOnly,
-  togglingWireId,
-}: Pick<
-  OpsCanvasMobileOutlineProps,
-  | "geometries"
-  | "handoffWires"
-  | "nodes"
-  | "onOpenHandoffApproval"
-  | "onRequestCutHandoffWire"
-  | "onToggleHandoffWireEnabled"
-  | "projectedById"
-  | "readOnly"
-  | "togglingWireId"
->) {
-  const t = useT();
-
-  return (
-    <section className="space-y-2" data-testid="ops-canvas-mobile-handoffs">
-      <h2 className="text-xs font-semibold uppercase tracking-wide text-app-muted">
-        {t(m.handoffMobileSectionTitle)} ({handoffWires.length})
-      </h2>
-      {handoffWires.length === 0 ? (
-        <p className="rounded-xl border border-border bg-app-surface px-3 py-2.5 text-xs text-app-muted">
-          {t(m.handoffMobileEmpty)}
-        </p>
-      ) : (
-        <ul className="space-y-2">
-          {handoffWires.map((wire) => {
-            const fromNodeId = resolveWireEndpointNodeId(
-              wire.source,
-              geometries,
-              nodes,
-            );
-            const toNodeId = resolveWireEndpointNodeId(
-              wire.target,
-              geometries,
-              nodes,
-            );
-            const sourceTitle = truncateCodePoints(
-              (fromNodeId ? projectedById.get(fromNodeId)?.title : null) ??
-                (typeof wire.source?.id === "string" ? wire.source.id : ""),
-              16,
-            );
-            const targetTitle = truncateCodePoints(
-              (toNodeId ? projectedById.get(toNodeId)?.title : null) ??
-                (typeof wire.target?.id === "string" ? wire.target.id : ""),
-              16,
-            );
-            const visualState = deriveHandoffWireVisualState(wire);
-            const pendingApproval = safeWirePendingRuns(wire).find(
-              (run) =>
-                run.status === "awaiting_approval" &&
-                Boolean(run.approvalRequestId),
-            );
-
-            return (
-              <li
-                className="space-y-2 rounded-xl border border-border bg-app-surface p-3 text-xs"
-                data-testid={`ops-canvas-mobile-handoff-${wire.wireId}`}
-                key={wire.wireId}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-1 font-medium text-app-ink">
-                    <span className="truncate">{sourceTitle}</span>
-                    <Icon
-                      className="shrink-0 text-app-muted"
-                      icon={ArrowRight01Icon}
-                      size={11}
-                    />
-                    <span className="truncate">{targetTitle}</span>
-                  </div>
-                  <StatusPill tone={mobileWireTone(visualState)}>
-                    {t(mobileWireLabelMessage(visualState))}
-                  </StatusPill>
-                </div>
-
-                {pendingApproval ? (
-                  <p
-                    className="line-clamp-2 text-(--app-status-warning-text)"
-                    data-testid={`ops-canvas-mobile-handoff-reason-${wire.wireId}`}
-                  >
-                    {formatHandoffReasonCode(
-                      pendingApproval.reasonCode,
-                      t,
-                      pendingApproval.status,
-                    )}
-                  </p>
-                ) : wire.lastRunReceipt ? (
-                  <p
-                    className="line-clamp-2 text-app-muted"
-                    data-testid={`ops-canvas-mobile-handoff-reason-${wire.wireId}`}
-                  >
-                    {formatHandoffReasonCode(
-                      wire.lastRunReceipt.reasonCode,
-                      t,
-                      wire.lastRunReceipt.status,
-                    )}
-                  </p>
-                ) : null}
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {pendingApproval ? (
-                    <Button
-                      data-testid={`ops-canvas-mobile-handoff-approve-${wire.wireId}`}
-                      data-voice-readonly=""
-                      onClick={() =>
-                        onOpenHandoffApproval(
-                          wire,
-                          pendingApproval,
-                          toNodeId ??
-                            `approval:${pendingApproval.approvalRequestId}`,
-                        )
-                      }
-                      size="compact"
-                      tone="primary"
-                    >
-                      {t(m.handoffOpenApprovalCard)}
-                    </Button>
-                  ) : null}
-
-                  {!readOnly ? (
-                    <>
-                      <Button
-                        data-testid={`ops-canvas-mobile-handoff-toggle-${wire.wireId}`}
-                        data-voice-risk={wire.enabled ? "never" : "confirm"}
-                        loading={togglingWireId === wire.wireId}
-                        onClick={() =>
-                          onToggleHandoffWireEnabled(wire, !wire.enabled)
-                        }
-                        size="compact"
-                        tone="secondary"
-                      >
-                        <Icon
-                          icon={wire.enabled ? PauseIcon : PlayIcon}
-                          size={12}
-                        />
-                        <span>
-                          {t(
-                            wire.enabled
-                              ? m.handoffDisableLabel
-                              : m.handoffEnableLabel,
-                          )}
-                        </span>
-                      </Button>
-                      <Button
-                        data-testid={`ops-canvas-mobile-handoff-cut-${wire.wireId}`}
-                        data-voice-risk="never"
-                        onClick={() => onRequestCutHandoffWire(wire)}
-                        size="compact"
-                        tone="danger"
-                      >
-                        <Icon icon={Scissor01Icon} size={12} />
-                        <span>{t(m.handoffMobileCutAction)}</span>
-                      </Button>
-                    </>
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
-  );
-}
-
 function MobileConflictsQueuedSection({
   activeQueueRules,
   cancellingRuleId,
@@ -864,6 +686,7 @@ export function OpsCanvasMobileOutline({
   onInspectZone,
   onOpenApproval,
   onOpenHandoffApproval,
+  onOpenWorkflowDrawer,
   onQueueAfter,
   onRequestCutHandoffWire,
   onRequestPauseZone,
@@ -922,16 +745,30 @@ export function OpsCanvasMobileOutline({
             </p>
           </div>
           {!readOnly ? (
-            <button
-              aria-label={t(m.exportCanvas)}
-              className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              data-voice-readonly=""
-              disabled={isExporting}
-              onClick={onExportCanvas}
-              type="button"
-            >
-              <Icon icon={Download04Icon} size={15} />
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onOpenWorkflowDrawer ? (
+                <button
+                  aria-label={t(p3.hudWorkflowButtonAria)}
+                  className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid="ops-canvas-mobile-workflow-btn"
+                  data-voice-readonly=""
+                  onClick={onOpenWorkflowDrawer}
+                  type="button"
+                >
+                  <Icon icon={File01Icon} size={15} />
+                </button>
+              ) : null}
+              <button
+                aria-label={t(m.exportCanvas)}
+                className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-readonly=""
+                disabled={isExporting}
+                onClick={onExportCanvas}
+                type="button"
+              >
+                <Icon icon={Download04Icon} size={15} />
+              </button>
+            </div>
           ) : null}
         </div>
 

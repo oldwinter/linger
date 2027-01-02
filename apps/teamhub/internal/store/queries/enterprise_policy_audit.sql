@@ -71,6 +71,36 @@ SELECT org_id, tenant_id, policy_version,
 FROM enterprise_security_policies
 WHERE tenant_id = $1;
 
+-- name: GetStrictestEnterpriseMaxSessionTTLHours :one
+-- Returns the strictest (minimum) positive max_session_ttl_hours policy across
+-- explicit tenant_ids, active enterprise memberships of account_id, and
+-- non-inactive actor tenants of account_id in a single indexed query. Returns
+-- 0 when no policy row applies.
+SELECT COALESCE(MIN(p.max_session_ttl_hours), 0)::int AS max_session_ttl_hours
+FROM enterprise_security_policies p
+WHERE p.max_session_ttl_hours > 0
+  AND p.tenant_id IN (
+      SELECT unnest(sqlc.arg(tenant_ids)::text[])
+      UNION
+      SELECT m.tenant_id
+      FROM enterprise_memberships m
+      WHERE sqlc.arg(account_id)::text <> ''
+        AND m.account_id = sqlc.arg(account_id)::text
+        AND m.status = 'active'
+      UNION
+      SELECT a.tenant_id
+      FROM actors a
+      WHERE sqlc.arg(account_id)::text <> ''
+        AND a.account_id = sqlc.arg(account_id)::text
+        AND NOT EXISTS (
+            SELECT 1
+            FROM enterprise_memberships m
+            WHERE m.tenant_id = a.tenant_id
+              AND m.account_id = sqlc.arg(account_id)::text
+              AND m.status <> 'active'
+        )
+  );
+
 -- name: AppendEnterpriseAuditEvent :one
 INSERT INTO enterprise_audit_events (
     id, org_id, tenant_id, chain_seq, occurred_at,

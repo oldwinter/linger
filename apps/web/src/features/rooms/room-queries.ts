@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import {
   type QueryClient,
   queryOptions,
@@ -24,6 +25,7 @@ import {
   roomMessagesQueryKey,
   teamHubQueryRoot,
 } from "./bootstrap-queries";
+import { normalizeRoomContextTelemetryResponse } from "./context-telemetry-normalizer";
 
 // Partial mutation responses and replayed events can predate negotiation.
 // An explicit false still wins when a capability is disabled.
@@ -215,10 +217,11 @@ export function roomContextTelemetryQueryOptions(
         }),
       );
       const expectedRoomId = sideChatId ?? roomId;
-      const items = Array.isArray(list?.items) ? list.items : [];
       return requireScope(
-        list.room_id === expectedRoomId,
-        items === list.items ? list : { ...list, items },
+        isRecord(list) &&
+          typeof list.room_id === "string" &&
+          list.room_id === expectedRoomId,
+        normalizeRoomContextTelemetryResponse(list, expectedRoomId),
       );
     },
     staleTime: 15_000,

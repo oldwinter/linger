@@ -16,7 +16,8 @@ describe("primary navigation registry", () => {
   // A stored v1 layout can be an explicit choice even when every route is pinned.
   const expanded = {
     ...DEFAULT_PRIMARY_NAV_PREFERENCES,
-    hiddenIds: ["briefing", "studio"],
+    utilityIds: ["settings"] as const,
+    hiddenIds: ["briefing", "studio"] as const,
   } as const;
   it("retains an explicitly saved full rail and arbitrary custom ordering", () => {
     expect(normalizePrimaryNavPreferences(expanded)).toEqual(expanded);
@@ -24,11 +25,11 @@ describe("primary navigation registry", () => {
       ...expanded,
       order: [...expanded.order].reverse(),
       utilityIds: ["wiki"],
-      hiddenIds: ["routines", "pulse"],
+      hiddenIds: ["pulse", "routines"],
     };
     expect(normalizePrimaryNavPreferences(custom)).toEqual(custom);
   });
-  it("defaults to Messages #1, Action Center #2 in primary, and secondary apps in More", () => {
+  it("defaults to the calm 6-item rail with Messages #1 and Action Center #2 (Messages, Live, Library, Work, Automations, Settings)", () => {
     const resolved = resolvePrimaryNavZones(
       DEFAULT_PRIMARY_NAV_PREFERENCES,
       "messages",
@@ -37,13 +38,13 @@ describe("primary navigation registry", () => {
       "messages",
       "action-center",
       "library",
+      "dashboard",
+      "routines",
     ]);
-    expect(resolved.utilityItems).toEqual([]);
+    expect(resolved.utilityItems).toEqual(["settings"]);
     expect(resolved.hiddenItems).toEqual([
       "pulse",
       "wiki",
-      "dashboard",
-      "routines",
       "connectors",
       "briefing",
       "studio",
@@ -54,7 +55,7 @@ describe("primary navigation registry", () => {
     ).toBe(true);
   });
 
-  it("upgrades untouched legacy default snapshots to put Action Center at slot #2 while preserving custom layouts", () => {
+  it("upgrades untouched legacy default snapshots to the calm 6-item rail while preserving custom layouts", () => {
     const legacyUntouched = normalizePrimaryNavPreferences({
       version: 1,
       order: [
@@ -75,8 +76,38 @@ describe("primary navigation registry", () => {
       "messages",
       "action-center",
       "library",
+      "dashboard",
+      "routines",
     ]);
-    expect(legacyUntouched.utilityIds).toEqual([]);
+    expect(legacyUntouched.utilityIds).toEqual(["settings"]);
+
+    // Pre-Package-D untouched 3-item default also upgrades cleanly.
+    const prePackageDDefault = normalizePrimaryNavPreferences({
+      version: 1,
+      order: [
+        "messages",
+        "action-center",
+        "library",
+        "pulse",
+        "wiki",
+        "dashboard",
+        "routines",
+        "connectors",
+        "briefing",
+        "studio",
+      ],
+      utilityIds: [],
+      hiddenIds: [
+        "pulse",
+        "wiki",
+        "dashboard",
+        "routines",
+        "connectors",
+        "briefing",
+        "studio",
+      ],
+    });
+    expect(isDefaultPrimaryNavPreferences(prePackageDDefault)).toBe(true);
 
     // Custom user layout (e.g., Library moved before Pulse, or Action Center kept in utility with custom hiddenIds) stays preserved.
     const customUser = normalizePrimaryNavPreferences({
@@ -102,8 +133,9 @@ describe("primary navigation registry", () => {
       "pulse",
       "wiki",
       "connectors",
+      "routines",
     ]);
-    expect(customUser.utilityIds).toEqual(["action-center"]);
+    expect(customUser.utilityIds).toEqual(["action-center", "settings"]);
   });
 
   it("never allows core locked destinations such as Messages to be hidden", () => {
@@ -141,12 +173,12 @@ describe("primary navigation registry", () => {
     expect(normalized.utilityIds).not.toContain("library");
     // Newly introduced items inherit their registry default placements.
     expect(getPrimaryNavPlacement(normalized, "action-center")).toBe("primary");
+    expect(getPrimaryNavPlacement(normalized, "routines")).toBe("primary");
+    expect(getPrimaryNavPlacement(normalized, "settings")).toBe("utility");
     expect(getPrimaryNavPlacement(normalized, "pulse")).toBe("hidden");
-    expect(getPrimaryNavPlacement(normalized, "routines")).toBe("hidden");
     expect(getPrimaryNavPlacement(normalized, "connectors")).toBe("hidden");
     expect(normalized.hiddenIds).toContain("briefing");
     expect(normalized.hiddenIds).toContain("studio");
-    expect(normalized.hiddenIds).toContain("routines");
     expect(normalized.hiddenIds).toContain("connectors");
     expect(normalized.utilityIds).not.toContain("action-center");
   });
@@ -184,10 +216,14 @@ describe("primary navigation registry", () => {
       "connectors",
       "action-center",
       "routines",
+      "settings",
     ]);
     expect(getPrimaryNavPlacement(fromLegacyDefault, "pulse")).toBe("primary");
     expect(getPrimaryNavPlacement(fromLegacyDefault, "routines")).toBe(
-      "hidden",
+      "primary",
+    );
+    expect(getPrimaryNavPlacement(fromLegacyDefault, "settings")).toBe(
+      "utility",
     );
     expect(getPrimaryNavPlacement(fromLegacyDefault, "connectors")).toBe(
       "hidden",
@@ -267,9 +303,9 @@ describe("primary navigation registry", () => {
       "action-center",
       "dashboard",
       "library",
+      "routines",
       "pulse",
       "wiki",
-      "routines",
       "connectors",
     ]);
 
@@ -288,13 +324,14 @@ describe("primary navigation registry", () => {
       "messages",
       "dashboard",
       "library",
-      "pulse",
       "routines",
+      "pulse",
       "connectors",
     ]);
     expect(resolvePrimaryNavZones(movedToUtility, null).utilityItems).toEqual([
       "wiki",
       "action-center",
+      "settings",
     ]);
   });
 
@@ -303,11 +340,11 @@ describe("primary navigation registry", () => {
     expect(resolvePrimaryNavZones(movedUp, null).primaryItems).toEqual([
       "messages",
       "action-center",
-      "library",
-      "pulse",
       "dashboard",
-      "wiki",
+      "library",
       "routines",
+      "pulse",
+      "wiki",
       "connectors",
     ]);
 

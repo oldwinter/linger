@@ -52,6 +52,7 @@ export interface OpsCanvasOverlayState {
   readonly contextInspectTarget: OpsCanvasZoneContextTarget | null;
   readonly zoneConfirmAction: ZoneConfirmAction | null;
   readonly zoneConfirmError: string | null;
+  readonly workflowDrawerOpen: boolean;
 }
 
 export const INITIAL_OVERLAY_STATE: OpsCanvasOverlayState = {
@@ -68,6 +69,7 @@ export const INITIAL_OVERLAY_STATE: OpsCanvasOverlayState = {
   inspectingZoneId: null,
   inspectorError: null,
   pendingWire: null,
+  workflowDrawerOpen: false,
   zoneConfirmAction: null,
   zoneConfirmError: null,
   zoneCreateError: null,
@@ -136,7 +138,9 @@ export type OpsCanvasOverlayAction =
     }
   | { readonly type: "close_zone_confirm" }
   | { readonly type: "set_zone_confirm_error"; readonly error: string | null }
-  | { readonly type: "zone_removed"; readonly zoneId: string };
+  | { readonly type: "zone_removed"; readonly zoneId: string }
+  | { readonly type: "open_workflow_drawer" }
+  | { readonly type: "close_workflow_drawer" };
 
 export function opsCanvasOverlayReducer(
   state: OpsCanvasOverlayState,
@@ -166,6 +170,7 @@ export function opsCanvasOverlayReducer(
         inspectingZoneId: null,
         inspectorError: null,
         pendingWire: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -187,6 +192,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: action.wireId,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -206,6 +212,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -227,6 +234,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -246,6 +254,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -299,6 +308,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: true,
         zoneInspectorError: null,
@@ -320,6 +330,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: action.zoneId,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -341,6 +352,7 @@ export function opsCanvasOverlayReducer(
         inspectingWireId: null,
         inspectingZoneId: null,
         inspectorError: null,
+        workflowDrawerOpen: false,
         zoneCreateError: null,
         zoneCreateOpen: false,
         zoneInspectorError: null,
@@ -377,6 +389,27 @@ export function opsCanvasOverlayReducer(
             ? null
             : state.zoneInspectorError,
       };
+    case "open_workflow_drawer":
+      return {
+        ...state,
+        approvalTarget: null,
+        contextInspectTarget: null,
+        handoffApprovalError: null,
+        handoffApprovalSession: null,
+        handoffConfigError: null,
+        handoffDraft: null,
+        inspectingFigureNodeId: null,
+        inspectingWireId: null,
+        inspectingZoneId: null,
+        inspectorError: null,
+        pendingWire: null,
+        workflowDrawerOpen: true,
+        zoneCreateError: null,
+        zoneCreateOpen: false,
+        zoneInspectorError: null,
+      };
+    case "close_workflow_drawer":
+      return { ...state, workflowDrawerOpen: false };
   }
 }
 
@@ -453,6 +486,7 @@ export interface OpsCanvasKeyDownContext {
   readonly pendingWire: OpsCanvasPendingWire | null;
   readonly selectedNodeId: string | null;
   readonly viewport: OpsCanvasViewport;
+  readonly workflowDrawerOpen: boolean;
   readonly workspaceEl: HTMLElement | null;
   readonly zoneConfirmAction: ZoneConfirmAction | null;
   readonly zoneCreateOpen: boolean;
@@ -494,6 +528,12 @@ export function handleOpsCanvasWindowKeyDown(
       if (!ctx.createZonePending) {
         ctx.dispatchOverlay({ type: "close_zone_create" });
       }
+      return;
+    }
+
+    if (ctx.workflowDrawerOpen) {
+      event.preventDefault();
+      ctx.dispatchOverlay({ type: "close_workflow_drawer" });
       return;
     }
 
@@ -560,7 +600,8 @@ export function handleOpsCanvasWindowKeyDown(
     ctx.inspectingWireId ||
     ctx.inspectingZoneId ||
     ctx.contextInspectTarget ||
-    ctx.zoneCreateOpen
+    ctx.zoneCreateOpen ||
+    ctx.workflowDrawerOpen
   ) {
     return;
   }

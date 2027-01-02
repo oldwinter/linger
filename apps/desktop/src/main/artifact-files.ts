@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { renameRetrying } from "@linger/local-installation/fs-retry";
 import { sleep } from "@linger/service-kit";
 import { readBoundedBytes } from "@linger/service-kit/channel-bridge";
 import { parseDocumentPreviewUrl } from "@linger/service-kit/document-preview-url";
@@ -20,10 +19,25 @@ import type {
   SaveExportedArtifactRequest,
 } from "../shared/api.js";
 import {
+  closePinnedDirs,
+  commitMutableArtifactDir,
+  isMissingOrRealDirInPinnedCache,
+  openPinnedArtifactStaging,
   placeFileWithoutClobber,
+  readConfinedArtifactFileCache,
+  removePinnedCacheEntry,
+  replaceConfinedArtifactDir,
   sanitizeFolderSegment,
+  verifyRegularFilePathInPinnedDir,
   writeBoundedResponseToFile,
 } from "./artifact-fs.js";
+import {
+  ensureAndPinConfinedDirectory,
+  pinExistingConfinedDirectory,
+  writeFileAtomicInPinnedDir,
+  type EntryIdentity,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import {
   isPathWithinRoot,
   normalizePlatformPath,
@@ -41,13 +55,9 @@ const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const MAX_ACCEPTED_RETRIES = 5;
 const COMPLETE_MARKER = ".complete.json";
 
-const ALLOWED_EXPORT_FORMATS = new Set<ArtifactExportFormat>([
-  "md",
-  "docx",
-  "pptx",
-  "pdf",
-  "png",
-]);
+const ALLOWED_EXPORT_FORMATS = new Set<ArtifactExportFormat>(
+  "md docx pptx pdf png".split(" ") as ArtifactExportFormat[],
+);
 
 function isHtmlFilename(filename: string): boolean {
   const ext = path.extname(filename).toLowerCase();
@@ -135,8 +145,10 @@ async function isExistingRegularFile(
   platform: NodeJS.Platform,
 ): Promise<string | null> {
   try {
-    const lstat = await fs.lstat(filePath);
-    if (!lstat.isFile() || lstat.isSymbolicLink()) return null;
+    const lstat = await fs.lstat(filePath, { bigint: true });
+    if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.nlink !== 1n) {
+      return null;
+    }
     const real = await fs.realpath(filePath);
     if (!isPathWithinRoot(allowedRoot, real, platform)) return null;
     return real;
@@ -370,101 +382,114 @@ export class ArtifactFiles implements ArtifactFilesHost {
       }
     }
 
-    let realCacheRoot: string;
-    try {
-      await fs.mkdir(this.#cacheRoot, { recursive: true });
-      realCacheRoot = await fs.realpath(this.#cacheRoot);
-    } catch (error) {
-      return {
-        ok: false,
-        code: "DOWNLOAD_FAILED",
-        message: error instanceof Error ? error.message : String(error),
-      };
+    const errMsg = (message?: string): ArtifactFileActionResult => ({
+      ok: false,
+      code: "DOWNLOAD_FAILED",
+      ...(message ? { message } : {}),
+    });
+    const pinnedCacheRoot = await ensureAndPinConfinedDirectory(
+      this.#cacheRoot,
+      { mode: 0o700, platform: this.#platform },
+    );
+    if (!pinnedCacheRoot) {
+      return errMsg("Artifact cache directory failed confinement");
     }
 
-    const entryDir = path.join(realCacheRoot, validated.key);
-    const markerPath = path.join(entryDir, COMPLETE_MARKER);
+    const realCacheRoot = pinnedCacheRoot.expectedDir;
+    const runId = crypto.randomUUID();
+    const stagingName = `.staging-${validated.key}-${runId}`;
+    let stagingId: EntryIdentity | null = null;
+    let stagingMoved = false;
+    let pinnedStaging: PinnedConfinedDirectory | null = null;
+    let pinnedEntryDir: PinnedConfinedDirectory | null = null;
+    let pinnedFinalDir: PinnedConfinedDirectory | null = null;
 
-    // 2. Check the isolated artifact-files cache for immutable versions only.
-    //    Mutable unversioned documents always fetch fresh so edits are visible.
-    if (isImmutableVersion) {
-      const cachedPath = await this.#readCompletedCache(
-        realCacheRoot,
-        entryDir,
-        markerPath,
-      );
-      if (cachedPath) {
-        if (
-          isBlockedExecutableFile(
+    try {
+      if (
+        !(await isMissingOrRealDirInPinnedCache(pinnedCacheRoot, validated.key))
+      ) {
+        return errMsg("Artifact cache entry failed confinement");
+      }
+
+      if (isImmutableVersion) {
+        const cachedPath = await readConfinedArtifactFileCache(
+          pinnedCacheRoot,
+          validated.key,
+        );
+        if (cachedPath) {
+          return isBlockedExecutableFile(
             path.basename(cachedPath),
             validated.mediaType,
             this.#platform,
           )
-        ) {
-          return { ok: false, code: "EXECUTABLE_BLOCKED" };
+            ? { ok: false, code: "EXECUTABLE_BLOCKED" }
+            : this.#launchDefaultApp(cachedPath, true, realCacheRoot);
         }
-        return this.#launchDefaultApp(cachedPath, true, realCacheRoot);
-      }
-    }
-
-    // 3. Download atomically into the isolated cache (keeping 0o600 private perms).
-    const url = this.#resolveDownloadUrl(
-      validated.documentId,
-      validated.versionId,
-    );
-    if (!url) {
-      return { ok: false, code: "NOT_AVAILABLE" };
-    }
-    const runId = crypto.randomUUID();
-    const stagingDir = path.join(
-      realCacheRoot,
-      `.staging-${validated.key}-${runId}`,
-    );
-    const stagingFile = path.join(stagingDir, validated.safeFilename);
-    try {
-      await fs.mkdir(stagingDir, { recursive: true });
-      const fetched = await this.#fetchToFile(url.href, stagingFile, {
-        rejectExecutables: true,
-        requestFilename: validated.safeFilename,
-        requestMediaType: validated.mediaType,
-      });
-      if (!fetched.ok) {
-        await fs.rm(stagingDir, { force: true, recursive: true });
-        return fetched;
-      }
-      if (this.#disposed) {
-        await fs.rm(stagingDir, { force: true, recursive: true });
-        return { ok: false, code: "CANCELLED" };
       }
 
-      let finalTargetDir: string;
-      if (isImmutableVersion) {
-        await fs.writeFile(
-          path.join(stagingDir, COMPLETE_MARKER),
-          JSON.stringify({ filename: validated.safeFilename }),
-          { encoding: "utf8", mode: 0o600 },
-        );
-        await fs.rm(entryDir, { force: true, recursive: true });
-        await renameRetrying(stagingDir, entryDir);
-        finalTargetDir = entryDir;
-      } else {
-        // For mutable unversioned opens, isolate each open in its own runId
-        // directory so an external app holding an open file lock on Windows
-        // (EBUSY/EPERM) or macOS never blocks re-opening the latest copy.
-        await fs.mkdir(entryDir, { recursive: true });
-        finalTargetDir = path.join(entryDir, runId);
-        await renameRetrying(stagingDir, finalTargetDir);
-        await this.#pruneOlderMutableCopies(entryDir, runId);
-      }
-
-      const finalPath = await isExistingRegularFile(
-        path.join(finalTargetDir, validated.safeFilename),
-        realCacheRoot,
+      const url = this.#resolveDownloadUrl(
+        validated.documentId,
+        validated.versionId,
+      );
+      if (!url) return { ok: false, code: "NOT_AVAILABLE" };
+      const staged = await openPinnedArtifactStaging(
+        pinnedCacheRoot,
+        stagingName,
         this.#platform,
       );
-      if (!finalPath) {
-        return { ok: false, code: "DOWNLOAD_FAILED" };
+      if (!staged) return { ok: false, code: "DOWNLOAD_FAILED" };
+      ({ dir: pinnedStaging, id: stagingId } = staged);
+
+      const fetched = await this.#fetchToFile(
+        url.href,
+        validated.safeFilename,
+        {
+          pinnedDir: pinnedStaging,
+          rejectExecutables: true,
+          requestFilename: validated.safeFilename,
+          requestMediaType: validated.mediaType,
+        },
+      );
+      if (!fetched.ok) return fetched;
+      if (this.#disposed) return { ok: false, code: "CANCELLED" };
+
+      if (isImmutableVersion) {
+        await writeFileAtomicInPinnedDir(
+          pinnedStaging,
+          COMPLETE_MARKER,
+          JSON.stringify({ filename: validated.safeFilename }),
+          { mode: 0o600, platform: this.#platform },
+        );
       }
+      await pinnedStaging.close();
+      pinnedStaging = null;
+      if (isImmutableVersion) {
+        pinnedFinalDir = await replaceConfinedArtifactDir(
+          pinnedCacheRoot,
+          stagingName,
+          stagingId,
+          validated.key,
+        );
+        if (!pinnedFinalDir) return { ok: false, code: "DOWNLOAD_FAILED" };
+      } else {
+        const committed = await commitMutableArtifactDir(
+          pinnedCacheRoot,
+          stagingName,
+          stagingId,
+          validated.key,
+          runId,
+          this.#platform,
+        );
+        if (!committed) return { ok: false, code: "DOWNLOAD_FAILED" };
+        ({ entryDir: pinnedEntryDir, finalDir: pinnedFinalDir } = committed);
+      }
+      stagingMoved = true;
+
+      const finalPath = await verifyRegularFilePathInPinnedDir(
+        pinnedFinalDir,
+        validated.safeFilename,
+      );
+      if (!finalPath) return { ok: false, code: "DOWNLOAD_FAILED" };
       if (
         isBlockedExecutableFile(
           path.basename(finalPath),
@@ -472,17 +497,30 @@ export class ArtifactFiles implements ArtifactFilesHost {
           this.#platform,
         )
       ) {
-        await fs.rm(finalTargetDir, { force: true, recursive: true });
+        await pinnedFinalDir.close();
+        pinnedFinalDir = null;
+        await removePinnedCacheEntry(
+          isImmutableVersion
+            ? pinnedCacheRoot
+            : (pinnedEntryDir ?? pinnedCacheRoot),
+          isImmutableVersion ? validated.key : runId,
+          stagingId,
+        );
         return { ok: false, code: "EXECUTABLE_BLOCKED" };
       }
       return this.#launchDefaultApp(finalPath, false, realCacheRoot);
     } catch (error) {
-      await fs.rm(stagingDir, { force: true, recursive: true });
       return {
         ok: false,
         code: "DOWNLOAD_FAILED",
         message: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      await closePinnedDirs([pinnedFinalDir, pinnedEntryDir, pinnedStaging]);
+      if (!stagingMoved && stagingId) {
+        await removePinnedCacheEntry(pinnedCacheRoot, stagingName, stagingId);
+      }
+      await pinnedCacheRoot.close();
     }
   }
 
@@ -569,21 +607,18 @@ export class ArtifactFiles implements ArtifactFilesHost {
       return this.#revealFile(redownloaded.path, true);
     }
 
-    // Fall back to a valid isolated cache entry for immutable versions.
     if (validated.versionId) {
-      try {
-        const realCacheRoot = await fs.realpath(this.#cacheRoot);
-        const entryDir = path.join(realCacheRoot, validated.key);
-        const cachedPath = await this.#readCompletedCache(
-          realCacheRoot,
-          entryDir,
-          path.join(entryDir, COMPLETE_MARKER),
-        );
-        if (cachedPath) {
-          return this.#revealFile(cachedPath, false);
+      const pinnedCache = await pinExistingConfinedDirectory(this.#cacheRoot);
+      if (pinnedCache) {
+        try {
+          const cached = await readConfinedArtifactFileCache(
+            pinnedCache,
+            validated.key,
+          );
+          if (cached) return this.#revealFile(cached, false);
+        } finally {
+          await pinnedCache.close();
         }
-      } catch {
-        // Cache directory does not exist yet; proceed to download cleanly.
       }
     }
 
@@ -612,48 +647,11 @@ export class ArtifactFiles implements ArtifactFilesHost {
     }
   }
 
-  async #pruneOlderMutableCopies(
-    entryDir: string,
-    keepRunId: string,
-  ): Promise<void> {
-    try {
-      const siblings = await fs.readdir(entryDir);
-      for (const sibling of siblings) {
-        if (sibling === keepRunId) continue;
-        await fs
-          .rm(path.join(entryDir, sibling), { force: true, recursive: true })
-          .catch(() => undefined);
-      }
-    } catch {
-      // Best-effort cleanup; ignore directory read or lock errors (EBUSY/EPERM).
-    }
-  }
-
-  async #readCompletedCache(
-    realCacheRoot: string,
-    entryDir: string,
-    markerPath: string,
-  ): Promise<string | null> {
-    try {
-      const raw = await fs.readFile(markerPath, "utf8");
-      const parsed = JSON.parse(raw) as { filename?: unknown };
-      if (typeof parsed.filename !== "string") return null;
-      const safe = sanitizeFolderSegment(parsed.filename);
-      if (!safe || safe !== parsed.filename) return null;
-      return await isExistingRegularFile(
-        path.join(entryDir, safe),
-        realCacheRoot,
-        this.#platform,
-      );
-    } catch {
-      return null;
-    }
-  }
-
   async #fetchToFile(
     url: string,
     destPath: string,
     options?: {
+      readonly pinnedDir?: PinnedConfinedDirectory;
       readonly rejectExecutables?: boolean;
       readonly requestFilename?: string;
       readonly requestMediaType?: string;
@@ -716,6 +714,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
           response,
           destPath,
           MAX_ARTIFACT_FILE_BYTES,
+          { pinnedDir: options?.pinnedDir, platform: this.#platform },
         );
         return {
           ok: true,

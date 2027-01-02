@@ -4,6 +4,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { clearActionReceiptNetwork } from "@/features/rooms/chat/action-receipt/action-receipt-store";
 import {
+  isValidNetworkActivitySnapshot,
+  normalizeActivityEvent,
+  normalizeNetworkActivitySnapshot,
+} from "@/features/teamhub/network-activity-normalize";
+import {
   activityPath,
   browserRecords,
   isLocalClient,
@@ -12,6 +17,7 @@ import {
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubTransportError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { isPlainRecord, safeFiniteNumber } from "@/lib/payload-records";
 
 import {
   distinctSamples,
@@ -41,13 +47,28 @@ export function byteLabel(n: number) {
   if (n < 1024 ** 2) return (n / 1024).toFixed(1) + " KiB";
   return (n / 1024 ** 2).toFixed(1) + " MiB";
 }
+function safeNonNegativeBytes(value: unknown): number {
+  const n = safeFiniteNumber(value, 0);
+  return n > 0 ? n : 0;
+}
+
 function validActivityEvents(
   events: readonly (ActivityEvent | null | undefined)[] | undefined,
 ): ActivityEvent[] {
   if (!Array.isArray(events)) return [];
-  return events.filter((event): event is ActivityEvent =>
-    Boolean(event && typeof event === "object" && typeof event.at === "number"),
-  );
+  const out: ActivityEvent[] = [];
+  for (const raw of events) {
+    if (
+      !isPlainRecord(raw) ||
+      typeof raw.at !== "number" ||
+      !Number.isFinite(raw.at)
+    ) {
+      continue;
+    }
+    const normalized = normalizeActivityEvent(raw);
+    if (normalized) out.push(normalized);
+  }
+  return out;
 }
 
 export function totals(events: ActivityEvent[]) {
@@ -55,8 +76,8 @@ export function totals(events: ActivityEvent[]) {
     down = 0,
     estimate = false;
   for (const event of distinctSamples(validActivityEvents(events))) {
-    up += event.sent;
-    down += event.received;
+    up += safeNonNegativeBytes(event.sent);
+    down += safeNonNegativeBytes(event.received);
     estimate ||= hasEstimatedBytes(event);
   }
   return { up, down, estimate };
@@ -102,12 +123,12 @@ export function activityWindow(
 }
 export function requests(events: ActivityEvent[]) {
   const groups = new Map<string, ActivityEvent>();
-  for (const event of distinctSamples(events)) {
+  for (const event of distinctSamples(validActivityEvents(events))) {
     const last = groups.get(event.id);
     groups.set(event.id, {
       ...event,
-      sent: (last?.sent ?? 0) + event.sent,
-      received: (last?.received ?? 0) + event.received,
+      sent: (last?.sent ?? 0) + safeNonNegativeBytes(event.sent),
+      received: (last?.received ?? 0) + safeNonNegativeBytes(event.received),
       estimated: Boolean(last?.estimated || hasEstimatedBytes(event)),
     });
   }
@@ -187,11 +208,11 @@ export type FlowGroup = ReturnType<typeof flowGroups>[number];
 
 export function histogram(events: ActivityEvent[], end: number) {
   const bins = Array.from({ length: 60 }, () => ({ up: 0, down: 0 }));
-  for (const e of distinctSamples(events)) {
+  for (const e of distinctSamples(validActivityEvents(events))) {
     const bin = bins[59 - Math.floor((end - e.at) / 1000)];
     if (bin && e.boundary !== "blocked") {
-      bin.up += e.sent;
-      bin.down += e.received;
+      bin.up += safeNonNegativeBytes(e.sent);
+      bin.down += safeNonNegativeBytes(e.received);
     }
   }
   return bins;
@@ -258,7 +279,8 @@ export function useActivity(
 ) {
   const cache = useQueryClient();
   const local = isLocalClient(client.api);
-  const desktop = (window as Desktop).lingerDesktop?.networkActivity;
+  const rawDesktop = (window as Desktop).lingerDesktop?.networkActivity;
+  const desktop = typeof rawDesktop === "function" ? rawDesktop : undefined;
   const queryKey = ["network-activity", tenantId, local] as const;
   const pollIntervalOption = options?.pollIntervalMs ?? 1000;
   const pollIntervalRef = useRef(pollIntervalOption);
@@ -295,7 +317,7 @@ export function useActivity(
     retry: false,
     gcTime: 0,
     queryFn: async ({ signal }) => {
-      const [server, shell] = await Promise.all([
+      const [rawServer, rawShell] = await Promise.all([
         local
           ? teamHubData(client.api.GET(activityPath, { signal })).catch(
               (err: unknown) =>
@@ -305,6 +327,14 @@ export function useActivity(
         local && desktop ? desktop(false).catch(() => null) : null,
       ]);
       signal.throwIfAborted();
+      const server = isValidNetworkActivitySnapshot(rawServer)
+        ? normalizeNetworkActivitySnapshot(rawServer)
+        : rawServer === undefined
+          ? undefined
+          : null;
+      const shell = isPlainRecord(rawShell)
+        ? (rawShell as unknown as DesktopSnapshot)
+        : null;
       const last = previous.current;
       const prior =
         last?.client === client && last.tenantId === tenantId && server !== null
@@ -362,9 +392,11 @@ export function useActivity(
           server && cleared !== undefined
             ? { ...server, events: nextServer }
             : server,
-        interrupted: local && (!server || Boolean(desktop && !shell?.daemon)),
+        interrupted:
+          local &&
+          (!server || Boolean(desktop && !Array.isArray(shell?.daemon))),
         shell: Boolean(server && shell),
-        daemon: Boolean(server && shell?.daemon),
+        daemon: Boolean(server && Array.isArray(shell?.daemon)),
       };
     },
   });

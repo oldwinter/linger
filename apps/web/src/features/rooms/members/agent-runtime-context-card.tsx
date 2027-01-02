@@ -21,6 +21,7 @@ import { externalConnectionsQueryOptions as connectedAppsQuery } from "@/feature
 import { agentMcpServersQueryKey } from "@/features/apps/agent-mcp-servers-section";
 import {
   createPrivacyRouterClient,
+  normalizeSessionAuditSummary,
   type PrivacyRouterClient,
 } from "@/features/privacy-router/api";
 import { usePrivacyRouterOverview } from "@/features/privacy-router/queries";
@@ -42,6 +43,7 @@ import {
   AGENT_INFO_SECTION_INSET_CLASS,
 } from "../task-sidebar/right-sidebar-layout";
 import { EstimatedContextSourcesSection } from "../chat/estimated-context-sources";
+import { normalizeRoomContextTelemetryItem } from "../context-telemetry-normalizer";
 import { roomContextTelemetryQueryOptions } from "../room-queries";
 import { agentInfoMessages as m } from "./agent-info.messages";
 
@@ -131,15 +133,15 @@ export function AgentRuntimeContextCard({
     Boolean(open && (computerId || privacyClientOverride)),
   );
 
-  const roomTelemetry = useMemo(
-    () =>
-      Array.isArray(roomTelemetryQuery.data?.items)
-        ? roomTelemetryQuery.data.items.find(
-            (item) => item?.agent_actor_id === actorId,
-          )
-        : undefined,
-    [actorId, roomTelemetryQuery.data?.items],
-  );
+  const roomTelemetry = useMemo(() => {
+    if (!Array.isArray(roomTelemetryQuery.data?.items)) return undefined;
+    const found = roomTelemetryQuery.data.items.find(
+      (item) => item?.agent_actor_id === actorId,
+    );
+    return found
+      ? (normalizeRoomContextTelemetryItem(found) ?? undefined)
+      : undefined;
+  }, [actorId, roomTelemetryQuery.data?.items]);
 
   const recentRuns = useMemo(() => {
     const runs = normalizeRecentRuns(usageSummaryQuery.data?.recent_runs);
@@ -192,7 +194,9 @@ export function AgentRuntimeContextCard({
     [connectionsQuery.data?.connections],
   );
 
-  const sessionAudit = privacyOverviewQuery.data?.session_audit;
+  const sessionAudit = privacyOverviewQuery.data?.session_audit
+    ? normalizeSessionAuditSummary(privacyOverviewQuery.data.session_audit)
+    : undefined;
   const airlockActive = Boolean(
     sessionAudit &&
     sessionAudit.total_requests > 0 &&
@@ -231,16 +235,34 @@ export function AgentRuntimeContextCard({
     roomTelemetry?.availability === "exact" && !hasExactContext
       ? "unavailable"
       : (roomTelemetry?.availability ?? "unavailable");
-  const occupancyPct = hasExactContext
-    ? (lastUsage?.occupancy_pct ?? null)
-    : null;
+  const occupancyPct =
+    hasExactContext &&
+    typeof lastUsage?.occupancy_pct === "number" &&
+    Number.isFinite(lastUsage.occupancy_pct)
+      ? lastUsage.occupancy_pct
+      : null;
+  const contextWindow =
+    typeof roomTelemetry?.context_window === "number" &&
+    Number.isFinite(roomTelemetry.context_window) &&
+    roomTelemetry.context_window > 0
+      ? roomTelemetry.context_window
+      : undefined;
+  const compactionThreshold =
+    typeof roomTelemetry?.compaction_threshold_tokens === "number" &&
+    Number.isFinite(roomTelemetry.compaction_threshold_tokens) &&
+    roomTelemetry.compaction_threshold_tokens > 0
+      ? roomTelemetry.compaction_threshold_tokens
+      : undefined;
   const thresholdPct =
-    roomTelemetry?.compaction_threshold_tokens &&
-    roomTelemetry.context_window &&
-    roomTelemetry.compaction_threshold_tokens < roomTelemetry.context_window
-      ? (roomTelemetry.compaction_threshold_tokens /
-          roomTelemetry.context_window) *
-        100
+    compactionThreshold && contextWindow && compactionThreshold < contextWindow
+      ? (compactionThreshold / contextWindow) * 100
+      : null;
+  const modelLabel =
+    typeof roomTelemetry?.model === "string" ? roomTelemetry.model : undefined;
+  const cacheHitPct =
+    typeof lastUsage?.cache_hit_pct === "number" &&
+    Number.isFinite(lastUsage.cache_hit_pct)
+      ? lastUsage.cache_hit_pct
       : null;
   const occupancyTone =
     occupancyPct != null
@@ -331,13 +353,13 @@ export function AgentRuntimeContextCard({
                 ) : null}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
-                {roomTelemetry?.model ? (
-                  <span className="truncate">{roomTelemetry.model}</span>
+                {modelLabel ? (
+                  <span className="truncate">{modelLabel}</span>
                 ) : null}
-                {lastUsage?.cache_hit_pct != null ? (
+                {cacheHitPct != null ? (
                   <span>
                     {t(m.runtimeContextCacheHit, {
-                      percent: String(Math.round(lastUsage.cache_hit_pct)),
+                      percent: String(Math.round(cacheHitPct)),
                     })}
                   </span>
                 ) : null}

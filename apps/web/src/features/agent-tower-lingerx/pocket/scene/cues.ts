@@ -72,6 +72,9 @@ export class DeskCues {
   get active() {
     return this.bows.size > 0 || this.pair !== undefined;
   }
+  hasBow(key: string): boolean {
+    return this.bows.has(key);
+  }
   clear() {
     this.bows.clear();
     this.pair = undefined;
@@ -194,7 +197,11 @@ export class DeskCues {
       }
       if (person?.group.visible) {
         const nod = 0.32 * Math.sin(Math.PI * u) ** 2;
-        person.body?.pivot.getObjectByName("Head")?.rotateX(nod);
+        const head = person.body?.pivot.getObjectByName("Head");
+        if (head) {
+          head.rotateX(nod);
+          person.body?.markDirty?.();
+        }
         if (person.figurePivot) person.figurePivot.rotation.x += nod;
         person.fallback.rotation.x = nod;
         this.fallbacks.add(person.fallback);

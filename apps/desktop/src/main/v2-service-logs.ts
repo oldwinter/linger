@@ -1,6 +1,17 @@
-import { open } from "node:fs/promises";
 import path from "node:path";
 
+import {
+  isSafeSingleBasename,
+  isSingleLinkRegularFile,
+  linuxFdMatches,
+  matchesEntryIdentity,
+  openPinnedConfinedDirectory,
+  openRegularFileInPinnedDir,
+  pinExistingConfinedDirectory,
+  readEntryIdentity,
+  safeRegularFileSize,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 
 export const DEFAULT_SERVICE_LOG_TAIL_BYTES = 8 * 1024;
@@ -90,36 +101,67 @@ export function probeNameToServiceLog(
   return undefined;
 }
 
-/**
- * Reads at most the last `maxBytes` of `filePath` without loading the full
- * file into memory, sanitizes secrets, and bounds the result to the last
- * `maxLines` non-empty lines and `maxChars` characters.
- */
-export async function readSanitizedLogTail(
-  filePath: string,
-  options: {
-    readonly maxBytes?: number;
-    readonly maxLines?: number;
-    readonly maxChars?: number;
-    // The model log panel must never render a clipped identity or path.
-    readonly maskPartialLines?: boolean;
-  } = {},
+interface SanitizedLogTailOptions {
+  readonly maxBytes?: number;
+  readonly maxLines?: number;
+  readonly maxChars?: number;
+  // The model log panel must never render a clipped identity or path.
+  readonly maskPartialLines?: boolean;
+  readonly rootDir?: string;
+}
+
+async function readSanitizedLogTailInPinnedDir(
+  pinnedDir: PinnedConfinedDirectory,
+  filename: string,
+  options: SanitizedLogTailOptions,
 ): Promise<string | undefined> {
-  const maxBytes = options.maxBytes ?? DEFAULT_SERVICE_LOG_TAIL_BYTES;
+  const maxBytes = Math.max(
+    0,
+    Math.floor(options.maxBytes ?? DEFAULT_SERVICE_LOG_TAIL_BYTES),
+  );
   const maxLines = options.maxLines ?? DEFAULT_SERVICE_LOG_TAIL_LINES;
   const maxChars = options.maxChars ?? DEFAULT_SERVICE_LOG_TAIL_CHARS;
+  if (maxBytes <= 0) return undefined;
 
   let raw: string;
   try {
-    const handle = await open(filePath, "r");
+    const opened = await openRegularFileInPinnedDir(pinnedDir, filename);
+    if (!opened.ok) return undefined;
+    const { handle, stat: openStat, realPath } = opened;
+    const openId = readEntryIdentity(openStat);
     try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.size <= 0) return undefined;
-      const start = Math.max(0, info.size - maxBytes);
-      const length = info.size - start;
+      if (!openId) return undefined;
+      const fileSize = safeRegularFileSize(openStat);
+      if (fileSize <= 0) return undefined;
+      const start = Math.max(0, fileSize - maxBytes);
+      const length = fileSize - start;
       const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, start);
-      raw = buffer.subarray(0, bytesRead).toString("utf8");
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          offset,
+          length - offset,
+          start + offset,
+        );
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      const postStat = await handle.stat({ bigint: true });
+      if (
+        !isSingleLinkRegularFile(postStat) ||
+        !matchesEntryIdentity(postStat, openId)
+      ) {
+        return undefined;
+      }
+      const stillConfined =
+        process.platform === "linux"
+          ? await linuxFdMatches(handle.fd, realPath, pinnedDir.baseReal)
+          : await pinnedDir.verifyStillConfined();
+      if (!stillConfined || !(await pinnedDir.verifyStillConfined())) {
+        return undefined;
+      }
+      raw = buffer.subarray(0, offset).toString("utf8");
       if (start > 0) {
         const firstNewline = raw.indexOf("\n");
         if (firstNewline >= 0) {
@@ -129,7 +171,7 @@ export async function readSanitizedLogTail(
         }
       }
     } finally {
-      await handle.close();
+      await handle.close().catch(() => undefined);
     }
   } catch {
     return undefined;
@@ -154,6 +196,34 @@ export async function readSanitizedLogTail(
   return `…${tail}`;
 }
 
+/**
+ * Reads at most the last `maxBytes` of `filePath` strictly through a confined
+ * single-link regular-file descriptor (`O_NOFOLLOW | O_NONBLOCK`, `nlink === 1n`,
+ * and Linux `/proc/self/fd` confinement), sanitizes secrets, and bounds the
+ * result to the last `maxLines` non-empty lines and `maxChars` characters.
+ */
+export async function readSanitizedLogTail(
+  filePath: string,
+  options: SanitizedLogTailOptions = {},
+): Promise<string | undefined> {
+  const resolvedFile = path.resolve(filePath);
+  const filename = path.basename(resolvedFile);
+  const parentDir = path.dirname(resolvedFile);
+  if (!isSafeSingleBasename(filename)) return undefined;
+  const pinnedDir =
+    options.rootDir !== undefined
+      ? await openPinnedConfinedDirectory(options.rootDir, parentDir, {
+          allowSameDir: true,
+        })
+      : await pinExistingConfinedDirectory(parentDir);
+  if (!pinnedDir) return undefined;
+  try {
+    return await readSanitizedLogTailInPinnedDir(pinnedDir, filename, options);
+  } finally {
+    await pinnedDir.close();
+  }
+}
+
 export interface FailedServiceLogReaderOptions {
   readonly getHome: () => string;
   readonly instanceName?: string;
@@ -173,6 +243,7 @@ export function createFailedServiceLogReader(
   return async (
     failedProbes: readonly string[],
   ): Promise<Record<string, string>> => {
+    if (!isSafeSingleBasename(instanceName)) return {};
     const services = new Set<NativeServiceLogName>();
     for (const probe of failedProbes) {
       const service = probeNameToServiceLog(probe);
@@ -180,29 +251,37 @@ export function createFailedServiceLogReader(
     }
     if (services.size === 0) return {};
 
+    const home = path.resolve(options.getHome());
     const logsDir = path.join(
-      options.getHome(),
+      home,
       "instances",
       instanceName,
       "native",
       "logs",
     );
+    const pinnedLogsDir = await openPinnedConfinedDirectory(home, logsDir);
+    if (!pinnedLogsDir) return {};
     const result: Record<string, string> = {};
-    await Promise.all(
-      [...services].map(async (service) => {
-        const tail = await readSanitizedLogTail(
-          path.join(logsDir, `${service}.log`),
-          {
-            maxBytes: options.maxBytes,
-            maxLines: options.maxLines,
-            maxChars: options.maxChars,
-          },
-        );
-        if (tail) {
-          result[service] = tail;
-        }
-      }),
-    );
-    return result;
+    try {
+      await Promise.all(
+        [...services].map(async (service) => {
+          const tail = await readSanitizedLogTailInPinnedDir(
+            pinnedLogsDir,
+            `${service}.log`,
+            {
+              maxBytes: options.maxBytes,
+              maxLines: options.maxLines,
+              maxChars: options.maxChars,
+            },
+          );
+          if (tail) {
+            result[service] = tail;
+          }
+        }),
+      );
+      return result;
+    } finally {
+      await pinnedLogsDir.close();
+    }
   };
 }

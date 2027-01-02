@@ -5688,14 +5688,21 @@
 
         // Live push subscriptions
         api.settings.onLanguageChanged?.((payload) => {
-          if (!payload?.messages || payload.language === MESSAGES.language)
+          if (
+            !isPlainMessageObject(payload) ||
+            !isValidBcp47Tag(payload.language) ||
+            !isValidMessageCatalog(payload.messages)
+          ) {
             return;
+          }
+          const nextLanguage = canonicalBcp47Tag(payload.language);
+          if (!nextLanguage || nextLanguage === MESSAGES.language) return;
           // The saved language arrives before the settings reply finishes
           // reading daemon status. A reversal can start immediately.
-          if (payload.language === pendingLanguage?.language)
+          if (nextLanguage === pendingLanguage?.language)
             pendingLanguage = null;
           dismissToast(languageErrorTimer);
-          renderStaticMessages(payload);
+          if (!renderStaticMessages(payload)) return;
           if (themeErrorTimer && themeErrorTimer === state.toastTimer)
             $("toast").textContent = t("settingsThemeFailed");
           renderLanguageChoice();

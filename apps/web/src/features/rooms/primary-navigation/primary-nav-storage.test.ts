@@ -101,7 +101,8 @@ describe("primary navigation storage", () => {
       "library",
     ]);
     expect(getPrimaryNavPlacement(migrated, "pulse")).toBe("hidden");
-    expect(getPrimaryNavPlacement(migrated, "routines")).toBe("hidden");
+    expect(getPrimaryNavPlacement(migrated, "routines")).toBe("primary");
+    expect(getPrimaryNavPlacement(migrated, "settings")).toBe("utility");
     expect(getPrimaryNavPlacement(migrated, "connectors")).toBe("hidden");
   });
 

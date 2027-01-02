@@ -19,6 +19,7 @@ import {
 } from "./tracking-checkpoint.js";
 import {
   fetchTeamHubDocumentVersionContent,
+  fetchTeamHubEffectiveMeetingTranscriptContent,
   teamHubContentAccess,
 } from "./teamhub-content.js";
 import {
@@ -82,6 +83,12 @@ export interface RecordingCandidate extends RecordingSessionSource {
   ownerMemoMarkdown?: string;
   /** Personal vocabulary terms kept strictly in memory (never written to collection.json). */
   customVocabulary?: readonly string[];
+  /**
+   * Monotonic version token for the owner's effective transcript when
+   * continuations, re-transcriptions, manual edits, or speaker bindings
+   * supersede the original immutable transcript document.
+   */
+  effectiveTranscriptVersion?: string;
   /** The recorder's private questions and task requests; set only when the recorder is the represented Human. */
   privateContext?: string;
 }
@@ -152,10 +159,15 @@ export function renderRecordingPrivateContext(
 export function recordingSourceVersion(
   source: Pick<
     RecordingCandidate,
-    "documentVersionId" | "sha256" | "privateContext"
+    | "documentVersionId"
+    | "sha256"
+    | "effectiveTranscriptVersion"
+    | "privateContext"
   >,
 ): string {
-  const base = `${source.documentVersionId}:${source.sha256}`;
+  const base = source.effectiveTranscriptVersion
+    ? `${source.documentVersionId}:${source.sha256}:eff:${source.effectiveTranscriptVersion}`
+    : `${source.documentVersionId}:${source.sha256}`;
   return source.privateContext
     ? `${base}:${sha256Hex(source.privateContext).slice(0, 16)}`
     : base;
@@ -214,6 +226,10 @@ export async function queryRecordingCandidates(
       summary_attendees?: string[] | null;
       custom_vocabulary?: string[] | null;
       summary_output_language?: string | null;
+      transcript_revision_version?: number | string | null;
+      capture_retranscribe_count?: number | string | null;
+      continuation_segment_count?: number | string | null;
+      effective_transcript_updated_at?: Date | string | null;
     }[]
   >`
     SELECT capture_id AS id, tenant_id, room_id, room_name, document_id,
@@ -224,7 +240,9 @@ export async function queryRecordingCandidates(
       summary_template_sections, summary_template_prompt_instructions,
       summary_template_allowed_variables, summary_length_mode,
       auto_format_instructions, auto_format_variables, summary_attendees,
-      custom_vocabulary, summary_output_language
+      custom_vocabulary, summary_output_language,
+      transcript_revision_version, capture_retranscribe_count,
+      continuation_segment_count, effective_transcript_updated_at
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
@@ -232,7 +250,8 @@ export async function queryRecordingCandidates(
         OR (auto_summarize_meetings = true OR manual_summary_requested_at IS NOT NULL))
       AND (${captureId ?? null}::text IS NOT NULL
         OR ready_at >= ${since}::timestamptz
-        OR private_changed_at >= ${since}::timestamptz)
+        OR private_changed_at >= ${since}::timestamptz
+        OR effective_transcript_updated_at >= ${since}::timestamptz)
     ORDER BY ready_at, capture_id
   `;
   return rows.map((row) => {
@@ -242,6 +261,7 @@ export async function queryRecordingCandidates(
       Number.isFinite(durationMs) && durationMs > 0
         ? formatRecordingDurationLabel(durationMs)
         : undefined;
+    const effectiveTranscriptVersion = buildEffectiveTranscriptVersion(row);
     return {
       captureId: row.id,
       tenantId: row.tenant_id,
@@ -259,6 +279,7 @@ export async function queryRecordingCandidates(
       creatorName: row.creator_name,
       agentIsMember: row.agent_is_member,
       humanIsMember: row.human_is_member,
+      ...(effectiveTranscriptVersion ? { effectiveTranscriptVersion } : {}),
       ...(title ? { title } : {}),
       ...(durationLabel ? { durationLabel } : {}),
       ...(Array.isArray(row.summary_attendees)
@@ -333,6 +354,39 @@ function formatRecordingDurationLabel(ms: number): string {
   return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
+function buildEffectiveTranscriptVersion(row: {
+  transcript_revision_version?: number | string | null;
+  capture_retranscribe_count?: number | string | null;
+  continuation_segment_count?: number | string | null;
+  effective_transcript_updated_at?: Date | string | null;
+}): string | undefined {
+  const rev = Number(row.transcript_revision_version ?? 0);
+  const retranscribeCount = Number(row.capture_retranscribe_count ?? 0);
+  const continuationCount = Number(row.continuation_segment_count ?? 0);
+  const updatedRaw = row.effective_transcript_updated_at;
+  const updatedMs =
+    updatedRaw instanceof Date
+      ? updatedRaw.getTime()
+      : typeof updatedRaw === "string" && updatedRaw.trim()
+        ? Date.parse(updatedRaw)
+        : Number.NaN;
+  const hasEffectiveChange =
+    (Number.isFinite(rev) && rev > 0) ||
+    (Number.isFinite(retranscribeCount) && retranscribeCount > 0) ||
+    (Number.isFinite(continuationCount) && continuationCount > 0) ||
+    Number.isFinite(updatedMs);
+  if (!hasEffectiveChange) return undefined;
+  const parts = [
+    `r${Number.isFinite(rev) ? Math.max(0, Math.floor(rev)) : 0}`,
+    `rt${Number.isFinite(retranscribeCount) ? Math.max(0, Math.floor(retranscribeCount)) : 0}`,
+    `seg${Number.isFinite(continuationCount) ? Math.max(0, Math.floor(continuationCount)) : 0}`,
+  ];
+  if (Number.isFinite(updatedMs)) {
+    parts.push(`t${Math.floor(updatedMs)}`);
+  }
+  return parts.join("-");
+}
+
 function privateContextField(row: {
   recording_start_offset_ms: number | string;
   private_questions: RecordingPrivateRows["questions"] | null;
@@ -386,7 +440,8 @@ export async function syncRecordingTitle(
   const legacy = checkpoint.recordingTitle === undefined;
   if (
     checkpoint.sourceVersion !== sourceVersion &&
-    (!legacy ||
+    (candidate.effectiveTranscriptVersion ||
+      !legacy ||
       !sourceVersionCoversTranscript(
         checkpoint.sourceVersion,
         candidate.documentVersionId,
@@ -520,24 +575,42 @@ export async function collectRecordingSession(
       return undefined;
     }
   }
-  if (
-    !Number.isSafeInteger(candidate.sizeBytes) ||
-    candidate.sizeBytes < 0 ||
-    candidate.sizeBytes > MAX_TRANSCRIPT_BYTES
-  )
-    throw new Error("Recording transcript exceeds the supported byte limit");
-  const bytes = await fetchTeamHubDocumentVersionContent(
-    teamHubContentAccess(),
-    subject.tenantId,
-    candidate.documentVersionId,
-    MAX_TRANSCRIPT_BYTES,
+  let transcriptBytes: Uint8Array;
+  if (candidate.effectiveTranscriptVersion) {
+    const effective = await fetchTeamHubEffectiveMeetingTranscriptContent(
+      teamHubContentAccess(),
+      subject.tenantId,
+      candidate.captureId,
+      subject.representedHumanActorId,
+      MAX_TRANSCRIPT_BYTES,
+    );
+    transcriptBytes = effective.bytes;
+  } else {
+    if (
+      !Number.isSafeInteger(candidate.sizeBytes) ||
+      candidate.sizeBytes < 0 ||
+      candidate.sizeBytes > MAX_TRANSCRIPT_BYTES
+    )
+      throw new Error("Recording transcript exceeds the supported byte limit");
+    const bytes = await fetchTeamHubDocumentVersionContent(
+      teamHubContentAccess(),
+      subject.tenantId,
+      candidate.documentVersionId,
+      MAX_TRANSCRIPT_BYTES,
+      undefined,
+      subject.representedHumanActorId,
+    );
+    if (
+      bytes.byteLength !== candidate.sizeBytes ||
+      crypto.createHash("sha256").update(bytes).digest("hex") !==
+        candidate.sha256
+    )
+      throw new Error("Recording transcript integrity check failed");
+    transcriptBytes = bytes;
+  }
+  const transcript = new TextDecoder("utf-8", { fatal: true }).decode(
+    transcriptBytes,
   );
-  if (
-    bytes.byteLength !== candidate.sizeBytes ||
-    crypto.createHash("sha256").update(bytes).digest("hex") !== candidate.sha256
-  )
-    throw new Error("Recording transcript integrity check failed");
-  const transcript = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   if (!transcript.trim()) throw new Error("Recording transcript is empty");
   return recordingCollection(
     options,

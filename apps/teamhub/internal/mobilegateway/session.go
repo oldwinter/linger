@@ -205,6 +205,10 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 		s.shutdown(err)
 		s.wire.Close(closeRefused, "PHONE_REMOVED")
 		return
+	case errors.Is(err, ErrSessionExpired):
+		s.shutdown(err)
+		s.wire.Close(closeRefused, "SESSION_EXPIRED")
+		return
 	case err == nil && phone.Pending && !latest.Pending:
 		s.approve(latest.SessionDigest)
 	}
@@ -245,6 +249,8 @@ func phoneErrorCode(err error, logger *slog.Logger) string {
 		return "BAD_HELLO"
 	case errors.Is(err, ErrPairingExpired):
 		return "PAIRING_EXPIRED"
+	case errors.Is(err, ErrSessionExpired):
+		return "SESSION_EXPIRED"
 	default:
 		logger.Error("mobile.authenticate_failed", "error", err)
 		return "UNAVAILABLE"
@@ -299,6 +305,10 @@ func (s *session) onPendingDeadline() {
 			return
 		case errors.Is(err, ErrPhoneRevoked) || errors.Is(err, ErrUnknownPhone):
 			s.wire.Close(closeRefused, "PHONE_REMOVED")
+			s.shutdown(err)
+			return
+		case errors.Is(err, ErrSessionExpired):
+			s.wire.Close(closeRefused, "SESSION_EXPIRED")
 			s.shutdown(err)
 			return
 		}

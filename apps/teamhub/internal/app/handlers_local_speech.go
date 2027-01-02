@@ -155,6 +155,11 @@ func localSpeechView(record agentruntimestate.LocalSpeechRecord, viewerID string
 	}
 	for _, model := range snapshot.Models {
 		if !voice.RetiredLocalModel(model.Id) {
+			if model.Error != nil {
+				errCopy := *model.Error
+				errCopy.Message = sanitizeVoiceModelErrorMessage(errCopy.Message)
+				model.Error = &errCopy
+			}
 			view.Models = append(view.Models, model)
 		}
 	}
@@ -409,6 +414,10 @@ func sanitizeLocalSpeechSnapshot(snapshot *teamhubinternal.LocalSpeechSnapshot) 
 		}
 		if model.Download != nil && !model.Download.Step.Valid() {
 			model.Download.Step = teamhubinternal.LocalSpeechDownloadStepDownload
+		}
+		if model.Error != nil {
+			model.Error.Code = strings.TrimSpace(model.Error.Code)
+			model.Error.Message = sanitizeVoiceModelErrorMessage(model.Error.Message)
 		}
 	}
 }

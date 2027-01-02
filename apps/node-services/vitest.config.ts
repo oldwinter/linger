@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 
+import { resolveVitestMaxWorkers } from "../../scripts/vitest-max-workers.mjs";
 import { partitionNodeServicesTestFiles } from "./vitest.isolation.js";
 
 const AGENT_PROCESS_TEST = "tests/agent/executor/agent-manager-process.test.ts";
@@ -14,7 +15,7 @@ export default defineConfig({
     // Real conversion workers run alongside the existing process tests; use 3
     // workers on 4-vCPU CI runners while keeping agent-process isolated via
     // fileParallelism: false and groupOrder.
-    maxWorkers: process.env.CI ? 3 : 2,
+    maxWorkers: resolveVitestMaxWorkers(3),
     slowTestThreshold: 300,
     testTimeout: 15_000,
     hookTimeout: 15_000,

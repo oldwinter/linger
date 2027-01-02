@@ -75,8 +75,9 @@ func (s *Service) UpdateSecurityPolicy(ctx context.Context, tenantID string, in 
 		return SecurityPolicy{}, fmt.Errorf("%w: %s", ErrModuleNotLicensed, license.ModulePolicyLock)
 	}
 
-	if in.MaxSessionTTLHours < 1 || in.MaxSessionTTLHours > 8760 {
-		return SecurityPolicy{}, fmt.Errorf("%w: max_session_ttl_hours must be between 1 and 8760", ErrInvalidInput)
+	if in.MaxSessionTTLHours < minEnterpriseSessionTTLHours || in.MaxSessionTTLHours > maxEnterpriseSessionTTLHours {
+		return SecurityPolicy{}, fmt.Errorf("%w: max_session_ttl_hours must be between %d and %d",
+			ErrInvalidInput, minEnterpriseSessionTTLHours, maxEnterpriseSessionTTLHours)
 	}
 	if in.AuditRetentionDays < config.MinEnterpriseAuditRetentionDays || in.AuditRetentionDays > config.MaxEnterpriseAuditRetentionDays {
 		return SecurityPolicy{}, fmt.Errorf("%w: audit_retention_days must be between %d and %d",
@@ -121,9 +122,26 @@ func (s *Service) UpdateSecurityPolicy(ctx context.Context, tenantID string, in 
 		return SecurityPolicy{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
-	saved, err := s.repo.UpsertSecurityPolicy(ctx, candidate)
+	upsertRes, err := s.repo.UpsertSecurityPolicyAndClampSessions(ctx, candidate)
 	if err != nil {
 		return SecurityPolicy{}, err
+	}
+	saved := upsertRes.Policy
+	if s.revoker != nil && len(upsertRes.ClampedSessions) > 0 {
+		notifiedAccounts := make(map[string]struct{})
+		for _, clamped := range upsertRes.ClampedSessions {
+			if len(clamped.TokenHash) > 0 {
+				// Notify every clamped session token so expired streams sever
+				// immediately and still-fresh streams pull their expiry timer in.
+				s.revoker.NotifySessionTokenRevoked(clamped.TokenHash)
+			}
+			if clamped.ExpiredNow && clamped.AccountID != "" {
+				if _, seen := notifiedAccounts[clamped.AccountID]; !seen {
+					notifiedAccounts[clamped.AccountID] = struct{}{}
+					s.revoker.NotifyAccountSessionsRevoked(clamped.AccountID)
+				}
+			}
+		}
 	}
 
 	s.RecordEventBestEffort(ctx, AppendAuditInput{

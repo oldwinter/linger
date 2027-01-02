@@ -309,7 +309,7 @@
       </div>
     </div>
     <script>
-      (function (messagesState, injectedT) {
+      (function (messagesState, injectedT, injectedRenderStaticMessages) {
         if (typeof window.__lingerDictationCleanup === "function") {
           window.__lingerDictationCleanup();
         }
@@ -425,21 +425,205 @@
           airgap_cloud_blocked: "noticeAirgapCloudBlocked",
         };
 
-        const fillFallback = (template, values) => {
-          if (!values || typeof template !== "string") return template;
-          return template.replace(/\{(\w+)\}/g, (match, key) =>
-            values[key] === undefined ? match : String(values[key]),
+        const FORBIDDEN_CATALOG_KEYS = new Set([
+          "__proto__",
+          "constructor",
+          "prototype",
+        ]);
+        const REQUIRED_MESSAGE_KEYS = Object.freeze(
+          Object.keys(FALLBACK_EN).filter(
+            (key) => !FORBIDDEN_CATALOG_KEYS.has(key),
+          ),
+        );
+        const isPlainObject = (value) =>
+          Boolean(value) && typeof value === "object" && !Array.isArray(value);
+        const hasOwnKey = (object, key) =>
+          object != null &&
+          (typeof object === "object" || typeof object === "function") &&
+          Object.prototype.hasOwnProperty.call(object, key);
+        const safeMessageString = (value) => {
+          if (typeof value === "string") return value;
+          if (typeof value === "symbol") return String(value);
+          try {
+            return String(value);
+          } catch {
+            return "";
+          }
+        };
+        const canonicalBcp47Tag = (tag) => {
+          if (typeof tag !== "string") return null;
+          const trimmed = tag.trim();
+          if (trimmed === "") return null;
+          try {
+            const canonical = Intl.getCanonicalLocales(trimmed);
+            return canonical.length > 0 ? canonical[0] : null;
+          } catch {
+            return null;
+          }
+        };
+        const isValidMessageSource = (source) => {
+          if (typeof source === "string") return true;
+          if (!isPlainObject(source)) return false;
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+              return false;
+            }
+          }
+          const keys = Object.keys(source);
+          return (
+            keys.length > 0 &&
+            keys.every((key) => typeof source[key] === "string")
           );
+        };
+        const isValidMessageEntry = (entry) =>
+          Array.isArray(entry) &&
+          entry.length >= 2 &&
+          canonicalBcp47Tag(entry[0]) !== null &&
+          isValidMessageSource(entry[1]);
+        const isValidMessageCatalog = (messages) => {
+          if (!isPlainObject(messages)) return false;
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+              return false;
+            }
+          }
+          const keys = Object.keys(messages);
+          if (keys.length === 0) return false;
+          for (const key of keys) {
+            if (
+              FORBIDDEN_CATALOG_KEYS.has(key) ||
+              !isValidMessageEntry(messages[key])
+            ) {
+              return false;
+            }
+          }
+          for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+            if (
+              !Object.prototype.hasOwnProperty.call(messages, requiredKey) ||
+              !Object.prototype.propertyIsEnumerable.call(
+                messages,
+                requiredKey,
+              ) ||
+              !isValidMessageEntry(messages[requiredKey])
+            ) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const cloneMessageCatalog = (messages) => {
+          if (!isPlainObject(messages)) return null;
+          try {
+            for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+              if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+                return null;
+              }
+            }
+            const keys = Object.keys(messages);
+            if (keys.length === 0) return null;
+            const clean = Object.create(null);
+            for (const key of keys) {
+              if (FORBIDDEN_CATALOG_KEYS.has(key)) return null;
+              const entry = messages[key];
+              if (!Array.isArray(entry) || entry.length < 2) return null;
+              const language = canonicalBcp47Tag(entry[0]);
+              if (!language) return null;
+              const source = entry[1];
+              if (typeof source === "string") {
+                clean[key] = [language, source];
+              } else if (isPlainObject(source)) {
+                for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+                  if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+                    return null;
+                  }
+                }
+                const forms = Object.keys(source);
+                if (forms.length === 0) return null;
+                const pluralClean = Object.create(null);
+                for (const form of forms) {
+                  if (FORBIDDEN_CATALOG_KEYS.has(form)) return null;
+                  const text = source[form];
+                  if (typeof text !== "string") return null;
+                  pluralClean[form] = text;
+                }
+                clean[key] = [language, pluralClean];
+              } else {
+                return null;
+              }
+            }
+            for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+              if (!Object.prototype.hasOwnProperty.call(clean, requiredKey)) {
+                return null;
+              }
+            }
+            return clean;
+          } catch {
+            return null;
+          }
+        };
+
+        const fillFallback = (template, values, language = "en") => {
+          if (!values || typeof template !== "string") return template;
+          const safeLanguage = canonicalBcp47Tag(language) || "en";
+          return template.replace(/\{(\w+)\}/g, (match, key) => {
+            if (!hasOwnKey(values, key)) return match;
+            const value = values[key];
+            if (value === undefined) return match;
+            if (typeof value !== "number") return safeMessageString(value);
+            try {
+              return new Intl.NumberFormat(safeLanguage).format(value);
+            } catch {
+              try {
+                return new Intl.NumberFormat("en").format(value);
+              } catch {
+                return String(value);
+              }
+            }
+          });
         };
 
         let standaloneMessages = null;
         const t = (name, values) => {
           if (typeof injectedT === "function") return injectedT(name, values);
-          const entry = standaloneMessages && standaloneMessages[name];
-          if (Array.isArray(entry) && typeof entry[1] === "string") {
-            return fillFallback(entry[1], values);
+          const hasEntry = Boolean(
+            standaloneMessages &&
+            Object.prototype.hasOwnProperty.call(standaloneMessages, name),
+          );
+          const entry = hasEntry ? standaloneMessages[name] : null;
+          if (Array.isArray(entry)) {
+            const entryLanguage = canonicalBcp47Tag(entry[0]) || "en";
+            const source = entry[1];
+            if (typeof source === "string") {
+              return fillFallback(source, values, entryLanguage);
+            }
+            if (isPlainObject(source)) {
+              const countValue = hasOwnKey(values, "count")
+                ? values.count
+                : undefined;
+              let plural = "other";
+              try {
+                plural = new Intl.PluralRules(entryLanguage).select(countValue);
+              } catch {
+                try {
+                  plural = new Intl.PluralRules("en").select(countValue);
+                } catch {
+                  plural = "other";
+                }
+              }
+              const pluralText = Object.prototype.hasOwnProperty.call(
+                source,
+                plural,
+              )
+                ? source[plural]
+                : Object.prototype.hasOwnProperty.call(source, "other")
+                  ? source.other
+                  : "";
+              if (typeof pluralText === "string") {
+                return fillFallback(pluralText, values, entryLanguage);
+              }
+            }
           }
-          return fillFallback(FALLBACK_EN[name] ?? name, values);
+          return fillFallback(FALLBACK_EN[name] ?? name, values, "en");
         };
 
         const bridge = window.lingerDictationCapsule;
@@ -658,18 +842,40 @@
         }
 
         function applyLanguagePayload(payload) {
-          if (!payload || typeof payload !== "object" || !payload.messages) {
+          if (typeof injectedRenderStaticMessages === "function") {
+            if (!injectedRenderStaticMessages(payload)) {
+              return;
+            }
+            document.title = t("pageTitle");
+            if (lastPayload) {
+              render(lastPayload);
+            }
+            return;
+          }
+          if (!isPlainObject(payload)) {
+            return;
+          }
+          let language;
+          let cleanMessages;
+          try {
+            language = canonicalBcp47Tag(payload.language);
+            if (!language || !isValidMessageCatalog(payload.messages)) {
+              return;
+            }
+            cleanMessages = cloneMessageCatalog(payload.messages);
+          } catch {
+            return;
+          }
+          if (!cleanMessages) {
             return;
           }
           if (messagesState) {
-            messagesState.language = payload.language || messagesState.language;
-            messagesState.messages = payload.messages;
+            messagesState.language = language;
+            messagesState.messages = cleanMessages;
           } else {
-            standaloneMessages = payload.messages;
+            standaloneMessages = cleanMessages;
           }
-          if (typeof payload.language === "string" && payload.language) {
-            document.documentElement.lang = payload.language;
-          }
+          document.documentElement.lang = language;
           applyStaticTranslations();
           if (lastPayload) {
             render(lastPayload);
@@ -725,6 +931,9 @@
       })(
         typeof MESSAGES === "object" && MESSAGES !== null ? MESSAGES : null,
         typeof t === "function" ? t : null,
+        typeof renderStaticMessages === "function"
+          ? renderStaticMessages
+          : null,
       );
     </script>
   </body>

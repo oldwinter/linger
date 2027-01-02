@@ -87,6 +87,9 @@ func (s *Service) SetMeetingSeries(
 	if capture.IsHidden || capture.HiddenAt.Valid {
 		return MeetingSeriesLinkResult{}, ErrMeetingArchived
 	}
+	if capture.CreatedByActorID != ownerActorID {
+		return MeetingSeriesLinkResult{}, ErrForbidden
+	}
 
 	var updatedAt time.Time
 	err = s.runTx(ctx, func(tx pgx.Tx) error {
@@ -278,7 +281,7 @@ func (s *Service) GetSeriesHistory(
 				title = "Meeting " + row.CreatedAt.Time.UTC().Format(time.DateOnly)
 			}
 		}
-		durationMS := row.BaseAudioDurationMs + row.ContinuationDurationMs
+		durationMS := saturatingAddInt64(row.BaseAudioDurationMs, row.ContinuationDurationMs)
 		if durationMS <= 0 && row.TranscriptStartOffsetMs.Valid && row.TranscriptEndOffsetMs.Valid && row.TranscriptEndOffsetMs.Int64 > row.TranscriptStartOffsetMs.Int64 {
 			durationMS = row.TranscriptEndOffsetMs.Int64 - row.TranscriptStartOffsetMs.Int64
 		}

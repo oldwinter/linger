@@ -2,11 +2,9 @@ import "@/app/room-chat-surface.css";
 
 import { usePinnedGlance } from "./glance-preview-lingerx";
 import { IdleSideChatsDialog } from "./safe-cleanup-lingerx/idle-side-chats-dialog";
-import { useRoomRenderTiming } from "./room-render-timing";
 /* oxlint-disable react-doctor/no-giant-component -- Navigation owns Room grouping, activity state, and the create-Agent flow so these controls share one sidebar lifecycle. */
 import {
   Add01Icon,
-  AlertCircleIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
@@ -17,11 +15,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  type CSSProperties,
   type DragEvent,
   lazy,
   type MouseEvent,
-  type PointerEvent,
   Suspense,
   type ReactNode,
   useCallback,
@@ -35,15 +31,12 @@ import {
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router";
 
-import { useTheme } from "@/app/theme";
 import {
   isEditableContextMenuTarget,
   type ActionMenuItem,
 } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-// LingerX: dynamic shell/python activity loading ring in sidebar rows.
-import { AgentActivityLoadingRing } from "./activity-ring-lingerx/agent-activity-loading-ring";
 import type { RoomRunningActivityKind } from "./activity-ring-lingerx/activity-ring-classifier";
 import { showToast } from "@/components/ui/toast-store";
 import { useCoreModuleEnabled } from "@/features/core-modules";
@@ -86,17 +79,11 @@ import type {
 
 import { displayRoomLatestMessage } from "./cards/agent-opening";
 import { ActorAvatar } from "./members/actor-avatar";
-import { useAgentAvatarRecord } from "./members/actor-avatar-image";
-import {
-  agentAvatarAppearance,
-  resolveAgentAvatarKey,
-} from "./members/agent-avatar";
 import { RoomAvatar } from "./members/room-avatar";
 import { spokenRoomFace } from "./members/room-spoken-face";
 import type { ActionCenterTab } from "./action-center/action-center-summary";
 import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
 import { QuietRemindersControl } from "./another-me-quiet-control";
-import { useAnotherMeQuiet } from "./another-me-quiet";
 import { PocketNoteLauncher } from "./pocket-notes/pocket-note-launcher";
 import { useDraftRoomIds } from "./use-draft-room-ids";
 import {
@@ -188,25 +175,19 @@ import {
   SidebarSideChatList,
   SideChatTreeToggle,
 } from "./side-chat/sidebar-side-chat-tree";
-import {
-  AnotherMeAddMenuButton,
-  AnotherMeCardContextMenu,
-  AnotherMeSubItemsTree,
-  AnotherMeTreeToggle,
-} from "./side-chat/another-me-channels-lingerx/another-me-subitems-tree";
+import { AnotherMeSubItemsTree } from "./side-chat/another-me-channels-lingerx/another-me-subitems-tree";
 import { anotherMeChannelsMessages } from "./side-chat/another-me-channels-lingerx/another-me-channels.messages";
+import { buildAnotherMeTreeModel } from "./side-chat/another-me-channels-lingerx/another-me-tree-model";
+import { normalizeChannelProvider } from "./side-chat/another-me-channels-lingerx/channel-registry";
+import { useChannelRuntimeStatusMap } from "./side-chat/another-me-channels-lingerx/use-channel-runtime-status";
+import { AnotherMeCard } from "./sidebar-another-me-lingerx/another-me-card";
 import {
-  buildAnotherMeTreeModel,
-  type AnotherMeTreeModel,
-} from "./side-chat/another-me-channels-lingerx/another-me-tree-model";
-import {
-  normalizeChannelProvider,
-  type KnownChannelProvider,
-} from "./side-chat/another-me-channels-lingerx/channel-registry";
-import {
-  useChannelRuntimeStatusMap,
-  type ChannelVisualStatus,
-} from "./side-chat/another-me-channels-lingerx/use-channel-runtime-status";
+  AnotherMeShadowFooter,
+  type QuietRoomRowSignal,
+  resolveQuietRoomRowSignal,
+  RoomNeedsYouSignalBadge,
+  RoomRowStatus,
+} from "./sidebar-another-me-lingerx/room-row-signal";
 import type { CustomSectionDialogIntent } from "./sidebar-organization/custom-section-dialog";
 import {
   assignRoomToCustomSection,
@@ -457,6 +438,14 @@ export function RoomSecondaryNavigation({
     enabled: Boolean(anotherMeRoomId) && typeof client.api?.GET === "function",
     staleTime: 60_000,
   });
+  const needsYouDecisionCountByRoomId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const decision of activeNeedsYouDecisions) {
+      if (!decision?.room_id || decision.snoozed) continue;
+      counts.set(decision.room_id, (counts.get(decision.room_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [activeNeedsYouDecisions]);
   const shadowLine = rules.data
     ? latestShadowLine(rules.data.divergences, Date.now(), t)
     : undefined;
@@ -1799,6 +1788,11 @@ export function RoomSecondaryNavigation({
                     }
                     filterMode={filterMode}
                     locale={locale}
+                    needsYouCount={
+                      needsYouDecisionCountByRoomId.get(
+                        visibleAnotherMeRoom.id,
+                      ) ?? 0
+                    }
                     onArchiveSideChat={(sideChat) =>
                       handleArchiveSideChat(sideChat)
                     }
@@ -1823,7 +1817,6 @@ export function RoomSecondaryNavigation({
                     room={visibleAnotherMeRoom}
                     runningRoomIds={runningSubItemRoomIds}
                     runningTasks={anotherMeRunningTasks}
-                    shadowLine={shadowLine}
                     sideChats={
                       layoutPolicy.showSecondarySidebarChannelTree
                         ? anotherMeSideChats
@@ -2245,9 +2238,41 @@ export function RoomSecondaryNavigation({
                           waitingApprovalCount: groupWaitingCount,
                         })
                       : null;
+                    const groupNeedsYouCount =
+                      (needsYouDecisionCountByRoomId.get(room.id) ?? 0) +
+                      groupWaitingCount;
+                    const groupQuietSignal = resolveQuietRoomRowSignal({
+                      hasFailed:
+                        Boolean(groupFailedRun) || failedRooms.has(room.id),
+                      hasRunning: isGroupWorking || roomTasks.length > 0,
+                      hasTime: Boolean(groupActivityLabel),
+                      needsYouCount: groupNeedsYouCount,
+                      unreadCount: Math.max(
+                        room.unread_message_count,
+                        room.unread_mention_count,
+                      ),
+                    });
+                    const showGroupNeedsYouBadge =
+                      !isGroupCollapsed &&
+                      groupQuietSignal === "needs-you" &&
+                      roomTasks.length === 0;
+                    const showGroupTasksBadge =
+                      !isGroupCollapsed &&
+                      (groupQuietSignal === "needs-you" ||
+                        groupQuietSignal === "running") &&
+                      roomTasks.length > 0;
+                    const showGroupFailureBadge =
+                      !isGroupCollapsed &&
+                      groupQuietSignal === "failed" &&
+                      Boolean(groupFailedRun);
+                    const showGroupTimeAtRest = isGroupCollapsed
+                      ? Boolean(groupActivityLabel) &&
+                        groupCollapsedSignal === null
+                      : groupQuietSignal === "time";
                     const groupTrailingContent =
-                      (!isGroupCollapsed &&
-                        (roomTasks.length > 0 || groupFailedRun)) ||
+                      showGroupNeedsYouBadge ||
+                      showGroupTasksBadge ||
+                      showGroupFailureBadge ||
                       (hasGroupSideChats && groupSideChatRollup) ? (
                         <div
                           className={
@@ -2256,14 +2281,20 @@ export function RoomSecondaryNavigation({
                               : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
                           }
                         >
-                          {!isGroupCollapsed && roomTasks.length > 0 ? (
+                          {showGroupNeedsYouBadge ? (
+                            <RoomNeedsYouSignalBadge
+                              count={groupNeedsYouCount}
+                              roomName={room.name}
+                            />
+                          ) : null}
+                          {showGroupTasksBadge ? (
                             <RoomRunningTasksBadge
                               now={workingClock.now}
                               roomName={room.name}
                               tasks={roomTasks}
                             />
                           ) : null}
-                          {!isGroupCollapsed && groupFailedRun ? (
+                          {showGroupFailureBadge && groupFailedRun ? (
                             <RoomFailureBadge
                               accountId={accountId}
                               failedRun={groupFailedRun}
@@ -2316,7 +2347,7 @@ export function RoomSecondaryNavigation({
                                       name: room.name,
                                     },
                                   )}
-                                  className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                                  className="flex shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                   data-testid={`group-new-side-chat-${room.id}`}
                                   disabled={createSideChatMutation.isPending}
                                   onClick={(event) => {
@@ -2436,7 +2467,10 @@ export function RoomSecondaryNavigation({
                                     )}
                                   </span>
                                 ) : null}
-                                {!isGroupCollapsed ? (
+                                {!isGroupCollapsed &&
+                                !showGroupNeedsYouBadge &&
+                                !showGroupTasksBadge &&
+                                !showGroupFailureBadge ? (
                                   <RoomRowStatus
                                     activityKind={
                                       runningRoomActivities?.[room.id]
@@ -2447,12 +2481,13 @@ export function RoomSecondaryNavigation({
                                       !failedRoomsByRoomId?.has(room.id)
                                     }
                                     room={room}
+                                    signal={groupQuietSignal}
                                     working={isGroupWorking}
                                   />
                                 ) : null}
                               </span>
                             </span>
-                            {groupActivityLabel ? (
+                            {showGroupTimeAtRest && groupActivityLabel ? (
                               <span
                                 className={roomRowTime}
                                 data-testid={`room-activity-time-${room.id}`}
@@ -2600,9 +2635,41 @@ export function RoomSecondaryNavigation({
                         waitingApprovalCount: directWaitingCount,
                       })
                     : null;
+                  const directNeedsYouCount =
+                    (needsYouDecisionCountByRoomId.get(room.id) ?? 0) +
+                    directWaitingCount;
+                  const directQuietSignal = resolveQuietRoomRowSignal({
+                    hasFailed:
+                      Boolean(directFailedRun) || failedRooms.has(room.id),
+                    hasRunning: isWorking || roomTasks.length > 0,
+                    hasTime: Boolean(parentActivityLabel),
+                    needsYouCount: directNeedsYouCount,
+                    unreadCount: Math.max(
+                      room.unread_message_count,
+                      room.unread_mention_count,
+                    ),
+                  });
+                  const showDirectNeedsYouBadge =
+                    !isDirectCollapsed &&
+                    directQuietSignal === "needs-you" &&
+                    roomTasks.length === 0;
+                  const showDirectTasksBadge =
+                    !isDirectCollapsed &&
+                    (directQuietSignal === "needs-you" ||
+                      directQuietSignal === "running") &&
+                    roomTasks.length > 0;
+                  const showDirectFailureBadge =
+                    !isDirectCollapsed &&
+                    directQuietSignal === "failed" &&
+                    Boolean(directFailedRun);
+                  const showDirectTimeAtRest = isDirectCollapsed
+                    ? Boolean(parentActivityLabel) &&
+                      directCollapsedSignal === null
+                    : directQuietSignal === "time";
                   const trailingContent =
-                    (!isDirectCollapsed &&
-                      (roomTasks.length > 0 || directFailedRun)) ||
+                    showDirectNeedsYouBadge ||
+                    showDirectTasksBadge ||
+                    showDirectFailureBadge ||
                     (hasSideChats && sideChatRollup) ? (
                       <div
                         className={
@@ -2611,14 +2678,20 @@ export function RoomSecondaryNavigation({
                             : "flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end"
                         }
                       >
-                        {!isDirectCollapsed && roomTasks.length > 0 ? (
+                        {showDirectNeedsYouBadge ? (
+                          <RoomNeedsYouSignalBadge
+                            count={directNeedsYouCount}
+                            roomName={displayName}
+                          />
+                        ) : null}
+                        {showDirectTasksBadge ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
                             roomName={displayName}
                             tasks={roomTasks}
                           />
                         ) : null}
-                        {!isDirectCollapsed && directFailedRun ? (
+                        {showDirectFailureBadge && directFailedRun ? (
                           <RoomFailureBadge
                             accountId={accountId}
                             failedRun={directFailedRun}
@@ -2666,7 +2739,7 @@ export function RoomSecondaryNavigation({
                                 aria-label={t(roomListMessages.newSideChatFor, {
                                   name: displayName,
                                 })}
-                                className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                                className="flex shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 data-testid={`agent-new-side-chat-${room.id}`}
                                 disabled={createSideChatMutation.isPending}
                                 onClick={(event) => {
@@ -2772,7 +2845,11 @@ export function RoomSecondaryNavigation({
                         <DirectRoomLink
                           active={room.id === activeRoomId}
                           activityKind={runningRoomActivities?.[room.id]}
-                          activityLabel={parentActivityLabel}
+                          activityLabel={
+                            showDirectTimeAtRest
+                              ? parentActivityLabel
+                              : undefined
+                          }
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
                           draftName={
@@ -2783,13 +2860,19 @@ export function RoomSecondaryNavigation({
                             failedRooms.has(room.id) &&
                             !failedRoomsByRoomId?.has(room.id)
                           }
-                          hideStatus={isDirectCollapsed}
+                          hideStatus={
+                            isDirectCollapsed ||
+                            showDirectNeedsYouBadge ||
+                            showDirectTasksBadge ||
+                            showDirectFailureBadge
+                          }
                           onNavigate={(event) =>
                             completeNavigation(event, room.id)
                           }
                           pinnedTypeKind={
                             section?.kind === "pinned" ? "agent" : undefined
                           }
+                          quietSignal={directQuietSignal}
                           room={room}
                           showHostTag={
                             !inComputerGroup && layout.showHost(peer.id)
@@ -3217,6 +3300,9 @@ export function RoomSecondaryNavigation({
           </>
         )}
       </div>
+      {visibleAnotherMeRoom && shadowLine ? (
+        <AnotherMeShadowFooter shadowLine={shadowLine} tenantId={tenant.id} />
+      ) : null}
       {roomArchive.dialog}
       {cleanupParent && (
         <IdleSideChatsDialog
@@ -3482,7 +3568,7 @@ const roomNavClass = cn(
 
 const roomRowTime = cn(
   "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:is(:hover,:has(:focus-visible),[data-menu-open])]/room:hidden",
-  "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-center pr-2 text-2xs leading-4 tabular-nums text-app-muted",
+  "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-center pr-2 text-[11px] leading-4 tabular-nums text-app-muted",
   "@max-[10rem]/room-row:col-start-1 @max-[10rem]/room-row:col-end-4 @max-[10rem]/room-row:row-start-4 @max-[10rem]/room-row:justify-self-start @max-[10rem]/room-row:pr-0",
   "[@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:pr-0",
 );
@@ -3729,6 +3815,7 @@ function DirectRoomLink({
   failed,
   hideStatus = false,
   pinnedTypeKind,
+  quietSignal,
   showHostTag = false,
   showLocalName,
   working,
@@ -3746,6 +3833,7 @@ function DirectRoomLink({
   failed?: boolean;
   hideStatus?: boolean;
   pinnedTypeKind?: "agent" | "group";
+  quietSignal?: QuietRoomRowSignal;
   showHostTag?: boolean;
   showLocalName?: boolean;
   working: boolean;
@@ -3831,6 +3919,7 @@ function DirectRoomLink({
               duration={duration}
               failed={failed}
               room={room}
+              signal={quietSignal}
               working={working}
             />
           ) : null}
@@ -3846,692 +3935,6 @@ function DirectRoomLink({
         </span>
       ) : null}
     </Link>
-  );
-}
-
-function RoomAttentionBadge({ room }: { room: TeamHubRoomListItem }) {
-  const t = useT();
-  if (room.unread_message_count === 0 && room.unread_mention_count === 0) {
-    return null;
-  }
-
-  const mentions = room.unread_mention_count > 0;
-  const count = mentions
-    ? room.unread_mention_count
-    : room.unread_message_count;
-  const label = t(
-    mentions
-      ? roomListMessages.unreadMentions
-      : roomListMessages.unreadMessages,
-    { count },
-  );
-
-  return (
-    <span
-      aria-label={label}
-      className="town-pill-pop inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-medium text-(--app-unread-foreground)"
-      title={label}
-    >
-      {count > 99 ? "99+" : count}
-    </span>
-  );
-}
-
-/**
- * Another Me is pinned above the lists as the Human's own card. Its actions
- * live in the toolbar above the card.
- * The card takes its colour from the Agent's avatar background: a glow of it
- * follows the pointer, and the open card fills with it.
- */
-const EMPTY_ID_SET: ReadonlySet<string> = new Set();
-
-function AnotherMeCard({
-  accountId,
-  active,
-  activeRoomId,
-  activityKind,
-  archivingSideChatId,
-  canCreateSideChat = false,
-  channelRooms = [],
-  channelStatusByProvider,
-  clockNow,
-  computerIdentity,
-  creatingSideChat = false,
-  duration,
-  failed,
-  failedRoomIds,
-  failedRun,
-  filterMode = "all",
-  locale,
-  onArchiveSideChat,
-  onCloseMobile,
-  onCreateSideChat,
-  onMarkRoomRead,
-  onNavigate,
-  onNavigateRoom,
-  relativeNow,
-  revealSubItemsNonce = 0,
-  room,
-  runningRoomIds,
-  runningTasks = EMPTY_RUNNING_TASKS,
-  shadowLine,
-  sideChats = EMPTY_SIDE_CHATS,
-  tenantId,
-  threads = [],
-  treeModel: providedTreeModel,
-  working,
-}: {
-  accountId?: string;
-  active: boolean;
-  activeRoomId?: string;
-  activityKind?: RoomRunningActivityKind;
-  archivingSideChatId?: string | null;
-  canCreateSideChat?: boolean;
-  channelRooms?: readonly TeamHubRoomListItem[];
-  channelStatusByProvider?: ReadonlyMap<
-    KnownChannelProvider,
-    ChannelVisualStatus
-  >;
-  clockNow: number;
-  computerIdentity?: AgentComputerIdentity;
-  creatingSideChat?: boolean;
-  duration?: WorkingDuration;
-  failed: boolean;
-  failedRoomIds?: ReadonlySet<string>;
-  failedRun?: TenantFailedRoomRun;
-  filterMode?: RoomFilterMode;
-  locale: string;
-  onArchiveSideChat?: (sideChat: TeamHubSideChatSummary) => void;
-  onCloseMobile?: () => void;
-  onCreateSideChat?: () => void;
-  onMarkRoomRead?: (roomId: string, throughRoomSeq: number) => void;
-  onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
-  onNavigateRoom?: (
-    event: MouseEvent<HTMLAnchorElement>,
-    roomId: string,
-  ) => void;
-  relativeNow: number;
-  revealSubItemsNonce?: number;
-  room: TeamHubRoomListItem;
-  runningRoomIds?: ReadonlySet<string>;
-  runningTasks?: readonly TenantRunningTask[];
-  shadowLine?: string;
-  sideChats?: readonly TeamHubSideChatSummary[];
-  tenantId: string;
-  threads?: readonly TeamHubRoomListItem[];
-  treeModel?: AnotherMeTreeModel;
-  working: boolean;
-}) {
-  const t = useT();
-  const { resolved: resolvedTheme } = useTheme();
-  const name = actorDisplayName(room.direct_peer, t) || "Another Me";
-  const quiet = useAnotherMeQuiet(accountId);
-  const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
-  const brand = agentAvatarAppearance(
-    resolveAgentAvatarKey({
-      actorId: room.direct_peer?.id,
-      name,
-      storedKey: agentRecord?.avatarKey,
-    }),
-  ).color;
-  // Avatar backgrounds are user-selectable, including white and pale figures.
-  const luminance = [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
-    const channel =
-      parseInt(brand.slice(1 + index * 2, 3 + index * 2), 16) / 255;
-    return (
-      sum +
-      weight *
-        (channel <= 0.04045
-          ? channel / 12.92
-          : ((channel + 0.055) / 1.055) ** 2.4)
-    );
-  }, 0);
-  // Pick whichever ink (--app-ink #1a1a16, luminance ~0.0097, or white surface)
-  // gives higher WCAG contrast so mid-tone accents stay legible.
-  const darkText = luminance > 0.218;
-  // Dark text is the ink #1a1a16, whose relative luminance is about 0.0097.
-  const contrast = darkText
-    ? (luminance + 0.05) / 0.0597
-    : 1.05 / (luminance + 0.05);
-  const [hovered, setHovered] = useState(false);
-  const [contextAnchor, setContextAnchor] = useState<ContextMenuPoint | null>(
-    null,
-  );
-  const effectiveRunningIds = runningRoomIds ?? EMPTY_ID_SET;
-  const effectiveFailedIds = failedRoomIds ?? EMPTY_ID_SET;
-  const computedTreeModel = useMemo(
-    () =>
-      providedTreeModel ??
-      buildAnotherMeTreeModel({
-        activeRoomId,
-        channelRooms,
-        channelStatusByProvider,
-        failedRoomIds: effectiveFailedIds,
-        filterMode,
-        runningRoomIds: effectiveRunningIds,
-        runningTasks,
-        sideChats,
-        threads,
-      }),
-    [
-      activeRoomId,
-      channelRooms,
-      channelStatusByProvider,
-      effectiveFailedIds,
-      effectiveRunningIds,
-      filterMode,
-      providedTreeModel,
-      runningTasks,
-      sideChats,
-      threads,
-    ],
-  );
-  const treeModel = computedTreeModel;
-  const totalSubItems = treeModel.totalSubItems;
-  const hasVisibleSubItems = treeModel.visibleSubItemsCount > 0;
-  const activeChildId = treeModel.rollup.hasActiveChild
-    ? activeRoomId
-    : undefined;
-  const subItemsStorageKey = `linger:another-me-subitems:${tenantId}`;
-  const [savedPreference, setSavedPreference] = useState<
-    "expanded" | "collapsed" | null
-  >(() => {
-    try {
-      const saved = window.sessionStorage.getItem(subItemsStorageKey);
-      return saved === "expanded" || saved === "collapsed" ? saved : null;
-    } catch {
-      return null;
-    }
-  });
-  // Tracks an explicit collapse during the current visit on a child Room;
-  // automatically resets whenever navigation leaves that child so re-entering
-  // it (or reloading directly onto it) always reveals the active child row.
-  const [prevActiveChildId, setPrevActiveChildId] = useState(activeChildId);
-  const [prevFilterMode, setPrevFilterMode] = useState(filterMode);
-  const [collapsedForActiveChildId, setCollapsedForActiveChildId] = useState<
-    string | null
-  >(null);
-  // Filter-scoped collapse override: keeps filter toggles responsive during
-  // the current stay without silently mutating the user's persisted
-  // sessionStorage preference. Cleared whenever the active child, filter mode,
-  // or reveal nonce changes so re-entering a child or revealing current always
-  // expands and mounts the row.
-  const [filterOverride, setFilterOverride] = useState<{
-    readonly expanded: boolean;
-    readonly mode: RoomFilterMode;
-  } | null>(null);
-  if (prevActiveChildId !== activeChildId) {
-    setPrevActiveChildId(activeChildId);
-    if (collapsedForActiveChildId !== null) {
-      setCollapsedForActiveChildId(null);
-    }
-    if (filterOverride !== null) {
-      setFilterOverride(null);
-    }
-  }
-  if (prevFilterMode !== filterMode) {
-    setPrevFilterMode(filterMode);
-    if (filterOverride !== null) {
-      setFilterOverride(null);
-    }
-  }
-  const [handledRevealNonce, setHandledRevealNonce] =
-    useState(revealSubItemsNonce);
-  if (handledRevealNonce !== revealSubItemsNonce) {
-    setHandledRevealNonce(revealSubItemsNonce);
-    if (collapsedForActiveChildId !== null) {
-      setCollapsedForActiveChildId(null);
-    }
-    if (filterOverride !== null) {
-      setFilterOverride(null);
-    }
-    if (filterMode === "all" && savedPreference !== "expanded") {
-      setSavedPreference("expanded");
-    }
-  }
-  const isStayingOnManuallyCollapsedChild =
-    Boolean(activeChildId) && collapsedForActiveChildId === activeChildId;
-  const autoExpandForActiveChild =
-    Boolean(activeChildId) && !isStayingOnManuallyCollapsedChild;
-  const defaultExpanded =
-    treeModel.rollup.hasRunningChild ||
-    treeModel.rollup.unreadCount > 0 ||
-    sideChats.length > 0 ||
-    channelRooms.length > 0 ||
-    treeModel.rollup.hasActiveChild;
-  const subItemsExpanded =
-    filterMode !== "all"
-      ? hasVisibleSubItems &&
-        (filterOverride?.mode === filterMode ? filterOverride.expanded : true)
-      : totalSubItems > 0 &&
-        (autoExpandForActiveChild ||
-          (savedPreference !== null
-            ? savedPreference === "expanded"
-            : defaultExpanded));
-  const parentActivityIso = resolveParentActivityIso({
-    collapsed: totalSubItems > 0 && !subItemsExpanded,
-    homeLatestMessageIso: room.latest_message?.created_at,
-    rollup: treeModel.rollup,
-  });
-  const activityLabel = formatRelativeActivityTime(
-    parentActivityIso,
-    relativeNow,
-  );
-  const activityTitle = formatRelativeActivityTitle(
-    parentActivityIso,
-    locale,
-    relativeNow,
-  );
-  function toggleSubItems() {
-    const nextExpanded = !subItemsExpanded;
-    if (filterMode !== "all") {
-      setFilterOverride({ expanded: nextExpanded, mode: filterMode });
-      return;
-    }
-    const nextPref = nextExpanded ? "expanded" : "collapsed";
-    setSavedPreference(nextPref);
-    setCollapsedForActiveChildId(
-      !nextExpanded && activeChildId ? activeChildId : null,
-    );
-    try {
-      window.sessionStorage.setItem(subItemsStorageKey, nextPref);
-    } catch {
-      // Expansion still works in memory when sessionStorage is unavailable.
-    }
-  }
-  const tiltFrame = useRef(0);
-  useEffect(() => () => cancelAnimationFrame(tiltFrame.current), []);
-  function tilt(event: PointerEvent<HTMLDivElement>) {
-    if (event.pointerType !== "mouse") return;
-    const card = event.currentTarget;
-    const bounds = card.getBoundingClientRect();
-    const x = (event.clientX - bounds.left) / bounds.width;
-    const y = (event.clientY - bounds.top) / bounds.height;
-    cancelAnimationFrame(tiltFrame.current);
-    tiltFrame.current = requestAnimationFrame(() => {
-      card.style.setProperty(
-        "--am-tilt-x",
-        `${((0.5 - y) * 18).toFixed(2)}deg`,
-      );
-      card.style.setProperty(
-        "--am-tilt-y",
-        `${((x - 0.5) * 16).toFixed(2)}deg`,
-      );
-      card.style.setProperty("--am-glow-x", `${x * 100}%`);
-      card.style.setProperty("--am-glow-y", `${y * 100}%`);
-    });
-  }
-  function settle(event: PointerEvent<HTMLDivElement>) {
-    cancelAnimationFrame(tiltFrame.current);
-    for (const property of [
-      "--am-tilt-x",
-      "--am-tilt-y",
-      "--am-glow-x",
-      "--am-glow-y",
-    ]) {
-      event.currentTarget.style.removeProperty(property);
-    }
-  }
-  function handleCardContextMenu(event: MouseEvent<HTMLDivElement>) {
-    if (
-      event.defaultPrevented ||
-      event.shiftKey ||
-      isEditableContextMenuTarget(event.target)
-    ) {
-      return;
-    }
-    if (window.getSelection()?.toString()) return;
-    event.preventDefault();
-    const isKeyboard = event.clientX === 0 && event.clientY === 0;
-    setContextAnchor(
-      isKeyboard ? { x: 24, y: 80 } : { x: event.clientX, y: event.clientY },
-    );
-  }
-  const subItemsListId = `another-me-subitems-${room.id}`;
-  const showTreeToggle =
-    filterMode === "all" ? totalSubItems > 0 : hasVisibleSubItems;
-  const isAnotherMeCollapsed = showTreeToggle && !subItemsExpanded;
-  const anotherMeCollapsedSignal = isAnotherMeCollapsed
-    ? resolveCollapsedRowSignal({
-        failedCount:
-          (failed || Boolean(failedRun) ? 1 : 0) +
-          treeModel.rollup.dangerCount +
-          (treeModel.rollup.hasFailedChild && treeModel.rollup.dangerCount === 0
-            ? 1
-            : 0),
-        hasFailed:
-          failed ||
-          Boolean(failedRun) ||
-          treeModel.rollup.hasFailedChild ||
-          treeModel.rollup.hasDangerChild,
-        hasRunning:
-          working ||
-          runningTasks.length > 0 ||
-          treeModel.rollup.hasRunningChild,
-        runningCount:
-          (runningTasks.length > 0 ? runningTasks.length : working ? 1 : 0) +
-          (treeModel.rollup.hasRunningChild ? 1 : 0),
-        unreadCount:
-          Math.max(room.unread_message_count, room.unread_mention_count) +
-          treeModel.rollup.unreadCount,
-        waitingApprovalCount: runningTasks.filter(
-          (task) => task.status === "waiting_for_approval",
-        ).length,
-        warningCount: treeModel.rollup.warningCount,
-      })
-    : null;
-  const collapsedSignalsWidth = anotherMeCollapsedSignal
-    ? anotherMeCollapsedSignal.count !== null
-      ? 24
-      : 12
-    : 0;
-  const collapsedPillWidthPx = 40 + collapsedSignalsWidth;
-  // When collapsed without a shadow line, dock the single-signal rollup pill
-  // cleanly in the bottom-right corner alongside the subtitle row so the title
-  // row keeps full horizontal width.
-  const dockCollapsedToggleBottomRight = isAnotherMeCollapsed && !shadowLine;
-  const hasTrailingBadges =
-    (!isAnotherMeCollapsed &&
-      (runningTasks.length > 0 || (!working && Boolean(failedRun)))) ||
-    showTreeToggle;
-  const trailingReservePx =
-    (!isAnotherMeCollapsed && runningTasks.length > 0 ? 50 : 0) +
-    (!isAnotherMeCollapsed && !working && failedRun ? 24 : 0) +
-    (showTreeToggle && !dockCollapsedToggleBottomRight
-      ? subItemsExpanded
-        ? 30
-        : collapsedPillWidthPx
-      : 0);
-  const addActionRightPx = dockCollapsedToggleBottomRight
-    ? 8
-    : trailingReservePx > 0
-      ? trailingReservePx + 10
-      : 8;
-  const revealFadePx = dockCollapsedToggleBottomRight
-    ? 36
-    : addActionRightPx + 30;
-  return (
-    <div className="space-y-1">
-      <div
-        className="another-me-card group relative flex flex-wrap items-center"
-        data-active={active ? "true" : undefined}
-        data-am-ink={darkText ? "dark" : "light"}
-        data-parent-active={
-          !active && treeModel.rollup.hasActiveChild ? "true" : undefined
-        }
-        data-reveal-room-id={room.id}
-        onContextMenu={handleCardContextMenu}
-        onPointerEnter={(event) => {
-          if (event.pointerType === "mouse") setHovered(true);
-        }}
-        onPointerLeave={(event) => {
-          setHovered(false);
-          settle(event);
-        }}
-        onPointerMove={tilt}
-        style={
-          {
-            "--am-brand": brand,
-            "--row-reveal-fade": `${revealFadePx}px`,
-            ...(resolvedTheme === "dark"
-              ? undefined
-              : {
-                  "--am-text": darkText
-                    ? "var(--app-ink)"
-                    : "var(--app-surface)",
-                  "--am-sub-opacity": contrast >= 7 ? 0.82 : 1,
-                }),
-          } as CSSProperties
-        }
-      >
-        <Link
-          aria-current={active ? "page" : undefined}
-          aria-label={t(roomListMessages.directChatLabel, { name })}
-          className="workspace-nav-row another-me-card-link flex min-w-0 flex-1 text-app-ink"
-          onClick={onNavigate}
-          to={`/t/${tenantId}/rooms/${room.id}/chat`}
-        >
-          <span className="another-me-card-avatar flex shrink-0 items-center self-stretch">
-            <ActorAvatar
-              actorId={room.direct_peer?.id}
-              animate={hovered || working}
-              kind="agent"
-              name={name}
-              size="card"
-            />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-1">
-              <span
-                className={cn(
-                  "another-me-card-title min-w-0 truncate text-sm leading-[18px] font-medium text-app-ink",
-                  computerIdentity ? "shrink" : "flex-1",
-                )}
-              >
-                {name}
-              </span>
-              {computerIdentity ? (
-                <AgentHostTag
-                  identity={computerIdentity}
-                  onAccentSurface
-                  variant="quiet"
-                />
-              ) : null}
-              {activityLabel ? (
-                <span
-                  className="another-me-card-sub row-reveal-hide ml-auto shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
-                  data-testid={`room-activity-time-${room.id}`}
-                  title={activityTitle}
-                >
-                  {activityLabel}
-                </span>
-              ) : null}
-            </span>
-            <span
-              className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted"
-              style={
-                dockCollapsedToggleBottomRight
-                  ? { paddingRight: `${collapsedPillWidthPx + 8}px` }
-                  : undefined
-              }
-            >
-              {quiet.label ??
-                (room.latest_message
-                  ? markdownPlainText(displayRoomLatestMessage(room, t))
-                  : t(roomListMessages.personalAgent))}
-            </span>
-          </span>
-          {!isAnotherMeCollapsed ? (
-            <RoomRowStatus
-              activityKind={activityKind}
-              duration={duration}
-              failed={failed && !failedRun}
-              onAccentSurface={active}
-              ringSize="md"
-              room={room}
-              working={working}
-            />
-          ) : null}
-        </Link>
-        <div
-          className="row-reveal-action z-20 flex items-center"
-          style={
-            dockCollapsedToggleBottomRight
-              ? { right: "8px", top: "9px", translate: "none" }
-              : { right: `${addActionRightPx}px` }
-          }
-        >
-          <AnotherMeAddMenuButton
-            active={active}
-            canCreateSideChat={canCreateSideChat}
-            creatingSideChat={creatingSideChat}
-            name={name}
-            onCloseMobile={onCloseMobile}
-            onCreateSideChat={onCreateSideChat}
-            tenantId={tenantId}
-          />
-        </div>
-        {hasTrailingBadges ? (
-          <div
-            className={
-              dockCollapsedToggleBottomRight
-                ? "absolute right-2 bottom-2 z-10 flex items-center"
-                : "relative z-10 flex shrink-0 items-center gap-1 pr-2"
-            }
-          >
-            {!isAnotherMeCollapsed && runningTasks.length > 0 ? (
-              <RoomRunningTasksBadge
-                now={clockNow}
-                onSurfaceAccent={active}
-                roomName={name}
-                tasks={runningTasks}
-              />
-            ) : null}
-            {!isAnotherMeCollapsed && !working && failedRun ? (
-              <RoomFailureBadge
-                accountId={accountId}
-                failedRun={failedRun}
-                onNavigate={onCloseMobile}
-                roomName={name}
-                tenantId={tenantId}
-              />
-            ) : null}
-            {showTreeToggle ? (
-              <AnotherMeTreeToggle
-                activeSurface={active}
-                collapsedSignal={anotherMeCollapsedSignal}
-                expanded={subItemsExpanded}
-                listId={subItemsListId}
-                name={name}
-                onToggle={toggleSubItems}
-                parentSummary={
-                  isAnotherMeCollapsed
-                    ? {
-                        failedCount: failed || Boolean(failedRun) ? 1 : 0,
-                        hasRunning: working || runningTasks.length > 0,
-                        unreadCount: Math.max(
-                          room.unread_message_count,
-                          room.unread_mention_count,
-                        ),
-                        waitingApprovalCount: runningTasks.filter(
-                          (task) => task.status === "waiting_for_approval",
-                        ).length,
-                      }
-                    : undefined
-                }
-                rollup={treeModel.rollup}
-                roomId={room.id}
-              />
-            ) : null}
-          </div>
-        ) : null}
-        {shadowLine ? (
-          <Link
-            className="another-me-card-shadow-line block w-full truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            to={`/t/${tenantId}/settings/my-rules`}
-          >
-            {shadowLine}
-          </Link>
-        ) : null}
-        <AnotherMeCardContextMenu
-          anchorPoint={contextAnchor}
-          canCreateSideChat={canCreateSideChat}
-          creatingSideChat={creatingSideChat}
-          name={name}
-          onClose={() => setContextAnchor(null)}
-          onCloseMobile={onCloseMobile}
-          onCreateSideChat={onCreateSideChat}
-          tenantId={tenantId}
-        />
-      </div>
-      {subItemsExpanded && hasVisibleSubItems ? (
-        <div data-testid="another-me-subitems">
-          <AnotherMeSubItemsTree
-            activeRoomId={activeRoomId}
-            archivingSideChatId={archivingSideChatId}
-            clockNow={clockNow}
-            failedRoomIds={effectiveFailedIds}
-            listId={subItemsListId}
-            locale={locale}
-            model={treeModel}
-            onArchiveSideChat={onArchiveSideChat}
-            onCloseMobile={onCloseMobile}
-            onMarkRoomRead={onMarkRoomRead}
-            onNavigateRoom={onNavigateRoom}
-            parentName={name}
-            parentRoomId={room.id}
-            relativeNow={relativeNow}
-            runningRoomIds={effectiveRunningIds}
-            tenantId={tenantId}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function RoomRowStatus({
-  activityKind,
-  duration,
-  failed = false,
-  onAccentSurface = false,
-  ringSize = "sidebar",
-  room,
-  working,
-}: {
-  activityKind?: RoomRunningActivityKind;
-  duration?: WorkingDuration;
-  failed?: boolean;
-  onAccentSurface?: boolean;
-  ringSize?: "sidebar" | "md";
-  room: TeamHubRoomListItem;
-  working: boolean;
-}) {
-  const t = useT();
-  useRoomRenderTiming("room_list", {
-    roomId: room.id,
-    result: working ? "working" : "stopped",
-  });
-  const hasUnread =
-    room.unread_message_count > 0 || room.unread_mention_count > 0;
-  const hasActivity = working || failed;
-  if (!hasUnread && !hasActivity) return null;
-  return (
-    <span className="row-reveal-hide ml-auto flex shrink-0 items-center gap-1.5">
-      {hasUnread ? <RoomAttentionBadge room={room} /> : null}
-      {hasActivity ? (
-        <span className="flex shrink-0 items-center gap-1">
-          {working && duration ? (
-            <span
-              aria-hidden="true"
-              className="text-2xs tabular-nums text-app-muted"
-            >
-              {duration.short}
-            </span>
-          ) : null}
-          {working ? (
-            <AgentActivityLoadingRing
-              activity={activityKind ?? "thinking"}
-              data-testid={`room-activity-ring-${room.id}`}
-              onAccentSurface={onAccentSurface}
-              size={ringSize}
-              thinkingLabel={duration?.speech}
-            />
-          ) : (
-            <span className="flex size-4 shrink-0 items-center justify-center">
-              <span
-                aria-label={t(roomListMessages.lastRunFailed)}
-                className="flex text-app-danger"
-                role="img"
-                title={t(roomListMessages.lastRunFailed)}
-              >
-                <Icon icon={AlertCircleIcon} size={14} />
-              </span>
-            </span>
-          )}
-        </span>
-      ) : null}
-    </span>
   );
 }
 

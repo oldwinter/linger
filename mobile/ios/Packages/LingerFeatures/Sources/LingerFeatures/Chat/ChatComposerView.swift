@@ -3,9 +3,34 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
+/// Primary trailing composer control mode shared across UI and unit tests.
+public enum ComposerPrimaryAction: Equatable, Sendable {
+    case voice
+    case send
+    case stopIdle
+    case stopping
+    case stopRetry
+
+    public static func resolve(
+        canSend: Bool,
+        isStreaming: Bool,
+        stopPhase: RunStopPhase
+    ) -> ComposerPrimaryAction {
+        if isStreaming {
+            switch stopPhase {
+            case .stopping: return .stopping
+            case .retryRequired: return .stopRetry
+            case .idle, .stopped: return .stopIdle
+            }
+        }
+        return canSend ? .send : .voice
+    }
+}
+
 public struct ChatComposerView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Bindable public var store: LingerAppStore
     public let roomId: String
@@ -22,6 +47,7 @@ public struct ChatComposerView: View {
     public let isStreaming: Bool
     @Binding public var draft: String
     @State private var queueGeneration: UInt64?
+    @State private var hapticTrigger = 0
     public let onDraftChange: (String) -> Void
     public let onClearReply: () -> Void
     public let onDismissRetractedNotice: () -> Void
@@ -136,6 +162,8 @@ public struct ChatComposerView: View {
 
     public var body: some View {
         VStack(spacing: 6) {
+            TownHairline(color: colors.dividerInset)
+
             if let stopState = matchedStopRetryState,
                stopState.phase == .stopping || stopState.phase == .retryRequired
             {
@@ -191,12 +219,20 @@ public struct ChatComposerView: View {
                 inlineSkillStrip(query: slashQ, matches: matchedSkills)
             }
 
-            HStack(alignment: .bottom, spacing: 3) {
-                Button(action: onOpenAttach) {
-                    TownIcon(.townPlus, size: 17, tint: colors.ink)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.hubDetail))
+            HStack(alignment: .bottom, spacing: 4) {
+                Button {
+                    hapticTrigger &+= 1
+                    onOpenAttach()
+                } label: {
+                    TownIcon(.townPlus, size: 16, tint: colors.inkSecondary)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            Circle()
+                                .fill(colors.composerActionBg)
+                                .overlay(Circle().stroke(colors.borderHairline, lineWidth: 0.5))
+                        )
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(TownL10n.string("chat_attach_a11y", language: language))
@@ -213,21 +249,32 @@ public struct ChatComposerView: View {
                     axis: .vertical
                 )
                 .lineLimit(1 ... 5)
-                .font(.body)
+                .font(TownTypography.body)
                 .foregroundStyle(colors.ink)
-                .tint(.blue)
-                .padding(.vertical, 8)
-                .frame(minHeight: 44)
+                .tint(colors.focus)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 4)
+                .frame(minHeight: TownSpacing.touchTarget)
                 .accessibilityIdentifier("chat.draft")
 
                 primaryActionButton
             }
             .padding(4)
-            .background(colors.hubPanel, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.composerPill, style: .continuous)
+                    .fill(colors.composerSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TownRadius.composerPill, style: .continuous)
+                            .stroke(colors.composerBorder, lineWidth: colors.isDark ? 0.75 : 0.5)
+                    )
+                    .shadow(color: Color.black.opacity(colors.isDark ? 0.0 : 0.05), radius: 6, x: 0, y: 2)
+            )
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: canSend)
+            .sensoryFeedback(.impact(weight: .light), trigger: hapticTrigger)
         }
-        .background(colors.hubDetail)
+        .background(colors.canvasChat)
     }
 
     private var primaryActionButton: some View {
@@ -236,44 +283,63 @@ public struct ChatComposerView: View {
         let stopPhase = matchedState?.phase ?? .idle
         let capturedRequestId = stopPhase == .retryRequired ? matchedState?.requestId : nil
         let capturedVisitEpoch = store.runStopVisitEpoch
+        let mode = ComposerPrimaryAction.resolve(
+            canSend: canSend,
+            isStreaming: isStreaming,
+            stopPhase: stopPhase
+        )
         return Group {
-            if isStreaming {
-                if stopPhase == .stopping {
-                    ProgressView()
-                        .tint(colors.onPrimary)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.danger.opacity(0.65)))
-                        .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
-                        .accessibilityLabel(TownL10n.string("run_stop_stopping_a11y", table: "StopRetry", language: language))
-                } else {
-                    Button {
-                        if let onStopTarget {
-                            onStopTarget(activeRunId, capturedRequestId, capturedVisitEpoch)
-                        } else {
-                            onStopGenerating()
-                        }
-                    } label: {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(colors.onPrimary)
-                            .frame(width: 13, height: 13)
-                            .frame(width: 40, height: 40)
-                            .background(Circle().fill(colors.danger))
-                            .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+            switch mode {
+            case .stopping:
+                ProgressView()
+                    .tint(colors.onPrimary)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(colors.ink.opacity(0.65)))
+                    .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                    .accessibilityLabel(TownL10n.string("run_stop_stopping_a11y", table: "StopRetry", language: language))
+
+            case .stopIdle, .stopRetry:
+                let isRetry = mode == .stopRetry
+                Button {
+                    hapticTrigger &+= 1
+                    if let onStopTarget {
+                        onStopTarget(activeRunId, capturedRequestId, capturedVisitEpoch)
+                    } else {
+                        onStopGenerating()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        stopPhase == .retryRequired
-                            ? TownL10n.string("run_stop_retry_a11y", table: "StopRetry", language: language)
-                            : TownL10n.string("ios_chat_stop_a11y", language: language)
-                    )
-                }
-            } else if canSend {
-                sendButton
-            } else {
-                Button(action: onStartVoice) {
-                    TownIcon(.townWaveform, size: 18, tint: colors.ink)
-                        .frame(width: 40, height: 40)
+                } label: {
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(isRetry ? colors.onFill : colors.onPrimary)
+                        .frame(width: 12, height: 12)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(isRetry ? colors.danger : colors.ink))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    isRetry
+                        ? TownL10n.string("run_stop_retry_a11y", table: "StopRetry", language: language)
+                        : TownL10n.string("ios_chat_stop_a11y", language: language)
+                )
+
+            case .send:
+                sendButton
+
+            case .voice:
+                Button {
+                    hapticTrigger &+= 1
+                    onStartVoice()
+                } label: {
+                    TownIcon(.townWaveform, size: 17, tint: colors.ink)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            Circle()
+                                .fill(colors.composerActionBg)
+                                .overlay(Circle().stroke(colors.borderHairline, lineWidth: 0.5))
+                        )
+                        .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(TownL10n.string("chat_voice_a11y", language: language))
@@ -348,19 +414,23 @@ public struct ChatComposerView: View {
         let queueTitle = store.hubText("queue")
         return Button {
             guard !targetBlocked else { return }
+            hapticTrigger &+= 1
             if canQueue { queueGeneration = store.hubGeneration }
             else if !store.isEffectivelyOffline { onSend() }
         } label: {
             Group {
                 if canQueue {
-                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.white)
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(colors.composerSendInk)
                 } else {
-                    TownIcon(.townSendUp, size: 17, tint: disabled ? colors.hubHint : .white)
+                    TownIcon(.townSendUp, size: 16, tint: disabled ? colors.inkSubtle : colors.composerSendInk)
                 }
             }
-            .frame(width: 40, height: 40)
-            .background(Circle().fill(disabled ? colors.hubDetail : .blue))
+            .frame(width: 36, height: 36)
+            .background(Circle().fill(disabled ? colors.composerActionBg : colors.composerSendBg))
             .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -425,7 +495,8 @@ public struct ChatComposerView: View {
             Spacer(minLength: 4)
             Button(action: onClearReply) {
                 TownIcon(.townClose, size: 14, tint: colors.inkMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }

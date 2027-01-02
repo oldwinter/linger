@@ -672,10 +672,22 @@ export async function pinConfinedChildDir(
   return pinnedChild;
 }
 
+export interface RemoveConfinedDirTreeOptions {
+  /**
+   * When true, descendant symlink entries inside the confined target directory
+   * are unlinked directly without ever traversing or modifying their targets.
+   * The target directory itself and all traversed parent directories must
+   * still be real symlink-free directories. Defaults to false (throw on any
+   * descendant symlink).
+   */
+  readonly unlinkDescendantSymlinks?: boolean;
+}
+
 async function assertConfinedSubtreeSymlinkFree(
   pinnedDir: PinnedParentDir,
   rootCanonicalPath: string,
   label: string,
+  unlinkDescendantSymlinks: boolean,
   depth = 0,
 ): Promise<void> {
   if (depth > MAX_CONFINED_DIR_REMOVAL_DEPTH) {
@@ -694,6 +706,9 @@ async function assertConfinedSubtreeSymlinkFree(
   for (const entry of entries) {
     assertSafeSingleDirSegment(entry.name, label);
     if (entry.isSymbolicLink()) {
+      if (unlinkDescendantSymlinks) {
+        continue;
+      }
       throw new Error(`${label} contains a symlink entry`);
     }
     const childPath = path.join(pinnedDir.canonicalPath, entry.name);
@@ -707,6 +722,9 @@ async function assertConfinedSubtreeSymlinkFree(
       throw error;
     }
     if (childStat.isSymbolicLink()) {
+      if (unlinkDescendantSymlinks) {
+        continue;
+      }
       throw new Error(`${label} contains a symlink entry`);
     }
     if (childStat.isDirectory()) {
@@ -725,6 +743,7 @@ async function assertConfinedSubtreeSymlinkFree(
         pinnedChild,
         rootCanonicalPath,
         label,
+        unlinkDescendantSymlinks,
         depth + 1,
       );
     }
@@ -735,6 +754,7 @@ async function removeConfinedSubtreeBottomUp(
   pinnedDir: PinnedParentDir,
   rootCanonicalPath: string,
   label: string,
+  unlinkDescendantSymlinks: boolean,
   depth = 0,
 ): Promise<void> {
   if (depth > MAX_CONFINED_DIR_REMOVAL_DEPTH) {
@@ -752,9 +772,6 @@ async function removeConfinedSubtreeBottomUp(
   }
   for (const entry of entries) {
     assertSafeSingleDirSegment(entry.name, label);
-    if (entry.isSymbolicLink()) {
-      throw new Error(`${label} contains a symlink entry`);
-    }
     const childPath = path.join(pinnedDir.canonicalPath, entry.name);
     let childStat: BigIntStats;
     try {
@@ -765,8 +782,24 @@ async function removeConfinedSubtreeBottomUp(
       }
       throw error;
     }
-    if (childStat.isSymbolicLink()) {
-      throw new Error(`${label} contains a symlink entry`);
+    if (entry.isSymbolicLink() || childStat.isSymbolicLink()) {
+      if (!unlinkDescendantSymlinks) {
+        throw new Error(`${label} contains a symlink entry`);
+      }
+      await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
+      try {
+        await unlink(childPath);
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          (isNodeError(error, "EPERM") || isNodeError(error, "EISDIR"))
+        ) {
+          await rmdir(childPath);
+        } else if (!isNodeError(error, "ENOENT")) {
+          throw error;
+        }
+      }
+      continue;
     }
     if (childStat.isDirectory()) {
       const pinnedChild = await pinParentDir(childPath, label);
@@ -784,6 +817,7 @@ async function removeConfinedSubtreeBottomUp(
         pinnedChild,
         rootCanonicalPath,
         label,
+        unlinkDescendantSymlinks,
         depth + 1,
       );
       await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
@@ -811,14 +845,18 @@ async function removeConfinedSubtreeBottomUp(
 /**
  * Safely removes a direct child directory `segment` under `pinnedParent`
  * without ever traversing symlinks or running blind recursive `rm`. Returns
- * `false` if absent, `true` if removed, and throws if `pinnedParent`, the
- * target, or any descendant entry is a symlink or escapes confinement.
+ * `false` if absent, `true` if removed, and throws if `pinnedParent` or the
+ * target directory is a symlink or escapes confinement (and by default also
+ * throws if any descendant entry is a symlink unless
+ * `options.unlinkDescendantSymlinks` is enabled).
  */
 export async function removeConfinedDirTree(
   pinnedParent: PinnedParentDir,
   segment: string,
   label = "Target",
+  options: RemoveConfinedDirTreeOptions = {},
 ): Promise<boolean> {
+  const unlinkDescendantSymlinks = Boolean(options.unlinkDescendantSymlinks);
   const pinnedTarget = await pinConfinedChildDir(pinnedParent, segment, label);
   if (!pinnedTarget) {
     return false;
@@ -827,11 +865,13 @@ export async function removeConfinedDirTree(
     pinnedTarget,
     pinnedTarget.canonicalPath,
     label,
+    unlinkDescendantSymlinks,
   );
   await removeConfinedSubtreeBottomUp(
     pinnedTarget,
     pinnedTarget.canonicalPath,
     label,
+    unlinkDescendantSymlinks,
   );
   await verifyParentConfinement(pinnedParent.parentDir, pinnedParent, label);
   await verifyParentConfinement(pinnedTarget.parentDir, pinnedTarget, label);

@@ -159,6 +159,15 @@ class LiveOpsController(
             put("task_id", taskId)
         }
 
+    fun resumeRun(roomId: String, runId: String, onResult: (ActionResponseDto) -> Unit) {
+        if (!gateway.isActive) return
+        val requestId = java.util.UUID.randomUUID().toString()
+        scope.captureWorkspaceOnLaunch().launch(Dispatchers.IO) {
+            val resp = dispatchManualResumeRun(gateway, roomId, runId, requestId)
+            withContext(Dispatchers.Main) { onResult(resp) }
+        }
+    }
+
     private fun run(
         type: String,
         onResult: (ActionResponseDto) -> Unit,

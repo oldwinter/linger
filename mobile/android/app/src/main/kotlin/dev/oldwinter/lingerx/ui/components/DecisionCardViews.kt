@@ -195,7 +195,6 @@ fun DecisionCardView(
             armedTwoStep = null
             return
         }
-        armedTwoStep = null
         inlineError = null
         busyAction = actionKey
         when (sanitized.decision) {
@@ -211,6 +210,7 @@ fun DecisionCardView(
         }
         onSubmit(sanitized) { ok, err ->
             busyAction = null
+            armedTwoStep = null
             if (!ok && !err.isNullOrBlank()) {
                 inlineError = err
             }
@@ -218,13 +218,14 @@ fun DecisionCardView(
     }
 
     val shape = TownTheme.shapes.card
+    val cardBorderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(12.dp),
+            .border(cardBorderWidth, colors.borderHairline, shape)
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // Header: kind eyebrow + status badge
@@ -292,7 +293,7 @@ fun DecisionCardView(
                     defaultExpanded = defaultExpanded,
                     armedTwoStep = effectiveArmed,
                     onArmTwoStep = { armedTwoStep = it },
-                    onCancelTwoStep = { armedTwoStep = null },
+                    onCancelTwoStep = { if (busyAction == null) armedTwoStep = null },
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -1842,8 +1843,19 @@ private fun CliActionConfirmationBody(
     )
 
     val fontScale = LocalDensity.current.fontScale
+    val cliActionState = resolveDecisionActionState(
+        isPending = pending && canDecideOwner,
+        isRenderable = decoded.renderable,
+        isSubmitting = busy,
+        isArmedTwoStep = armedTwoStep != null,
+    )
+    if (cliActionState == DecisionActionState.RESOLVED) return
+    val isArmedBarVisible = cliActionState == DecisionActionState.ARMED_CONFIRMATION ||
+        cliActionState == DecisionActionState.SUBMITTING_ARMED_CONFIRMATION
+    val isSubmittingArmed = cliActionState == DecisionActionState.SUBMITTING_ARMED_CONFIRMATION
+    val isSubmittingBase = cliActionState == DecisionActionState.SUBMITTING
 
-    if (armedTwoStep != null) {
+    if (isArmedBarVisible && armedTwoStep != null) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1867,7 +1879,7 @@ private fun CliActionConfirmationBody(
                     ) {
                         TownSecondaryButton(
                             label = stringResource(R.string.decisions_cancel),
-                            enabled = !busy,
+                            enabled = !isSubmittingArmed,
                             onClick = onCancelTwoStep,
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -1875,8 +1887,8 @@ private fun CliActionConfirmationBody(
                         )
                         TownSolidDestructiveButton(
                             label = stringResource(R.string.decisions_cli_arm_confirm_btn),
-                            enabled = !busy,
-                            loading = busyAction == armedTwoStep.actionKey,
+                            enabled = !isSubmittingArmed,
+                            loading = isSubmittingArmed,
                             onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -1890,15 +1902,15 @@ private fun CliActionConfirmationBody(
                     ) {
                         TownSecondaryButton(
                             label = stringResource(R.string.decisions_cancel),
-                            enabled = !busy,
+                            enabled = !isSubmittingArmed,
                             onClick = onCancelTwoStep,
                             horizontalPadding = 10.dp,
                             maxLines = 2,
                         )
                         TownSolidDestructiveButton(
                             label = stringResource(R.string.decisions_cli_arm_confirm_btn),
-                            enabled = !busy,
-                            loading = busyAction == armedTwoStep.actionKey,
+                            enabled = !isSubmittingArmed,
+                            loading = isSubmittingArmed,
                             onClick = { onDispatch(armedTwoStep.actionKey, armedTwoStep.submission) },
                             horizontalPadding = 10.dp,
                             maxLines = 2,
@@ -1911,7 +1923,11 @@ private fun CliActionConfirmationBody(
         return
     }
 
-    val denyButtonLabel = if (busyAction == DecisionVerb.DENY) stringResource(R.string.decisions_denying) else denyLabel
+    val denyButtonLabel = if (isSubmittingBase && busyAction == DecisionVerb.DENY) {
+        stringResource(R.string.decisions_denying)
+    } else {
+        denyLabel
+    }
     val onDenyClick: () -> Unit = {
         onDispatch(
             DecisionVerb.DENY,
@@ -1923,7 +1939,11 @@ private fun CliActionConfirmationBody(
             ),
         )
     }
-    val approveButtonLabel = if (busyAction == DecisionVerb.APPROVE) stringResource(R.string.decisions_approving) else approveLabel
+    val approveButtonLabel = if (isSubmittingBase && busyAction == DecisionVerb.APPROVE) {
+        stringResource(R.string.decisions_approving)
+    } else {
+        approveLabel
+    }
     val approveSubmission = DecisionSubmission(
         decision = DecisionVerb.APPROVE,
         expectedVersion = card.version,
@@ -1948,8 +1968,8 @@ private fun CliActionConfirmationBody(
             ) {
                 TownSecondaryButton(
                     label = denyButtonLabel,
-                    enabled = !busy,
-                    loading = busyAction == DecisionVerb.DENY,
+                    enabled = !isSubmittingBase,
+                    loading = isSubmittingBase && busyAction == DecisionVerb.DENY,
                     onClick = onDenyClick,
                     horizontalPadding = 10.dp,
                     maxLines = 2,
@@ -1958,8 +1978,8 @@ private fun CliActionConfirmationBody(
                 if (payload.requiresTwoStep) {
                     TownDestructiveButton(
                         label = approveButtonLabel,
-                        enabled = !busy,
-                        loading = busyAction == DecisionVerb.APPROVE,
+                        enabled = !isSubmittingBase,
+                        loading = isSubmittingBase && busyAction == DecisionVerb.APPROVE,
                         onClick = onApproveClick,
                         horizontalPadding = 10.dp,
                         maxLines = 2,
@@ -1968,8 +1988,8 @@ private fun CliActionConfirmationBody(
                 } else {
                     TownPrimaryButton(
                         label = approveButtonLabel,
-                        enabled = !busy,
-                        loading = busyAction == DecisionVerb.APPROVE,
+                        enabled = !isSubmittingBase,
+                        loading = isSubmittingBase && busyAction == DecisionVerb.APPROVE,
                         onClick = onApproveClick,
                         horizontalPadding = 10.dp,
                         maxLines = 2,
@@ -1984,8 +2004,8 @@ private fun CliActionConfirmationBody(
             ) {
                 TownSecondaryButton(
                     label = denyButtonLabel,
-                    enabled = !busy,
-                    loading = busyAction == DecisionVerb.DENY,
+                    enabled = !isSubmittingBase,
+                    loading = isSubmittingBase && busyAction == DecisionVerb.DENY,
                     onClick = onDenyClick,
                     horizontalPadding = 10.dp,
                     maxLines = 2,
@@ -1994,8 +2014,8 @@ private fun CliActionConfirmationBody(
                 if (payload.requiresTwoStep) {
                     TownDestructiveButton(
                         label = approveButtonLabel,
-                        enabled = !busy,
-                        loading = busyAction == DecisionVerb.APPROVE,
+                        enabled = !isSubmittingBase,
+                        loading = isSubmittingBase && busyAction == DecisionVerb.APPROVE,
                         onClick = onApproveClick,
                         horizontalPadding = 10.dp,
                         maxLines = 2,
@@ -2004,8 +2024,8 @@ private fun CliActionConfirmationBody(
                 } else {
                     TownPrimaryButton(
                         label = approveButtonLabel,
-                        enabled = !busy,
-                        loading = busyAction == DecisionVerb.APPROVE,
+                        enabled = !isSubmittingBase,
+                        loading = isSubmittingBase && busyAction == DecisionVerb.APPROVE,
                         onClick = onApproveClick,
                         horizontalPadding = 10.dp,
                         maxLines = 2,
@@ -2172,7 +2192,13 @@ internal fun ApproveDenyActionBar(
     approvingLabel: String = stringResource(R.string.decisions_approving),
     denyingLabel: String = stringResource(R.string.decisions_denying),
 ) {
-    if (!pending) return
+    val actionState = resolveSingleStepDecisionActionState(
+        isPending = pending,
+        isRenderable = true,
+        isSubmitting = busy,
+    )
+    if (actionState == SingleStepDecisionActionState.RESOLVED) return
+    val isSubmitting = actionState == SingleStepDecisionActionState.SUBMITTING
     val colors = TownTheme.colors
     var denyExpanded by remember(card.decisionId) { mutableStateOf(false) }
     var denyReason by remember(card.decisionId) { mutableStateOf("") }
@@ -2190,7 +2216,7 @@ internal fun ApproveDenyActionBar(
                     if (requireDenyReason) R.string.decisions_reason_required_label else R.string.decisions_reason_label,
                 ),
                 placeholder = stringResource(R.string.decisions_reason_placeholder),
-                enabled = !busy,
+                enabled = !isSubmitting,
                 isError = denyReasonErr,
                 singleLine = true,
             )
@@ -2210,8 +2236,8 @@ internal fun ApproveDenyActionBar(
     ) {
         TownDestructiveButton(
             label = if (busyAction == DecisionVerb.DENY) denyingLabel else denyLabel,
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.DENY,
+            enabled = !isSubmitting,
+            loading = isSubmitting && busyAction == DecisionVerb.DENY,
             onClick = {
                 val trimmed = denyReason.trim()
                 if (requireDenyReason && trimmed.isEmpty()) {
@@ -2233,8 +2259,8 @@ internal fun ApproveDenyActionBar(
         )
         TownPrimaryButton(
             label = if (busyAction == DecisionVerb.APPROVE) approvingLabel else approveLabel,
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.APPROVE,
+            enabled = !isSubmitting,
+            loading = isSubmitting && busyAction == DecisionVerb.APPROVE,
             onClick = {
                 onDispatch(
                     DecisionVerb.APPROVE,
@@ -2360,8 +2386,9 @@ internal fun DecisionAlertBanner(
 private fun DecisionStatusBadge(status: String) {
     val colors = TownTheme.colors
     val norm = status.trim().lowercase(Locale.ROOT)
+    val isPendingAttention = norm in setOf("pending", "open", "waiting", "requested")
     val (labelRes, dotColor) = when (norm) {
-        "pending", "open", "waiting", "requested" -> R.string.decisions_status_pending to colors.warn
+        "pending", "open", "waiting", "requested" -> R.string.decisions_status_pending to colors.needsYouInk
         "approved", "succeeded", "consumed", "configured" -> R.string.decisions_status_approved to colors.successDot
         "answered" -> R.string.decisions_status_answered to colors.successDot
         "connected" -> R.string.decisions_status_connected to colors.successDot
@@ -2371,10 +2398,16 @@ private fun DecisionStatusBadge(status: String) {
         "expired" -> R.string.decisions_status_expired to colors.dangerDot
         "failed" -> R.string.decisions_status_failed to colors.dangerDot
         "executing", "authorizing" -> R.string.decisions_status_executing to colors.infoDot
-        "skipped" -> R.string.decisions_status_skipped to colors.inkSubtle
-        else -> R.string.decisions_status_decided to colors.inkSubtle
+        "skipped" -> R.string.decisions_status_skipped to colors.inkMuted
+        else -> R.string.decisions_status_decided to colors.inkMuted
     }
-    TownBadge(label = stringResource(labelRes), dotColor = dotColor)
+    TownBadge(
+        label = stringResource(labelRes),
+        dotColor = dotColor,
+        backgroundColor = if (isPendingAttention) colors.needsYouBg else colors.muted,
+        textColor = if (isPendingAttention) colors.needsYouInk else colors.inkSecondary,
+        borderColor = if (isPendingAttention) colors.needsYouBorder else colors.borderHairline,
+    )
 }
 
 @StringRes

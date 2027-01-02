@@ -13,6 +13,7 @@ import { showToast } from "@/components/ui/toast-store";
 import {
   createPrivacyRouterClient,
   ENTITY_CATEGORIES,
+  normalizeAirlockAuditEvents,
   normalizeAirlockDecisionReceipt,
   type AirlockAuditEvent,
   type AirlockDecisionReceipt,
@@ -30,6 +31,7 @@ import {
   formatDateTime,
   parseValidTimestamp,
 } from "@/lib/date-format";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   canOfferDecisionAutoResume,
@@ -178,9 +180,8 @@ export function BackendAirlockEventsList({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  const safeEvents: readonly AirlockAuditEvent[] = Array.isArray(events)
-    ? events
-    : [];
+  const safeEvents: readonly AirlockAuditEvent[] =
+    normalizeAirlockAuditEvents(events);
 
   if (safeEvents.length === 0) return null;
 
@@ -532,12 +533,11 @@ export function RoomAirlockDecisionBanner({
         });
       }
     } catch (error) {
-      const message =
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : t(m.shieldInlineDecisionSubmitFailed);
       showToast({
-        message,
+        message: formatSafeUiError(
+          error,
+          t(m.shieldInlineDecisionSubmitFailed),
+        ),
         tone: "danger",
       });
     } finally {
@@ -559,9 +559,12 @@ export function RoomAirlockDecisionBanner({
         );
         const busy =
           submitDecision.isPending && submittingId === decision.decision_id;
-        const categories = ENTITY_CATEGORIES.filter(
-          (cat) => (decision.entity_counts?.[cat] ?? 0) > 0,
-        );
+        const categories = ENTITY_CATEGORIES.filter((cat) => {
+          const count = decision.entity_counts?.[cat];
+          return (
+            typeof count === "number" && Number.isFinite(count) && count > 0
+          );
+        });
         const choices: readonly DecisionChoice[] = Array.isArray(
           decision.choices,
         )

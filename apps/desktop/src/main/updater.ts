@@ -10,12 +10,8 @@ import {
   lstat,
   mkdir,
   open,
-  opendir,
-  readdir,
   rm,
-  rmdir,
   stat,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -39,6 +35,14 @@ import type {
 } from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
+import {
+  isSafeSingleBasename,
+  openPinnedConfinedDirectory,
+  readEntryIdentity,
+  removeConfinedEntryRecursive,
+  type EntryIdentity,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import {
   allowLoopbackUpdateFeed,
   configuredUpdateChannel,
@@ -1335,8 +1339,18 @@ export interface UpdaterStaleDownloadsPruneResult {
   readonly errors: readonly string[];
 }
 
-async function measureRegularBytesNoFollow(
-  targetPath: string,
+async function pinConfinedUpdaterDirectory(
+  targetDir: string,
+): Promise<PinnedConfinedDirectory | null> {
+  const resolved = path.resolve(targetDir);
+  const parent = path.dirname(resolved);
+  if (parent === resolved) return null;
+  return openPinnedConfinedDirectory(parent, resolved);
+}
+
+async function measureConfinedEntryBytes(
+  parentDir: PinnedConfinedDirectory,
+  entryName: string,
   depth = 0,
   budget?: UpdaterScanBudget,
   now: () => number = Date.now,
@@ -1349,244 +1363,54 @@ async function measureRegularBytesNoFollow(
     budget.truncated = true;
     return { bytes: 0, truncated: true };
   }
-  const info = await lstat(targetPath).catch(() => undefined);
-  if (!info || info.isSymbolicLink()) {
-    return { bytes: 0, truncated: false };
-  }
+  const info = await parentDir.lstatEntry(entryName);
+  if (!info || info.isSymbolicLink()) return { bytes: 0, truncated: false };
   if (info.isFile()) {
-    return { bytes: info.size, truncated: false };
+    const size =
+      info.size >= 0n && info.size <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(info.size)
+        : 0;
+    return { bytes: size, truncated: false };
   }
-  if (!info.isDirectory()) {
-    return { bytes: 0, truncated: false };
-  }
+  if (!info.isDirectory()) return { bytes: 0, truncated: false };
+  const dirId = readEntryIdentity(info);
+  if (!dirId) return { bytes: 0, truncated: false };
+  const opened = await parentDir.openChildDirectory(entryName, dirId);
+  if (opened.kind !== "ok") return { bytes: 0, truncated: false };
   let total = 0;
   let truncated = false;
   try {
-    const dir = await opendir(targetPath, { bufferSize: 128 });
-    try {
-      for await (const entry of dir) {
-        if (budget) {
-          if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
-            budget.truncated = true;
-            truncated = true;
-            break;
-          }
-          budget.remainingEntries -= 1;
-        }
-        const child = await measureRegularBytesNoFollow(
-          path.join(targetPath, entry.name),
-          depth + 1,
-          budget,
-          now,
-        );
-        total += child.bytes;
-        if (child.truncated) {
+    for (const childName of await opened.dir.readdir()) {
+      if (budget) {
+        if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+          budget.truncated = true;
           truncated = true;
-          if (
-            budget &&
-            (now() > budget.deadlineMs || budget.remainingEntries <= 0)
-          ) {
-            break;
-          }
+          break;
+        }
+        budget.remainingEntries -= 1;
+      }
+      const child = await measureConfinedEntryBytes(
+        opened.dir,
+        childName,
+        depth + 1,
+        budget,
+        now,
+      );
+      total += child.bytes;
+      if (child.truncated) {
+        truncated = true;
+        if (
+          budget &&
+          (now() > budget.deadlineMs || budget.remainingEntries <= 0)
+        ) {
+          break;
         }
       }
-    } finally {
-      await dir.close().catch(() => {});
-    }
-  } catch {
-    return { bytes: total, truncated };
-  }
-  return { bytes: total, truncated };
-}
-
-interface RemoveTreeOptions {
-  readonly shouldContinue?: () => boolean;
-  /**
-   * When true (used ONLY for verified replaced app-bundle cleanup where macOS
-   * `.app` bundles legitimately contain internal framework symlinks), unlinks
-   * the symlink entry itself without ever following its target.
-   */
-  readonly unlinkSymlinks?: boolean;
-}
-
-async function removeTreeNoFollowCounted(
-  targetPath: string,
-  depth = 0,
-  options?: RemoveTreeOptions,
-): Promise<{
-  readonly removed: boolean;
-  readonly freedBytes: number;
-  readonly skippedSymlink: boolean;
-  readonly aborted: boolean;
-}> {
-  const shouldContinue = options?.shouldContinue;
-  const unlinkSymlinks = options?.unlinkSymlinks === true;
-  if (depth > 32) {
-    return {
-      removed: false,
-      freedBytes: 0,
-      skippedSymlink: false,
-      aborted: false,
-    };
-  }
-  if (shouldContinue && !shouldContinue()) {
-    return {
-      removed: false,
-      freedBytes: 0,
-      skippedSymlink: false,
-      aborted: true,
-    };
-  }
-  const info = await lstat(targetPath).catch((err: unknown) => {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw err;
-  });
-  if (info === null) {
-    return {
-      removed: false,
-      freedBytes: 0,
-      skippedSymlink: false,
-      aborted: false,
-    };
-  }
-  if (info.isSymbolicLink()) {
-    // Only unlink symlinks nested INSIDE a verified replaced app bundle (depth > 0),
-    // never a top-level symlink disguised as a bundle root.
-    if (!unlinkSymlinks || depth === 0) {
-      return {
-        removed: false,
-        freedBytes: 0,
-        skippedSymlink: true,
-        aborted: false,
-      };
-    }
-    if (shouldContinue && !shouldContinue()) {
-      return {
-        removed: false,
-        freedBytes: 0,
-        skippedSymlink: false,
-        aborted: true,
-      };
-    }
-    try {
-      // Unlinks ONLY the symlink entry itself; never follows or touches its target.
-      await unlink(targetPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return {
-          removed: false,
-          freedBytes: 0,
-          skippedSymlink: false,
-          aborted: false,
-        };
-      }
-      throw err;
-    }
-    return {
-      removed: true,
-      freedBytes: 0,
-      skippedSymlink: false,
-      aborted: false,
-    };
-  }
-  if (!info.isDirectory()) {
-    if (shouldContinue && !shouldContinue()) {
-      return {
-        removed: false,
-        freedBytes: 0,
-        skippedSymlink: false,
-        aborted: true,
-      };
-    }
-    const size = info.isFile() ? info.size : 0;
-    try {
-      await unlink(targetPath);
-    } catch (err) {
-      // P2-1: ENOENT during unlink means another actor already deleted the file;
-      // succeed idempotently without crediting removed or freedBytes.
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return {
-          removed: false,
-          freedBytes: 0,
-          skippedSymlink: false,
-          aborted: false,
-        };
-      }
-      throw err;
-    }
-    return {
-      removed: true,
-      freedBytes: size,
-      skippedSymlink: false,
-      aborted: false,
-    };
-  }
-
-  let freedBytes = 0;
-  let skippedSymlink = false;
-  let aborted = false;
-  const childNames: string[] = [];
-  let dir;
-  try {
-    dir = await opendir(targetPath, { bufferSize: 128 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return {
-        removed: false,
-        freedBytes: 0,
-        skippedSymlink: false,
-        aborted: false,
-      };
-    }
-    throw err;
-  }
-  try {
-    for await (const entry of dir) {
-      childNames.push(entry.name);
     }
   } finally {
-    await dir.close().catch(() => {});
+    await opened.dir.close();
   }
-  for (const name of childNames) {
-    if (shouldContinue && !shouldContinue()) {
-      aborted = true;
-      break;
-    }
-    const child = await removeTreeNoFollowCounted(
-      path.join(targetPath, name),
-      depth + 1,
-      options,
-    );
-    freedBytes += child.freedBytes;
-    if (child.skippedSymlink) {
-      skippedSymlink = true;
-    }
-    if (child.aborted) {
-      aborted = true;
-      break;
-    }
-  }
-  if (skippedSymlink || aborted) {
-    return { removed: false, freedBytes, skippedSymlink, aborted };
-  }
-  if (shouldContinue && !shouldContinue()) {
-    return { removed: false, freedBytes, skippedSymlink: false, aborted: true };
-  }
-  try {
-    await rmdir(targetPath);
-    return { removed: true, freedBytes, skippedSymlink: false, aborted: false };
-  } catch (err) {
-    // P2-1: ENOENT during rmdir is idempotent and MUST NOT increment removed count.
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return {
-        removed: false,
-        freedBytes,
-        skippedSymlink: false,
-        aborted: false,
-      };
-    }
-    throw err;
-  }
+  return { bytes: total, truncated };
 }
 
 export class UpdaterModule implements Module {
@@ -6008,11 +5832,15 @@ export class UpdaterModule implements Module {
     return false;
   }
 
-  async #collectStaleDownloadPlan(budget?: UpdaterScanBudget): Promise<{
+  async #collectStaleDownloadPlan(
+    budget?: UpdaterScanBudget,
+    existingPinnedDir?: PinnedConfinedDirectory,
+  ): Promise<{
     readonly cleanable: readonly {
       readonly name: string;
       readonly targetPath: string;
       readonly bytes: number;
+      readonly identity: EntryIdentity;
     }[];
     readonly protectedItems: number;
     readonly truncated: boolean;
@@ -6021,82 +5849,83 @@ export class UpdaterModule implements Module {
       readonly name: string;
       readonly targetPath: string;
       readonly bytes: number;
+      readonly identity: EntryIdentity;
     }> = [];
     let protectedItems = 0;
     let truncated = false;
     const now = () => this.#now();
     const downloadDir = this.#options.downloadDirectory;
-    const downloadInfo = await lstat(downloadDir).catch(() => undefined);
-    if (
-      !downloadInfo ||
-      downloadInfo.isSymbolicLink() ||
-      !downloadInfo.isDirectory()
-    ) {
+    const ownedDir = existingPinnedDir
+      ? null
+      : await pinConfinedUpdaterDirectory(downloadDir);
+    const pinnedDir = existingPinnedDir ?? ownedDir;
+    if (!pinnedDir) {
       return { cleanable, protectedItems, truncated };
     }
 
-    const names: string[] = [];
     try {
-      const dir = await opendir(downloadDir, { bufferSize: 128 });
-      try {
-        for await (const entry of dir) {
-          if (budget) {
-            if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
-              budget.truncated = true;
-              truncated = true;
-              break;
-            }
-            budget.remainingEntries -= 1;
+      const names: string[] = [];
+      for (const name of await pinnedDir.readdir()) {
+        if (budget) {
+          if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+            budget.truncated = true;
+            truncated = true;
+            break;
           }
-          names.push(entry.name);
+          budget.remainingEntries -= 1;
         }
-      } finally {
-        await dir.close().catch(() => {});
+        names.push(name);
       }
-    } catch {
-      return { cleanable, protectedItems, truncated };
-    }
 
-    for (const name of names) {
-      // P2-3: Enforce global scan deadline inside the per-item inspection loop too.
-      if (budget && now() > budget.deadlineMs) {
-        budget.truncated = true;
-        truncated = true;
-        break;
-      }
-      const candidate = path.join(downloadDir, name);
-      if (
-        await this.#isProtectedDownloadCandidate(downloadDir, name, candidate)
-      ) {
-        protectedItems += 1;
-        continue;
-      }
-      if (budget && now() > budget.deadlineMs) {
-        budget.truncated = true;
-        truncated = true;
-        break;
-      }
-      const info = await lstat(candidate).catch(() => undefined);
-      if (!info || info.isSymbolicLink()) {
-        protectedItems += 1;
-        continue;
-      }
-      let bytes = 0;
-      if (info.isFile()) {
-        bytes = info.size;
-      } else if (info.isDirectory()) {
-        const measured = await measureRegularBytesNoFollow(
-          candidate,
-          0,
-          budget,
-          now,
-        );
-        bytes = measured.bytes;
-        if (measured.truncated) {
+      for (const name of names) {
+        if (!isSafeSingleBasename(name)) continue;
+        // P2-3: Enforce global scan deadline inside the per-item inspection loop too.
+        if (budget && now() > budget.deadlineMs) {
+          budget.truncated = true;
           truncated = true;
+          break;
         }
+        const candidate = path.join(downloadDir, name);
+        if (
+          await this.#isProtectedDownloadCandidate(downloadDir, name, candidate)
+        ) {
+          protectedItems += 1;
+          continue;
+        }
+        if (budget && now() > budget.deadlineMs) {
+          budget.truncated = true;
+          truncated = true;
+          break;
+        }
+        const info = await pinnedDir.lstatEntry(name);
+        const identity = info ? readEntryIdentity(info) : null;
+        if (!info || info.isSymbolicLink() || !identity) {
+          protectedItems += 1;
+          continue;
+        }
+        let bytes = 0;
+        if (info.isFile()) {
+          bytes =
+            info.size >= 0n && info.size <= BigInt(Number.MAX_SAFE_INTEGER)
+              ? Number(info.size)
+              : 0;
+        } else if (info.isDirectory()) {
+          const measured = await measureConfinedEntryBytes(
+            pinnedDir,
+            name,
+            0,
+            budget,
+            now,
+          );
+          bytes = measured.bytes;
+          if (measured.truncated) {
+            truncated = true;
+          }
+        }
+        cleanable.push({ name, targetPath: candidate, bytes, identity });
       }
-      cleanable.push({ name, targetPath: candidate, bytes });
+    } finally {
+      if (ownedDir) await ownedDir.close();
     }
 
     return { cleanable, protectedItems, truncated };
@@ -6147,59 +5976,78 @@ export class UpdaterModule implements Module {
   async pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult> {
     return await this.#withDownloadCleanupLock(async () => {
       const downloadDir = this.#options.downloadDirectory;
-      const plan = await this.#collectStaleDownloadPlan();
-      let freedBytes = 0;
-      let cleanedItems = 0;
-      let skippedActiveItems = plan.protectedItems;
-      const errors: string[] = [];
-
-      for (const item of plan.cleanable) {
-        // Re-check ALL live protection rules right before deleting to eliminate
-        // TOCTOU races with canCleanupReplacedBundles, downloads, or staging.
-        if (
-          await this.#isProtectedDownloadCandidate(
-            downloadDir,
-            item.name,
-            item.targetPath,
-          )
-        ) {
-          skippedActiveItems += 1;
-          continue;
-        }
-        const isReplacedBundle = this.#isReplacedBundleName(item.name);
-        const shouldContinue = (): boolean => {
-          if (this.#isProtectedCleanupPath(item.targetPath)) return false;
-          if (isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
-            this.#deferredReplacedCleanup = true;
-            return false;
-          }
-          return true;
+      const pinnedDir = await pinConfinedUpdaterDirectory(downloadDir);
+      if (!pinnedDir) {
+        return {
+          freedBytes: 0,
+          cleanedItems: 0,
+          skippedActiveItems: 0,
+          errors: [],
         };
-        try {
-          const outcome = await removeTreeNoFollowCounted(item.targetPath, 0, {
-            shouldContinue,
-            unlinkSymlinks: isReplacedBundle,
-          });
-          freedBytes += outcome.freedBytes;
-          if (outcome.removed) {
-            cleanedItems += 1;
-          } else if (outcome.skippedSymlink || outcome.aborted) {
+      }
+      try {
+        const plan = await this.#collectStaleDownloadPlan(undefined, pinnedDir);
+        let freedBytes = 0;
+        let cleanedItems = 0;
+        let skippedActiveItems = plan.protectedItems;
+        const errors: string[] = [];
+
+        for (const item of plan.cleanable) {
+          // Re-check ALL live protection rules right before deleting to eliminate
+          // TOCTOU races with canCleanupReplacedBundles, downloads, or staging.
+          if (
+            await this.#isProtectedDownloadCandidate(
+              downloadDir,
+              item.name,
+              item.targetPath,
+            )
+          ) {
             skippedActiveItems += 1;
+            continue;
           }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-            skippedActiveItems += 1;
-            errors.push(err instanceof Error ? err.message : String(err));
+          const isReplacedBundle = this.#isReplacedBundleName(item.name);
+          const shouldContinue = (): boolean => {
+            if (this.#isProtectedCleanupPath(item.targetPath)) return false;
+            if (isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
+              this.#deferredReplacedCleanup = true;
+              return false;
+            }
+            return true;
+          };
+          try {
+            const outcome = await removeConfinedEntryRecursive(
+              pinnedDir,
+              item.name,
+              {
+                expectedIdentity: item.identity,
+                shouldContinue,
+                unlinkTopLevelSymlink: false,
+                unlinkNestedSymlinks: isReplacedBundle,
+              },
+            );
+            freedBytes += outcome.freedBytes;
+            if (outcome.removed) {
+              cleanedItems += 1;
+            } else if (outcome.skippedSymlink || outcome.aborted) {
+              skippedActiveItems += 1;
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              skippedActiveItems += 1;
+              errors.push(err instanceof Error ? err.message : String(err));
+            }
           }
         }
-      }
 
-      return {
-        freedBytes,
-        cleanedItems,
-        skippedActiveItems,
-        errors,
-      };
+        return {
+          freedBytes,
+          cleanedItems,
+          skippedActiveItems,
+          errors,
+        };
+      } finally {
+        await pinnedDir.close();
+      }
     });
   }
 
@@ -6223,16 +6071,33 @@ export class UpdaterModule implements Module {
       options?.preserveVerifiedNewer ?? this.#allowPreserveStaged;
     const seen = new Set<string>();
     const leftovers: Array<{
+      readonly dir: PinnedConfinedDirectory;
+      readonly name: string;
       readonly path: string;
       readonly isReplacedBundle: boolean;
+      readonly identity: EntryIdentity;
     }> = [];
-    const collect = (candidate: string, isReplacedBundle: boolean): void => {
+    const collect = async (
+      dir: PinnedConfinedDirectory,
+      name: string,
+      candidate: string,
+      isReplacedBundle: boolean,
+    ): Promise<void> => {
       const normalized = this.#normalizeCleanupPath(candidate);
       if (seen.has(normalized) || this.#isProtectedCleanupPath(candidate)) {
         return;
       }
+      const info = await dir.lstatEntry(name);
+      const identity = info ? readEntryIdentity(info) : null;
+      if (!identity) return;
       seen.add(normalized);
-      leftovers.push({ path: candidate, isReplacedBundle });
+      leftovers.push({
+        dir,
+        name,
+        path: candidate,
+        isReplacedBundle,
+        identity,
+      });
     };
     const install = this.#options.install;
     const isWindows = this.#options.platform === "win32";
@@ -6240,23 +6105,42 @@ export class UpdaterModule implements Module {
       isWindows ? value.toLowerCase() : value;
     const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
     const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
+    const pinnedDownloadDir = await pinConfinedUpdaterDirectory(
+      this.#options.downloadDirectory,
+    );
+    const swapParent =
+      install?.kind === "app-bundle"
+        ? path.dirname(install.appBundle)
+        : install?.kind === "windows-setup" && install.installDir
+          ? path.dirname(install.installDir)
+          : undefined;
+    const pinnedSwapParent = swapParent
+      ? await pinConfinedUpdaterDirectory(swapParent)
+      : null;
+
     try {
-      const downloadInfo = await lstat(this.#options.downloadDirectory);
-      if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
-        this.#ctx?.log.warn("update.cleanup_failed", {
-          error: "Update download directory is not a regular directory",
-        });
+      if (!pinnedDownloadDir) {
+        const downloadInfo = await lstat(this.#options.downloadDirectory).catch(
+          () => undefined,
+        );
+        if (
+          downloadInfo &&
+          (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory())
+        ) {
+          this.#ctx?.log.warn("update.cleanup_failed", {
+            error: "Update download directory is not a regular directory",
+          });
+        }
       } else {
-        for (const name of await readdir(this.#options.downloadDirectory)) {
+        for (const name of await pinnedDownloadDir.readdir()) {
+          if (!isSafeSingleBasename(name)) continue;
           const normalized = normalize(name);
           const isOld = oldPrefixes.some((prefix) =>
             normalized.startsWith(prefix),
           );
-          if (isOld) {
-            if (!this.#canCleanupReplacedBundlesNow()) {
-              this.#deferredReplacedCleanup = true;
-              continue;
-            }
+          if (isOld && !this.#canCleanupReplacedBundlesNow()) {
+            this.#deferredReplacedCleanup = true;
+            continue;
           }
           if (
             preserveVerifiedNewer &&
@@ -6281,29 +6165,29 @@ export class UpdaterModule implements Module {
             this.#preservedStaged = true;
             continue;
           }
-          collect(path.join(this.#options.downloadDirectory, name), isOld);
+          await collect(
+            pinnedDownloadDir,
+            name,
+            path.join(this.#options.downloadDirectory, name),
+            isOld,
+          );
         }
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
-    }
-    try {
-      const swapParent =
-        install?.kind === "app-bundle"
-          ? path.dirname(install.appBundle)
-          : install?.kind === "windows-setup" && install.installDir
-            ? path.dirname(install.installDir)
-            : undefined;
-      if (swapParent) {
-        for (const name of await readdir(swapParent)) {
+      if (swapParent && pinnedSwapParent) {
+        for (const name of await pinnedSwapParent.readdir()) {
+          if (!isSafeSingleBasename(name)) continue;
           const normalized = normalize(name);
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
             if (!this.#canCleanupReplacedBundlesNow()) {
               this.#deferredReplacedCleanup = true;
               continue;
             }
-            collect(path.join(swapParent, name), true);
+            await collect(
+              pinnedSwapParent,
+              name,
+              path.join(swapParent, name),
+              true,
+            );
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
           ) {
@@ -6315,48 +6199,53 @@ export class UpdaterModule implements Module {
               this.#preservedStaged = true;
               continue;
             }
-            collect(path.join(swapParent, name), false);
+            await collect(
+              pinnedSwapParent,
+              name,
+              path.join(swapParent, name),
+              false,
+            );
           }
         }
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
-    }
-    for (const leftover of leftovers) {
-      if (this.#isProtectedCleanupPath(leftover.path)) continue;
-      // P1-3: Re-verify live replaced-bundle permission right before and
-      // throughout every deletion so a mid-cleanup hold stops removal at once.
-      if (leftover.isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
-        this.#deferredReplacedCleanup = true;
-        continue;
-      }
-      try {
-        const info = await lstat(leftover.path).catch(() => undefined);
-        if (!info) continue;
-        if (info.isSymbolicLink()) {
-          await rm(leftover.path, { force: true });
-        } else if (leftover.isReplacedBundle) {
+      for (const leftover of leftovers) {
+        if (this.#isProtectedCleanupPath(leftover.path)) continue;
+        // P1-3: Re-verify live replaced-bundle permission right before and
+        // throughout every deletion so a mid-cleanup hold stops removal at once.
+        if (
+          leftover.isReplacedBundle &&
+          !this.#canCleanupReplacedBundlesNow()
+        ) {
+          this.#deferredReplacedCleanup = true;
+          continue;
+        }
+        try {
           const shouldContinue = (): boolean => {
             if (this.#isProtectedCleanupPath(leftover.path)) return false;
-            if (!this.#canCleanupReplacedBundlesNow()) {
+            if (
+              leftover.isReplacedBundle &&
+              !this.#canCleanupReplacedBundlesNow()
+            ) {
               this.#deferredReplacedCleanup = true;
               return false;
             }
             return true;
           };
-          await removeTreeNoFollowCounted(leftover.path, 0, {
+          await removeConfinedEntryRecursive(leftover.dir, leftover.name, {
+            expectedIdentity: leftover.identity,
             shouldContinue,
-            unlinkSymlinks: true,
+            unlinkTopLevelSymlink: true,
+            unlinkNestedSymlinks: true,
           });
-        } else {
-          await rm(leftover.path, this.#rmOptions(true));
+        } catch (error) {
+          this.#ctx?.log.warn("update.cleanup_failed", {
+            error: String(error),
+          });
         }
-      } catch (error) {
-        this.#ctx?.log.warn("update.cleanup_failed", {
-          error: String(error),
-        });
       }
+    } finally {
+      await pinnedDownloadDir?.close();
+      await pinnedSwapParent?.close();
     }
     // P1-3: Re-verify live replaced-bundle permission right before callback.
     if (this.#options.onCleanupReplacedBundlesAllowed) {

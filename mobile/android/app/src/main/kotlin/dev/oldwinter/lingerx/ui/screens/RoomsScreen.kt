@@ -1,6 +1,5 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.DropdownMenu
@@ -17,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -101,6 +101,7 @@ import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -1086,7 +1087,11 @@ private fun FlushRoomRow(
     onLongClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val rowBg = if (selected) colors.selectedRow else colors.canvasFlush
+    val interactionSource = remember { MutableInteractionSource() }
+    val rowBg = rememberRowPressBackground(
+        interactionSource = interactionSource,
+        baseColor = if (selected) colors.selectedRow else colors.canvasFlush,
+    )
     val hasUnread = room.unreadMessageCount > 0L
     val previewText = when {
         hidePreview -> room.description.orEmpty()
@@ -1118,13 +1123,16 @@ private fun FlushRoomRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 64.dp)
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = null,
                     role = Role.Button,
                     onClick = onClick,
                     onLongClickLabel = stringResource(R.string.participation_actions_title),
                     onLongClick = onLongClick,
                 )
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1169,7 +1177,7 @@ private fun FlushRoomRow(
                         justNowLabel = justNowLabel,
                     ),
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     maxLines = 1,
                 )
             }
@@ -1191,35 +1199,39 @@ private fun FlushRoomRow(
                     Text(
                         text = stringResource(R.string.participation_left_label),
                         style = TownTheme.typography.badge,
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                         maxLines = 1,
                     )
                 }
                 Text(
                     text = previewText,
-                    style = TownTheme.typography.meta,
+                    style = TownTheme.typography.meta.copy(lineHeight = 18.sp),
                     color = if (hasUnread) colors.inkSecondary else colors.inkMuted,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (hasUnread) {
                     val urgent = presence == AvatarPresence.WARNING || presence == AvatarPresence.DANGER
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (urgent) colors.unread else colors.ink)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = room.unreadMessageCount.coerceAtMost(99).toString(),
-                            style = TownTheme.typography.navLabel.tabular().copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 10.5.sp,
-                            ),
-                            color = colors.onPrimary,
-                        )
+                    if (urgent) {
+                        BotNeedsYouPill(count = room.unreadMessageCount.coerceAtMost(99).toInt())
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.ink)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = room.unreadMessageCount.coerceAtMost(99).toString(),
+                                style = TownTheme.typography.navLabel.tabular().copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 10.5.sp,
+                                ),
+                                color = colors.onPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -1260,6 +1272,7 @@ internal fun PendingRequestRow(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val decoded = remember(decision.card) { decision.card.decodeTyped() }
     val resolvedTitle = decisionCardDisplayTitle(decoded)
     val presentation = remember(decoded, decision.roomName, resolvedTitle) {
@@ -1269,52 +1282,117 @@ internal fun PendingRequestRow(
             resolvedTitle = resolvedTitle,
         )
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val cardBg = rememberRowPressBackground(interactionSource, baseColor = colors.surface)
     val shape = TownTheme.shapes.card
-    val bg = colors.attentionSurface
-    val title = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) presentation.primarySummary
-        else resolvedTitle.ifBlank { presentation.primarySummary }
-    BoxWithConstraints(
-        modifier.padding(horizontal = 15.dp, vertical = 5.dp).fillMaxWidth()
-            .clip(shape).background(bg)
-            .border(0.5.dp, if (presentation.isDanger) colors.danger else colors.borderHairline, shape)
-            .clickable(role = Role.Button, onClick = onClick).padding(15.dp),
-    ) {
-        val stacked = maxWidth < 284.dp || LocalDensity.current.fontScale > 1.18f
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                TownAgentAvatar(
-                    resolved = actorAvatars[decision.card.requester.id],
-                    fallbackSeed = decision.card.requester.id.ifBlank { decision.roomId },
-                    contentDescription = null,
-                    size = if (stacked) 46.dp else 60.dp,
-                    cutoutColor = bg,
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(title, style = TownTheme.typography.subScreenTitle, color = colors.ink,
-                        maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    Text(listOf(presentation.requesterName, decision.roomName).filter { it.isNotBlank() }
-                        .distinct().joinToString(" · "), style = TownTheme.typography.meta, color = colors.inkSecondary,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (!stacked) ReviewLabel(Modifier.padding(top = 4.dp))
-                }
-                TownIcon(R.drawable.ic_town_alert, stringResource(R.string.graphite_needs), 17.dp,
-                    if (presentation.isDanger) colors.danger else colors.warn, Modifier.align(Alignment.Top))
-            }
-            if (stacked) ReviewLabel(Modifier.fillMaxWidth())
-        }
+    val borderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
+    val borderColor = if (presentation.isDanger) colors.danger.copy(alpha = 0.42f) else colors.borderHairline
+    val title = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
+        presentation.primarySummary
+    } else {
+        resolvedTitle.ifBlank { presentation.primarySummary }
     }
-}
+    val contextMeta = listOf(presentation.requesterName, decision.roomName)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .joinToString(" · ")
+    val timestamp = formatCompactTimestamp(decision.createdAt)
+    val statusLabel = stringResource(R.string.decisions_status_pending)
 
-@Composable
-private fun ReviewLabel(modifier: Modifier) {
-    val colors = TownTheme.colors
     Row(
-        modifier.background(colors.ink, TownTheme.shapes.pill).padding(horizontal = 16.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+        modifier = modifier
+            .padding(horizontal = 16.dp, vertical = 5.dp)
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .clip(shape)
+            .background(cardBg)
+            .border(borderWidth, borderColor, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics?.tick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(stringResource(R.string.graphite_review), style = TownTheme.typography.button,
-            color = colors.onPrimary, modifier = Modifier.weight(1f, fill = false))
-        TownIcon(R.drawable.ic_town_chevron_right, null, 14.dp, colors.onPrimary)
+        TownAgentAvatar(
+            resolved = actorAvatars[decision.card.requester.id],
+            fallbackSeed = decision.card.requester.id.ifBlank { decision.roomId },
+            contentDescription = null,
+            size = TownTheme.spacing.rowIconWell,
+            cornerRadius = 11.dp,
+            cutoutColor = cardBg,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (timestamp.isNotBlank()) {
+                    Text(
+                        text = timestamp,
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (contextMeta.isNotBlank()) {
+                Text(
+                    text = contextMeta,
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TownBadge(
+                    label = statusLabel,
+                    dotColor = if (presentation.isDanger) colors.dangerDot else colors.needsYouInk,
+                    backgroundColor = if (presentation.isDanger) colors.dangerSoft else colors.needsYouBg,
+                    textColor = if (presentation.isDanger) colors.danger else colors.needsYouInk,
+                    borderColor = if (presentation.isDanger) colors.danger.copy(alpha = 0.28f) else colors.needsYouBorder,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.graphite_review),
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                    )
+                    TownIcon(
+                        resId = R.drawable.ic_town_chevron_right,
+                        contentDescription = null,
+                        size = 13.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+            }
+        }
     }
 }

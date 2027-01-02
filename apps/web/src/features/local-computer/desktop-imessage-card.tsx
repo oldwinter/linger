@@ -27,12 +27,12 @@ import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import {
-  useDesktopIMessage,
-  type DesktopIMessage,
-  type DesktopIMessageError,
-  type DesktopIMessageStatus,
+import type {
+  DesktopIMessage,
+  DesktopIMessageError,
+  DesktopIMessageStatus,
 } from "./desktop-imessage";
+import { useDesktopIMessage } from "./desktop-imessage-hook";
 import { desktopIMessageMessages } from "./desktop-imessage.messages";
 
 const m = desktopIMessageMessages;

@@ -9,6 +9,7 @@ import type {
   TeamHubMessage,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 export interface LocalModelMetricsTarget {
   readonly computerId: string;
@@ -51,7 +52,9 @@ export function createLocalModelMetricsResolver({
   if (currentActorId) {
     for (const agent of agents ?? []) {
       if (
-        agent.created_by.id !== currentActorId ||
+        !agent ||
+        agent.created_by?.id !== currentActorId ||
+        !agent.actor?.id ||
         agent.actor.id === currentActorId
       )
         continue;
@@ -64,7 +67,9 @@ export function createLocalModelMetricsResolver({
     message: TeamHubMessage,
     context: LocalModelMetricsMessageContext = {},
   ) => {
-    const target = targets.get(message.author.id);
+    const target = message?.author?.id
+      ? targets.get(message.author.id)
+      : undefined;
     if (
       !target ||
       message.author.kind !== "agent" ||
@@ -90,22 +95,26 @@ function localModelTarget(
   agent: TeamHubTenantAgent,
   computers: readonly TeamHubLocalComputerPage["items"][number][] | undefined,
 ): LocalModelMetricsTarget | undefined {
-  const placement = agent.runtime.placement;
-  if (
-    placement?.type !== "local" ||
-    placement.runtime_type !== "pi" ||
-    !placement.computer_id
-  ) {
+  const runtime = isPlainRecord(agent.runtime) ? agent.runtime : undefined;
+  const placement = isPlainRecord(runtime?.placement)
+    ? runtime.placement
+    : undefined;
+  const computerId =
+    placement?.type === "local" && placement.runtime_type === "pi"
+      ? safeString(placement.computer_id)
+      : "";
+  if (!computerId) {
     return undefined;
   }
 
-  const configuredModel = agent.runtime.model;
+  const configuredModel =
+    typeof runtime?.model === "string" ? runtime.model : undefined;
   const directSource = managedPiModelSource(configuredModel);
   if (directSource === "byok") return undefined;
 
   const runtimeModels = computers
-    ?.find((item) => item.computer_id === placement.computer_id)
-    ?.runtimes.find((item) => item.type === "pi")?.models;
+    ?.find((item) => item?.computer_id === computerId)
+    ?.runtimes?.find((item) => item?.type === "pi")?.models;
   const matched = configuredModel
     ? findRuntimeModelMatch(runtimeModels, "pi", configuredModel)
     : undefined;
@@ -116,11 +125,17 @@ function localModelTarget(
     return undefined;
   }
 
+  const agentId = safeString(agent.agent_management_id);
+  const agentActorId = safeString(agent.actor?.id);
+  if (!agentId || !agentActorId) {
+    return undefined;
+  }
+
   return {
-    computerId: placement.computer_id,
-    agentId: agent.agent_management_id,
-    agentActorId: agent.actor.id,
-    agentName: agent.actor.display_name,
+    computerId,
+    agentId,
+    agentActorId,
+    agentName: safeString(agent.actor?.display_name),
     modelId: effectiveModelId,
     modelLabel: matched?.label,
   };

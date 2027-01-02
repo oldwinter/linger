@@ -22,6 +22,7 @@ import {
   runtimeLabels,
   type LocalComputer,
 } from "@/features/rooms/members/agent-move-target";
+import { confirmSystemModelRoutePreset } from "@/features/teamhub/teamhub-agent-client";
 import type {
   TeamHubApplySystemModelRoutePresetRequest,
   TeamHubApplySystemModelRoutePresetResponse,
@@ -412,7 +413,7 @@ export function TokenSavingPresetCard({
           }
         }
       }
-      const response = await onApplyPreset({
+      const request: TeamHubApplySystemModelRoutePresetRequest = {
         computer_id: draft.computerId,
         local_runtime_type: draft.runtimeType,
         preset: "token_saving",
@@ -426,10 +427,12 @@ export function TokenSavingPresetCard({
         ...(Object.keys(workloadEfforts).length > 0
           ? { workload_efforts: workloadEfforts }
           : {}),
-      });
-      const updatedCount = Array.isArray(response.updated_workloads)
-        ? response.updated_workloads.length
-        : 0;
+      };
+      const response = confirmSystemModelRoutePreset(
+        await onApplyPreset(request),
+        request,
+      );
+      const updatedCount = response.updated_workloads.length;
       if (updatedCount === 0) {
         setFeedback({
           text: isSimple
@@ -483,13 +486,15 @@ export function TokenSavingPresetCard({
     try {
       // Explicitly scope preset reset to the 9 background workloads so an
       // individually configured Voice & meeting notes route is never cleared.
-      const response = await onApplyPreset({
+      const request: TeamHubApplySystemModelRoutePresetRequest = {
         preset: "follow_another_me",
         workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
-      });
-      const updatedCount = Array.isArray(response.updated_workloads)
-        ? response.updated_workloads.length
-        : TOKEN_SAVING_BACKGROUND_WORKLOADS.length;
+      };
+      const response = confirmSystemModelRoutePreset(
+        await onApplyPreset(request),
+        request,
+      );
+      const updatedCount = response.updated_workloads.length;
       setFeedback({
         text: t(m.presetResetNotice, { count: updatedCount }),
       });

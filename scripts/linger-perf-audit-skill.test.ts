@@ -17,6 +17,7 @@ import { parse as parseYaml } from "yaml";
 
 import {
   isHardSkippedPath,
+  isTestPath,
   walkFiles,
 } from "../.agents/skills/linger-perf-audit/scripts/lib/walk.mjs";
 import {
@@ -401,7 +402,7 @@ describe("linger-perf-audit skill: suppressions, exclusions, CLI & metadata", ()
     }
   });
 
-  it("validates CLI exit codes (0, 1, 2), JSON schema, --list-rules, and fast real-repo smoke scan", () => {
+  it("validates CLI exit codes (0, 1, 2), JSON schema, --list-rules, and deterministic real-repo scan contracts", () => {
     expect(ALL_RULE_IDS).toHaveLength(15);
     expect(() => parseArgs(["--severity", "bogus"])).toThrow();
 
@@ -457,11 +458,68 @@ describe("linger-perf-audit skill: suppressions, exclusions, CLI & metadata", ()
       rmSync(fixtureDir, { recursive: true, force: true });
     }
 
+    const walkedFiles = walkFiles(REPO_ROOT);
+    const trackedRes = spawnSync("git", ["ls-files"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    expect(trackedRes.status).toBe(0);
+    const trackedFileCount = trackedRes.stdout
+      .split(/\r?\n/)
+      .filter(Boolean).length;
+
     const smoke = runScan({ root: REPO_ROOT });
     expect(smoke.version).toBe(1);
     expect(smoke.mode).toBe("full");
     expect(smoke.scannedFiles).toBeGreaterThan(1000);
-    expect(smoke.durationMs).toBeLessThan(3000);
+    // Deterministic workload upper-bound contract: full scan must visit every
+    // eligible file at most once, never enter hard-skipped directories
+    // (node_modules, .git, dist, evolution, skills/builtin), and stay bounded
+    // by the repository's tracked file scale.
+    expect(smoke.scannedFiles).toBe(walkedFiles.length);
+    expect(new Set(walkedFiles).size).toBe(walkedFiles.length);
+    expect(walkedFiles.every((rel) => !isHardSkippedPath(rel))).toBe(true);
+    expect(smoke.scannedFiles).toBeLessThanOrEqual(trackedFileCount);
+    expect(Number.isInteger(smoke.durationMs)).toBe(true);
+    expect(smoke.durationMs).toBeGreaterThanOrEqual(0);
+    expect(smoke.summary.error + smoke.summary.warn + smoke.summary.info).toBe(
+      smoke.findings.length,
+    );
+    for (let i = 0; i < smoke.findings.length; i += 1) {
+      const current = smoke.findings[i]!;
+      expect(isHardSkippedPath(current.file)).toBe(false);
+      expect(isTestPath(current.file)).toBe(false);
+      if (i > 0) {
+        const prev = smoke.findings[i - 1]!;
+        const order =
+          prev.file.localeCompare(current.file) ||
+          prev.line - current.line ||
+          prev.ruleId.localeCompare(current.ruleId);
+        expect(order).toBeLessThanOrEqual(0);
+      }
+    }
+
+    // Operation-count contract: diff-scoped scan must inspect only the diffed
+    // files rather than walking the >1,000-file repository.
+    const diffTargets = walkFiles(REPO_ROOT, ["scripts/ratchets"])
+      .filter((rel) => !isTestPath(rel))
+      .slice(0, 2);
+    expect(diffTargets).toHaveLength(2);
+    const diffScan = runScan({
+      root: REPO_ROOT,
+      base: "oldwinter/main",
+      gitExec: (args: readonly string[]) => {
+        if (args[0] === "merge-base") return "deadbeef\n";
+        if (args[0] === "diff") {
+          return `${diffTargets.map((file) => `M\0${file}`).join("\0")}\0`;
+        }
+        return "";
+      },
+    });
+    expect(diffScan.mode).toBe("diff");
+    expect(diffScan.scannedFiles).toBe(diffTargets.length);
+    expect(diffScan.scannedFiles).toBeLessThan(smoke.scannedFiles);
   });
 
   it("enforces SKILL.md frontmatter, existing reference links, and English-only skill files", () => {

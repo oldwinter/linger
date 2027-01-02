@@ -454,50 +454,29 @@
   margin-left: auto;
 }
 
-/* The "Agent card": the Another Me card is soft paper that tilts toward
-   the pointer under a glow of the Agent's own colour. The open card fills
-   with that colour and its avatar grows to the card's full height. */
+/* The "Agent card": the Another Me card sits physically still with a calm
+   micro surface hover transition. The open card fills with the Agent's colour
+   and its avatar grows to the card's full height. */
 .another-me-card {
-  --am-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --am-ease: var(--app-out-quint, cubic-bezier(0.22, 1, 0.36, 1));
   position: relative;
   overflow: hidden;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 12px;
   background-color: var(--app-surface);
-  box-shadow: var(--town-shadow-outline);
-  transform: perspective(700px) rotateX(var(--am-tilt-x, 0deg))
-    rotateY(var(--am-tilt-y, 0deg));
   transition:
-    background-color 0.45s var(--am-ease),
-    border-color 0.45s var(--am-ease),
-    box-shadow 0.45s var(--am-ease),
-    transform 0.25s cubic-bezier(0.2, 0.65, 0.2, 1);
+    background-color var(--app-duration-micro, 120ms) var(--am-ease),
+    border-color var(--app-duration-micro, 120ms) var(--am-ease);
 }
 
-.another-me-card::before {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: radial-gradient(
-    150px circle at var(--am-glow-x, -200px) var(--am-glow-y, -200px),
-    color-mix(in srgb, var(--am-brand) 7.5%, transparent) 0%,
-    color-mix(in srgb, var(--am-brand) 2.5%, transparent) 45%,
-    transparent 70%
-  );
-  content: "";
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.35s ease;
-}
-
-.another-me-card:hover::before {
-  opacity: 1;
+.another-me-card:hover:not([data-active="true"]) {
+  border-color: var(--app-border-strong);
+  background-color: var(--app-hover);
 }
 
 .another-me-card[data-active="true"] {
   border-color: transparent;
   background-color: var(--am-brand);
-  box-shadow: none;
 }
 
 :root[data-theme="dark"] .another-me-card[data-active="true"] {
@@ -511,20 +490,16 @@
   );
 }
 
-.another-me-card[data-active="true"]::before {
-  opacity: 0;
-}
-
 .app-secondary-navigation .another-me-card-link {
   position: relative;
-  min-height: 68px;
+  min-height: 64px;
   align-items: center;
   gap: 10px;
   padding: 10px 8px;
   border-radius: inherit;
   transition:
-    padding 0.45s var(--am-ease),
-    gap 0.45s var(--am-ease);
+    padding var(--app-duration-surface, 180ms) var(--am-ease),
+    gap var(--app-duration-surface, 180ms) var(--am-ease);
 }
 
 .another-me-card-link:focus-visible {
@@ -535,29 +510,29 @@
 .app-secondary-navigation
   .another-me-card[data-active="true"]
   .another-me-card-link {
-  gap: 14px;
+  gap: 12px;
   padding: 0 12px 0 0;
 }
 
 .another-me-card-avatar [role="img"] {
   transition:
-    width 0.45s var(--am-ease),
-    height 0.45s var(--am-ease),
-    border-radius 0.45s var(--am-ease);
+    width var(--app-duration-surface, 180ms) var(--am-ease),
+    height var(--app-duration-surface, 180ms) var(--am-ease),
+    border-radius var(--app-duration-surface, 180ms) var(--am-ease);
 }
 
 .another-me-card[data-active="true"] .another-me-card-avatar [role="img"],
 .another-me-card[data-active="true"]
   .another-me-card-avatar
   .agent-avatar-tile {
-  width: 68px;
-  height: 68px;
+  width: 64px;
+  height: 64px;
   border-radius: 0;
 }
 
 .another-me-card-title,
 .another-me-card-sub {
-  transition: color 0.45s var(--am-ease);
+  transition: color var(--app-duration-micro, 120ms) var(--am-ease);
 }
 
 .another-me-card[data-active="true"] .another-me-card-title {
@@ -565,19 +540,13 @@
 }
 
 .another-me-card[data-active="true"] .another-me-card-sub,
-.another-me-card[data-active="true"] .another-me-card-shadow-line,
 .another-me-card[data-active="true"] .row-reveal-hide .text-app-muted {
   color: var(--am-text);
   opacity: var(--am-sub-opacity);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .another-me-card {
-    transform: none;
-  }
-
   .another-me-card,
-  .another-me-card::before,
   .app-secondary-navigation .another-me-card-link,
   .another-me-card-avatar [role="img"],
   .another-me-card-title,
@@ -3955,6 +3924,11 @@ button.question-choice:focus-visible {
   }
 }
 
+:root[data-power-saving="on"] .another-me-intro-avatar,
+:root[data-power-saving="on"] .another-me-intro-text {
+  animation: none;
+}
+
 .room-composer-dock {
   padding-bottom: max(12px, env(safe-area-inset-bottom));
   background: var(--app-work-surface);
@@ -5124,4 +5098,194 @@ button.question-choice:focus-visible {
     animation: none;
     opacity: 0.45;
   }
+}
+
+/* ==========================================================================
+   LingerX Package C: 1:1 reading flow and unified activity timeline rail.
+   Group and own bubbles keep the reserved side action lane above, so hover
+   actions never cover text, avatars, or adjacent Messages.
+   ========================================================================== */
+
+.room-message-card[data-reading-mode="direct-borderless"] {
+  display: block;
+  padding: 10px 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start]
+  > .room-message-avatar {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 0;
+  width: 24px;
+  height: 24px;
+  padding-top: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  > .room-message-avatar
+  :is(button, [role="img"], img, svg) {
+  width: 24px;
+  height: 24px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="false"]
+  > .room-message-avatar {
+  display: none;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  > .room-message-content,
+.room-message-card[data-reading-mode="direct-borderless"]
+  :is(.room-message-body-line, .room-message-body-main) {
+  width: 100%;
+  max-width: 100%;
+  padding-inline: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"] .room-message-header {
+  min-height: 24px;
+  margin-bottom: 8px;
+  padding-inline-start: 32px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"] {
+  --room-bubble-background: transparent;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]:is(
+    :has(> .message-row-meta),
+    [data-has-reactions="true"]
+  ) {
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-row-body
+  > :not(pre):not(table):not(figure):not(.agent-status-card) {
+  max-width: 100%;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :not(.agent-status-card) {
+  max-width: min(100%, 720px);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :is(pre, table, figure, .tiptap-table-scroll-wrapper, .message-code-block) {
+  width: 100%;
+  max-width: min(100%, var(--room-readable-width, 768px));
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > table {
+  display: block;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  :is(.message-code-block, :not(pre) > code) {
+  background: var(--app-surface-soft);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  + .message-reactions {
+  margin-top: 6px;
+  padding-inline-start: 0;
+}
+
+/* Borderless replies keep actions in flow below the prose. */
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta {
+  position: static;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 6px 0 0;
+  transform: none;
+  pointer-events: auto;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta
+  > .message-row-actions {
+  padding: 0;
+  background: transparent;
+}
+
+@media (pointer: coarse) {
+  .room-message-card[data-reading-mode="direct-borderless"]
+    .room-message-bubble[data-borderless="true"]
+    > .message-row-meta
+    > .message-row-actions {
+    opacity: 0.78;
+    pointer-events: auto;
+  }
+}
+
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .room-message-card[data-reading-mode="direct-borderless"][data-group-start]
+    > .room-message-avatar {
+    top: 20px;
+  }
+
+  .room-message-card[data-reading-mode="direct-borderless"]
+    .room-message-header {
+    margin-bottom: 4px;
+  }
+}
+
+/* One continuous 1px rail threads every timeline node's 16px icon box. */
+[data-activity-group-timeline][data-unified-rail="true"] {
+  margin-left: 11.5px;
+}
+
+ul[data-unified-rail="true"] {
+  margin-left: 7.5px;
+}
+
+.reading-flow-timeline-list
+  > li:not(
+    [data-testid="activity-elapsed-bar"],
+    [data-timeline-earlier-toggle="true"]
+  ) {
+  position: relative;
+}
+
+.reading-flow-timeline-list
+  > li:not(
+    [data-testid="activity-elapsed-bar"],
+    [data-timeline-earlier-toggle="true"],
+    :last-child
+  )::before {
+  position: absolute;
+  top: 22px;
+  bottom: -14px;
+  left: 7.5px;
+  width: 1px;
+  background: var(--app-border);
+  content: "";
+  pointer-events: none;
 }

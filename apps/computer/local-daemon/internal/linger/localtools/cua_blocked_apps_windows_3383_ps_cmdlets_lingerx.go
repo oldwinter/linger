@@ -628,7 +628,7 @@ func isStdinExecutingCommand(argv []string) bool {
 		return isPosixPerlStdinExec(cur[1:])
 	case "awk", "gawk", "mawk", "nawk":
 		return isPosixAwkStdinProgram(cur[1:])
-	case "sed":
+	case "sed", "gsed":
 		return isPosixSedStdinScript(cur[1:])
 	case "python", "python2", "python3", "py", "pythonw", "node", "nodejs", "ruby", "php":
 		return isPosixGeneralInterpStdinExec(base, cur[1:])
@@ -647,6 +647,9 @@ func isStdinExecutingCommand(argv []string) bool {
 	case "ed":
 		return isPosixEdStdinExec(cur[1:])
 	default:
+		if isPosixVimToolBase(base) {
+			return isPosixVimStdinExec(base, cur[1:])
+		}
 		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 			return isPosixGeneralInterpStdinExec(base, cur[1:])
 		}

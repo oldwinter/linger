@@ -585,6 +585,8 @@ jobs:
             src/main/companion \
             src/main/mobile-companion.test.ts
       - name: Run Desktop typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm --filter @linger/desktop typecheck
 
   companion-cross-stack-e2e:

@@ -229,6 +229,12 @@ func streamInspectGitConfigScopeKeysWithPolicy(
 }
 
 func isBlockedRepoGitConfigKey(lowerName string) bool {
+	if lowerName == "extensions.submodulepathconfig" {
+		return true
+	}
+	if subkey, ok := strings.CutPrefix(lowerName, "extensions."); ok {
+		return !isAllowedRepoGitExtensionKey(subkey)
+	}
 	if strings.HasPrefix(lowerName, "include.") ||
 		strings.HasPrefix(lowerName, "includeif.") ||
 		strings.HasPrefix(lowerName, "filter.") ||
@@ -271,7 +277,6 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	// rename-limit/submodule keys remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
-		"extensions.submodulepathconfig",
 		"core.gitproxy",
 		"core.alternaterefscommand",
 		"core.alternaterefsprefixes",
@@ -319,6 +324,21 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 		"http.sslcainfo",
 		"http.sslcert",
 		"http.sslkey":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedRepoGitExtensionKey(subkey string) bool {
+	switch subkey {
+	case "objectformat",
+		"refstorage",
+		"worktreeconfig",
+		"relativeworktrees",
+		"preciousobjects",
+		"noop",
+		"noop-v1":
 		return true
 	default:
 		return false

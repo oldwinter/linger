@@ -8,7 +8,7 @@ name: Agent verification
 # runs (see docs/agent-verification.md).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
     types: [checks_requested]
   push:
@@ -25,6 +25,7 @@ concurrency:
 jobs:
   classify-and-quick:
     name: verify (classify & quick)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     outputs:
@@ -69,10 +70,17 @@ jobs:
           SKIP_REASON: ${{ steps.classify.outputs.reason }}
         run: |
           echo "Agent verification fast-track skip: $SKIP_REASON"
+      - name: Hand off to full verification
+        if: steps.classify.outputs.mode == 'full'
+        shell: bash
+        env:
+          FULL_REASON: ${{ steps.classify.outputs.reason }}
+        run: |
+          echo "Agent verification mode=full; handing off directly to verify-full without duplicate quick run: $FULL_REASON"
       - uses: ./.github/actions/setup
-        if: steps.classify.outputs.mode != 'skip'
+        if: steps.classify.outputs.mode == 'quick'
       - name: Install the e2e web engine browser
-        if: steps.classify.outputs.mode != 'skip'
+        if: steps.classify.outputs.mode == 'quick'
         shell: bash
         run: |
           set -euo pipefail
@@ -115,7 +123,7 @@ jobs:
           fi
           install_browser
       - name: Quick checks
-        if: steps.classify.outputs.mode != 'skip'
+        if: steps.classify.outputs.mode == 'quick'
         shell: bash
         run: |
           set -euo pipefail
@@ -125,7 +133,7 @@ jobs:
           esac
           pnpm verify:quick
       - name: Require complete quick evidence
-        if: always() && steps.classify.outputs.mode != 'skip'
+        if: always() && steps.classify.outputs.mode == 'quick'
         run: |
           node --input-type=module <<'JS'
           import { globSync, readFileSync } from "node:fs";
@@ -148,7 +156,7 @@ jobs:
           }
           JS
       - uses: actions/upload-artifact@v7
-        if: always() && steps.classify.outputs.mode != 'skip'
+        if: always() && steps.classify.outputs.mode == 'quick'
         with:
           name: agent-verification-quick-${{ github.run_attempt }}
           path: |
@@ -163,7 +171,7 @@ jobs:
   verify-full:
     name: verify (full)
     needs: classify-and-quick
-    if: needs.classify-and-quick.outputs.mode != 'skip' && needs.classify-and-quick.outputs.mode != 'quick'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && needs.classify-and-quick.outputs.mode != 'skip' && needs.classify-and-quick.outputs.mode != 'quick'
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -319,7 +327,7 @@ jobs:
   # other than an explicit `skip` or `quick`.
   verify:
     needs: [classify-and-quick, verify-full]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

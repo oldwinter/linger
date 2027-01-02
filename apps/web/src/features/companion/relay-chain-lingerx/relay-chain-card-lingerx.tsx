@@ -6,8 +6,8 @@ import {
   RefreshIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useId, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -16,27 +16,33 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { invalidateCompanionQueries } from "../companion-queries";
 import {
   CompanionCard,
   CompanionSegmentedTabs,
   CompanionWarningCallout,
 } from "../companion-ui";
 import {
+  deviceAuditQueryKey,
+  getDeviceAuditDesktopBridge,
+  type PairedDeviceLite,
+} from "../device-audit-lingerx/device-audit-bridge";
+import {
+  RelayImpactWarningBanner,
+  useRelayImpactConfirm,
+} from "../device-audit-lingerx/relay-impact-warning-lingerx";
+import {
   formatColonFingerprint,
   getRelayChainDesktopBridge,
   isBareIpRelayInput,
   isValidRelayCertPinInput,
   validateRelayUrlInput,
-  type RelayChainAddInput,
   type RelayChainEntryView,
   type RelayChainFailureCode,
   type RelayChainResult,
-  type RelayChainSelectionPolicy,
-  type RelayChainUpdateEndpointInput,
 } from "./relay-chain-bridge";
 import { relayChainLingerxMessages as m } from "./relay-chain.messages";
 import { RelayChainUpdateDialog } from "./relay-chain-update-dialog";
+import { useRelayChainMutations } from "./use-relay-chain-mutations";
 
 function renderColonFingerprint(canonicalHex: string) {
   const formatted = formatColonFingerprint(canonicalHex);
@@ -57,16 +63,20 @@ function renderColonFingerprint(canonicalHex: string) {
 export function RelayChainCard({
   airGapped,
   localClient,
+  pairedDevices = [],
   tenantId,
 }: {
   readonly airGapped: boolean;
   readonly localClient: boolean;
+  readonly pairedDevices?: readonly PairedDeviceLite[];
   readonly tenantId: string;
 }) {
   const t = useT();
   const queryClient = useQueryClient();
   const bridge = localClient ? getRelayChainDesktopBridge() : undefined;
+  const auditBridge = localClient ? getDeviceAuditDesktopBridge() : undefined;
   const queryKey = ["teamhub", tenantId, "relay-chain-lingerx"] as const;
+  const auditKey = deviceAuditQueryKey(tenantId);
 
   const urlInputId = useId();
   const labelInputId = useId();
@@ -79,7 +89,6 @@ export function RelayChainCard({
   const [draftToken, setDraftToken] = useState("");
   const [problem, setProblem] = useState<RelayChainFailureCode>();
   const [notice, setNotice] = useState<string>();
-  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
     readonly entry: RelayChainEntryView;
     readonly prefillPin?: string;
@@ -99,151 +108,46 @@ export function RelayChainCard({
     bridge && chainQuery.data?.ok ? chainQuery.data.snapshot : undefined;
   const loading = Boolean(bridge && chainQuery.isPending);
 
-  const [prevAirGapped, setPrevAirGapped] = useState(airGapped);
-  if (prevAirGapped !== airGapped) {
-    setPrevAirGapped(airGapped);
-    if (airGapped) {
-      setConfirmRemoveId(null);
-    }
-  }
-
-  const relayIdsKey = snapshot?.relays.map((item) => item.id).join("\0") ?? "";
-  const [prevRelayIdsKey, setPrevRelayIdsKey] = useState(relayIdsKey);
-  if (prevRelayIdsKey !== relayIdsKey) {
-    setPrevRelayIdsKey(relayIdsKey);
-    setConfirmRemoveId(null);
-  }
-
-  function applyResult(
-    result: RelayChainResult,
-    options?: {
-      readonly clearForm?: boolean;
-      readonly successNotice?: string;
-      readonly closeDialog?: boolean;
-    },
-  ) {
-    if (!result.ok) {
-      if (options?.closeDialog) {
-        setDialogError(result.reason);
-      } else {
-        setNotice(undefined);
-        setProblem(result.reason);
-      }
-      setConfirmRemoveId(null);
-      void chainQuery.refetch();
-      return;
-    }
-    queryClient.setQueryData(queryKey, result);
-    void invalidateCompanionQueries(queryClient, tenantId);
-    setProblem(undefined);
-    setDialogError(undefined);
-    setConfirmRemoveId(null);
-    if (options?.clearForm) {
+  const clearPendingConfirmRef = useRef<() => void>(() => {});
+  const mutations = useRelayChainMutations({
+    airGapped,
+    auditKey,
+    bridge,
+    clearPendingConfirm: () => clearPendingConfirmRef.current(),
+    onClearForm: () => {
       setDraftUrl("");
       setDraftLabel("");
       setDraftPin("");
       setDraftToken("");
-    }
-    if (options?.closeDialog) {
-      setEditing(null);
-    }
-    setNotice(options?.successNotice);
-  }
-
-  const addMutation = useMutation({
-    mutationFn: async (input: RelayChainAddInput) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.add(input);
     },
-    onSuccess: (res) => applyResult(res, { clearForm: true }),
-    onError: () => {
-      setNotice(undefined);
-      setProblem("unavailable");
-    },
+    onCloseDialog: () => setEditing(null),
+    onDialogError: setDialogError,
+    onNotice: setNotice,
+    onProblem: setProblem,
+    queryClient,
+    queryKey,
+    refetchChain: () => chainQuery.refetch(),
+    snapshot,
+    tenantId,
+    updateSuccessNotice: t(m.updateSuccessNotice),
   });
+  const { busy } = mutations;
 
-  const removeMutation = useMutation({
-    mutationFn: async (id: string) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.remove({ id });
-    },
-    onSuccess: (res) => applyResult(res),
-    onError: () => {
-      setNotice(undefined);
-      setProblem("unavailable");
-    },
-    onSettled: () => setConfirmRemoveId(null),
+  const { clearPendingConfirm, pendingConfirm, requestImpactConfirm } =
+    useRelayImpactConfirm({
+      airGapped,
+      auditBridge,
+      auditKey,
+      onDisableImmediate: (relayId) =>
+        mutations.triggerToggle({ id: relayId, enabled: false }),
+      pairedDevices,
+      queryClient,
+      relays: snapshot?.relays ?? [],
+    });
+
+  useEffect(() => {
+    clearPendingConfirmRef.current = clearPendingConfirm;
   });
-
-  const toggleMutation = useMutation({
-    mutationFn: async (input: {
-      readonly id: string;
-      readonly enabled: boolean;
-    }) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.setEnabled(input);
-    },
-    onSuccess: (res) => applyResult(res),
-    onError: () => {
-      setNotice(undefined);
-      setProblem("unavailable");
-    },
-  });
-
-  const reorderMutation = useMutation({
-    mutationFn: async (ids: readonly string[]) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.reorder({ ids });
-    },
-    onSuccess: (res) => applyResult(res),
-    onError: () => {
-      setNotice(undefined);
-      setProblem("unavailable");
-    },
-  });
-
-  const policyMutation = useMutation({
-    mutationFn: async (policy: RelayChainSelectionPolicy) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.setPolicy({ policy });
-    },
-    onSuccess: (res) => applyResult(res),
-    onError: () => {
-      setNotice(undefined);
-      setProblem("unavailable");
-    },
-  });
-
-  const updateEndpointMutation = useMutation({
-    mutationFn: async (input: RelayChainUpdateEndpointInput) => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.updateEndpoint(input);
-    },
-    onSuccess: (res) =>
-      applyResult(res, {
-        closeDialog: true,
-        successNotice: t(m.updateSuccessNotice),
-      }),
-    onError: () => setDialogError("unavailable"),
-  });
-
-  const probeMutation = useMutation({
-    mutationFn: async () => {
-      if (!bridge) throw new Error("Host unavailable");
-      return bridge.probe();
-    },
-    onSuccess: (res) => applyResult(res),
-    onError: () => setProblem("unavailable"),
-  });
-
-  const busy =
-    !snapshot ||
-    addMutation.isPending ||
-    removeMutation.isPending ||
-    toggleMutation.isPending ||
-    reorderMutation.isPending ||
-    policyMutation.isPending ||
-    updateEndpointMutation.isPending;
 
   const failure =
     problem ??
@@ -315,7 +219,7 @@ export function RelayChainCard({
   }
 
   function handleMove(index: number, delta: -1 | 1) {
-    if (!snapshot || busy || airGapped) return;
+    if (!snapshot || busy || airGapped || mutations.isMutationLocked()) return;
     const nextIndex = index + delta;
     if (nextIndex < 0 || nextIndex >= snapshot.relays.length) return;
     const ids = snapshot.relays.map((item) => item.id);
@@ -324,14 +228,15 @@ export function RelayChainCard({
     if (!current || !swapped) return;
     ids[index] = swapped;
     ids[nextIndex] = current;
-    setConfirmRemoveId(null);
-    setNotice(undefined);
-    reorderMutation.mutate(ids);
+    mutations.triggerReorder(ids, () => {
+      clearPendingConfirm();
+      setNotice(undefined);
+    });
   }
 
   function handleAdd(event: React.FormEvent) {
     event.preventDefault();
-    if (!snapshot || busy || airGapped) return;
+    if (!snapshot || busy || airGapped || mutations.isMutationLocked()) return;
     if (atStoredCap) {
       setProblem("relay_limit_exceeded");
       return;
@@ -344,16 +249,20 @@ export function RelayChainCard({
       setProblem("relay_pin_invalid");
       return;
     }
-    setConfirmRemoveId(null);
-    setProblem(undefined);
-    setNotice(undefined);
-    addMutation.mutate({
-      url: draftUrl.trim(),
-      ...(draftLabel.trim() ? { label: draftLabel.trim() } : {}),
-      enabled: !atEnabledCap,
-      ...(draftPin.trim() ? { certPinSha256: draftPin.trim() } : {}),
-      ...(draftToken.trim() ? { authToken: draftToken.trim() } : {}),
-    });
+    mutations.triggerAdd(
+      {
+        url: draftUrl.trim(),
+        ...(draftLabel.trim() ? { label: draftLabel.trim() } : {}),
+        enabled: !atEnabledCap,
+        ...(draftPin.trim() ? { certPinSha256: draftPin.trim() } : {}),
+        ...(draftToken.trim() ? { authToken: draftToken.trim() } : {}),
+      },
+      () => {
+        clearPendingConfirm();
+        setProblem(undefined);
+        setNotice(undefined);
+      },
+    );
   }
 
   return (
@@ -372,23 +281,17 @@ export function RelayChainCard({
             <Button
               disabled={
                 airGapped ||
-                probeMutation.isPending ||
+                mutations.probePending ||
                 snapshot.enabledCount === 0
               }
-              loading={probeMutation.isPending}
-              onClick={() => {
-                setConfirmRemoveId(null);
-                setNotice(undefined);
-                probeMutation.mutate();
-              }}
+              loading={mutations.probePending}
+              onClick={mutations.triggerProbe}
               size="compact"
               tone="secondary"
             >
               <Icon icon={RefreshIcon} size={14} />
               <span>
-                {probeMutation.isPending
-                  ? t(m.probingAction)
-                  : t(m.probeAction)}
+                {mutations.probePending ? t(m.probingAction) : t(m.probeAction)}
               </span>
             </Button>
           ) : null}
@@ -438,11 +341,12 @@ export function RelayChainCard({
                 { id: "priority", label: t(m.policyPriority) },
                 { id: "auto_best_latency", label: t(m.policyAutoLatency) },
               ]}
-              onChange={(nextPolicy) => {
-                setConfirmRemoveId(null);
-                setNotice(undefined);
-                policyMutation.mutate(nextPolicy);
-              }}
+              onChange={(nextPolicy) =>
+                mutations.triggerPolicy(nextPolicy, () => {
+                  clearPendingConfirm();
+                  setNotice(undefined);
+                })
+              }
               value={snapshot.selectionPolicy}
             />
           </div>
@@ -462,7 +366,13 @@ export function RelayChainCard({
                 const disableEnable =
                   busy || airGapped || (!entry.enabled && atEnabledCap);
                 const confirmingRemove =
-                  !airGapped && confirmRemoveId === entry.id;
+                  !airGapped &&
+                  pendingConfirm?.id === entry.id &&
+                  pendingConfirm.action === "remove";
+                const rowPendingConfirm =
+                  !airGapped && pendingConfirm?.id === entry.id
+                    ? pendingConfirm
+                    : null;
                 return (
                   <li
                     className={cn(
@@ -542,7 +452,7 @@ export function RelayChainCard({
                             <Button
                               disabled={busy || airGapped}
                               onClick={() => {
-                                setConfirmRemoveId(null);
+                                clearPendingConfirm();
                                 setDialogError(undefined);
                                 setEditing({
                                   entry,
@@ -592,14 +502,22 @@ export function RelayChainCard({
                           })}
                           checked={entry.enabled}
                           className="agent-connector-switch mx-1 shrink-0"
+                          data-voice-risk="never"
                           disabled={disableEnable}
                           onChange={(e) => {
-                            setConfirmRemoveId(null);
-                            setNotice(undefined);
-                            toggleMutation.mutate({
-                              id: entry.id,
-                              enabled: e.target.checked,
-                            });
+                            if (mutations.isMutationLocked()) return;
+                            if (e.target.checked) {
+                              mutations.triggerToggle(
+                                { id: entry.id, enabled: true },
+                                () => {
+                                  setNotice(undefined);
+                                  clearPendingConfirm();
+                                },
+                              );
+                            } else {
+                              setNotice(undefined);
+                              requestImpactConfirm(entry, "disable");
+                            }
                           }}
                           role="switch"
                           type="checkbox"
@@ -608,7 +526,7 @@ export function RelayChainCard({
                           aria-label={`${t(m.updateAction)} ${entry.label}`}
                           disabled={busy || airGapped}
                           onClick={() => {
-                            setConfirmRemoveId(null);
+                            clearPendingConfirm();
                             setDialogError(undefined);
                             setEditing({ entry });
                           }}
@@ -628,11 +546,14 @@ export function RelayChainCard({
                             confirmingRemove ? undefined : "never"
                           }
                           disabled={busy || airGapped}
-                          onClick={() =>
-                            setConfirmRemoveId(
-                              confirmingRemove ? null : entry.id,
-                            )
-                          }
+                          onClick={() => {
+                            if (mutations.isMutationLocked()) return;
+                            if (confirmingRemove) {
+                              clearPendingConfirm();
+                            } else {
+                              requestImpactConfirm(entry, "remove");
+                            }
+                          }}
                           size="compact"
                           tone="ghost"
                         >
@@ -647,11 +568,12 @@ export function RelayChainCard({
                             aria-label={`${t(m.confirmRemoveAction)} ${entry.label}`}
                             data-voice-risk="never"
                             disabled={busy || airGapped}
-                            loading={removeMutation.isPending}
-                            onClick={() => {
-                              setNotice(undefined);
-                              removeMutation.mutate(entry.id);
-                            }}
+                            loading={mutations.removePending}
+                            onClick={() =>
+                              mutations.triggerRemove(entry.id, () =>
+                                setNotice(undefined),
+                              )
+                            }
                             size="compact"
                             tone="danger"
                           >
@@ -660,6 +582,27 @@ export function RelayChainCard({
                         ) : null}
                       </div>
                     </div>
+                    {rowPendingConfirm ? (
+                      <RelayImpactWarningBanner
+                        action={rowPendingConfirm.action}
+                        airGapped={airGapped}
+                        busy={busy}
+                        impact={rowPendingConfirm.impact}
+                        loadingImpact={rowPendingConfirm.loadingImpact}
+                        onCancel={clearPendingConfirm}
+                        onConfirmDisable={() =>
+                          mutations.triggerToggle(
+                            { id: entry.id, enabled: false },
+                            () => setNotice(undefined),
+                          )
+                        }
+                        previewUnavailable={
+                          rowPendingConfirm.previewUnavailable
+                        }
+                        relayLabel={entry.label}
+                        submittingDisable={mutations.togglePending}
+                      />
+                    ) : null}
                   </li>
                 );
               })}
@@ -790,7 +733,7 @@ export function RelayChainCard({
                   <Button
                     data-voice-risk="never"
                     disabled={busy || airGapped || !draftUrl.trim()}
-                    loading={addMutation.isPending}
+                    loading={mutations.addPending}
                     tone="primary"
                     type="submit"
                   >
@@ -816,11 +759,12 @@ export function RelayChainCard({
           entry={editing.entry}
           initialPin={editing.prefillPin}
           onClose={() => {
+            if (mutations.isMutationLocked()) return;
             setDialogError(undefined);
             setEditing(null);
           }}
-          onSubmit={(input) => updateEndpointMutation.mutate(input)}
-          pending={updateEndpointMutation.isPending}
+          onSubmit={mutations.triggerUpdateEndpoint}
+          pending={mutations.updatePending}
           serverError={dialogError}
         />
       ) : null}

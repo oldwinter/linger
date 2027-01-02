@@ -111,7 +111,8 @@ export interface ResolvedPromptCacheState {
 }
 
 export function normalizePricingModelId(rawModel: string | undefined): string {
-  let trimmed = (rawModel ?? "").trim().toLowerCase();
+  let trimmed =
+    typeof rawModel === "string" ? rawModel.trim().toLowerCase() : "";
   if (!trimmed) return "";
   const slashIdx = trimmed.lastIndexOf("/");
   if (slashIdx >= 0 && slashIdx + 1 < trimmed.length) {
@@ -133,7 +134,7 @@ export function isLocalPromptCacheModel(
   runtimeType?: TeamHubLocalRuntimeType,
 ): boolean {
   if (isLocal) return true;
-  const lower = (model ?? "").trim().toLowerCase();
+  const lower = typeof model === "string" ? model.trim().toLowerCase() : "";
   if (!lower) return runtimeType === "pi";
   if (lower === "pi-default" || lower === "localmodels/localmodels-agent") {
     return true;
@@ -243,7 +244,10 @@ export function resolvePromptCacheStateFromEntry(
   ) {
     return null;
   }
-  const expiresAtIso = entry.prompt_cache_expires_at?.trim() ?? "";
+  const expiresAtIso =
+    typeof entry.prompt_cache_expires_at === "string"
+      ? entry.prompt_cache_expires_at.trim()
+      : "";
   if (!expiresAtIso) return null;
   const expiresAtMs = Date.parse(expiresAtIso);
   if (!Number.isFinite(expiresAtMs)) return null;

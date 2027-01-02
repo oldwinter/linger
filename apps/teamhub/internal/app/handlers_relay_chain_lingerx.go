@@ -32,6 +32,7 @@ func (a *App) registerRelayChainControl(engine *gin.Engine) {
 	engine.GET(mobilegateway.RelayChainControlPath, a.relayChainControl)
 	engine.PUT(mobilegateway.RelayChainControlPath, a.relayChainControl)
 	engine.POST(mobilegateway.RelayChainProbePath, a.relayChainProbe)
+	a.registerDeviceAuditControl(engine)
 }
 
 func (a *App) authorizeRelayChainHostControl(c *gin.Context) bool {
@@ -105,7 +106,11 @@ func (a *App) relayChainControl(c *gin.Context) {
 		return
 	}
 
-	var status mobilegateway.RelayChainStatus
+	var (
+		status     mobilegateway.RelayChainStatus
+		auditLabel string
+		auditEvent mobilegateway.DeviceAuditEventType
+	)
 	switch req.Action {
 	case "add":
 		enabled := true
@@ -124,12 +129,20 @@ func (a *App) relayChainControl(c *gin.Context) {
 			CertPinSHA256: req.CertPinSHA256,
 		}, token)
 	case "remove":
+		auditLabel = a.mobileGateway.RelayLabelByID(req.ID)
 		status, err = a.mobileGateway.RemoveRelayChainEntry(req.ID)
+		if err == nil {
+			auditEvent = mobilegateway.DeviceAuditEventRelayRemoved
+		}
 	case "set_enabled":
 		if req.Enabled == nil {
 			err = mobilegateway.ErrRelayChainInvalid
 		} else {
+			auditLabel = a.mobileGateway.RelayLabelByID(req.ID)
 			status, err = a.mobileGateway.SetRelayChainEntryEnabled(req.ID, *req.Enabled)
+			if err == nil && !*req.Enabled {
+				auditEvent = mobilegateway.DeviceAuditEventRelayDisabled
+			}
 		}
 	case "reorder":
 		status, err = a.mobileGateway.ReorderRelayChain(req.IDs)
@@ -150,6 +163,13 @@ func (a *App) relayChainControl(c *gin.Context) {
 	if err != nil {
 		a.writeRelayChainError(c, err)
 		return
+	}
+	if auditEvent != "" {
+		a.mobileGateway.RecordDeviceAudit(mobilegateway.DeviceAuditEntry{
+			EventType:  auditEvent,
+			Outcome:    mobilegateway.DeviceAuditOutcomeOK,
+			RelayLabel: auditLabel,
+		})
 	}
 	a.syncMobileRelays(c.Request.Context())
 	c.JSON(http.StatusOK, status)

@@ -466,4 +466,124 @@ describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
       ),
     ).toBeVisible();
   });
+
+  it("rejects empty or null /test and /config responses while preserving entered token and surfacing an error alert", async () => {
+    for (const malformedBody of [null, {}]) {
+      const api = {
+        POST: vi.fn(async () => ({ data: malformedBody })),
+        PUT: vi.fn(async () => ({ data: malformedBody })),
+        PATCH: vi.fn(),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderCard(api);
+      const tokenInput = screen.getByLabelText("Bot Token");
+      fireEvent.change(tokenInput, {
+        target: { value: "123456:PRESERVE-ME-TOKEN" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(tokenInput).toHaveValue("123456:PRESERVE-ME-TOKEN");
+
+      fireEvent.submit(screen.getByTestId("telegram-token-form"));
+      await waitFor(() => expect(api.PUT).toHaveBeenCalledTimes(1));
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(tokenInput).toHaveValue("123456:PRESERVE-ME-TOKEN");
+      expect(screen.getByTestId("telegram-token-form")).toBeVisible();
+      view.unmount();
+    }
+  });
+
+  it("preserves displayed active pairing code and edit-token form when /pairing-code or /config returns empty or null", async () => {
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const binding = {
+      id: "imc_tg_preserve",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      pairing_active: true,
+      pairing_expires_at: expiresAt,
+      runtime_status: "connected",
+    };
+    const api = {
+      POST: vi
+        .fn()
+        .mockResolvedValueOnce({
+          data: {
+            binding,
+            pairing_code: "ABC123",
+            pairing_expires_at: expiresAt,
+          },
+        })
+        .mockResolvedValueOnce({ data: {} })
+        .mockResolvedValueOnce({ data: null }),
+      PUT: vi.fn(async () => ({ data: {} })),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderCard(api, binding);
+    const refreshButton = screen.getByRole("button", {
+      name: "Generate new code",
+    });
+
+    fireEvent.click(refreshButton);
+    expect(
+      await screen.findByTestId("telegram-pairing-code"),
+    ).toHaveTextContent("ABC 123");
+
+    // Empty {} response must NOT erase ABC 123 and must show an error alert.
+    fireEvent.click(refreshButton);
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.getByTestId("telegram-pairing-code")).toHaveTextContent(
+      "ABC 123",
+    );
+
+    // Null response must also preserve ABC 123 and show an error alert.
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(api.POST).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByTestId("telegram-pairing-code")).toHaveTextContent(
+      "ABC 123",
+    );
+
+    // Updating token with empty {} response must keep edit form open and preserve entered token.
+    fireEvent.click(screen.getByRole("button", { name: "Change token" }));
+    const editInput = screen.getByLabelText("Bot Token");
+    fireEvent.change(editInput, { target: { value: "999999:NEW-TOKEN" } });
+    fireEvent.submit(screen.getByTestId("telegram-token-form"));
+    await waitFor(() => expect(api.PUT).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.getByTestId("telegram-token-form")).toBeVisible();
+    expect(editInput).toHaveValue("999999:NEW-TOKEN");
+  });
+
+  it("rejects half-malformed /config responses missing binding.id on an unconfigured card without clearing the form", async () => {
+    for (const halfMalformed of [
+      { pairing_code: "ABC123" },
+      { binding: {}, pairing_code: "ABC123" },
+      { binding: { id: "   " }, pairing_code: "ABC123" },
+    ]) {
+      const api = {
+        POST: vi.fn(),
+        PUT: vi.fn(async () => ({ data: halfMalformed })),
+        PATCH: vi.fn(),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderCard(api);
+      const tokenInput = screen.getByLabelText("Bot Token");
+      fireEvent.change(tokenInput, {
+        target: { value: "123456:KEEP-TOKEN-ON-MISSING-BINDING" },
+      });
+      fireEvent.submit(screen.getByTestId("telegram-token-form"));
+      await waitFor(() => expect(api.PUT).toHaveBeenCalledTimes(1));
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(tokenInput).toHaveValue("123456:KEEP-TOKEN-ON-MISSING-BINDING");
+      expect(screen.getByTestId("telegram-token-form")).toBeVisible();
+      expect(screen.queryByTestId("telegram-pairing-code")).toBeNull();
+      view.unmount();
+    }
+  });
 });

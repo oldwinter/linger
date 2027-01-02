@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -211,6 +212,8 @@ type relayChainManager struct {
 	ledger                 *networkactivity.Ledger
 	isAirGapped            func() bool
 	isConnected            func(string) bool
+	onRelaySwitch          func(string)
+	deviceAudit            atomic.Pointer[DeviceAuditStore]
 }
 
 func newRelayChainManager(cfg Config, g *Gateway) *relayChainManager {
@@ -225,7 +228,9 @@ func newRelayChainManager(cfg Config, g *Gateway) *relayChainManager {
 		ledger:           cfg.ActivityLedger,
 		isAirGapped:      g.IsAirGapped,
 		isConnected:      g.RelayConnected,
+		onRelaySwitch:    g.recordRelaySwitchAudit,
 	}
+	m.deviceAudit.Store(newDeviceAuditStoreForChainPath(cfg.RelayChainSettingsPath))
 	m.reselectActiveLocked(m.currentTime(), false)
 	return m
 }
@@ -476,6 +481,9 @@ func (m *relayChainManager) reselectActiveLocked(now time.Time, recordEvents boo
 				rttMS = int64(rec.smoothedRTTMS + 0.5)
 			}
 			m.recordActivity(nextEntry.ID, parsed.Host, reason, "complete", reason, rttMS, nextEntry.CertPinSHA256 != "")
+			if m.onRelaySwitch != nil {
+				m.onRelaySwitch(nextEntry.Label)
+			}
 		}
 	}
 }

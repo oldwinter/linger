@@ -251,6 +251,14 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 
 func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	switch {
+	case strings.Contains(sql, "-- name: ListRoomIDsInCanonicalLockOrder "):
+		ids := slices.Clone(args[0].([]string))
+		slices.Sort(ids)
+		rows := make([][]any, 0, len(ids))
+		for _, id := range ids {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListRoomBoundDocumentIDsForLock "):
 		rows := make([][]any, 0, len(tx.boundDocs))
 		for _, id := range tx.boundDocs {

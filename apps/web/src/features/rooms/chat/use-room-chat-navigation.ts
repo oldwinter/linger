@@ -31,7 +31,7 @@ import { documentCardVersionQueryKey } from "../files/use-document-card-metadata
 import type { RoomComposerDocumentContext } from "../room-drafts";
 
 import type { MessageDocumentOption } from "./message-composer-references";
-import { patchRoomMessageThread } from "./room-projection";
+import { patchRoomMessageThread } from "./room-message-cache";
 import { requestThreadComposerFocus } from "./thread-composer-focus";
 import {
   documentQueryKey,

@@ -9,9 +9,10 @@ import {
   createInvalidPrivacyResponseError,
   isPlainObject,
   mergeUpdatedSavingsSnapshot,
-  normalizePrivacyClassifierCompareResponse,
-  normalizePrivacyPolicyState,
   normalizePrivacyRouterOverview,
+  parseStrictPrivacyClassifierCompareResponse,
+  parseStrictPrivacyPolicyState,
+  parseStrictSavingsCockpitSnapshot,
   sanitizeGlossaryEntries,
   type DecisionChoice,
   type GlossaryEntry,
@@ -79,10 +80,10 @@ export function useUpdatePrivacyPolicyMutation(
     mutationFn: async (patch: Partial<PrivacyPolicyState>) => {
       const capturedKey = key;
       const rawPolicy = await client.updatePrivacyPolicy(patch);
-      if (!isPlainObject(rawPolicy)) {
+      const updatedPolicy = parseStrictPrivacyPolicyState(rawPolicy);
+      if (!updatedPolicy) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const updatedPolicy = normalizePrivacyPolicyState(rawPolicy);
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current ? { ...current, policy: updatedPolicy } : current,
       );
@@ -149,6 +150,9 @@ export function useSubmitAirlockDecisionMutation(
     }) => {
       const capturedKey = key;
       const receipt = await client.submitDecision(decisionId, choice);
+      if (receipt !== undefined && !isPlainObject(receipt)) {
+        throw createInvalidPrivacyResponseError(502);
+      }
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? {
@@ -177,15 +181,10 @@ export function useSetReferenceModelMutation(
     mutationFn: async (modelId: string): Promise<SavingsCockpitSnapshot> => {
       const capturedKey = key;
       const rawSavings = await client.setReferenceModel(modelId);
-      if (!isPlainObject(rawSavings)) {
+      const updatedSavings = parseStrictSavingsCockpitSnapshot(rawSavings);
+      if (!updatedSavings) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const updatedSavings: SavingsCockpitSnapshot = {
-        ...(rawSavings as unknown as SavingsCockpitSnapshot),
-        per_task: Array.isArray(rawSavings.per_task)
-          ? (rawSavings.per_task as SavingsCockpitSnapshot["per_task"])
-          : [],
-      };
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current
           ? mergeUpdatedSavingsSnapshot(current, updatedSavings)
@@ -213,15 +212,18 @@ export function useComparePrivacyClassifiersMutation(
         throw new Error("Privacy classifier comparison is unavailable.");
       }
       const rawReport = await client.compareClassifiers(text);
-      const report = normalizePrivacyClassifierCompareResponse(rawReport);
+      const report = parseStrictPrivacyClassifierCompareResponse(rawReport);
       if (!report) {
         throw createInvalidPrivacyResponseError(502);
       }
-      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
-        current
-          ? { ...current, classifier_status: report.classifier_status }
-          : current,
-      );
+      const nextStatus = report.classifier_status;
+      if (nextStatus) {
+        queryClient.setQueryData<PrivacyRouterOverview>(
+          capturedKey,
+          (current) =>
+            current ? { ...current, classifier_status: nextStatus } : current,
+        );
+      }
       return report;
     },
   });

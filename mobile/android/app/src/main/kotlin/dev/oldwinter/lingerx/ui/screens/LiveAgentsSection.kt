@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -351,11 +352,17 @@ private fun OpsAgentRow(
             }
         },
     ) {
+        val rowInteraction = remember { MutableInteractionSource() }
+        val rowBg = rememberRowPressBackground(rowInteraction, baseColor = colors.canvasFlush)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.canvasFlush)
-                .clickable(role = Role.Button) {
+                .background(rowBg)
+                .clickable(
+                    interactionSource = rowInteraction,
+                    indication = null,
+                    role = Role.Button,
+                ) {
                     haptics?.tick()
                     onOpenDetail()
                 }
@@ -367,8 +374,8 @@ private fun OpsAgentRow(
                 resolved = avatar,
                 fallbackSeed = agent.id.ifBlank { agent.displayName },
                 contentDescription = agent.displayName,
-                size = 42.dp,
-                cornerRadius = 9.dp,
+                size = TownTheme.spacing.rowIconWell,
+                cornerRadius = 11.dp,
             )
 
             Column(
@@ -391,6 +398,7 @@ private fun OpsAgentRow(
                     TownBadge(
                         label = statusLabel,
                         dotColor = statusDotColor,
+                        borderColor = colors.borderHairline,
                     )
                 }
 
@@ -416,7 +424,7 @@ private fun OpsAgentRow(
                     Text(
                         text = metaParts.joinToString(" · "),
                         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

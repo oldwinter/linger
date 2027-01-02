@@ -1,6 +1,7 @@
 import {
   CrosshairIcon,
   Download04Icon,
+  File01Icon,
   FolderAddIcon,
   Layers01Icon,
   LayoutGridIcon,
@@ -23,6 +24,7 @@ import { cn } from "@/lib/cn";
 import { opsCanvasEntryMessages as cm } from "./ops-canvas-entry.messages";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type { OpsCanvasLens } from "./ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
 
 const SURFACE_BAR =
   "pointer-events-auto flex items-center gap-0.5 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-sm xl:gap-1";
@@ -47,6 +49,7 @@ export interface OpsCanvasHudProps {
   readonly onAutoArrange: () => void;
   readonly onCreateGroup: () => void;
   readonly onCreateZone: () => void;
+  readonly onOpenWorkflowDrawer?: () => void;
   readonly onExportCanvas: () => void;
   readonly onRefresh: () => void;
   readonly onRedLightFlight: () => void;
@@ -77,6 +80,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
   onExportCanvas,
   onFitAll,
   onLensChange,
+  onOpenWorkflowDrawer,
   onRedLightFlight,
   onRefresh,
   onZoomIn,
@@ -231,6 +235,23 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
             >
               <Icon icon={Layers01Icon} size={14} />
               <span className="hidden xl:inline">{t(m.newZone)}</span>
+            </button>
+          ) : null}
+
+          {!readOnly && onOpenWorkflowDrawer ? (
+            <button
+              aria-label={t(p3.hudWorkflowButtonAria)}
+              className={PILL_IDLE}
+              data-testid="ops-canvas-workflow-btn"
+              data-voice-readonly=""
+              onClick={onOpenWorkflowDrawer}
+              title={t(p3.hudWorkflowButton)}
+              type="button"
+            >
+              <Icon icon={File01Icon} size={14} />
+              <span className="hidden xl:inline">
+                {t(p3.hudWorkflowButton)}
+              </span>
             </button>
           ) : null}
 

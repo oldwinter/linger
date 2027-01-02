@@ -18,7 +18,12 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
-import { safeString } from "@/lib/payload-records";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+} from "@/lib/payload-records";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -204,7 +209,11 @@ export function CompanionRecoveryDialog({
 
   const saveKitMutation = useMutation({
     mutationFn: async () => {
-      if (!desktopBridge || typeof generated?.mnemonic !== "string") {
+      if (
+        !desktopBridge ||
+        typeof desktopBridge.saveRecoveryKit !== "function" ||
+        typeof generated?.mnemonic !== "string"
+      ) {
         throw new Error(t(m.recoverySavedKitFailed));
       }
       return await desktopBridge.saveRecoveryKit({
@@ -215,13 +224,22 @@ export function CompanionRecoveryDialog({
       });
     },
     onError: () => {
+      if (!mountedRef.current) return;
       setSaveMessage({ text: t(m.recoverySavedKitFailed), tone: "danger" });
     },
     onSuccess: (result) => {
-      if (result.ok) {
+      if (!mountedRef.current) return;
+      if (!isPlainRecord(result)) {
+        setSaveMessage({ text: t(m.recoverySavedKitFailed), tone: "danger" });
+        return;
+      }
+      if (result.ok === true) {
+        const savedPath = nonEmptyString(result.path);
         setSaveMessage({
-          text: t(m.recoverySavedKitDesktop, { path: result.path }),
-          tone: "success",
+          text: savedPath
+            ? t(m.recoverySavedKitDesktop, { path: savedPath })
+            : t(m.recoverySavedKitFailed),
+          tone: savedPath ? "success" : "danger",
         });
       } else if (result.code === "CANCELLED") {
         setSaveMessage({
@@ -229,8 +247,14 @@ export function CompanionRecoveryDialog({
           tone: "info",
         });
       } else {
+        const rawMessage = nonEmptyString(result.message);
         setSaveMessage({
-          text: result.message || t(m.recoverySavedKitFailed),
+          text: rawMessage
+            ? formatSafeUiError(
+                { message: rawMessage },
+                t(m.recoverySavedKitFailed),
+              )
+            : t(m.recoverySavedKitFailed),
           tone: "danger",
         });
       }

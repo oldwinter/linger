@@ -2,6 +2,7 @@ import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 /** Local MAGI Reading Club preset IDs defined locally to avoid cross-feature coupling. */
 export const MAGI_READING_PRESET_IDS = [
@@ -53,10 +54,49 @@ export type JuryMemoryGuardStatus =
 
 const BYTES_PER_GIB = 1024 ** 3;
 
+function nonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : fallback;
+}
+
+/** Normalizes `/v0/local-arena/guard` so poisoned numeric or object fields never throw ToPrimitive. */
+export function normalizeJuryMemoryGuardStatus(
+  raw: unknown,
+): JuryMemoryGuardStatus | null {
+  if (!isRecord(raw)) return null;
+  const maxDistinct =
+    typeof raw.max_distinct_local_models === "number" &&
+    Number.isFinite(raw.max_distinct_local_models) &&
+    raw.max_distinct_local_models >= 0
+      ? Math.trunc(raw.max_distinct_local_models)
+      : null;
+  return {
+    host_total_memory_bytes: nonNegInt(raw.host_total_memory_bytes),
+    constrained_16gb: raw.constrained_16gb === true,
+    constrained_24gb: raw.constrained_24gb === true,
+    max_active_debates: nonNegInt(raw.max_active_debates, 1),
+    active_debates: nonNegInt(raw.active_debates),
+    max_concurrency: nonNegInt(raw.max_concurrency, 1),
+    max_distinct_local_models: maxDistinct,
+    active_local_model_bytes: nonNegInt(raw.active_local_model_bytes),
+    heavy_model_single_concurrency: raw.heavy_model_single_concurrency === true,
+    default_max_tokens_per_turn: nonNegInt(raw.default_max_tokens_per_turn),
+    hard_max_tokens_per_turn: nonNegInt(raw.hard_max_tokens_per_turn),
+    default_max_total_tokens: nonNegInt(raw.default_max_total_tokens),
+    hard_max_total_tokens: nonNegInt(raw.hard_max_total_tokens),
+    estimated_kv_budget_ceiling_mib: nonNegInt(
+      raw.estimated_kv_budget_ceiling_mib,
+    ),
+  };
+}
+
 /** Converts `host_total_memory_bytes` to whole GiB, returning 0 when unknown. */
 export function guardHostMemoryGiB(guard: JuryMemoryGuardStatus): number {
   const bytes = guard.host_total_memory_bytes;
-  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return 0;
+  }
   return Math.round(bytes / BYTES_PER_GIB);
 }
 
@@ -177,9 +217,9 @@ export function getMagiSyncMetrics(card: JuryVerdictCard): MagiSyncMetrics {
       divergences: 0,
     };
   }
-  const support = Math.max(0, card.tallies?.support ?? 0);
-  const caution = Math.max(0, card.tallies?.caution ?? 0);
-  const oppose = Math.max(0, card.tallies?.oppose ?? 0);
+  const support = nonNegInt(card.tallies?.support);
+  const caution = nonNegInt(card.tallies?.caution);
+  const oppose = nonNegInt(card.tallies?.oppose);
 
   let rawLeading = support;
   let leadingStance: "support" | "caution" | "oppose" = "support";
@@ -321,6 +361,17 @@ export interface PostRoomJuryVerdictResponse {
   readonly verdict_card: JuryVerdictCard;
 }
 
+function sanitizeLocalJuryErrorMessage(
+  rawMessage: unknown,
+  code: string | undefined,
+): string {
+  if (code?.toLowerCase() === "daemon_proxy_failed") return "";
+  if (typeof rawMessage !== "string") return "";
+  const trimmed = rawMessage.trim();
+  if (!trimmed || hasUnsafeErrorDetail(trimmed)) return "";
+  return trimmed;
+}
+
 export class LocalJuryApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -330,11 +381,19 @@ export class LocalJuryApiError extends Error {
     readonly message?: string;
     readonly code?: string;
   }) {
-    super(options.message);
+    super(sanitizeLocalJuryErrorMessage(options.message, options.code));
     this.name = "LocalJuryApiError";
     this.status = options.status;
     this.code = options.code;
   }
+}
+
+function createInvalidJuryResponseError(status = 502): LocalJuryApiError {
+  return new LocalJuryApiError({
+    status,
+    code: "invalid_response",
+    message: "",
+  });
 }
 
 export function runeLength(value: string): number {
@@ -446,66 +505,98 @@ const DEFAULT_MEMORY_GUARD: JuryVerdictMemoryGuard = {
 };
 
 export function normalizeVerdictCardForRoom(
-  card: JuryVerdictCard,
+  rawCard: JuryVerdictCard,
 ): JuryVerdictCard {
+  const card: Record<string, unknown> = isRecord(rawCard) ? rawCard : {};
   const rawJurors = Array.isArray(card.jurors)
-    ? card.jurors.filter(
-        (juror): juror is JuryJurorVerdict =>
-          typeof juror === "object" && juror !== null,
+    ? card.jurors.filter((juror): juror is Record<string, unknown> =>
+        isRecord(juror),
       )
     : [];
-  const jurors = rawJurors.slice(0, MAX_JURY_JURORS).map((juror) => ({
-    ...juror,
-    persona_id: sanitizeSingleLine(juror.persona_id, 80, "juror"),
-    name: sanitizeSingleLine(juror.name, 120, "Juror"),
-    role_label: sanitizeSingleLine(juror.role_label, 120, "Reviewer"),
-    model_id: sanitizeSingleLine(juror.model_id, 200, "local"),
-    headline: sanitizeMultiline(juror.headline, MAX_JURY_HEADLINE_RUNES, "—"),
-    latency_ms: Math.max(
-      0,
-      Number.isFinite(juror.latency_ms) ? Math.round(juror.latency_ms) : 0,
-    ),
-  }));
+  const jurors: JuryJurorVerdict[] = rawJurors
+    .slice(0, MAX_JURY_JURORS)
+    .map((juror) => {
+      const rawLight = juror.light;
+      const light: JuryVoteLight =
+        rawLight === "green" ||
+        rawLight === "amber" ||
+        rawLight === "red" ||
+        rawLight === "neutral"
+          ? rawLight
+          : "neutral";
+      const stance: JuryVoteStance =
+        typeof juror.stance === "string"
+          ? (sanitizeSingleLine(juror.stance, 32, "abstain") as JuryVoteStance)
+          : "abstain";
+      const latency =
+        typeof juror.latency_ms === "number" &&
+        Number.isFinite(juror.latency_ms) &&
+        juror.latency_ms >= 0
+          ? Math.round(juror.latency_ms)
+          : 0;
+      return {
+        persona_id: sanitizeSingleLine(juror.persona_id as string, 80, "juror"),
+        name: sanitizeSingleLine(juror.name as string, 120, "Juror"),
+        role_label: sanitizeSingleLine(
+          juror.role_label as string,
+          120,
+          "Reviewer",
+        ),
+        model_id: sanitizeSingleLine(juror.model_id as string, 200, "local"),
+        provider: juror.provider === "cloud" ? "cloud" : "local",
+        stance,
+        light,
+        headline: sanitizeMultiline(
+          juror.headline as string,
+          MAX_JURY_HEADLINE_RUNES,
+          "—",
+        ),
+        latency_ms: latency,
+      };
+    });
 
   const rawConsensus = Array.isArray(card.consensus) ? card.consensus : [];
   const consensus = rawConsensus
-    .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
+    .map((item) => sanitizeMultiline(item as string, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, MAX_JURY_LIST_ITEMS);
 
-  const maxNextSteps = isMagiReadingCard(card)
-    ? MAGI_MAX_PROPOSITIONS
-    : MAX_JURY_LIST_ITEMS;
+  const isMagi = jurors.some((juror) =>
+    MAGI_PRESET_ID_SET.has(juror.persona_id),
+  );
+  const maxNextSteps = isMagi ? MAGI_MAX_PROPOSITIONS : MAX_JURY_LIST_ITEMS;
   const rawNextSteps = Array.isArray(card.recommended_next_steps)
     ? card.recommended_next_steps
     : [];
   const recommendedNextSteps = rawNextSteps
-    .map((item) => sanitizeMultiline(item, MAX_JURY_LIST_ITEM_RUNES))
+    .map((item) => sanitizeMultiline(item as string, MAX_JURY_LIST_ITEM_RUNES))
     .filter(Boolean)
     .slice(0, maxNextSteps);
 
   const rawDivergences = Array.isArray(card.divergences)
-    ? card.divergences.filter(
-        (div): div is JuryDivergence => typeof div === "object" && div !== null,
+    ? card.divergences.filter((div): div is Record<string, unknown> =>
+        isRecord(div),
       )
     : [];
-  const divergences = rawDivergences
+  const divergences: JuryDivergence[] = rawDivergences
     .slice(0, MAX_JURY_DIVERGENCES)
     .map((div) => {
       const rawPositions = Array.isArray(div.positions)
-        ? div.positions.filter(
-            (pos): pos is JuryDivergencePosition =>
-              typeof pos === "object" && pos !== null,
+        ? div.positions.filter((pos): pos is Record<string, unknown> =>
+            isRecord(pos),
           )
         : [];
       return {
-        topic: sanitizeMultiline(div.topic, MAX_JURY_DIVERGENCE_TOPIC_RUNES),
+        topic: sanitizeMultiline(
+          div.topic as string,
+          MAX_JURY_DIVERGENCE_TOPIC_RUNES,
+        ),
         positions: rawPositions
           .slice(0, MAX_JURY_JURORS)
           .map((pos) => ({
-            personaId: sanitizeSingleLine(pos.personaId, 80),
+            personaId: sanitizeSingleLine(pos.personaId as string, 80),
             stance: sanitizeMultiline(
-              pos.stance,
+              pos.stance as string,
               MAX_JURY_DIVERGENCE_STANCE_RUNES,
             ),
           }))
@@ -515,57 +606,107 @@ export function normalizeVerdictCardForRoom(
     .filter((div) => div.topic.length > 0);
 
   const redacted =
-    card.airlock_redacted_count !== undefined &&
+    typeof card.airlock_redacted_count === "number" &&
     Number.isFinite(card.airlock_redacted_count) &&
     card.airlock_redacted_count > 0
       ? Math.round(card.airlock_redacted_count)
       : undefined;
 
-  const rawMemoryGuard =
-    typeof card.memory_guard === "object" && card.memory_guard !== null
-      ? card.memory_guard
-      : DEFAULT_MEMORY_GUARD;
-
-  const estimatedKv = Number.isFinite(rawMemoryGuard.estimated_kv_delta_mib)
-    ? Math.max(0, rawMemoryGuard.estimated_kv_delta_mib)
-    : 0;
-
-  const rawActiveLocalModelId = rawMemoryGuard.active_local_model_id;
+  const rawMemoryGuard = isRecord(card.memory_guard) ? card.memory_guard : {};
+  const estimatedKv =
+    typeof rawMemoryGuard.estimated_kv_delta_mib === "number" &&
+    Number.isFinite(rawMemoryGuard.estimated_kv_delta_mib) &&
+    rawMemoryGuard.estimated_kv_delta_mib >= 0
+      ? rawMemoryGuard.estimated_kv_delta_mib
+      : 0;
   const activeLocalModelId =
-    typeof rawActiveLocalModelId === "string"
-      ? sanitizeSingleLine(rawActiveLocalModelId, 200) || null
+    typeof rawMemoryGuard.active_local_model_id === "string"
+      ? sanitizeSingleLine(rawMemoryGuard.active_local_model_id, 200) || null
       : null;
 
-  const { airlock_redacted_count: _ignoredRedacted, ...rest } = card;
+  const rawTallies = isRecord(card.tallies) ? card.tallies : {};
+  const verdictLabel: JuryVerdictLabel =
+    typeof card.verdict_label === "string"
+      ? (sanitizeSingleLine(
+          card.verdict_label,
+          64,
+          "caution",
+        ) as JuryVerdictLabel)
+      : "caution";
+  const juryMode: JuryMode =
+    typeof card.jury_mode === "string"
+      ? (sanitizeSingleLine(
+          card.jury_mode,
+          64,
+          "single_local_multi_persona",
+        ) as JuryMode)
+      : "single_local_multi_persona";
+  const parseMode: JuryParseMode =
+    typeof card.parse_mode === "string"
+      ? (sanitizeSingleLine(card.parse_mode, 32, "structured") as JuryParseMode)
+      : "structured";
+  const roundsCompleted =
+    typeof card.rounds_completed === "number" &&
+    Number.isFinite(card.rounds_completed)
+      ? Math.min(12, Math.max(1, Math.round(card.rounds_completed)))
+      : 1;
+  const totalTokens =
+    typeof card.total_tokens === "number" &&
+    Number.isFinite(card.total_tokens) &&
+    card.total_tokens >= 0
+      ? Math.round(card.total_tokens)
+      : 0;
+
   return {
-    ...rest,
     schema_version: 1,
-    debate_id: sanitizeSingleLine(card.debate_id, 128, "debate"),
-    topic: sanitizeMultiline(card.topic, MAX_JURY_TOPIC_RUNES, "Jury topic"),
+    debate_id: sanitizeSingleLine(card.debate_id as string, 128, "debate"),
+    topic: sanitizeMultiline(
+      card.topic as string,
+      MAX_JURY_TOPIC_RUNES,
+      "Jury topic",
+    ),
+    jury_mode: juryMode,
     summary: sanitizeMultiline(
-      card.summary,
+      card.summary as string,
       MAX_JURY_SUMMARY_RUNES,
       "No synthesis summary returned.",
     ),
+    verdict_label: verdictLabel,
+    tallies: {
+      support: nonNegInt(rawTallies.support),
+      caution: nonNegInt(rawTallies.caution),
+      oppose: nonNegInt(rawTallies.oppose),
+      abstain: nonNegInt(rawTallies.abstain),
+    },
     jurors,
     consensus,
     divergences,
     recommended_next_steps: recommendedNextSteps,
-    rounds_completed: Math.min(
-      12,
-      Math.max(1, Math.round(card.rounds_completed || 1)),
-    ),
-    total_tokens: Math.max(
-      0,
-      Number.isFinite(card.total_tokens) ? Math.round(card.total_tokens) : 0,
-    ),
+    rounds_completed: roundsCompleted,
+    total_tokens: totalTokens,
+    budget_exhausted: card.budget_exhausted === true,
+    parse_mode: parseMode,
     memory_guard: {
-      ...DEFAULT_MEMORY_GUARD,
-      ...rawMemoryGuard,
+      constrained_24gb: rawMemoryGuard.constrained_24gb === true,
+      max_active_debates: nonNegInt(
+        rawMemoryGuard.max_active_debates,
+        DEFAULT_MEMORY_GUARD.max_active_debates,
+      ),
+      effective_concurrency: nonNegInt(
+        rawMemoryGuard.effective_concurrency,
+        DEFAULT_MEMORY_GUARD.effective_concurrency,
+      ),
       active_local_model_id: activeLocalModelId,
+      multi_local_blocked: rawMemoryGuard.multi_local_blocked === true,
+      shared_prefix_cache_enabled:
+        rawMemoryGuard.shared_prefix_cache_enabled === true,
       estimated_kv_delta_mib: estimatedKv,
     },
     details_collapsed_by_default: true,
+    created_at:
+      typeof card.created_at === "string"
+        ? sanitizeSingleLine(card.created_at, 64)
+        : "",
     ...(redacted !== undefined ? { airlock_redacted_count: redacted } : {}),
   };
 }
@@ -608,19 +749,19 @@ export interface CreateLocalJuryClientOptions {
 async function parseJsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let code: string | undefined;
-    let message = `Request failed (${String(response.status)})`;
+    let message = "";
     try {
-      const payload = (await response.json()) as {
-        readonly error?: { readonly code?: string; readonly message?: string };
-      };
-      if (typeof payload.error?.code === "string") {
-        code = payload.error.code;
-      }
-      if (typeof payload.error?.message === "string") {
-        message = payload.error.message;
+      const payload: unknown = await response.json();
+      if (isRecord(payload) && isRecord(payload.error)) {
+        if (typeof payload.error.code === "string") {
+          code = payload.error.code;
+        }
+        if (typeof payload.error.message === "string") {
+          message = payload.error.message;
+        }
       }
     } catch {
-      // Fall back to HTTP status summary when body is not JSON.
+      // Leave message empty so sanitized UI fallbacks apply when body is not JSON.
     }
     throw new LocalJuryApiError({
       status: response.status,
@@ -628,7 +769,11 @@ async function parseJsonResponse<T>(response: Response): Promise<T> {
       code,
     });
   }
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw createInvalidJuryResponseError(response.status);
+  }
 }
 
 export function createLocalJuryClient(
@@ -648,7 +793,12 @@ export function createLocalJuryClient(
         headers: { accept: "application/json" },
         signal,
       });
-      return parseJsonResponse<JuryMemoryGuardStatus>(response);
+      const raw = await parseJsonResponse<unknown>(response);
+      const normalized = normalizeJuryMemoryGuardStatus(raw);
+      if (!normalized) {
+        throw createInvalidJuryResponseError(response.status);
+      }
+      return normalized;
     },
 
     async runDebate(input: RunJuryDebateInput, signal?: AbortSignal) {
@@ -662,7 +812,11 @@ export function createLocalJuryClient(
         body: JSON.stringify(input),
         signal,
       });
-      return parseJsonResponse<RunJuryDebateResponse>(response);
+      const raw = await parseJsonResponse<unknown>(response);
+      if (!isRecord(raw)) {
+        throw createInvalidJuryResponseError(response.status);
+      }
+      return raw as unknown as RunJuryDebateResponse;
     },
 
     async streamDebate(
@@ -726,14 +880,24 @@ export function createLocalJuryClient(
         }
         if (eventName === "result") {
           if (isRecord(parsed.verdict_card)) {
-            finalResult = parsed as unknown as RunJuryDebateResponse;
+            finalResult = {
+              ...(parsed as unknown as RunJuryDebateResponse),
+              verdict_card: normalizeVerdictCardForRoom(
+                parsed.verdict_card as unknown as JuryVerdictCard,
+              ),
+            };
           }
           return;
         }
         if (eventName === "error") {
           const { code, message, status } = parsed;
           throw new LocalJuryApiError({
-            status: typeof status === "number" && status >= 400 ? status : 500,
+            status:
+              typeof status === "number" &&
+              Number.isFinite(status) &&
+              status >= 400
+                ? status
+                : 500,
             code: typeof code === "string" ? code : "stream_error",
             message:
               typeof message === "string" && message.trim()
@@ -807,7 +971,16 @@ export function createLocalJuryClient(
           }),
         },
       );
-      return parseJsonResponse<PostRoomJuryVerdictResponse>(response);
+      const parsed = await parseJsonResponse<unknown>(response);
+      if (
+        !isRecord(parsed) ||
+        !isRecord(parsed.message) ||
+        typeof parsed.message.id !== "string" ||
+        parsed.message.id.trim().length === 0
+      ) {
+        throw createInvalidJuryResponseError(response.status);
+      }
+      return parsed as unknown as PostRoomJuryVerdictResponse;
     },
   };
 }
