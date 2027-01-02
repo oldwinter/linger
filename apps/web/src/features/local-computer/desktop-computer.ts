@@ -7,18 +7,14 @@ import type {
   DesktopComputerActionKey,
   DesktopComputerActionLocks,
   DesktopComputerHookState,
+  DesktopComputerStatus,
 } from "./desktop-computer-actions";
 import { desktopComputerMessages } from "./desktop-computer.messages";
 
 // The part of the desktop shell API (`window.lingerDesktop`, exposed by the
 // Electron preload) that the Agent creation flow uses. In a browser it is
 // absent and the CLI setup instructions are shown instead.
-export interface DesktopComputerStatus {
-  readonly bridge: string;
-  readonly runtime: string;
-  readonly computerId?: string;
-  readonly activeOperations: number;
-}
+export type { DesktopComputerStatus };
 
 interface DesktopComputerApi {
   getStatus(): Promise<DesktopComputerStatus>;

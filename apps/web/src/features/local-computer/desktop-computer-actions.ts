@@ -2,7 +2,12 @@ import type { Dispatch, SetStateAction } from "react";
 
 import type { Message } from "@/i18n/messages";
 
-import type { DesktopComputerStatus } from "./desktop-computer";
+export interface DesktopComputerStatus {
+  readonly bridge: string;
+  readonly runtime: string;
+  readonly computerId?: string;
+  readonly activeOperations: number;
+}
 
 export interface DesktopComputerHookState {
   readonly status: DesktopComputerStatus | undefined;
