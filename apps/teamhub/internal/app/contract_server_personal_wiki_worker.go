@@ -93,9 +93,20 @@ func (a *App) downloadPersonalWikiDocumentVersion(c *gin.Context) {
 func (a *App) fetchSession(c *gin.Context) {
 	documentVersionID := c.Param("documentVersionId")
 	tenantID := c.Param("tenantId")
-	content, err := a.documents.GetTenantVersionContent(
-		c.Request.Context(), tenantID, documentVersionID,
+	subjectActorID := strings.TrimSpace(c.Query("subject_actor_id"))
+	var (
+		content document.VersionContent
+		err     error
 	)
+	if subjectActorID != "" {
+		content, err = a.documents.GetTenantVersionContentForActor(
+			c.Request.Context(), tenantID, subjectActorID, documentVersionID,
+		)
+	} else {
+		content, err = a.documents.GetTenantVersionContent(
+			c.Request.Context(), tenantID, documentVersionID,
+		)
+	}
 	if a.writeWikiDocumentQueryError(c, "resolve Memory Document Version", err) {
 		return
 	}
