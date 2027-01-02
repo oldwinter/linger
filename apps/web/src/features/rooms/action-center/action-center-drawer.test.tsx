@@ -260,9 +260,11 @@ describe("ActionCenterDrawer", () => {
 
     const dialog = screen.getByRole("dialog", { name: "Action Center" });
     expect(dialog).toBeVisible();
-    expect(
-      within(dialog).getByText("All quiet — no active runs or alerts"),
-    ).toBeVisible();
+    const empty = within(dialog).getByTestId("live-center-empty-state");
+    expect(empty).toBeVisible();
+    expect(empty).toHaveAttribute("data-inbox-zero", "quiet");
+    expect(within(empty).getByText("Inbox zero")).toBeVisible();
+    expect(within(empty).queryAllByRole("button")).toHaveLength(0);
 
     const closeButton = within(dialog).getByRole("button", {
       name: "Close Action Center",
@@ -1299,7 +1301,7 @@ describe("ActionCenterDrawer", () => {
       screen.queryByText("Nothing needs you right now"),
     ).not.toBeInTheDocument();
 
-    // Resolving with empty inbox transitions cleanly to the calm empty state.
+    // Resolving with empty inbox transitions cleanly to the calm Inbox Zero empty state.
     resolveInbox({
       counts: { needs_you: 0, snoozed: 0, waiting: 0 },
       decisions: [],
@@ -1307,9 +1309,9 @@ describe("ActionCenterDrawer", () => {
       herdr_terminals: [],
       waiting_work_items: [],
     });
-    expect(
-      await screen.findByText("Nothing needs you right now"),
-    ).toBeVisible();
+    const emptyState = await screen.findByTestId("live-center-empty-state");
+    expect(emptyState).toBeVisible();
+    expect(emptyState).toHaveAttribute("data-inbox-zero", "quiet");
     expect(screen.queryByTestId("live-center-loading")).toBeNull();
   });
 
@@ -2045,15 +2047,20 @@ describe("ActionCenterDrawer", () => {
     const tabs = within(
       screen.getByRole("tablist", { name: "Inbox sections" }),
     ).getAllByRole("tab");
-    expect(tabs).toHaveLength(5);
+    expect(tabs).toHaveLength(3);
+    // Default view is All (index 2: Needs you, Live, All).
+    expect(tabs[2]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[2]).toHaveAttribute("tabindex", "0");
+    expect(tabs[0]).toHaveAttribute("tabindex", "-1");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+
+    tabs[2]!.focus();
+    fireEvent.keyDown(tabs[2]!, { key: "Home" });
+    expect(tabs[0]).toHaveFocus();
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
     expect(tabs[0]).toHaveAttribute("tabindex", "0");
-    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
     expect(tabs[2]).toHaveAttribute("tabindex", "-1");
-    expect(tabs[3]).toHaveAttribute("tabindex", "-1");
-    expect(tabs[4]).toHaveAttribute("tabindex", "-1");
 
-    tabs[0]!.focus();
     fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
     expect(tabs[1]).toHaveFocus();
     expect(tabs[1]).toHaveAttribute("aria-selected", "true");
@@ -2061,18 +2068,18 @@ describe("ActionCenterDrawer", () => {
     expect(tabs[0]).toHaveAttribute("tabindex", "-1");
 
     fireEvent.keyDown(tabs[1]!, { key: "End" });
-    expect(tabs[4]).toHaveFocus();
-    expect(tabs[4]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[2]).toHaveFocus();
+    expect(tabs[2]).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(tabs[4]!, { key: "ArrowRight" });
+    fireEvent.keyDown(tabs[2]!, { key: "ArrowRight" });
     expect(tabs[0]).toHaveFocus();
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
 
     fireEvent.keyDown(tabs[0]!, { key: "ArrowLeft" });
-    expect(tabs[4]).toHaveFocus();
-    expect(tabs[4]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[2]).toHaveFocus();
+    expect(tabs[2]).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(tabs[4]!, { key: "Home" });
+    fireEvent.keyDown(tabs[2]!, { key: "Home" });
     expect(tabs[0]).toHaveFocus();
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
   });

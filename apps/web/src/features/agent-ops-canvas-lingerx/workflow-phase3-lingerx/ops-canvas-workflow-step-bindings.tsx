@@ -8,6 +8,7 @@ import type {
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import {
   UNBOUND_VALUE,
+  getStepBinding,
   serializeBindingValue,
   type BindableCanvasOption,
 } from "./ops-canvas-workflow-drawer-state";
@@ -26,7 +27,13 @@ export function WorkflowStepBindingsSection({
   readonly unboundSteps: readonly OpsCanvasWorkflowStep[];
 }) {
   const t = useT();
-  if (unboundSteps.length === 0 || bindableOptions.length === 0) return null;
+  const safeSteps = unboundSteps.filter(
+    (step): step is OpsCanvasWorkflowStep =>
+      Boolean(step && typeof step === "object" && !Array.isArray(step)) &&
+      typeof step.id === "string" &&
+      step.id.length > 0,
+  );
+  if (safeSteps.length === 0 || bindableOptions.length === 0) return null;
   return (
     <section
       className="space-y-2 rounded-2xl border border-border bg-app-surface-soft p-3 text-xs"
@@ -41,23 +48,31 @@ export function WorkflowStepBindingsSection({
         </p>
       </div>
       <div className="space-y-2">
-        {unboundSteps.map((step) => {
-          const current = stepBindings[step.id];
+        {safeSteps.map((step) => {
+          const current = getStepBinding(stepBindings, step.id);
           const currentVal = current
             ? serializeBindingValue(current)
             : UNBOUND_VALUE;
+          const stepLabel =
+            typeof step.name === "string" && step.name.trim()
+              ? step.name
+              : step.id;
+          const safeHint =
+            typeof step.assigneeHint === "string"
+              ? step.assigneeHint.trim()
+              : "";
           return (
             <div
               className="flex items-center justify-between gap-2"
               key={step.id}
             >
               <span className="min-w-0 truncate text-xs font-medium text-app-ink">
-                {step.name}
+                {stepLabel}
               </span>
               <div className="w-48 shrink-0">
                 <Select
                   aria-label={t(p3.importStepBindingSelectAria, {
-                    stepName: step.name,
+                    stepName: stepLabel,
                   })}
                   className="h-8 w-full text-xs"
                   disabled={disabled}
@@ -65,9 +80,9 @@ export function WorkflowStepBindingsSection({
                   value={currentVal}
                 >
                   <SelectItem value={UNBOUND_VALUE}>
-                    {step.assigneeHint
+                    {safeHint
                       ? t(p3.importStepBindingDefaultOption, {
-                          hint: step.assigneeHint,
+                          hint: safeHint,
                         })
                       : t(p3.importStepBindingNoneOption)}
                   </SelectItem>

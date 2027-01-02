@@ -49,6 +49,7 @@ SET calendar_series_id = sqlc.narg(calendar_series_id)::text,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(capture_session_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
+  AND created_by_actor_id = sqlc.arg(owner_actor_id)::text
   AND (
       NOT sqlc.arg(check_series_version)::boolean
       OR calendar_series_version = sqlc.arg(expected_series_version)::bigint
@@ -118,7 +119,7 @@ SELECT
     )::bigint AS base_audio_duration_ms,
     COALESCE(
         (
-            SELECT SUM(seg.duration_ms)::bigint
+            SELECT LEAST(COALESCE(SUM(seg.duration_ms), 0::numeric), 9223372036854775807::numeric)::bigint
             FROM public.meeting_capture_segments seg
             WHERE seg.meeting_capture_session_id = capture.id
               AND seg.status = 'finalized'
@@ -1511,6 +1512,38 @@ WHERE id = sqlc.arg(id)::text
   AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
 FOR UPDATE;
 
+-- name: GetMeetingCaptureSegmentContinuationID :one
+SELECT continuation_capture_session_id
+FROM public.meeting_capture_segments
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text;
+
+-- name: ReclaimBlockingActiveMeetingCaptureSegments :exec
+-- Removes stale abandoned recording/finalizing continuation segments past
+-- stale_before, and when evict_non_creator is true (meeting creator resuming
+-- or retranscribing), clears uncompleted non-creator segments so a peer cannot
+-- permanently lock the creator out.
+DELETE FROM public.meeting_capture_segments
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
+  AND status IN ('recording', 'finalizing')
+  AND (
+      updated_at <= sqlc.arg(stale_before)::timestamptz
+      OR (
+          sqlc.arg(evict_non_creator)::boolean
+          AND owner_actor_id <> sqlc.arg(meeting_creator_actor_id)::text
+      )
+  );
+
+-- name: DeleteExpiredMeetingCaptureSegmentByID :exec
+DELETE FROM public.meeting_capture_segments
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND status IN ('recording', 'finalizing');
+
 -- name: GetMeetingCaptureSegmentMaxIndex :one
 SELECT COALESCE(MAX(segment_index), 0)::integer
 FROM public.meeting_capture_segments
@@ -1572,6 +1605,7 @@ WHERE cont.id = sqlc.arg(continuation_capture_session_id)::text
   AND cont.hidden_at IS NULL
   AND cont.audio_deleted_at IS NULL
   AND COALESCE(mo.object_key, dv.content_object_id) IS NOT NULL
+  AND NOT (COALESCE(cont.audio_deleted_object_keys, '[]'::jsonb) ? COALESCE(mo.object_key, dv.content_object_id))
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
@@ -1813,7 +1847,16 @@ WHERE dv.id = sqlc.arg(document_version_id)::text
         )
   )
   AND (
-      doc.owner_actor_id = sqlc.arg(owner_actor_id)::text
+      (
+          doc.owner_actor_id = sqlc.arg(owner_actor_id)::text
+          AND EXISTS (
+              SELECT 1
+              FROM public.capture_sessions meeting_cap
+              WHERE meeting_cap.id = sqlc.arg(meeting_capture_session_id)::text
+                AND meeting_cap.tenant_id = dv.tenant_id
+                AND meeting_cap.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+          )
+      )
       OR (
           EXISTS (
               SELECT 1
@@ -2179,6 +2222,7 @@ SET status = 'finalized',
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND meeting_capture_session_id = sqlc.arg(meeting_capture_session_id)::text
   AND status IN ('recording', 'finalizing')
 RETURNING *;
@@ -2340,6 +2384,8 @@ WITH enriched AS (
               OR active_seg.continuation_capture_session_id = capture.id
           )
             AND active_seg.status IN ('recording', 'finalizing')
+            AND active_seg.owner_actor_id = capture.created_by_actor_id
+            AND active_seg.updated_at > sqlc.arg(stale_before)::timestamptz
       )
       AND (
           jsonb_array_length(COALESCE(capture.audio_deleted_object_keys, '[]'::jsonb)) > 0
@@ -2422,7 +2468,14 @@ WHERE (
             SELECT 1
             FROM public.meeting_capture_segments bad_seg
             WHERE bad_seg.meeting_capture_session_id = e.id
-              AND bad_seg.status <> 'finalized'
+              AND bad_seg.owner_actor_id = e.created_by_actor_id
+              AND (
+                  bad_seg.status = 'failed'
+                  OR (
+                      bad_seg.status IN ('recording', 'finalizing')
+                      AND bad_seg.updated_at > sqlc.arg(stale_before)::timestamptz
+                  )
+              )
         )
     )
     OR (
@@ -2477,6 +2530,8 @@ SELECT
         FROM public.meeting_capture_segments ref_seg
         WHERE ref_seg.continuation_capture_session_id = capture.id
           AND ref_seg.status IN ('recording', 'finalizing')
+          AND ref_seg.owner_actor_id = capture.created_by_actor_id
+          AND ref_seg.updated_at > sqlc.arg(stale_before)::timestamptz
     )::boolean AS has_active_referencing_segment,
     GREATEST(
         capture.created_at,

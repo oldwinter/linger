@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -822,8 +823,30 @@ func TestManagerMidFlightAirgapRecordsReceivedBytesAndCleansPartFiles(t *testing
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for first 256KiB chunk")
 	}
-	// Allow Python reader loop to consume the flushed 256KiB chunk and write to .part.
-	time.Sleep(150 * time.Millisecond)
+	// Wait deterministically until the Python worker has both flushed the 256KiB
+	// chunk into the staging .part file and streamed the 256KiB progress update
+	// to Go (required on Windows where TerminateJobObject kills without SIGTERM).
+	readyDeadline := time.Now().Add(5 * time.Second)
+	var readyPart string
+	var observedDone int64
+	for time.Now().Before(readyDeadline) {
+		p, sz := findActivePartFile(mgr.OMLXModelDirectory())
+		mgr.mu.Lock()
+		for job := range mgr.activeJobs {
+			if d := job.lastDoneBytes.Load(); d > observedDone {
+				observedDone = d
+			}
+		}
+		mgr.mu.Unlock()
+		if p != "" && sz >= chunkBytes && observedDone >= chunkBytes {
+			readyPart = p
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if readyPart == "" {
+		t.Fatalf("timed out waiting for >=%dB .part and progress event before airgap trigger (observedDone=%d)", chunkBytes, observedDone)
+	}
 
 	if _, err := airgap.SetEnabled(true, "part-cleanup-trigger", false); err != nil {
 		t.Fatalf("enable airgap: %v", err)
@@ -1063,31 +1086,10 @@ func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T
 		t.Fatal("timed out waiting for Job 1 first 256KiB chunk")
 	}
 
-	findActivePart := func() (string, int64) {
-		var foundPath string
-		var foundSize int64
-		_ = filepath.WalkDir(mgr.OMLXModelDirectory(), func(p string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if strings.HasSuffix(d.Name(), ".part") {
-				if info, statErr := d.Info(); statErr == nil {
-					foundPath = p
-					foundSize = info.Size()
-				}
-			}
-			return nil
-		})
-		return foundPath, foundSize
-	}
-
 	var activePartPath string
 	partDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(partDeadline) {
-		p, sz := findActivePart()
+		p, sz := findActivePartFile(mgr.OMLXModelDirectory())
 		if p != "" && sz >= chunkBytes {
 			activePartPath = p
 			break
@@ -1122,9 +1124,9 @@ func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T
 	}
 
 	// Job 1's .part file must still be intact on disk.
-	info, statErr := os.Stat(activePartPath)
-	if statErr != nil || info.Size() < chunkBytes {
-		t.Fatalf("JOB_RUNNING invocation deleted or truncated active Job 1 .part file (%q): err=%v info=%v", activePartPath, statErr, info)
+	partSize, statErr := liveFileSize(activePartPath)
+	if statErr != nil || partSize < chunkBytes {
+		t.Fatalf("JOB_RUNNING invocation deleted or truncated active Job 1 .part file (%q): err=%v size=%d", activePartPath, statErr, partSize)
 	}
 
 	// Release second half and verify Job 1 completes cleanly with intact full weights.
@@ -1160,5 +1162,222 @@ func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T
 	}
 	if !bytes.Equal(installedBytes, full) {
 		t.Fatalf("installed weights length=%d want %d (exact match)", len(installedBytes), len(full))
+	}
+}
+
+func findActivePartFile(root string) (string, int64) {
+	var foundPath string
+	var foundSize int64
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".part") {
+			if sz, statErr := liveFileSize(p); statErr == nil {
+				foundPath = p
+				foundSize = sz
+			}
+		}
+		return nil
+	})
+	return foundPath, foundSize
+}
+
+func TestLiveFileSizeReadsUnclosedWriterAndReleasesHandle(t *testing.T) {
+	t.Parallel()
+	partPath := filepath.Join(t.TempDir(), "weights.safetensors.part")
+	writer, err := os.Create(partPath)
+	if err != nil {
+		t.Fatalf("create part file: %v", err)
+	}
+	const wantSize = 256 * 1024
+	if _, err := writer.Write(bytes.Repeat([]byte("X"), wantSize)); err != nil {
+		_ = writer.Close()
+		t.Fatalf("write part file: %v", err)
+	}
+
+	gotSize, err := liveFileSize(partPath)
+	if err != nil || gotSize != wantSize {
+		_ = writer.Close()
+		t.Fatalf("liveFileSize while writer open = (%d, %v), want (%d, nil)", gotSize, err, wantSize)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	// Verify liveFileSize did not leak an open handle preventing removal.
+	if err := os.Remove(partPath); err != nil {
+		t.Fatalf("remove part file after close: %v", err)
+	}
+}
+
+func TestRemoveAllWithRetryWindowsTransientSemantics(t *testing.T) {
+	t.Parallel()
+
+	accessDenied := &os.PathError{Op: "remove", Path: "stage", Err: winErrorAccessDenied}
+	sharingViolation := &os.PathError{Op: "remove", Path: "stage", Err: winErrorSharingViolation}
+	nonRetryable := &os.PathError{Op: "remove", Path: "stage", Err: syscall.Errno(2)}
+
+	if !isTransientWindowsFSErrorForOS("windows", accessDenied) {
+		t.Fatal("expected Windows ERROR_ACCESS_DENIED to be retryable")
+	}
+	if !isTransientWindowsFSErrorForOS("windows", sharingViolation) {
+		t.Fatal("expected Windows ERROR_SHARING_VIOLATION to be retryable")
+	}
+	if isTransientWindowsFSErrorForOS("windows", nonRetryable) {
+		t.Fatal("expected unrelated Windows errno not to be retryable")
+	}
+	if isTransientWindowsFSErrorForOS("linux", accessDenied) {
+		t.Fatal("Unix errno 5 (EIO) must not be retried as Windows access denied")
+	}
+
+	attempts := 0
+	var slept []time.Duration
+	err := removeAllWithRetry(
+		"stage",
+		func(string) error {
+			attempts++
+			switch attempts {
+			case 1:
+				return accessDenied
+			case 2:
+				return sharingViolation
+			default:
+				return nil
+			}
+		},
+		func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+		[]time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond},
+		func(d time.Duration) { slept = append(slept, d) },
+	)
+	if err != nil {
+		t.Fatalf("removeAllWithRetry failed: %v", err)
+	}
+	if attempts != 3 || len(slept) != 2 {
+		t.Fatalf("attempts=%d slept=%v, want 3 and 2 delays", attempts, slept)
+	}
+
+	// Exhausted retries fail closed.
+	failAttempts := 0
+	err = removeAllWithRetry(
+		"stage",
+		func(string) error {
+			failAttempts++
+			return accessDenied
+		},
+		func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+		[]time.Duration{time.Millisecond},
+		func(time.Duration) {},
+	)
+	if !errors.Is(err, winErrorAccessDenied) || failAttempts != 2 {
+		t.Fatalf("exhausted result = (%v, attempts=%d), want accessDenied and 2 attempts", err, failAttempts)
+	}
+}
+
+func TestManagerHardKilledAirgapJobStillRecordsProgressBytesAndCleansPart(t *testing.T) {
+	// Not parallel because airgap state is process-wide.
+	prevAirgap := airgap.Enabled()
+	if _, err := airgap.SetEnabled(false, "hard-kill-init", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prevAirgap, "hard-kill-restore", false)
+	})
+
+	const chunkBytes = 256 * 1024
+	// Simulate Windows TerminateJobObject semantics: emit a 256 KiB progress
+	// event, create a staging .part file, then ignore SIGTERM so the manager
+	// must escalate to SIGKILL without receiving transfer_summary.
+	script := `import json, os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+args = sys.argv[1:]
+def flag(name):
+    i = args.index(name)
+    return args[i + 1]
+if args[0] == "status":
+    print(json.dumps({"schema": "localmodels-multimodal-status/v1", "version": "1", "observed_at": "2027-01-01T00:00:00Z", "platform": {"os": "linux", "arch": "amd64", "supported": True}, "engines": [], "models": []}), flush=True)
+    sys.exit(0)
+omlx_dir = pathlib.Path(flag("--omlx-model-dir"))
+job_id = flag("--job-id")
+stage = omlx_dir / (".Qwen3-Embedding-0.6B-8bit.tmp-" + job_id)
+stage.mkdir(parents=True, exist_ok=True)
+(stage / "model.safetensors.part").write_bytes(b"A" * 262144)
+print(json.dumps({"event": "progress", "target_id": "qwen3-embedding-0.6b", "done_bytes": 262144, "total_bytes": 524288}), flush=True)
+time.sleep(30)
+`
+	modDir := writeHardeningMultimodalModule(t, script)
+	stateDir := t.TempDir()
+	ledger := &networkactivity.Ledger{}
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
+		ModuleDirectory:          modDir,
+		AllowUnsupportedPlatform: true,
+		ActivityLedger:           ledger,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	if _, err := mgr.Act(context.Background(), ManagerActionRequest{
+		TargetType: "model",
+		TargetID:   "qwen3-embedding-0.6b",
+		Action:     "download",
+	}); err != nil {
+		t.Fatalf("Act download: %v", err)
+	}
+
+	readyDeadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(readyDeadline) {
+		p, sz := findActivePartFile(mgr.OMLXModelDirectory())
+		var observed int64
+		mgr.mu.Lock()
+		for job := range mgr.activeJobs {
+			if d := job.lastDoneBytes.Load(); d > observed {
+				observed = d
+			}
+		}
+		mgr.mu.Unlock()
+		if p != "" && sz >= chunkBytes && observed >= chunkBytes {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("timed out waiting for hard-kill test worker .part and 256KiB progress")
+	}
+
+	if _, err := airgap.SetEnabled(true, "hard-kill-airgap", false); err != nil {
+		t.Fatalf("enable airgap: %v", err)
+	}
+	drainDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		mgr.mu.Lock()
+		active := len(mgr.activeJobs)
+		mgr.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	events := ledger.Snapshot("")
+	sawCancelled := false
+	for _, ev := range events {
+		if ev.Source == networkactivity.SourceModel && ev.State == "cancelled" && ev.Received >= chunkBytes {
+			sawCancelled = true
+		}
+	}
+	if !sawCancelled {
+		t.Fatalf("expected cancelled transfer with Received >= %d after hard kill without transfer_summary, got %+v", chunkBytes, events)
+	}
+	if leftover, _ := findActivePartFile(stateDir); leftover != "" {
+		t.Fatalf("expected staging .part cleanup after hard kill, found %q", leftover)
 	}
 }

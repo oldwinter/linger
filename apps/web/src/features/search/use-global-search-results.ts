@@ -718,39 +718,7 @@ export function useResultSections({
   const showingStart = debouncedQuery === "" && tab === "all";
   const sections = useMemo<ResultSection[]>(() => {
     if (showingStart) {
-      const startSections: ResultSection[] = [
-        {
-          items: SCOPE_ORDER.map(
-            (groupTab): SearchResult => ({
-              id: `scope:${groupTab}`,
-              kind: "scope",
-              tab: groupTab,
-            }),
-          ),
-          key: "search-in",
-          label: t(m.searchIn),
-          layout: "scopes",
-        },
-      ];
-      if (store.queries.length > 0) {
-        startSections.push({
-          action: {
-            ariaLabel: t(m.clearRecent),
-            label: t(m.clear),
-            onSelect: () => setStore(clearGlobalSearchQueries(tenantId)),
-          },
-          items: store.queries.map(
-            (text): SearchResult => ({
-              id: `query:${text}`,
-              kind: "query",
-              text,
-            }),
-          ),
-          key: "recent-searches",
-          label: t(m.recent),
-          layout: "rows",
-        });
-      }
+      const startSections: ResultSection[] = [];
       if (!roomScoped) {
         const { actions, navigation } = buildStartViewQuickCommands(
           tenantId,
@@ -782,22 +750,7 @@ export function useResultSections({
           visibleStartNavigation: visibleNavigation,
         });
         if (pinnedSection) {
-          startSections.unshift(pinnedSection);
-        }
-        if (visibleNavigation.length > 0) {
-          startSections.push({
-            items: visibleNavigation.map(
-              (command): SearchResult => ({
-                command,
-                id: `start-nav:${command.id}`,
-                kind: "command",
-                startView: true,
-              }),
-            ),
-            key: "quick-navigation",
-            label: t(m.quickNavigation),
-            layout: "chips",
-          });
+          startSections.push(pinnedSection);
         }
         if (visibleActions.length > 0) {
           startSections.push({
@@ -814,7 +767,85 @@ export function useResultSections({
             layout: "rows",
           });
         }
+        startSections.push({
+          items: SCOPE_ORDER.map(
+            (groupTab): SearchResult => ({
+              id: `scope:${groupTab}`,
+              kind: "scope",
+              tab: groupTab,
+            }),
+          ),
+          key: "search-in",
+          label: t(m.searchIn),
+          layout: "scopes",
+        });
+        if (store.queries.length > 0) {
+          startSections.push({
+            action: {
+              ariaLabel: t(m.clearRecent),
+              label: t(m.clear),
+              onSelect: () => setStore(clearGlobalSearchQueries(tenantId)),
+            },
+            items: store.queries.map(
+              (text): SearchResult => ({
+                id: `query:${text}`,
+                kind: "query",
+                text,
+              }),
+            ),
+            key: "recent-searches",
+            label: t(m.recent),
+            layout: "rows",
+          });
+        }
+        if (visibleNavigation.length > 0) {
+          startSections.push({
+            items: visibleNavigation.map(
+              (command): SearchResult => ({
+                command,
+                id: `start-nav:${command.id}`,
+                kind: "command",
+                startView: true,
+              }),
+            ),
+            key: "quick-navigation",
+            label: t(m.quickNavigation),
+            layout: "chips",
+          });
+        }
+        return startSections;
       }
+      if (store.queries.length > 0) {
+        startSections.push({
+          action: {
+            ariaLabel: t(m.clearRecent),
+            label: t(m.clear),
+            onSelect: () => setStore(clearGlobalSearchQueries(tenantId)),
+          },
+          items: store.queries.map(
+            (text): SearchResult => ({
+              id: `query:${text}`,
+              kind: "query",
+              text,
+            }),
+          ),
+          key: "recent-searches",
+          label: t(m.recent),
+          layout: "rows",
+        });
+      }
+      startSections.push({
+        items: SCOPE_ORDER.map(
+          (groupTab): SearchResult => ({
+            id: `scope:${groupTab}`,
+            kind: "scope",
+            tab: groupTab,
+          }),
+        ),
+        key: "search-in",
+        label: t(m.searchIn),
+        layout: "scopes",
+      });
       return startSections;
     }
     return resultKindSections({

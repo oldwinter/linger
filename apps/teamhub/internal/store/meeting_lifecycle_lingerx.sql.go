@@ -613,7 +613,8 @@ SET status = 'finalized',
     updated_at = clock_timestamp()
 WHERE id = $11::text
   AND tenant_id = $12::text
-  AND meeting_capture_session_id = $13::text
+  AND owner_actor_id = $13::text
+  AND meeting_capture_session_id = $14::text
   AND status IN ('recording', 'finalizing')
 RETURNING id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
 `
@@ -631,6 +632,7 @@ type CompleteMeetingCaptureSegmentParams struct {
 	TranscriptSegments           []byte      `json:"transcript_segments"`
 	ID                           string      `json:"id"`
 	TenantID                     string      `json:"tenant_id"`
+	OwnerActorID                 string      `json:"owner_actor_id"`
 	MeetingCaptureSessionID      string      `json:"meeting_capture_session_id"`
 }
 
@@ -650,6 +652,7 @@ func (q *Queries) CompleteMeetingCaptureSegment(ctx context.Context, arg Complet
 		arg.TranscriptSegments,
 		arg.ID,
 		arg.TenantID,
+		arg.OwnerActorID,
 		arg.MeetingCaptureSessionID,
 	)
 	var i MeetingCaptureSegment
@@ -719,6 +722,32 @@ func (q *Queries) CompleteOwnedPreBriefCommandReplay(ctx context.Context, arg Co
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const deleteExpiredMeetingCaptureSegmentByID = `-- name: DeleteExpiredMeetingCaptureSegmentByID :exec
+DELETE FROM public.meeting_capture_segments
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND meeting_capture_session_id = $3::text
+  AND owner_actor_id = $4::text
+  AND status IN ('recording', 'finalizing')
+`
+
+type DeleteExpiredMeetingCaptureSegmentByIDParams struct {
+	ID                      string `json:"id"`
+	TenantID                string `json:"tenant_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+	OwnerActorID            string `json:"owner_actor_id"`
+}
+
+func (q *Queries) DeleteExpiredMeetingCaptureSegmentByID(ctx context.Context, arg DeleteExpiredMeetingCaptureSegmentByIDParams) error {
+	_, err := q.db.Exec(ctx, deleteExpiredMeetingCaptureSegmentByID,
+		arg.ID,
+		arg.TenantID,
+		arg.MeetingCaptureSessionID,
+		arg.OwnerActorID,
+	)
+	return err
 }
 
 const deleteOwnedReservedPreBriefCommandReplay = `-- name: DeleteOwnedReservedPreBriefCommandReplay :execrows
@@ -820,6 +849,8 @@ SELECT
         FROM public.meeting_capture_segments ref_seg
         WHERE ref_seg.continuation_capture_session_id = capture.id
           AND ref_seg.status IN ('recording', 'finalizing')
+          AND ref_seg.owner_actor_id = capture.created_by_actor_id
+          AND ref_seg.updated_at > $1::timestamptz
     )::boolean AS has_active_referencing_segment,
     GREATEST(
         capture.created_at,
@@ -849,9 +880,14 @@ JOIN public.actors creator
 LEFT JOIN public.voice_settings vs
   ON vs.account_id = creator.account_id
  AND vs.tenant_id = capture.tenant_id
-WHERE capture.id = $1::text
+WHERE capture.id = $2::text
 FOR UPDATE OF capture
 `
+
+type GetAudioRetentionTargetForUpdateParams struct {
+	StaleBefore      pgtype.Timestamptz `json:"stale_before"`
+	CaptureSessionID string             `json:"capture_session_id"`
+}
 
 type GetAudioRetentionTargetForUpdateRow struct {
 	ID                           string             `json:"id"`
@@ -880,8 +916,8 @@ type GetAudioRetentionTargetForUpdateRow struct {
 // Locks the capture row and re-reads its current creator audio_retention_policy
 // and completion state inside the sweep transaction to serialize cleanly with
 // policy switches (forever) and Resume Listening continuations.
-func (q *Queries) GetAudioRetentionTargetForUpdate(ctx context.Context, captureSessionID string) (GetAudioRetentionTargetForUpdateRow, error) {
-	row := q.db.QueryRow(ctx, getAudioRetentionTargetForUpdate, captureSessionID)
+func (q *Queries) GetAudioRetentionTargetForUpdate(ctx context.Context, arg GetAudioRetentionTargetForUpdateParams) (GetAudioRetentionTargetForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getAudioRetentionTargetForUpdate, arg.StaleBefore, arg.CaptureSessionID)
 	var i GetAudioRetentionTargetForUpdateRow
 	err := row.Scan(
 		&i.ID,
@@ -961,6 +997,27 @@ func (q *Queries) GetCachedMeetingPreBriefByHash(ctx context.Context, arg GetCac
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getMeetingCaptureSegmentContinuationID = `-- name: GetMeetingCaptureSegmentContinuationID :one
+SELECT continuation_capture_session_id
+FROM public.meeting_capture_segments
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND meeting_capture_session_id = $3::text
+`
+
+type GetMeetingCaptureSegmentContinuationIDParams struct {
+	ID                      string `json:"id"`
+	TenantID                string `json:"tenant_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+}
+
+func (q *Queries) GetMeetingCaptureSegmentContinuationID(ctx context.Context, arg GetMeetingCaptureSegmentContinuationIDParams) (pgtype.Text, error) {
+	row := q.db.QueryRow(ctx, getMeetingCaptureSegmentContinuationID, arg.ID, arg.TenantID, arg.MeetingCaptureSessionID)
+	var continuation_capture_session_id pgtype.Text
+	err := row.Scan(&continuation_capture_session_id)
+	return continuation_capture_session_id, err
 }
 
 const getMeetingCaptureSegmentForUpdate = `-- name: GetMeetingCaptureSegmentForUpdate :one
@@ -1531,7 +1588,7 @@ WITH enriched AS (
       AND vs.audio_retention_policy <> 'forever'
       AND (
           capture.audio_deletion_next_retry_at IS NULL
-          OR capture.audio_deletion_next_retry_at <= $1::timestamptz
+          OR capture.audio_deletion_next_retry_at <= $2::timestamptz
       )
       AND NOT EXISTS (
           SELECT 1
@@ -1541,6 +1598,8 @@ WITH enriched AS (
               OR active_seg.continuation_capture_session_id = capture.id
           )
             AND active_seg.status IN ('recording', 'finalizing')
+            AND active_seg.owner_actor_id = capture.created_by_actor_id
+            AND active_seg.updated_at > $1::timestamptz
       )
       AND (
           jsonb_array_length(COALESCE(capture.audio_deleted_object_keys, '[]'::jsonb)) > 0
@@ -1623,7 +1682,14 @@ WHERE (
             SELECT 1
             FROM public.meeting_capture_segments bad_seg
             WHERE bad_seg.meeting_capture_session_id = e.id
-              AND bad_seg.status <> 'finalized'
+              AND bad_seg.owner_actor_id = e.created_by_actor_id
+              AND (
+                  bad_seg.status = 'failed'
+                  OR (
+                      bad_seg.status IN ('recording', 'finalizing')
+                      AND bad_seg.updated_at > $1::timestamptz
+                  )
+              )
         )
     )
     OR (
@@ -1639,7 +1705,7 @@ WHERE (
                 WHEN '7d' THEN interval '7 days'
                 WHEN '30d' THEN interval '30 days'
             END
-        ) <= $1::timestamptz
+        ) <= $2::timestamptz
     )
 )
 ORDER BY
@@ -1647,12 +1713,13 @@ ORDER BY
     COALESCE(e.audio_deletion_failed_at, 'epoch'::timestamptz) ASC,
     e.audio_completed_at ASC,
     e.id ASC
-LIMIT $2::integer
+LIMIT $3::integer
 `
 
 type ListAudioRetentionCandidatesParams struct {
-	Now       pgtype.Timestamptz `json:"now"`
-	LimitRows int32              `json:"limit_rows"`
+	StaleBefore pgtype.Timestamptz `json:"stale_before"`
+	Now         pgtype.Timestamptz `json:"now"`
+	LimitRows   int32              `json:"limit_rows"`
 }
 
 type ListAudioRetentionCandidatesRow struct {
@@ -1685,7 +1752,7 @@ type ListAudioRetentionCandidatesRow struct {
 // reconciliation) BEFORE LIMIT so non-audio Markdown rows or retrying-with-backoff
 // rows can never starve newer due audio deletions.
 func (q *Queries) ListAudioRetentionCandidates(ctx context.Context, arg ListAudioRetentionCandidatesParams) ([]ListAudioRetentionCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, listAudioRetentionCandidates, arg.Now, arg.LimitRows)
+	rows, err := q.db.Query(ctx, listAudioRetentionCandidates, arg.StaleBefore, arg.Now, arg.LimitRows)
 	if err != nil {
 		return nil, err
 	}
@@ -2249,7 +2316,7 @@ SELECT
     )::bigint AS base_audio_duration_ms,
     COALESCE(
         (
-            SELECT SUM(seg.duration_ms)::bigint
+            SELECT LEAST(COALESCE(SUM(seg.duration_ms), 0::numeric), 9223372036854775807::numeric)::bigint
             FROM public.meeting_capture_segments seg
             WHERE seg.meeting_capture_session_id = capture.id
               AND seg.status = 'finalized'
@@ -3506,6 +3573,43 @@ func (q *Queries) MarkMeetingCaptureSegmentsAudioDeletedByIDs(ctx context.Contex
 	return err
 }
 
+const reclaimBlockingActiveMeetingCaptureSegments = `-- name: ReclaimBlockingActiveMeetingCaptureSegments :exec
+DELETE FROM public.meeting_capture_segments
+WHERE tenant_id = $1::text
+  AND meeting_capture_session_id = $2::text
+  AND status IN ('recording', 'finalizing')
+  AND (
+      updated_at <= $3::timestamptz
+      OR (
+          $4::boolean
+          AND owner_actor_id <> $5::text
+      )
+  )
+`
+
+type ReclaimBlockingActiveMeetingCaptureSegmentsParams struct {
+	TenantID                string             `json:"tenant_id"`
+	MeetingCaptureSessionID string             `json:"meeting_capture_session_id"`
+	StaleBefore             pgtype.Timestamptz `json:"stale_before"`
+	EvictNonCreator         bool               `json:"evict_non_creator"`
+	MeetingCreatorActorID   string             `json:"meeting_creator_actor_id"`
+}
+
+// Removes stale abandoned recording/finalizing continuation segments past
+// stale_before, and when evict_non_creator is true (meeting creator resuming
+// or retranscribing), clears uncompleted non-creator segments so a peer cannot
+// permanently lock the creator out.
+func (q *Queries) ReclaimBlockingActiveMeetingCaptureSegments(ctx context.Context, arg ReclaimBlockingActiveMeetingCaptureSegmentsParams) error {
+	_, err := q.db.Exec(ctx, reclaimBlockingActiveMeetingCaptureSegments,
+		arg.TenantID,
+		arg.MeetingCaptureSessionID,
+		arg.StaleBefore,
+		arg.EvictNonCreator,
+		arg.MeetingCreatorActorID,
+	)
+	return err
+}
+
 const recordCaptureAudioDeletionFailure = `-- name: RecordCaptureAudioDeletionFailure :exec
 UPDATE public.capture_sessions
 SET audio_deletion_last_error = $1::text,
@@ -3646,7 +3750,16 @@ WHERE dv.id = $2::text
         )
   )
   AND (
-      doc.owner_actor_id = $4::text
+      (
+          doc.owner_actor_id = $4::text
+          AND EXISTS (
+              SELECT 1
+              FROM public.capture_sessions meeting_cap
+              WHERE meeting_cap.id = $5::text
+                AND meeting_cap.tenant_id = dv.tenant_id
+                AND meeting_cap.created_by_actor_id = $4::text
+          )
+      )
       OR (
           EXISTS (
               SELECT 1
@@ -3868,6 +3981,7 @@ WHERE cont.id = $1::text
   AND cont.hidden_at IS NULL
   AND cont.audio_deleted_at IS NULL
   AND COALESCE(mo.object_key, dv.content_object_id) IS NOT NULL
+  AND NOT (COALESCE(cont.audio_deleted_object_keys, '[]'::jsonb) ? COALESCE(mo.object_key, dv.content_object_id))
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
@@ -4158,9 +4272,10 @@ SET calendar_series_id = $1::text,
     updated_at = clock_timestamp()
 WHERE id = $3::text
   AND tenant_id = $4::text
+  AND created_by_actor_id = $5::text
   AND (
-      NOT $5::boolean
-      OR calendar_series_version = $6::bigint
+      NOT $6::boolean
+      OR calendar_series_version = $7::bigint
   )
   AND (
       $2::timestamptz IS NULL
@@ -4174,6 +4289,7 @@ type SyncCaptureCalendarSeriesFromConfirmParams struct {
 	AcceptedAt            pgtype.Timestamptz `json:"accepted_at"`
 	CaptureSessionID      string             `json:"capture_session_id"`
 	TenantID              string             `json:"tenant_id"`
+	OwnerActorID          string             `json:"owner_actor_id"`
 	CheckSeriesVersion    bool               `json:"check_series_version"`
 	ExpectedSeriesVersion int64              `json:"expected_series_version"`
 }
@@ -4187,6 +4303,7 @@ func (q *Queries) SyncCaptureCalendarSeriesFromConfirm(ctx context.Context, arg 
 		arg.AcceptedAt,
 		arg.CaptureSessionID,
 		arg.TenantID,
+		arg.OwnerActorID,
 		arg.CheckSeriesVersion,
 		arg.ExpectedSeriesVersion,
 	)

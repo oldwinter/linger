@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ComponentType,
   type ReactNode,
 } from "react";
 import ReactMarkdown, {
@@ -65,7 +66,14 @@ import {
   hasNonLinkTextSelection,
   resolveChatExternalUrl,
 } from "./chat-external-link";
-import { ChatLinkContextMenu } from "./chat-link-context-menu";
+import {
+  createDeferredComponentLoader,
+  createSingleActiveMenuCoordinator,
+  RoomLazyErrorBoundary,
+  useDeferredComponent,
+  useDeferredMenuGuards,
+} from "../room-lazy-boundary";
+import type { ChatLinkContextMenuProps } from "./chat-link-context-menu";
 import {
   codeBlockFilename,
   downloadCodeBlock,
@@ -119,6 +127,38 @@ const HIGHLIGHT_LANGUAGE_PATTERN =
   /^(?:tsx?|jsx?|typescript|javascript|[mc]js|py|python|go|golang|sh|bash|zsh|shell|jsonc?|ya?ml|sql|s?css|html|xml|svg|rs|rust)$/i;
 
 const MCPConnection = lazy(() => import("./mcp-connection"));
+
+const chatLinkContextMenuLoader =
+  createDeferredComponentLoader<ChatLinkContextMenuProps>(
+    async () => (await import("./chat-link-context-menu")).ChatLinkContextMenu,
+  );
+
+const markdownLinkMenuCoordinator = createSingleActiveMenuCoordinator();
+
+export function setChatLinkContextMenuLoaderForTest(
+  loader: (() => Promise<ComponentType<ChatLinkContextMenuProps>>) | null,
+): void {
+  chatLinkContextMenuLoader.setLoaderForTest(loader);
+}
+
+function DeferredChatLinkContextMenu(props: ChatLinkContextMenuProps) {
+  const { Component: LoadedContextMenu } = useDeferredComponent(
+    chatLinkContextMenuLoader,
+    { onLoadError: props.onClose },
+  );
+  useDeferredMenuGuards({
+    anchor: props.anchor,
+    coordinator: markdownLinkMenuCoordinator,
+    loaded: LoadedContextMenu !== null,
+    onClose: props.onClose,
+  });
+  if (!LoadedContextMenu) return null;
+  return (
+    <RoomLazyErrorBoundary onError={props.onClose}>
+      <LoadedContextMenu {...props} />
+    </RoomLazyErrorBoundary>
+  );
+}
 
 const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
@@ -920,7 +960,7 @@ function MarkdownExternalLink({
         {children}
       </a>
       {menu ? (
-        <ChatLinkContextMenu
+        <DeferredChatLinkContextMenu
           anchor={menu.anchor}
           canPreview={menu.canPreview}
           onClose={() => setMenu(null)}

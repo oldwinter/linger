@@ -136,7 +136,11 @@ export async function sendTestDesktopNotification({
   }
 
   notification.onclick = () => {
-    focusDesktopWindow();
+    try {
+      focusDesktopWindow();
+    } catch {
+      // Ensure notification cleanup still runs even if focusing throws synchronously.
+    }
     setTimeout(() => {
       try {
         notification.close();

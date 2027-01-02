@@ -10,6 +10,7 @@ import type {
   OpsCanvasWorkflowImportResponse,
 } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
+import { safeWorkflowCount } from "./ops-canvas-workflow-model";
 
 export function WorkflowImportActionsFooter({
   applyAllowed,
@@ -74,9 +75,9 @@ export function WorkflowImportActionsFooter({
           />
           <span className="min-w-0 flex-1 break-words">
             {t(p3.importDryRunResultNotice, {
-              created: dryRunResult.createdWireCount,
-              removed: dryRunResult.removedWireCount,
-              updated: dryRunResult.updatedWireCount,
+              created: safeWorkflowCount(dryRunResult.createdWireCount),
+              removed: safeWorkflowCount(dryRunResult.removedWireCount),
+              updated: safeWorkflowCount(dryRunResult.updatedWireCount),
             })}
           </span>
         </div>

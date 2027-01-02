@@ -224,7 +224,11 @@ export function useCreateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -279,7 +283,11 @@ export function useUpdateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -442,7 +450,11 @@ export function useApproveOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -496,7 +508,11 @@ export function useRejectOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -565,7 +581,11 @@ export function useSendBackOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
+          current &&
+          res &&
+          typeof res === "object" &&
+          res.wire &&
+          typeof res.wire === "object"
             ? upsertWireInSnapshot(current, res.wire)
             : current,
       );
@@ -741,6 +761,17 @@ export function useOpsCanvasHandoffDecisionHandlers({
           },
           onSuccess: (res) => {
             if (!isStillCurrent()) return;
+            if (
+              !res ||
+              typeof res !== "object" ||
+              typeof res.sendBackCount !== "number" ||
+              !Number.isFinite(res.sendBackCount) ||
+              typeof res.sendBackLimit !== "number" ||
+              !Number.isFinite(res.sendBackLimit)
+            ) {
+              onSetError({ code: "OPS_CANVAS_UNAVAILABLE" });
+              return;
+            }
             onSent?.();
             onStatusNotice(
               t(p3.sendBackNoticeSuccess, {

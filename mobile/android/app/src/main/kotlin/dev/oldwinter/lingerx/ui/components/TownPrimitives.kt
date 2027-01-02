@@ -22,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,12 +93,21 @@ fun TownBadge(
     dotColor: Color? = null,
     backgroundColor: Color = TownTheme.colors.muted,
     textColor: Color = TownTheme.colors.inkSecondary,
+    borderColor: Color? = null,
     modifier: Modifier = Modifier,
 ) {
+    val shape = RoundedCornerShape(6.dp)
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(shape)
             .background(backgroundColor)
+            .then(
+                if (borderColor != null) {
+                    Modifier.border(TownTheme.spacing.hairline, borderColor, shape)
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -115,6 +125,7 @@ fun TownBadge(
             style = TownTheme.typography.badge.tabular(),
             color = textColor,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -211,34 +222,66 @@ private val BottomTabs = rootDestinations.map { tab ->
 
 @Composable
 private fun NavigationIcon(spec: BottomTabSpec, tint: Color, needsYouCount: Int, waitingBots: Int, unreadRooms: Int) {
-    val badge = when (spec.tab) {
-        RootTab.BOTS -> waitingBots
-        RootTab.ACTIVITY -> unreadRooms
-        else -> 0
-    }
+    val colors = TownTheme.colors
+    val presentation = resolveBottomTabPresentation(
+        tab = spec.tab,
+        waitingBots = waitingBots,
+        unreadRooms = unreadRooms,
+    )
     val status = when (spec.tab) {
         RootTab.FEED -> stringResource(R.string.bot_waiting_count, needsYouCount)
         RootTab.BOTS -> stringResource(R.string.bot_waiting_count, waitingBots)
         RootTab.ACTIVITY -> "${stringResource(R.string.bot_unread)} $unreadRooms"
         else -> ""
     }
-    Box(Modifier.heightIn(min = 28.dp).semantics { if (status.isNotEmpty()) stateDescription = status },
-        contentAlignment = Alignment.Center) {
-        TownIcon(spec.iconRes, null, 23.dp, tint)
-        if (badge > 0) {
-            Text(if (badge > 99) "99+" else badge.toString(), maxLines = 1, fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp).clearAndSetSemantics {}
-                    .background(Color(0xFFCF2934), CircleShape).padding(horizontal = 4.dp, vertical = 1.dp))
+    Box(
+        Modifier
+            .heightIn(min = 28.dp)
+            .semantics { if (status.isNotEmpty()) stateDescription = status },
+        contentAlignment = Alignment.Center,
+    ) {
+        TownIcon(spec.iconRes, null, 22.dp, tint)
+        if (presentation.tone != BottomTabBadgeTone.NONE) {
+            val isAttention = presentation.tone == BottomTabBadgeTone.ATTENTION
+            val badgeBg = if (isAttention) colors.needsYouBg else colors.ink
+            val badgeFg = if (isAttention) colors.needsYouInk else colors.onPrimary
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 13.dp, y = (-3).dp)
+                    .clearAndSetSemantics {}
+                    .defaultMinSize(minWidth = 18.dp, minHeight = 16.dp)
+                    .clip(CircleShape)
+                    .background(if (isAttention) colors.canvasFlush else badgeBg)
+                    .then(
+                        if (isAttention) {
+                            Modifier
+                                .background(badgeBg, CircleShape)
+                                .border(TownTheme.spacing.hairline, colors.needsYouBorder, CircleShape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = presentation.displayCount,
+                    maxLines = 1,
+                    style = TownTheme.typography.badge.tabular().copy(
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = badgeFg,
+                )
+            }
         }
     }
 }
 
-internal fun TownColors.bottomTabLabel(selected: Boolean): Color = when {
-    selected -> ink
-    isDark -> inkSubtle
-    else -> inkMuted
-}
+internal fun TownColors.bottomTabLabel(selected: Boolean): Color =
+    if (selected) ink else inkMuted
 
 @Composable
 fun TownBottomBar(
@@ -251,25 +294,104 @@ fun TownBottomBar(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    Column(modifier.fillMaxWidth().background(colors.canvasFlush).navigationBarsPadding()) {
-        TownHairline(color = colors.dividerInset)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    Column(
+        modifier
+            .fillMaxWidth()
+            .background(colors.canvasFlush)
+            .navigationBarsPadding(),
+    ) {
+        TownHairline(color = colors.borderHairline)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 3.dp),
+        ) {
             BottomTabs.forEach { spec ->
                 val selected = spec.tab == activeTab.navigationTab
-                val tint = if (selected) colors.ink else colors.inkSubtle
+                val interactionSource = remember(spec.tab) { MutableInteractionSource() }
+                val pressed by interactionSource.collectIsPressedAsState()
+                val targetContentColor = colors.bottomTabLabel(selected)
+                val tint = if (reduceMotion) {
+                    targetContentColor
+                } else {
+                    animateColorAsState(
+                        targetValue = targetContentColor,
+                        animationSpec = tween(durationMillis = 140),
+                        label = "bottom_tab_tint_${spec.tab.name}",
+                    ).value
+                }
+                val targetIndicatorBg = if (selected) colors.muted else Color.Transparent
+                val indicatorBg = if (reduceMotion) {
+                    targetIndicatorBg
+                } else {
+                    animateColorAsState(
+                        targetValue = targetIndicatorBg,
+                        animationSpec = tween(durationMillis = 140),
+                        label = "bottom_tab_pill_${spec.tab.name}",
+                    ).value
+                }
+                val targetCellBg = if (pressed) colors.rowPressed else Color.Transparent
+                val cellBg = if (reduceMotion) {
+                    targetCellBg
+                } else {
+                    animateColorAsState(
+                        targetValue = targetCellBg,
+                        animationSpec = tween(durationMillis = 120),
+                        label = "bottom_tab_press_${spec.tab.name}",
+                    ).value
+                }
                 Column(
-                    Modifier.weight(1f).heightIn(min = 59.dp).semantics { this.selected = selected }
-                        .clickable(role = Role.Tab) {
+                    Modifier
+                        .weight(1f)
+                        .heightIn(min = 56.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(cellBg)
+                        .semantics { this.selected = selected }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            role = Role.Tab,
+                        ) {
                             if (!selected) haptics?.tick()
                             onSelect(spec.tab)
-                        }.padding(vertical = 4.dp),
+                        }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                 ) {
-                    NavigationIcon(spec, tint, needsYouCount, waitingBots, unreadRooms)
-                    Text(stringResource(spec.labelRes), fontSize = 11.sp, lineHeight = 14.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = colors.bottomTabLabel(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(
+                        modifier = Modifier
+                            .width(50.dp)
+                            .height(28.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clip(CircleShape)
+                                .background(indicatorBg)
+                                .then(
+                                    if (selected) {
+                                        Modifier.border(TownTheme.spacing.hairline, colors.borderHairline, CircleShape)
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                        )
+                        NavigationIcon(spec, tint, needsYouCount, waitingBots, unreadRooms)
+                    }
+                    Text(
+                        text = stringResource(spec.labelRes),
+                        style = TownTheme.typography.navLabel.copy(
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -571,11 +693,12 @@ data class TownTabItem(
     val key: String,
     val label: String,
     val count: Int? = null,
+    val isAttention: Boolean = false,
 )
 
 /**
  * Horizontally scrollable text-only underline tabs (matching Web underline-tabs.tsx)
- * with >= 44dp touch height, crisp 2dp ink indicator, tabular count suffixes, and haptic tick.
+ * with >= 48dp touch height, crisp 2dp ink indicator, tabular count pills, and haptic tick.
  */
 @Composable
 fun TownUnderlineTabs(
@@ -584,11 +707,12 @@ fun TownUnderlineTabs(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = TownTheme.spacing.pageHorizontal,
-    itemSpacing: Dp = 20.dp,
+    itemSpacing: Dp = 18.dp,
     showBottomHairline: Boolean = true,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val reduceMotion = TownTheme.powerState.reduceMotion
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -600,19 +724,28 @@ fun TownUnderlineTabs(
         ) {
             tabs.forEach { tab ->
                 val selected = tab.key == selectedKey
-                val labelColor by animateColorAsState(
-                    targetValue = if (selected) colors.ink else colors.inkMuted,
-                    animationSpec = tween(durationMillis = 140),
-                    label = "underline_tab_color_${tab.key}",
-                )
-                val indicatorProgress by animateFloatAsState(
-                    targetValue = if (selected) 1f else 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                    label = "underline_tab_indicator_${tab.key}",
-                )
+                val targetLabelColor = if (selected) colors.ink else colors.inkMuted
+                val labelColor = if (reduceMotion) {
+                    targetLabelColor
+                } else {
+                    animateColorAsState(
+                        targetValue = targetLabelColor,
+                        animationSpec = tween(durationMillis = 140),
+                        label = "underline_tab_color_${tab.key}",
+                    ).value
+                }
+                val indicatorProgress = if (reduceMotion) {
+                    if (selected) 1f else 0f
+                } else {
+                    animateFloatAsState(
+                        targetValue = if (selected) 1f else 0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                        label = "underline_tab_indicator_${tab.key}",
+                    ).value
+                }
 
                 Box(
                     modifier = Modifier
@@ -636,7 +769,7 @@ fun TownUnderlineTabs(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Text(
                             text = tab.label,
@@ -649,14 +782,41 @@ fun TownUnderlineTabs(
                         )
                         val count = tab.count
                         if (count != null && count > 0) {
-                            Text(
-                                text = count.toString(),
-                                style = TownTheme.typography.badge.tabular().copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                ),
-                                color = if (selected) colors.inkSecondary else colors.inkSubtle,
-                                maxLines = 1,
-                            )
+                            val pillBg = when {
+                                tab.isAttention -> colors.needsYouBg
+                                selected -> colors.ink
+                                else -> colors.muted
+                            }
+                            val pillFg = when {
+                                tab.isAttention -> colors.needsYouInk
+                                selected -> colors.onPrimary
+                                else -> colors.inkSecondary
+                            }
+                            val pillBorder = if (tab.isAttention) colors.needsYouBorder else null
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 19.dp, minHeight = 18.dp)
+                                    .clip(CircleShape)
+                                    .background(pillBg)
+                                    .then(
+                                        if (pillBorder != null) {
+                                            Modifier.border(TownTheme.spacing.hairline, pillBorder, CircleShape)
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = formatCompactBadgeCount(count),
+                                    style = TownTheme.typography.badge.tabular().copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = pillFg,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
 
@@ -671,7 +831,7 @@ fun TownUnderlineTabs(
                                 scaleX = 0.45f + 0.55f * indicatorProgress
                             }
                             .clip(CircleShape)
-                            .background(colors.focus),
+                            .background(colors.ink),
                     )
                 }
             }
@@ -1316,42 +1476,71 @@ fun TownConfirmSheet(
     loading: Boolean = false,
 ) {
     val colors = TownTheme.colors
+    val actionState = resolveApprovalSheetActionState(destructive = destructive, loading = loading)
+    val contextShape = TownTheme.shapes.card
     TownModalSheet(
-        onDismissRequest = { if (!loading) onDismiss() },
+        onDismissRequest = { if (actionState != ApprovalSheetActionState.SUBMITTING) onDismiss() },
         title = title,
+        centerHeader = true,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(
-                text = body,
-                style = TownTheme.typography.body,
-                color = colors.inkMuted,
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(contextShape)
+                    .background(colors.canvasFlush)
+                    .border(TownTheme.spacing.hairline, colors.borderHairline, contextShape)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    text = body,
+                    style = TownTheme.typography.body,
+                    color = colors.inkSecondary,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val isSubmitting = actionState == ApprovalSheetActionState.SUBMITTING
                 TownSecondaryButton(
                     label = cancelLabel,
-                    enabled = !loading,
+                    enabled = !isSubmitting,
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )
-                if (destructive) {
-                    TownSolidDestructiveButton(
+                when (actionState) {
+                    ApprovalSheetActionState.CONFIRM_DESTRUCTIVE -> TownSolidDestructiveButton(
                         label = confirmLabel,
-                        loading = loading,
-                        enabled = !loading,
+                        loading = false,
+                        enabled = true,
                         onClick = onConfirm,
                         modifier = Modifier.weight(1f),
                     )
-                } else {
-                    TownPrimaryButton(
+                    ApprovalSheetActionState.CONFIRM_PRIMARY -> TownPrimaryButton(
                         label = confirmLabel,
-                        loading = loading,
-                        enabled = !loading,
+                        loading = false,
+                        enabled = true,
                         onClick = onConfirm,
                         modifier = Modifier.weight(1f),
                     )
+                    ApprovalSheetActionState.SUBMITTING -> if (destructive) {
+                        TownSolidDestructiveButton(
+                            label = confirmLabel,
+                            loading = true,
+                            enabled = false,
+                            onClick = {},
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        TownPrimaryButton(
+                            label = confirmLabel,
+                            loading = true,
+                            enabled = false,
+                            onClick = {},
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }

@@ -13,8 +13,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 )
 
 //go:embed localmodels_multimodal/*.py localmodels_multimodal/workers/*.py
@@ -23,7 +26,105 @@ var pythonFS embed.FS
 const (
 	extractedSubdir = "localmodels-multimodal-pkg"
 	digestFilename  = ".digest"
+
+	winErrorAccessDenied     = syscall.Errno(5)
+	winErrorSharingViolation = syscall.Errno(32)
 )
+
+var windowsActivateRetryDelays = []time.Duration{
+	15 * time.Millisecond,
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+}
+
+func isTransientWindowsFSErrorForOS(goos string, err error) bool {
+	if goos != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == winErrorAccessDenied || errno == winErrorSharingViolation
+	}
+	return false
+}
+
+func extractedDirMatchesDigest(targetRoot, digestPath, digest string) bool {
+	if filepath.Clean(digestPath) != filepath.Join(filepath.Clean(targetRoot), digestFilename) {
+		return false
+	}
+	rootInfo, err := os.Lstat(targetRoot)
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return false
+	}
+	digestInfo, err := os.Lstat(digestPath)
+	if err != nil || digestInfo.Mode()&os.ModeSymlink != 0 || !digestInfo.Mode().IsRegular() {
+		return false
+	}
+	pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
+	pkgInfo, err := os.Lstat(pkgDir)
+	if err != nil || pkgInfo.Mode()&os.ModeSymlink != 0 || !pkgInfo.IsDir() {
+		return false
+	}
+	mainInfo, err := os.Lstat(filepath.Join(pkgDir, "__main__.py"))
+	if err != nil || mainInfo.Mode()&os.ModeSymlink != 0 || !mainInfo.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(digestPath)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == digest
+}
+
+func activateExtractedDir(
+	staging string,
+	targetRoot string,
+	digestPath string,
+	digest string,
+	renameFn func(string, string) error,
+	removeAllFn func(string) error,
+	isRetryable func(error) bool,
+	delays []time.Duration,
+	sleepFn func(time.Duration),
+) error {
+	digestMatches := func() bool {
+		return extractedDirMatchesDigest(targetRoot, digestPath, digest)
+	}
+
+	for attempt := 0; ; attempt++ {
+		if info, statErr := os.Lstat(targetRoot); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return errors.New("refusing to extract into symlinked target directory")
+			}
+			if removeErr := removeAllFn(targetRoot); removeErr != nil {
+				if digestMatches() {
+					return nil
+				}
+				if isRetryable(removeErr) && attempt < len(delays) {
+					sleepFn(delays[attempt])
+					continue
+				}
+			}
+		}
+
+		err := renameFn(staging, targetRoot)
+		if err == nil {
+			return nil
+		}
+		// Another concurrent call may have extracted the identical digest first.
+		if digestMatches() {
+			return nil
+		}
+		if isRetryable(err) && attempt < len(delays) {
+			sleepFn(delays[attempt])
+			continue
+		}
+		return fmt.Errorf("activate extracted localmodels-multimodal: %w", err)
+	}
+}
 
 func embeddedPythonFiles() ([]string, error) {
 	paths := make([]string, 0, 16)
@@ -83,11 +184,8 @@ func EnsureExtracted(stateDir string) (string, error) {
 		return "", err
 	}
 	digestPath := filepath.Join(targetRoot, digestFilename)
-	if existing, readErr := os.ReadFile(digestPath); readErr == nil && strings.TrimSpace(string(existing)) == digest {
-		pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
-		if info, statErr := os.Stat(filepath.Join(pkgDir, "__main__.py")); statErr == nil && !info.IsDir() {
-			return targetRoot, nil
-		}
+	if extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+		return targetRoot, nil
 	}
 
 	if err := os.MkdirAll(cleanState, 0o700); err != nil {
@@ -125,19 +223,23 @@ func EnsureExtracted(stateDir string) (string, error) {
 		return "", fmt.Errorf("write package digest: %w", err)
 	}
 
-	if info, statErr := os.Lstat(targetRoot); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("refusing to extract into symlinked target directory")
-		}
-		_ = os.RemoveAll(targetRoot)
+	if err := activateExtractedDir(
+		staging,
+		targetRoot,
+		digestPath,
+		digest,
+		os.Rename,
+		os.RemoveAll,
+		func(err error) bool {
+			return isTransientWindowsFSErrorForOS(runtime.GOOS, err)
+		},
+		windowsActivateRetryDelays,
+		time.Sleep,
+	); err != nil {
+		return "", err
 	}
-	if err := os.Rename(staging, targetRoot); err != nil {
-		// Another concurrent call may have extracted the identical digest first.
-		if existing, readErr := os.ReadFile(digestPath); readErr == nil && strings.TrimSpace(string(existing)) == digest {
-			return targetRoot, nil
-		}
-		return "", fmt.Errorf("activate extracted localmodels-multimodal: %w", err)
+	if _, statErr := os.Lstat(staging); os.IsNotExist(statErr) {
+		cleanup = false
 	}
-	cleanup = false
 	return targetRoot, nil
 }

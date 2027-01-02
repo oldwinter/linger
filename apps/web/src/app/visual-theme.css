@@ -223,6 +223,9 @@
   --app-sculpt-orb-stroke: #bebbb0;
   --app-sculpt-orb-local-stroke: rgba(217, 146, 59, 0.65);
   --app-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --app-duration-micro: 120ms;
+  --app-duration-surface: 180ms;
+  --app-duration-pane: 240ms;
   /* Minimal Activity v3 surfaces, hairlines, muted inks, and diff tints. */
   --app-activity-muted: #8c8c86;
   --app-activity-muted-hover: #4a4a45;

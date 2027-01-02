@@ -46,10 +46,17 @@ type AgentRunnerOutcome = Extract<
 >;
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   setAgentLogOptions();
   vi.restoreAllMocks();
 });
+
+async function flushEventLoopTurns(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
 
 class RecordingPeer implements RunnerGatewayPeer {
   readonly sent: AgentToDaemonEnvelope[] = [];
@@ -450,7 +457,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       .finally(() => {
         settled = true;
       });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
     expect(settled).toBe(false);
     expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
       false,
@@ -504,6 +511,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
   });
 
   it("releases the diagnostics barrier on timeout and reports the real missing placement", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.stubEnv("AGENT_LOG_LEVEL", "info");
     setAgentLogOptions({ format: "json" });
     const warningOutput = vi
@@ -526,11 +534,26 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       peer,
     );
 
-    await expect(
-      gateway.ensureReadyLocalAgentRunner(
+    let rejectedError: unknown;
+    let settled = false;
+    const readiness = gateway
+      .ensureReadyLocalAgentRunner(
         localRequirement("agent-reviewer", { runtimeType: "antigravity" }),
-      ),
-    ).rejects.toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
+      )
+      .catch((error: unknown) => {
+        rejectedError = error;
+      })
+      .finally(() => {
+        settled = true;
+      });
+    await flushEventLoopTurns();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(19);
+    await flushEventLoopTurns();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await readiness;
+    expect(rejectedError).toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
     expect(peer.closed).toHaveLength(0);
     const warningEvents = loggedWarningEvents(warningOutput);
     expect(warningEvents).toContain(
@@ -622,7 +645,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       localRequirement("agent-antigravity", { runtimeType: "antigravity" }),
     );
     await connection.receive(frame(2));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
     expect(barrierSettled).toBe(false);
     expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
       false,
@@ -688,7 +711,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
 
     // Even after runtime_diagnostics_pending: true arrives, ready Codex must
     // return immediately from awaitInitialRuntimeDiagnostics, ensureReady, and
-    // startOperation without hitting the 10s barrier.
+    // startOperation without advancing past the 10s barrier timer.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     await connection.receive({
       type: "runner.runtime_diagnostics",
       protocol_version: "2",
@@ -699,13 +723,14 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       runtime_diagnostics_pending: true,
     });
 
-    const codexWaitStarted = Date.now();
-    await gateway.awaitInitialRuntimeDiagnostics(
-      "computer-local",
-      AbortSignal.timeout(500),
-      "codex",
-    );
-    expect(Date.now() - codexWaitStarted).toBeLessThan(500);
+    const codexWaitController = new AbortController();
+    await expect(
+      gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        codexWaitController.signal,
+        "codex",
+      ),
+    ).resolves.toBeUndefined();
     await expect(
       gateway.ensureReadyLocalAgentRunner(
         localRequirement("agent-codex", { runtimeType: "codex" }),
@@ -753,7 +778,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
         computerWideSettled = true;
       });
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushEventLoopTurns();
     expect(agyBarrierSettled).toBe(false);
     expect(agyReadySettled).toBe(false);
     expect(claudeBarrierSettled).toBe(false);
@@ -801,7 +827,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     await acknowledgeReady(connection, agyEnsure);
     await expect(agyReadiness).resolves.toBe(1);
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushEventLoopTurns();
     expect(claudeBarrierSettled).toBe(false);
     expect(computerWideSettled).toBe(false);
     expect(
@@ -883,7 +910,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       ...localRequirement("agent-agy-abort", { runtimeType: "antigravity" }),
       signal: abortController.signal,
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushEventLoopTurns();
     abortController.abort(abortReason);
     await expect(waitingBarrier).rejects.toBe(abortReason);
     await expect(waitingEnsure).rejects.toBe(abortReason);
@@ -907,7 +934,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       }),
       signal: disconnectController.signal,
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushEventLoopTurns();
     connection.disconnect();
     await expect(disconnectBarrier).resolves.toBeUndefined();
     await expect(disconnectEnsure).rejects.toThrow(
@@ -1075,7 +1102,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       // Resume epoch 1's paused continuation while epoch 2 is still mid-welcome.
       releasePaused();
       await staleReceive.catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      await flushEventLoopTurns();
 
       // Epoch 2 must NEVER receive agent_runner.ensure (or any other command)
       // before its own welcome completes.
@@ -1121,7 +1148,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     };
 
     // Sub-case A: pending=false resolves claude, antigravity, and unscoped waiters
-    // immediately even when antigravity's outbound ensure write callback stalls.
+    // immediately (with 0 ms virtual time advanced) even when antigravity's outbound ensure write stalls.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     {
       const gateway = createTestRunnerGateway({
         heartbeatIntervalMs: 1_000,
@@ -1195,9 +1223,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       });
       await ensureBlocked;
 
-      const started = Date.now();
+      // Resolves synchronously on microtasks with zero timer advancement (barrier never fires).
       await Promise.all([claudeWaiter, agyWaiter, unscopedWaiter]);
-      expect(Date.now() - started).toBeLessThan(200);
       expect(claudeSignal.activeListeners()).toBe(0);
       expect(agySignal.activeListeners()).toBe(0);
       expect(unscopedSignal.activeListeners()).toBe(0);
@@ -1208,8 +1235,8 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     }
 
     // Sub-case B: partial pending=true frame resolves newly ready claude and
-    // antigravity waiters promptly while keeping pi and unscoped waiters governed
-    // by the active barrier timer even when outbound ensure write stalls.
+    // antigravity waiters immediately (0 ms virtual time) while keeping pi and
+    // unscoped waiters governed by the exact 80 ms barrier timer even when ensure stalls.
     {
       const gateway = createTestRunnerGateway({
         heartbeatIntervalMs: 1_000,
@@ -1299,16 +1326,20 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       });
       await ensureBlocked;
 
-      const started = Date.now();
+      // Newly ready runtimes settle immediately with 0 ms virtual time advanced.
       await Promise.all([claudeWaiter, agyWaiter]);
-      expect(Date.now() - started).toBeLessThan(60);
       expect(claudeSignal.activeListeners()).toBe(0);
       expect(agySignal.activeListeners()).toBe(0);
       expect(piSettled).toBe(false);
       expect(unscopedSettled).toBe(false);
 
-      // The 80ms barrier timer must remain armed and resolve the remaining
-      // pi and unscoped waiters cleanly even while ensure write is still blocked.
+      // The 80 ms barrier timer must remain armed until exact deadline and
+      // resolve remaining pi and unscoped waiters cleanly while ensure is still blocked.
+      await vi.advanceTimersByTimeAsync(79);
+      await flushEventLoopTurns();
+      expect(piSettled).toBe(false);
+      expect(unscopedSettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       await Promise.all([piWaiter, unscopedWaiter]);
       expect(piSignal.activeListeners()).toBe(0);
       expect(unscopedSignal.activeListeners()).toBe(0);
@@ -1500,7 +1531,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       // Resume source computer's remove while target epoch 3 is still mid-welcome.
       releaseRemove();
       await expect(migration).rejects.toThrow(LocalAgentRunnerReadinessError);
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      await flushEventLoopTurns();
 
       // Target epoch 3 must NEVER receive premature agent_runner.ensure before
       // its own welcome handshake finishes.
@@ -2032,7 +2063,9 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
         },
       ] as RunnerHello["runtime_diagnostics"];
 
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       let slowCloseTimer: ReturnType<typeof setTimeout> | undefined;
+      let slowCloseFired = false;
       let conn1: RunnerGatewayConnection | undefined;
       let conn2: RunnerGatewayConnection | undefined;
       try {
@@ -2042,6 +2075,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
           origClose1(code, reason);
           if (closeMode === "slow-close") {
             slowCloseTimer = setTimeout(() => {
+              slowCloseFired = true;
               conn1?.disconnect();
             }, 1_000);
             slowCloseTimer.unref?.();
@@ -2079,13 +2113,12 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
             return { ok: false as const, error };
           },
         );
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        await flushEventLoopTurns();
         expect(req1Settled).toBe(false);
 
         // Replace epoch 1 with epoch 2 (DSH already ready in hello). Epoch 1's
-        // handshake waiter must wake immediately on replacement instead of
-        // waiting 1s for slow WS close or 10s for agentRunnerReadyTimeoutMs.
-        const replaceStartedAt = Date.now();
+        // handshake waiter must wake immediately (0 ms virtual time) on replacement
+        // instead of waiting for 1s slow WS close or 10s agentRunnerReadyTimeoutMs.
         const peer2 = new RecordingPeer();
         conn2 = await gateway.acceptConnection(
           principal(),
@@ -2114,8 +2147,15 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
           }),
         });
         await expect(req2).resolves.toBe(ensure2.runner_revision);
-        const elapsedMs = Date.now() - replaceStartedAt;
-        expect(elapsedMs).toBeLessThan(250);
+        expect(slowCloseFired).toBe(false);
+        if (closeMode === "slow-close") {
+          expect(vi.getTimerCount()).toBeGreaterThan(0);
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(slowCloseFired).toBe(true);
+        } else {
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(slowCloseFired).toBe(false);
+        }
         expect(peer1.closed).toHaveLength(1);
         expect(peer1.closed[0]?.code).toBe(1012);
       } finally {
@@ -3258,7 +3298,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       runtime_diagnostics_pending: true,
       agent_runners: [reportedRunner("agent-window-orphan", 4)],
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
     expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
       false,
     );
@@ -3396,7 +3436,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       localRequirement("agent-writer"),
     );
     // Both changes wait behind the batch the connection sent at hello.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
     expect(commands(peer, "agent_runner.ensure")).toHaveLength(1);
     await acknowledgeReady(connection, firstEnsure);
     await vi.waitFor(() =>
@@ -4225,7 +4265,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     );
 
     // Operation MUST NOT be prematurely abandoned as host_restart before post-welcome sync!
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushEventLoopTurns();
     expect(settled).toBe(false);
     expect(
       peer2.sent.some(
@@ -4414,6 +4454,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
 
     // Reconnect while the serial queue is backed up past postWelcomeDshSyncTimeoutMs
     // (simulating an 11s backlog exceeding the 10s barrier timeout).
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     conn1.disconnect();
     const peer2 = new RecordingPeer();
     const conn2 = await gateway.acceptConnection(
@@ -4422,7 +4463,11 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
       peer2,
     );
 
-    await waitFor(() => peer2.closed.length > 0);
+    await vi.advanceTimersByTimeAsync(29);
+    await flushEventLoopTurns();
+    expect(peer2.closed).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(peer2.closed).toHaveLength(1);
     // Timeout MUST close & disconnect cleanly without retiring the pending DSH
     // operation as host_restart and without sending operation.cancel.
     expect(peer2.closed[0]?.code).toBe(1012);
@@ -4579,17 +4624,27 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     );
 
     // Reconnect with a slow computerRegistry.touch (> 30ms postWelcomeDshSyncTimeoutMs).
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     conn1.disconnect();
     const registry = testRegistryOf(gateway);
     const originalTouch = registry.touch.bind(registry);
     let slowTouchIntercepted = false;
+    let markTouchStarted!: () => void;
+    const touchStarted = new Promise<void>((resolve) => {
+      markTouchStarted = resolve;
+    });
+    let releaseTouch!: () => void;
+    const touchGate = new Promise<void>((resolve) => {
+      releaseTouch = resolve;
+    });
     registry.touch = async (computerId, update) => {
       if (
         !slowTouchIntercepted &&
         update.runtimeDiagnostics?.some((d) => d.type === "dsh")
       ) {
         slowTouchIntercepted = true;
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        markTouchStarted();
+        await touchGate;
       }
       return originalTouch(computerId, update);
     };
@@ -4602,7 +4657,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     );
 
     // Valid post-welcome barrier arrives immediately, while touch() takes 80ms (> 30ms).
-    await conn2.receive({
+    const receivePromise = conn2.receive({
       type: "runner.runtime_diagnostics",
       protocol_version: "2",
       runner_id: "computer-local",
@@ -4632,10 +4687,16 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
         },
       ],
     });
-    expect(slowTouchIntercepted).toBe(true);
+    await touchStarted;
+    await vi.advanceTimersByTimeAsync(80);
+    await flushEventLoopTurns();
     // Timer was cleared synchronously before awaiting touch(), so no 1012 disconnect fires.
     expect(peer2.closed).toHaveLength(0);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    releaseTouch();
+    await receivePromise;
+    expect(slowTouchIntercepted).toBe(true);
+    await vi.advanceTimersByTimeAsync(40);
+    await flushEventLoopTurns();
     expect(peer2.closed).toHaveLength(0);
 
     // Deferred reconciliation completed cleanly and the live connection still completes the operation.
@@ -4767,7 +4828,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
       makeLegacyHello(),
       peer2,
     );
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushEventLoopTurns();
     expect(settled).toBe(false);
 
     // Explicit post-welcome diagnostics barrier arrives omitting the lost DSH
@@ -4942,7 +5003,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
         assignmentRevision: 1,
       },
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
     expect(
       commands(peer, "agent_runner.ensure").filter(
         (cmd) => cmd.agent_id === "agent-dsh-cold-adopt",
@@ -4974,10 +5035,12 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
         assignmentRevision: 1,
       },
     });
-    await waitFor(() =>
-      commands(peer, "agent_runner.ensure").some(
-        (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
-      ),
+    await vi.waitFor(() =>
+      expect(
+        commands(peer, "agent_runner.ensure").some(
+          (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+        ),
+      ).toBe(true),
     );
     const bumpCmd = commands(peer, "agent_runner.ensure").find(
       (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
@@ -5314,15 +5377,6 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
   });
 });
 
-const waitFor = async (predicate: () => boolean): Promise<void> => {
-  const deadline = Date.now() + 1_000;
-  while (!predicate()) {
-    if (Date.now() >= deadline)
-      throw new Error("Timed out waiting for Runner command");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-};
-
 describe("RunnerGateway provider prepare", () => {
   const prepareTarget = {
     tenantId: "tenant-acme",
@@ -5371,7 +5425,7 @@ describe("RunnerGateway provider prepare", () => {
       prepare({ human_interactions: true, permission_review: true }),
     ).toBeDefined();
     expect(prepare()).toBeDefined();
-    await waitFor(() => providerPrepares(peer).length === 2);
+    await vi.waitFor(() => expect(providerPrepares(peer)).toHaveLength(2));
     const [withFlags, withoutFlags] = providerPrepares(peer);
     expect(withFlags).toMatchObject({
       run_context: { human_interactions: true, permission_review: true },
@@ -5411,7 +5465,7 @@ describe("RunnerGateway provider prepare", () => {
 
     provider.prepareForPresence(session);
     provider.prepareForPresence(session);
-    await waitFor(() => providerPrepares(peer).length === 2);
+    await vi.waitFor(() => expect(providerPrepares(peer)).toHaveLength(2));
     const [first, second] = providerPrepares(peer);
     expect(first!.prepare_id).not.toBe(second!.prepare_id);
     const sentBeforeAbort = peer.sent.length;
@@ -5429,7 +5483,7 @@ describe("RunnerGateway provider prepare", () => {
     releaseResolve();
     await expect(started).rejects.toThrow();
     await provider.close();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushEventLoopTurns();
 
     expect(peer.sent.slice(sentBeforeAbort)).toEqual([]);
     connection.disconnect();

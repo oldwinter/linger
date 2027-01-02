@@ -50,28 +50,33 @@ public struct TownBadge: View {
     public let dotColor: Color?
     public let background: Color?
     public let foreground: Color?
+    public let borderColor: Color?
 
     public init(
         label: String,
         dotColor: Color? = nil,
         background: Color? = nil,
-        foreground: Color? = nil
+        foreground: Color? = nil,
+        borderColor: Color? = nil
     ) {
         self.label = label
         self.dotColor = dotColor
         self.background = background
         self.foreground = foreground
+        self.borderColor = borderColor
     }
 
     public init(
         text: String,
         tint: Color? = nil,
-        background: Color? = nil
+        background: Color? = nil,
+        borderColor: Color? = nil
     ) {
         self.label = text
         self.dotColor = nil
         self.background = background
         self.foreground = tint
+        self.borderColor = borderColor
     }
 
     public var body: some View {
@@ -92,6 +97,33 @@ public struct TownBadge: View {
         .background(
             RoundedRectangle(cornerRadius: TownRadius.badge + 2, style: .continuous)
                 .fill(background ?? colors.muted)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TownRadius.badge + 2, style: .continuous)
+                        .stroke(borderColor ?? Color.clear, lineWidth: borderColor == nil ? 0 : 0.5)
+                )
+        )
+    }
+}
+
+/// Restrained warm-amber status pill for compact "Needs you" and pending approval indicators.
+public struct TownNeedsYouStatusPill: View {
+    @Environment(\.townColors) private var colors
+
+    public let label: String
+    public let isDanger: Bool
+
+    public init(label: String, isDanger: Bool = false) {
+        self.label = label
+        self.isDanger = isDanger
+    }
+
+    public var body: some View {
+        TownBadge(
+            label: label,
+            dotColor: isDanger ? colors.dangerDot : colors.needsYouInk,
+            background: isDanger ? colors.dangerSoft : colors.needsYouBg,
+            foreground: isDanger ? colors.danger : colors.needsYouInk,
+            borderColor: isDanger ? colors.danger.opacity(0.28) : colors.needsYouBorder
         )
     }
 }
@@ -109,7 +141,7 @@ public struct TownNeedsYouPill: View {
     }
 
     public var body: some View {
-        let labelText = Text(count.formatted())
+        let labelText = Text(TownBottomTabPresentation.formatCompactBadgeCount(count))
             .font(TownTypography.badge.weight(.semibold))
             .monospacedDigit()
             .foregroundStyle(colors.needsYouInk)
@@ -184,32 +216,38 @@ public struct ActivityHeading: View {
     public let label: String
     public let count: Int?
     public let dotColor: Color?
+    public let attention: Bool
 
-    public init(_ label: String, count: Int? = nil, dotColor: Color? = nil) {
+    public init(_ label: String, count: Int? = nil, dotColor: Color? = nil, attention: Bool = false) {
         self.label = label
         self.count = count
         self.dotColor = dotColor
+        self.attention = attention
     }
 
     public var body: some View {
         HStack(spacing: 8) {
-            if let dotColor {
+            if let dotColor, !attention {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
             }
             Text(label)
-                .font(TownTypography.eyebrow)
+                .font(TownTypography.eyebrow.weight(.semibold))
                 .foregroundStyle(colors.inkSecondary)
-            if let count {
-                Text("\(count)")
-                    .font(TownTypography.meta)
-                    .monospacedDigit()
-                    .foregroundStyle(colors.inkMuted)
-            }
             Spacer(minLength: 0)
+            if let count {
+                if attention && count > 0 {
+                    TownNeedsYouPill(count: count)
+                } else {
+                    Text("\(count)")
+                        .font(TownTypography.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(colors.inkMuted)
+                }
+            }
         }
-        .padding(.horizontal, 17)
+        .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)

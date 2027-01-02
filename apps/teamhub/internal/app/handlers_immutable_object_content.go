@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -38,6 +39,10 @@ func (a *App) writeImmutableObjectContent(c *gin.Context, content immutableObjec
 		return
 	}
 	if err := a.streamImmutableContent(c, content, a.writeImmutableObjectContentHeaders); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, artifactstore.ErrNotFound) {
+			a.writeUnifiedDocumentError(c, "open Document Version", document.ErrNotFound)
+			return
+		}
 		a.writeUnifiedDocumentError(c, "open Document Version", document.ErrObjectStoreUnavailable)
 	}
 }
@@ -147,7 +152,7 @@ func (a *App) checkImmutableObjectSize(ctx context.Context, file io.ReadCloser, 
 }
 
 func (a *App) writeArtifactOpenError(c *gin.Context, operation string, err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, artifactstore.ErrInvalidObjectKey) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrNotExist) || errors.Is(err, artifactstore.ErrNotFound) || errors.Is(err, artifactstore.ErrInvalidObjectKey) || errors.Is(err, context.Canceled) {
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "document content was not found")
 		return true
 	}

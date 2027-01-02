@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
+import { Skeleton } from "@/components/ui/skeleton";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 
@@ -31,12 +32,12 @@ export function LiveCenterSidebarFallback({
         />
       ) : null}
       <div className="live-center-sidebar-surface flex min-h-0 flex-1 flex-col gap-3 px-3 py-3">
-        <div className="h-5 w-24 rounded-md bg-muted/60 motion-safe:animate-pulse" />
-        <div className="h-8 w-full rounded-lg bg-muted/50 motion-safe:animate-pulse" />
-        <div className="h-8 w-full rounded-lg bg-muted/45 motion-safe:animate-pulse" />
+        <Skeleton className="h-5 w-24 rounded-md" />
+        <Skeleton className="h-8 w-full rounded-lg" />
+        <Skeleton className="h-8 w-full rounded-lg" />
         <div className="space-y-2 pt-1">
-          <div className="h-12 rounded-xl bg-muted/45 motion-safe:animate-pulse" />
-          <div className="h-12 rounded-xl bg-muted/40 motion-safe:animate-pulse" />
+          <Skeleton className="h-12 w-full rounded-xl" />
+          <Skeleton className="h-12 w-full rounded-xl" />
         </div>
       </div>
     </section>

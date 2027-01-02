@@ -8,12 +8,14 @@ import {
   Message01Icon,
   Plug01Icon,
   Pulse01Icon,
+  Settings01Icon,
   Sun03Icon,
 } from "@hugeicons/core-free-icons";
 
 import type { IconSvgElement } from "@/components/ui/icon";
 import type { Message } from "@/i18n/messages";
 
+import { navInboxLingerxMessages } from "../nav-inbox-lingerx.messages";
 import { navigationMessages } from "../room-navigation.messages";
 import type { PrimaryNavItemId } from "./primary-nav-registry";
 
@@ -23,7 +25,8 @@ export interface PrimaryNavItemPresentation {
     | "knowledge"
     | "work"
     | "connections"
-    | "media";
+    | "media"
+    | "system";
   readonly icon: IconSvgElement;
   readonly label: Message<string>;
 }
@@ -80,5 +83,10 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
     group: "conversation",
     icon: Pulse01Icon,
     label: navigationMessages.actionCenter,
+  },
+  settings: {
+    group: "system",
+    icon: Settings01Icon,
+    label: navInboxLingerxMessages.railSettings,
   },
 };

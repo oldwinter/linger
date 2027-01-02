@@ -501,9 +501,75 @@ public struct TownSheetActionRow: View {
     }
 }
 
+/// Symmetric sheet header with mathematically centered title/subtitle, balanced leading/trailing
+/// clearance, and a crisp 0.5pt `borderHairline` bottom divider (1:1 with Android `TownModalSheet`).
+public struct TownSheetHeader<Trailing: View>: View {
+    @Environment(\.townColors) private var colors
+
+    public let title: String
+    public let subtitle: String?
+    private let hasTrailing: Bool
+    private let trailing: Trailing
+
+    public init(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.hasTrailing = Trailing.self != EmptyView.self
+        self.trailing = trailing()
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                VStack(spacing: 2) {
+                    Text(title)
+                        .font(TownTypography.subScreenTitle)
+                        .foregroundStyle(colors.ink)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkMuted)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, hasTrailing ? TownSpacing.touchTarget : 12)
+
+                if hasTrailing {
+                    HStack {
+                        Spacer(minLength: 0)
+                        trailing
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(minHeight: TownSpacing.touchTarget)
+
+            TownHairline(color: colors.borderHairline)
+        }
+    }
+}
+
+public extension TownSheetHeader where Trailing == EmptyView {
+    init(title: String, subtitle: String? = nil) {
+        self.title = title
+        self.subtitle = subtitle
+        self.hasTrailing = false
+        self.trailing = EmptyView()
+    }
+}
+
 public struct TownConfirmSheet: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let bodyText: String
@@ -512,6 +578,8 @@ public struct TownConfirmSheet: View {
     public let loading: Bool
     public let onCancel: () -> Void
     public let onConfirm: () -> Void
+
+    @State private var confirmPulse: Int = 0
 
     public init(
         title: String,
@@ -532,44 +600,80 @@ public struct TownConfirmSheet: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title)
-                .font(TownTypography.subScreenTitle)
-                .foregroundStyle(colors.ink)
-            Text(bodyText)
-                .font(TownTypography.body)
-                .foregroundStyle(colors.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+        let actionState = ApprovalSheetActionState.resolve(destructive: destructive, loading: loading)
+        let isSubmitting = actionState == .submitting
 
-            HStack(spacing: 10) {
-                TownSecondaryButton(
-                    label: TownL10n.string("common_cancel", language: language),
-                    enabled: !loading,
-                    action: onCancel
-                )
-                if destructive {
+        VStack(spacing: 0) {
+            TownSheetHeader(title: title)
+
+            VStack(alignment: .leading, spacing: 16) {
+                Text(bodyText)
+                    .font(TownTypography.body)
+                    .foregroundStyle(colors.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                            .fill(colors.canvasFlush)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                    .stroke(colors.borderHairline, lineWidth: 0.5)
+                            )
+                    )
+
+                HStack(spacing: 10) {
                     TownSecondaryButton(
-                        label: confirmLabel,
-                        loading: loading,
-                        enabled: !loading,
-                        destructive: true,
-                        action: onConfirm
+                        label: TownL10n.string("common_cancel", language: language),
+                        enabled: !isSubmitting,
+                        action: onCancel
                     )
-                } else {
-                    TownPrimaryButton(
-                        label: confirmLabel,
-                        loading: loading,
-                        enabled: !loading,
-                        action: onConfirm
-                    )
+                    switch actionState {
+                    case .confirmDestructive:
+                        TownSolidDestructiveButton(
+                            label: confirmLabel,
+                            loading: false,
+                            enabled: true
+                        ) {
+                            confirmPulse &+= 1
+                            onConfirm()
+                        }
+                    case .confirmPrimary:
+                        TownPrimaryButton(
+                            label: confirmLabel,
+                            loading: false,
+                            enabled: true
+                        ) {
+                            confirmPulse &+= 1
+                            onConfirm()
+                        }
+                    case .submitting:
+                        if destructive {
+                            TownSolidDestructiveButton(
+                                label: confirmLabel,
+                                loading: true,
+                                enabled: false,
+                                action: {}
+                            )
+                        } else {
+                            TownPrimaryButton(
+                                label: confirmLabel,
+                                loading: true,
+                                enabled: false,
+                                action: {}
+                            )
+                        }
+                    }
                 }
             }
-            .padding(.top, 4)
+            .padding(20)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: actionState)
         }
-        .padding(20)
-        .background(colors.surface)
-        .presentationDetents([.height(250), .medium])
+        .background(colors.surface.ignoresSafeArea())
+        .presentationDetents([.height(280), .medium])
         .presentationDragIndicator(.visible)
+        .sensoryFeedback(destructive ? .warning : .impact(weight: .medium), trigger: confirmPulse)
     }
 }
 

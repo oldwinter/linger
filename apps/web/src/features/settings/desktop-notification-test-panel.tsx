@@ -44,6 +44,7 @@ export interface DesktopNotificationTestController {
   readonly cooldown: boolean;
   readonly handleRecheckPermission: () => void;
   readonly handleResumeFromDiagnostic: () => void;
+  readonly isInFlight: () => boolean;
   readonly mountedRef: RefObject<boolean>;
   readonly recheckGranted: boolean;
   readonly result: DesktopNotificationTestResult | null;
@@ -93,18 +94,27 @@ function formatDiagnosticPauseTime(
 export function useDesktopNotificationTestController({
   accountId,
   pausedUntil,
+  permissionRequestInFlightRef,
   setPermission,
 }: {
   readonly accountId: string | undefined;
   readonly pausedUntil: string | undefined;
+  readonly permissionRequestInFlightRef?: RefObject<boolean>;
   readonly setPermission: (next: DesktopNotificationPermission) => void;
 }): DesktopNotificationTestController {
   const { t } = useTranslation();
+  const [trackedAccountId, setTrackedAccountId] = useState(accountId);
   const [rawTestState, setRawTestState] = useState<ScopedTestState>(() =>
     emptyTestState(accountId),
   );
+  // Reset scoped state synchronously during render when switching accounts so
+  // switching A -> B -> A never resurrects stale `cooldown` or `testing` locks.
+  if (trackedAccountId !== accountId) {
+    setTrackedAccountId(accountId);
+    setRawTestState(emptyTestState(accountId));
+  }
   const testState =
-    rawTestState.accountId === accountId
+    trackedAccountId === accountId && rawTestState.accountId === accountId
       ? rawTestState
       : emptyTestState(accountId);
   const mountedRef = useRef(true);
@@ -165,6 +175,7 @@ export function useDesktopNotificationTestController({
 
   async function sendTest(options?: { bypassCooldown?: boolean }) {
     if (
+      permissionRequestInFlightRef?.current ||
       inFlightRef.current ||
       testState.testing ||
       (!options?.bypassCooldown &&
@@ -302,6 +313,7 @@ export function useDesktopNotificationTestController({
     cooldown: testState.cooldown,
     handleRecheckPermission,
     handleResumeFromDiagnostic,
+    isInFlight: () => inFlightRef.current,
     mountedRef,
     recheckGranted: testState.recheckGranted,
     result: effectiveResult,

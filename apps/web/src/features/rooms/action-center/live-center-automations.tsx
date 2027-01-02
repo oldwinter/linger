@@ -16,6 +16,7 @@ import {
 import { useContext, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { showToast } from "@/components/ui/toast-store";
 import { isListenerRoutine } from "@/features/routines/routines-model";
 
@@ -479,8 +480,8 @@ function LiveCenterAutomationsSectionConnected({
 
       {isLoading && visibleEntries.length === 0 ? (
         <div className="space-y-1.5 px-1.5" role="status">
-          <div className="h-7 rounded-md bg-muted/60 motion-safe:animate-pulse" />
-          <div className="h-7 w-5/6 rounded-md bg-muted/50 motion-safe:animate-pulse" />
+          <Skeleton className="h-7 w-full rounded-md" />
+          <Skeleton className="h-7 w-5/6 rounded-md" />
         </div>
       ) : visibleEntries.length === 0 ? (
         <p className="px-2 py-2 text-xs leading-5 text-muted-foreground">
@@ -641,7 +642,7 @@ function LiveCenterAutomationsSectionConnected({
                       </p>
                       {routineHasDraft ? (
                         <span
-                          className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[10px] leading-3.5 font-medium text-foreground/80"
+                          className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[11px] leading-4 font-medium text-foreground/80"
                           data-testid="live-center-row-draft"
                         >
                           {t(pm.draftBadge)}

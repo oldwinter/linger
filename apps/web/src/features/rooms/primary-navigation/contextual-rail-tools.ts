@@ -147,6 +147,7 @@ export function resolveContextualRailTools({
     case "studio":
     case "connectors":
     case "action-center":
+    case "settings":
     case null:
       return {
         reveal: null,

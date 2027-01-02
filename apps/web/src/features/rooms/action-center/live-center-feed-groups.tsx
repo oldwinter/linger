@@ -141,7 +141,7 @@ export function LiveCenterNeedsYouGroup({
         />
       ) : null}
       {!isCollapsed ? (
-        <div className="flex flex-col gap-1.5" role="list">
+        <div className="flex flex-col" role="list">
           {model.unattachedDecisions.map((decision) => (
             <LiveCenterDecisionCard
               currentActorId={currentActorId}
@@ -364,7 +364,7 @@ export function LiveCenterSnoozedExtrasGroup({
         }
         title={t(m.snoozedItemsTitle)}
       />
-      <div className="flex flex-col gap-1.5" role="list">
+      <div className="flex flex-col" role="list">
         {model.snoozedDecisions.map((decision) => (
           <LiveCenterDecisionCard
             currentActorId={currentActorId}
@@ -512,8 +512,6 @@ export function LiveCenterInProgressGroup({
   if (count === 0) return null;
 
   const isCollapsed = hideHeader ? false : collapsed;
-  const hasRichRunCards =
-    runningTasks.length > 0 || model.activeRoomRuns.length > 0;
 
   return (
     <section
@@ -532,12 +530,7 @@ export function LiveCenterInProgressGroup({
         />
       ) : null}
       {!isCollapsed ? (
-        <div
-          className={
-            hasRichRunCards ? "flex flex-col gap-1.5" : "flex flex-col gap-0.5"
-          }
-          role="list"
-        >
+        <div className="flex flex-col" role="list">
           {runningTasks.map((task) => {
             const originRoom = roomsById.get(task.origin_room_id);
             const taskKey = `running_task:${task.task_id}`;

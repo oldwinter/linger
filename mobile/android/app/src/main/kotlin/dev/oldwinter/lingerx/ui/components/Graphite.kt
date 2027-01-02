@@ -1,12 +1,15 @@
 package dev.oldwinter.lingerx.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -30,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 
 @Composable
 internal fun WorkspaceHeader(
@@ -86,14 +90,58 @@ internal fun WorkspaceHeader(
 }
 
 @Composable
-internal fun ActivityHeading(label: String, count: Int? = null, dot: Color? = null) {
+internal fun ActivityHeading(
+    label: String,
+    count: Int? = null,
+    dot: Color? = null,
+    attention: Boolean = false,
+) {
     val colors = TownTheme.colors
     Row(
-        Modifier.padding(horizontal = 17.dp, vertical = 12.dp).semantics(mergeDescendants = true) { heading() },
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .semantics(mergeDescendants = true) { heading() },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (dot != null) Box(Modifier.size(9.dp).background(dot, CircleShape))
-        Text(label, color = colors.inkSecondary, style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium))
-        if (count != null) Text(count.toString(), color = colors.inkMuted, style = TownTheme.typography.meta)
+        if (dot != null && !attention) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        }
+        Text(
+            text = label,
+            color = colors.inkSecondary,
+            style = TownTheme.typography.eyebrow.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.weight(1f))
+        if (count != null) {
+            if (attention && count > 0) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 22.dp, minHeight = 20.dp)
+                        .clip(CircleShape)
+                        .background(colors.needsYouBg)
+                        .border(TownTheme.spacing.hairline, colors.needsYouBorder, CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = formatCompactBadgeCount(count),
+                        color = colors.needsYouInk,
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Text(
+                    text = count.toString(),
+                    color = colors.inkMuted,
+                    style = TownTheme.typography.meta.tabular(),
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }

@@ -89,6 +89,12 @@ vi.mock("@linger/local-installation/localmodels-tool", { spy: true });
 
 const TOKEN = "sr1.test-credential-0123456789abcdefghij";
 
+async function flushEventLoopTurns(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
 class FakeChild implements DaemonChild {
   readonly exits: ((code: number | null, reason?: string) => void)[] = [];
   readonly lines: ((line: string) => void)[] = [];
@@ -1818,7 +1824,6 @@ describe.skipIf(process.platform === "win32")("spawnDaemon", () => {
       // Trigger #restart(); without the "exit" + drain timer fallback,
       // "close" never fires because the detached grandchild still holds
       // stdout/stderr open, permanently deadlocking #terminate()/#restart().
-      const restartStartedAt = Date.now();
       bus.emit("grants.changed");
       await vi.waitFor(
         () => {
@@ -1830,8 +1835,13 @@ describe.skipIf(process.platform === "win32")("spawnDaemon", () => {
         },
         { timeout: testStopGraceMs + testKillFallbackMs + 2_000 },
       );
-      const elapsedMs = Date.now() - restartStartedAt;
-      expect(elapsedMs).toBeLessThan(testStopGraceMs + testKillFallbackMs);
+      // Deterministic contract: SIGKILL escalated after stopGraceMs and the
+      // "exit" + exitDrainMs pipe teardown completed before killFallbackMs fired.
+      expect(ctx.log.warn).toHaveBeenCalledWith("computer_daemon.kill");
+      expect(ctx.log.warn).not.toHaveBeenCalledWith(
+        "computer_daemon.kill_timeout",
+        expect.anything(),
+      );
       expect(EXIT_DRAIN_MS).toBe(1_000);
     } finally {
       await daemon?.stop();
@@ -4692,17 +4702,24 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
 
   it("aborts launch without writing config.json or spawning when stop() arrives during async resolveLingerHome (Round 6 P1-10)", async () => {
     let resolveHome!: (value: string) => void;
+    let markHomeEntered!: () => void;
+    const homeEntered = new Promise<void>((resolve) => {
+      markHomeEntered = resolve;
+    });
     const homePromise = new Promise<string>((resolve) => {
       resolveHome = resolve;
     });
     const inst = setup({
-      resolveLingerHome: () => homePromise,
+      resolveLingerHome: () => {
+        markHomeEntered();
+        return homePromise;
+      },
     });
     const configPath = path.join(inst.directory, "computer", "config.json");
     const startPromise = inst.daemon.start(inst.ctx);
 
-    // Give start() a tick to reach await resolveLingerHome().
-    await new Promise((r) => setTimeout(r, 15));
+    await homeEntered;
+    await flushEventLoopTurns();
     expect(inst.children).toHaveLength(0);
     expect(existsSync(configPath)).toBe(false);
 
@@ -4712,7 +4729,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     // Now resolve the delayed home promise and settle startPromise.
     resolveHome(path.join(inst.directory, "late-home"));
     await startPromise;
-    await new Promise((r) => setTimeout(r, 15));
+    await flushEventLoopTurns();
 
     expect(existsSync(configPath)).toBe(false);
     expect(inst.children).toHaveLength(0);
@@ -5446,7 +5463,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         .then(() => {
           drainStopResolved = true;
         });
-      await new Promise((r) => setTimeout(r, 10));
+      await flushEventLoopTurns();
       expect(drainStopResolved).toBe(false);
 
       autoExitOnStop = true;
@@ -5726,7 +5743,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         .then(() => {
           secondResolved = true;
         });
-      await new Promise((r) => setTimeout(r, 10));
+      await flushEventLoopTurns();
       expect(secondResolved).toBe(false);
       emitOsExit(0);
       await secondStop;
@@ -5868,7 +5885,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           stop1Resolved = true;
         });
 
-      await new Promise((r) => setTimeout(r, 15));
+      await flushEventLoopTurns();
       expect(stop1Resolved).toBe(false);
 
       // Now attachSocket resolves with a live standalone daemon child whose exit is held.
@@ -6658,94 +6675,115 @@ setInterval(() => {}, 10_000);
         tenantId: "tenant_1",
       });
 
-      const startedAt = Date.now();
-      const readiness = await daemon.waitForManagedDaemonForUpgrade(60);
-      const elapsedMs = Date.now() - startedAt;
-      expect(readiness).toBe("not_ready");
-      expect(elapsedMs).toBeLessThan(500);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        let readiness1Settled = false;
+        const readiness1Promise = daemon
+          .waitForManagedDaemonForUpgrade(60)
+          .then((result) => {
+            readiness1Settled = true;
+            return result;
+          });
+        await vi.advanceTimersByTimeAsync(59);
+        await flushEventLoopTurns();
+        expect(readiness1Settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await readiness1Promise).toBe("not_ready");
 
-      // Resolving the stalled startup promise AFTER timeout MUST NOT spawn a late child.
-      resolveHome(dir);
-      await new Promise((r) => setTimeout(r, 30));
-      expect(spawnSpy).not.toHaveBeenCalled();
+        // Resolving the stalled startup promise AFTER timeout MUST NOT spawn a late child.
+        resolveHome(dir);
+        await vi.advanceTimersByTimeAsync(100);
+        await flushEventLoopTurns();
+        expect(spawnSpy).not.toHaveBeenCalled();
 
-      // Also verify slow attachSocket respects deadline and cancels expired launch attempt.
-      let resolveSlowAttach!: (child: DaemonChild | undefined) => void;
-      const slowAttachPromise = new Promise<DaemonChild | undefined>(
-        (resolve) => {
-          resolveSlowAttach = resolve;
-        },
-      );
-      const attachSpawnSpy = vi.fn(
-        (
-          configFile: string,
-          env: Record<string, string>,
-          launchOptions?: SpawnDaemonLaunchOptions,
-        ) => new FakeSocketChild(configFile, env, launchOptions),
-      );
-      const socketPath = path.join(dir, "slow-attach.sock");
-      const config2 = new ConfigStore(path.join(dir, "config2.json"), {
-        appMode: "gateway",
-        standaloneGatewaySetup: false,
-        computerId: "cmp_r3_p2_1b",
-        tenantId: "tenant_1",
-      });
-      const creds2 = new CredentialStore(path.join(dir, "cred2.json"));
-      creds2.write({
-        computerId: "cmp_r3_p2_1b",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      const daemon2 = new ComputerDaemonModule({
-        directory: path.join(dir, "computer2"),
-        credentials: creds2,
-        env: {},
-        detachedSocket: true,
-        desktopSocketPath: socketPath,
-        attachSocket: () => slowAttachPromise,
-        spawn: attachSpawnSpy,
-      });
-      // Do not start initial attach automatically; initialize ctx with no socket ready then test directly.
-      await daemon2.start({
-        config: new ConfigStore(path.join(dir, "config2-init.json"), {}),
-        bus: new EventBus(),
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("not used");
-        },
-      });
-      // Re-start with enrolled config so waitForManagedDaemonForUpgrade drives #launch -> attachSocket.
-      const daemon3 = new ComputerDaemonModule({
-        directory: path.join(dir, "computer3"),
-        credentials: creds2,
-        env: {},
-        detachedSocket: true,
-        desktopSocketPath: socketPath,
-        attachSocket: () => slowAttachPromise,
-        spawn: attachSpawnSpy,
-      });
-      await daemon3.start({
-        config: config2,
-        bus: new EventBus(),
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("not used");
-        },
-      });
-      const startedAt2 = Date.now();
-      const readiness2 = await daemon3.waitForManagedDaemonForUpgrade(60);
-      const elapsedMs2 = Date.now() - startedAt2;
-      expect(readiness2).toBe("not_ready");
-      expect(elapsedMs2).toBeLessThan(500);
+        // Also verify slow attachSocket respects deadline and cancels expired launch attempt.
+        let resolveSlowAttach!: (child: DaemonChild | undefined) => void;
+        const slowAttachPromise = new Promise<DaemonChild | undefined>(
+          (resolve) => {
+            resolveSlowAttach = resolve;
+          },
+        );
+        const attachSpawnSpy = vi.fn(
+          (
+            configFile: string,
+            env: Record<string, string>,
+            launchOptions?: SpawnDaemonLaunchOptions,
+          ) => new FakeSocketChild(configFile, env, launchOptions),
+        );
+        const socketPath = path.join(dir, "slow-attach.sock");
+        const config2 = new ConfigStore(path.join(dir, "config2.json"), {
+          appMode: "gateway",
+          standaloneGatewaySetup: false,
+          computerId: "cmp_r3_p2_1b",
+          tenantId: "tenant_1",
+        });
+        const creds2 = new CredentialStore(path.join(dir, "cred2.json"));
+        creds2.write({
+          computerId: "cmp_r3_p2_1b",
+          gatewayUrl: "wss://linger.example/v1/runner-gateway",
+          token: TOKEN,
+        });
+        const daemon2 = new ComputerDaemonModule({
+          directory: path.join(dir, "computer2"),
+          credentials: creds2,
+          env: {},
+          detachedSocket: true,
+          desktopSocketPath: socketPath,
+          attachSocket: () => slowAttachPromise,
+          spawn: attachSpawnSpy,
+        });
+        // Do not start initial attach automatically; initialize ctx with no socket ready then test directly.
+        await daemon2.start({
+          config: new ConfigStore(path.join(dir, "config2-init.json"), {}),
+          bus: new EventBus(),
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("not used");
+          },
+        });
+        // Re-start with enrolled config so waitForManagedDaemonForUpgrade drives #launch -> attachSocket.
+        const daemon3 = new ComputerDaemonModule({
+          directory: path.join(dir, "computer3"),
+          credentials: creds2,
+          env: {},
+          detachedSocket: true,
+          desktopSocketPath: socketPath,
+          attachSocket: () => slowAttachPromise,
+          spawn: attachSpawnSpy,
+        });
+        await daemon3.start({
+          config: config2,
+          bus: new EventBus(),
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("not used");
+          },
+        });
+        let readiness2Settled = false;
+        const readiness2Promise = daemon3
+          .waitForManagedDaemonForUpgrade(60)
+          .then((result) => {
+            readiness2Settled = true;
+            return result;
+          });
+        await vi.advanceTimersByTimeAsync(59);
+        await flushEventLoopTurns();
+        expect(readiness2Settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await readiness2Promise).toBe("not_ready");
 
-      // Resolving slow attachSocket to undefined AFTER deadline must NOT spawn a late child.
-      resolveSlowAttach(undefined);
-      await new Promise((r) => setTimeout(r, 30));
-      expect(attachSpawnSpy).not.toHaveBeenCalled();
+        // Resolving slow attachSocket to undefined AFTER deadline must NOT spawn a late child.
+        resolveSlowAttach(undefined);
+        await vi.advanceTimersByTimeAsync(100);
+        await flushEventLoopTurns();
+        expect(attachSpawnSpy).not.toHaveBeenCalled();
 
-      await daemon.stop("quit");
-      await daemon2.stop("quit");
-      await daemon3.stop("quit");
+        await daemon.stop("quit");
+        await daemon2.stop("quit");
+        await daemon3.stop("quit");
+      } finally {
+        vi.useRealTimers();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -6795,153 +6833,162 @@ setInterval(() => {}, 10_000);
         return handle;
       };
 
-      // Part A (Simulated): pending silent standalone attach + computer.changed ->
-      // stays blocked while pending AND after first-frame timeout until OS exit is proved.
-      const socketA = path.join(dir, "bridge-a.sock");
-      const configA = new ConfigStore(path.join(dir, "config-a.json"), {
-        appMode: "gateway",
-        standaloneGatewaySetup: true,
-      });
-      const credsA = new CredentialStore(path.join(dir, "cred-a.json"));
-      const busA = new EventBus();
-      const silentA = createProcessExitSocketChild(socketA, false);
-      const spawnedA: FakeSocketChild[] = [];
-      let attachCallsA = 0;
-      const daemonA = new ComputerDaemonModule({
-        directory: path.join(dir, "computer-a"),
-        credentials: credsA,
-        env: {},
-        detachedSocket: true,
-        desktopSocketPath: socketA,
-        attachStatusTimeoutMs: 120,
-        attachSocket: async () => {
-          attachCallsA += 1;
-          return attachCallsA === 1 ? silentA : undefined;
-        },
-        spawn: (configFile, env, launchOptions) => {
-          const child = new FakeSocketChild(configFile, env, launchOptions);
-          spawnedA.push(child);
-          return child;
-        },
-      });
-      await daemonA.start({
-        config: configA,
-        bus: busA,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("not used");
-        },
-      });
-      await vi.waitFor(() =>
-        expect(silentA.fake.lines.length).toBeGreaterThan(0),
-      );
+      // Part A & B (Simulated): drive attachStatusTimeoutMs, stopGraceMs, and
+      // killFallbackMs deterministically with fake timers before POSIX Part C.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        // Part A (Simulated): pending silent standalone attach + computer.changed ->
+        // stays blocked while pending AND after first-frame timeout until OS exit is proved.
+        const socketA = path.join(dir, "bridge-a.sock");
+        const configA = new ConfigStore(path.join(dir, "config-a.json"), {
+          appMode: "gateway",
+          standaloneGatewaySetup: true,
+        });
+        const credsA = new CredentialStore(path.join(dir, "cred-a.json"));
+        const busA = new EventBus();
+        const silentA = createProcessExitSocketChild(socketA, false);
+        const spawnedA: FakeSocketChild[] = [];
+        let attachCallsA = 0;
+        const daemonA = new ComputerDaemonModule({
+          directory: path.join(dir, "computer-a"),
+          credentials: credsA,
+          env: {},
+          detachedSocket: true,
+          desktopSocketPath: socketA,
+          attachStatusTimeoutMs: 120,
+          attachSocket: async () => {
+            attachCallsA += 1;
+            return attachCallsA === 1 ? silentA : undefined;
+          },
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawnedA.push(child);
+            return child;
+          },
+        });
+        await daemonA.start({
+          config: configA,
+          bus: busA,
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("not used");
+          },
+        });
+        await vi.waitFor(() =>
+          expect(silentA.fake.lines.length).toBeGreaterThan(0),
+        );
 
-      // Enrollment fires computer.changed while first-frame attach is still pending.
-      credsA.write({
-        computerId: "cmp_r4_p1_a",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      configA.update({ computerId: "cmp_r4_p1_a", tenantId: "tenant_1" });
-      busA.emit("computer.changed", "cmp_r4_p1_a");
+        // Enrollment fires computer.changed while first-frame attach is still pending.
+        credsA.write({
+          computerId: "cmp_r4_p1_a",
+          gatewayUrl: "wss://linger.example/v1/runner-gateway",
+          token: TOKEN,
+        });
+        configA.update({ computerId: "cmp_r4_p1_a", tenantId: "tenant_1" });
+        busA.emit("computer.changed", "cmp_r4_p1_a");
 
-      // While attach is still pending (before 120 ms timeout), ZERO managed daemon spawns.
-      await new Promise((r) => setTimeout(r, 40));
-      expect(spawnedA).toHaveLength(0);
-      expect(await daemonA.waitForManagedDaemonForUpgrade(30)).toBe(
-        "not_ready",
-      );
-      expect(spawnedA).toHaveLength(0);
+        // While attach is still pending (before 120 ms timeout), ZERO managed daemon spawns.
+        await vi.advanceTimersByTimeAsync(40);
+        expect(spawnedA).toHaveLength(0);
+        const waitA30 = daemonA.waitForManagedDaemonForUpgrade(30);
+        await vi.advanceTimersByTimeAsync(30);
+        expect(await waitA30).toBe("not_ready");
+        expect(spawnedA).toHaveLength(0);
 
-      // After first-frame timeout, unconfirmed-exit barrier STILL blocks managed spawn.
-      await vi.waitFor(() => expect(silentA.fake.detachCalls).toBe(1));
-      await new Promise((r) => setTimeout(r, 20));
-      expect(spawnedA).toHaveLength(0);
-      busA.emit("computer.changed", "cmp_r4_p1_a");
-      await new Promise((r) => setTimeout(r, 25));
-      expect(spawnedA).toHaveLength(0);
+        // Advance past the 120 ms first-frame timeout: unconfirmed-exit barrier STILL blocks managed spawn.
+        await vi.advanceTimersByTimeAsync(60);
+        expect(silentA.fake.detachCalls).toBe(1);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(spawnedA).toHaveLength(0);
+        busA.emit("computer.changed", "cmp_r4_p1_a");
+        await vi.advanceTimersByTimeAsync(25);
+        expect(spawnedA).toHaveLength(0);
 
-      // Once OS exit is confirmed, barrier clears and managed launch succeeds cleanly.
-      silentA.emitOsExit(0);
-      const readyA = daemonA.waitForManagedDaemonForUpgrade(2_000);
-      await vi.waitFor(() => expect(spawnedA).toHaveLength(1));
-      expect(spawnedA[0]!.launchOptions?.standaloneGateway).toBeUndefined();
-      spawnedA[0]!.status("connected", 0, 0, {
-        computer_id: "cmp_r4_p1_a",
-        bridge_protocol_version: 1,
-      });
-      expect(await readyA).toBe("ready");
-      await daemonA.stop("quit");
+        // Once OS exit is confirmed, barrier clears and managed launch succeeds cleanly.
+        silentA.emitOsExit(0);
+        const readyA = daemonA.waitForManagedDaemonForUpgrade(2_000);
+        await vi.waitFor(() => expect(spawnedA).toHaveLength(1));
+        expect(spawnedA[0]!.launchOptions?.standaloneGateway).toBeUndefined();
+        spawnedA[0]!.status("connected", 0, 0, {
+          computer_id: "cmp_r4_p1_a",
+          bridge_protocol_version: 1,
+        });
+        expect(await readyA).toBe("ready");
+        await daemonA.stop("quit");
 
-      // Part B (Simulated): pending standalone attach settles to a live standalone peer
-      // that ignores stop/kill -> managed spawn remains blocked until OS exit is proved.
-      const socketB = path.join(dir, "bridge-b.sock");
-      const configB = new ConfigStore(path.join(dir, "config-b.json"), {
-        appMode: "gateway",
-        standaloneGatewaySetup: true,
-      });
-      const credsB = new CredentialStore(path.join(dir, "cred-b.json"));
-      const busB = new EventBus();
-      const stubbornB = createProcessExitSocketChild(socketB, false);
-      const spawnedB: FakeSocketChild[] = [];
-      let attachCallsB = 0;
-      const daemonB = new ComputerDaemonModule({
-        directory: path.join(dir, "computer-b"),
-        credentials: credsB,
-        env: {},
-        detachedSocket: true,
-        desktopSocketPath: socketB,
-        stopGraceMs: 25,
-        killFallbackMs: 25,
-        attachStatusTimeoutMs: 500,
-        attachSocket: async () => {
-          attachCallsB += 1;
-          return attachCallsB === 1 ? stubbornB : undefined;
-        },
-        spawn: (configFile, env, launchOptions) => {
-          const child = new FakeSocketChild(configFile, env, launchOptions);
-          spawnedB.push(child);
-          return child;
-        },
-      });
-      await daemonB.start({
-        config: configB,
-        bus: busB,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("not used");
-        },
-      });
-      await vi.waitFor(() =>
-        expect(stubbornB.fake.lines.length).toBeGreaterThan(0),
-      );
+        // Part B (Simulated): pending standalone attach settles to a live standalone peer
+        // that ignores stop/kill -> managed spawn remains blocked until OS exit is proved.
+        const socketB = path.join(dir, "bridge-b.sock");
+        const configB = new ConfigStore(path.join(dir, "config-b.json"), {
+          appMode: "gateway",
+          standaloneGatewaySetup: true,
+        });
+        const credsB = new CredentialStore(path.join(dir, "cred-b.json"));
+        const busB = new EventBus();
+        const stubbornB = createProcessExitSocketChild(socketB, false);
+        const spawnedB: FakeSocketChild[] = [];
+        let attachCallsB = 0;
+        const daemonB = new ComputerDaemonModule({
+          directory: path.join(dir, "computer-b"),
+          credentials: credsB,
+          env: {},
+          detachedSocket: true,
+          desktopSocketPath: socketB,
+          stopGraceMs: 25,
+          killFallbackMs: 25,
+          attachStatusTimeoutMs: 500,
+          attachSocket: async () => {
+            attachCallsB += 1;
+            return attachCallsB === 1 ? stubbornB : undefined;
+          },
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawnedB.push(child);
+            return child;
+          },
+        });
+        await daemonB.start({
+          config: configB,
+          bus: busB,
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("not used");
+          },
+        });
+        await vi.waitFor(() =>
+          expect(stubbornB.fake.lines.length).toBeGreaterThan(0),
+        );
 
-      credsB.write({
-        computerId: "cmp_r4_p1_b",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      configB.update({ computerId: "cmp_r4_p1_b", tenantId: "tenant_1" });
-      busB.emit("computer.changed", "cmp_r4_p1_b");
-      await new Promise((r) => setTimeout(r, 25));
-      expect(spawnedB).toHaveLength(0);
+        credsB.write({
+          computerId: "cmp_r4_p1_b",
+          gatewayUrl: "wss://linger.example/v1/runner-gateway",
+          token: TOKEN,
+        });
+        configB.update({ computerId: "cmp_r4_p1_b", tenantId: "tenant_1" });
+        busB.emit("computer.changed", "cmp_r4_p1_b");
+        await vi.advanceTimersByTimeAsync(25);
+        expect(spawnedB).toHaveLength(0);
 
-      // Peer reports standalone identity while staying alive past stopGraceMs + killFallbackMs.
-      stubbornB.fake.status("gateway_only", 0, 0, {
-        computer_id: STANDALONE_GATEWAY_RUNNER_ID,
-        bridge_protocol_version: 1,
-      });
-      await vi.waitFor(() => expect(stubbornB.fake.killed).toBe(true));
-      await new Promise((r) => setTimeout(r, 45));
-      // Still zero dual-daemon spawns while stubborn standalone peer has not confirmed OS exit.
-      expect(spawnedB).toHaveLength(0);
+        // Peer reports standalone identity while staying alive past stopGraceMs + killFallbackMs.
+        stubbornB.fake.status("gateway_only", 0, 0, {
+          computer_id: STANDALONE_GATEWAY_RUNNER_ID,
+          bridge_protocol_version: 1,
+        });
+        await vi.advanceTimersByTimeAsync(25);
+        expect(stubbornB.fake.killed).toBe(true);
+        await vi.advanceTimersByTimeAsync(45);
+        // Still zero dual-daemon spawns while stubborn standalone peer has not confirmed OS exit.
+        expect(spawnedB).toHaveLength(0);
 
-      // Confirm OS exit -> subsequent computer.changed launches managed daemon cleanly.
-      stubbornB.emitOsExit(0);
-      busB.emit("computer.changed", "cmp_r4_p1_b");
-      await vi.waitFor(() => expect(spawnedB).toHaveLength(1));
-      expect(spawnedB[0]!.launchOptions?.standaloneGateway).toBeUndefined();
-      await daemonB.stop("quit");
+        // Confirm OS exit -> subsequent computer.changed launches managed daemon cleanly.
+        stubbornB.emitOsExit(0);
+        busB.emit("computer.changed", "cmp_r4_p1_b");
+        await vi.waitFor(() => expect(spawnedB).toHaveLength(1));
+        expect(spawnedB[0]!.launchOptions?.standaloneGateway).toBeUndefined();
+        await daemonB.stop("quit");
+      } finally {
+        vi.useRealTimers();
+      }
 
       // Part C (Real POSIX Unix Peer + Real attachDesktopBridgeSocket):
       // Real peer delays first status frame and ignores SIGTERM; computer.changed arrives
@@ -7111,6 +7158,7 @@ setInterval(() => {}, 10_000);
     const dir = mkdtempSync(
       path.join(os.tmpdir(), "linger-r4-p2-1-flushed-restart-"),
     );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       // Part A: Flushed restart stalled in waitForGatewayDrain past 75 ms deadline.
       let resolveDrain1!: () => void;
@@ -7156,16 +7204,24 @@ setInterval(() => {}, 10_000);
       configA.update({ computerId: "cmp_r4_p2_1a", tenantId: "tenant_1" });
       busA.emit("computer.changed", "cmp_r4_p2_1a");
 
-      const t0 = Date.now();
-      const readinessA = await daemonA.waitForManagedDaemonForUpgrade(75);
-      const elapsedA = Date.now() - t0;
-      expect(readinessA).toBe("not_ready");
-      expect(elapsedA).toBeLessThan(300);
+      let readinessASettled = false;
+      const readinessAPromise = daemonA
+        .waitForManagedDaemonForUpgrade(75)
+        .then((result) => {
+          readinessASettled = true;
+          return result;
+        });
+      await vi.advanceTimersByTimeAsync(74);
+      await flushEventLoopTurns();
+      expect(readinessASettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await readinessAPromise).toBe("not_ready");
       expect(spawnedA).toHaveLength(0);
 
       // Resolving the expired restart's drain AFTER timeout MUST produce zero spawns.
       resolveDrain1();
-      await new Promise((r) => setTimeout(r, 40));
+      await vi.advanceTimersByTimeAsync(100);
+      await flushEventLoopTurns();
       expect(spawnedA).toHaveLength(0);
 
       // Subsequent explicit fresh restart MUST still work cleanly!
@@ -7219,16 +7275,24 @@ setInterval(() => {}, 10_000);
       configB.update({ computerId: "cmp_r4_p2_1b", tenantId: "tenant_1" });
       busB.emit("computer.changed", "cmp_r4_p2_1b");
 
-      const t1 = Date.now();
-      const readinessB = await daemonB.waitForManagedDaemonForUpgrade(75);
-      const elapsedB = Date.now() - t1;
-      expect(readinessB).toBe("not_ready");
-      expect(elapsedB).toBeLessThan(300);
+      let readinessBSettled = false;
+      const readinessBPromise = daemonB
+        .waitForManagedDaemonForUpgrade(75)
+        .then((result) => {
+          readinessBSettled = true;
+          return result;
+        });
+      await vi.advanceTimersByTimeAsync(74);
+      await flushEventLoopTurns();
+      expect(readinessBSettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await readinessBPromise).toBe("not_ready");
       expect(spawnedB).toHaveLength(0);
 
       // Resolving the stalled pre-spawn promise AFTER timeout MUST NOT spawn a child.
       resolveHome1(dir);
-      await new Promise((r) => setTimeout(r, 40));
+      await vi.advanceTimersByTimeAsync(100);
+      await flushEventLoopTurns();
       expect(spawnedB).toHaveLength(0);
 
       // Fresh explicit upgrade wait / restart succeeds cleanly.
@@ -7238,6 +7302,7 @@ setInterval(() => {}, 10_000);
       expect(await freshWait).toBe("ready");
       await daemonB.stop("quit");
     } finally {
+      vi.useRealTimers();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -7246,6 +7311,7 @@ setInterval(() => {}, 10_000);
     const dir = mkdtempSync(
       path.join(os.tmpdir(), "linger-r4-p2-2-bounded-startup-"),
     );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const createProcessExitSocketChild = (socketPath: string) => {
         const child = new FakeSocketChild(
@@ -7326,11 +7392,19 @@ setInterval(() => {}, 10_000);
       });
       configA.update({ appMode: "gateway", standaloneGatewaySetup: true });
 
-      const startA = Date.now();
-      const startedA = await daemonA.ensureStandaloneGatewayStarted(60);
-      const elapsedA = Date.now() - startA;
-      expect(startedA).toBe(false);
-      expect(elapsedA).toBeLessThan(200);
+      let startedASettled = false;
+      const startedAPromise = daemonA
+        .ensureStandaloneGatewayStarted(60)
+        .then((result) => {
+          startedASettled = true;
+          return result;
+        });
+      await vi.advanceTimersByTimeAsync(59);
+      await flushEventLoopTurns();
+      expect(startedASettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await startedAPromise).toBe(false);
+      expect(lateAttachedA.fake.stopped).toBe(false);
       expect(spawnedA).toHaveLength(0);
 
       // Tracked cleanup barrier MUST remain armed while the 450 ms attach is still pending.
@@ -7340,19 +7414,18 @@ setInterval(() => {}, 10_000);
         token: TOKEN,
       });
       configA.update({ computerId: "cmp_r4_p2_2a", tenantId: "tenant_1" });
-      expect(await daemonA.waitForManagedDaemonForUpgrade(40)).toBe(
-        "not_ready",
-      );
+      const waitA40 = daemonA.waitForManagedDaemonForUpgrade(40);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(await waitA40).toBe("not_ready");
       expect(spawnedA).toHaveLength(0);
 
-      // Once the late attach resolves at ~450 ms, background teardown stops it;
+      // Once the late attach resolves at 450 ms, background teardown stops it;
       // barrier stays armed until OS exit is confirmed, then clears cleanly.
-      await vi.waitFor(() => expect(lateAttachedA.fake.stopped).toBe(true), {
-        timeout: 2_000,
-      });
-      expect(await daemonA.waitForManagedDaemonForUpgrade(30)).toBe(
-        "not_ready",
-      );
+      await vi.advanceTimersByTimeAsync(350);
+      await vi.waitFor(() => expect(lateAttachedA.fake.stopped).toBe(true));
+      const waitA30 = daemonA.waitForManagedDaemonForUpgrade(30);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(await waitA30).toBe("not_ready");
       expect(spawnedA).toHaveLength(0);
 
       lateAttachedA.emitOsExit(0);
@@ -7405,11 +7478,19 @@ setInterval(() => {}, 10_000);
       });
       configB.update({ appMode: "gateway", standaloneGatewaySetup: true });
 
-      const startB = Date.now();
-      const startedB = await daemonB.ensureStandaloneGatewayStarted(60);
-      const elapsedB = Date.now() - startB;
-      expect(startedB).toBe(false);
-      expect(elapsedB).toBeLessThan(200);
+      let startedBSettled = false;
+      const startedBPromise = daemonB
+        .ensureStandaloneGatewayStarted(60)
+        .then((result) => {
+          startedBSettled = true;
+          return result;
+        });
+      await vi.advanceTimersByTimeAsync(59);
+      await flushEventLoopTurns();
+      expect(startedBSettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await startedBPromise).toBe(false);
+      expect(silentB.fake.detachCalls).toBe(0);
       expect(spawnedB).toHaveLength(0);
 
       // Barrier MUST remain armed both before and after the 450 ms first-frame timeout.
@@ -7419,18 +7500,17 @@ setInterval(() => {}, 10_000);
         token: TOKEN,
       });
       configB.update({ computerId: "cmp_r4_p2_2b", tenantId: "tenant_1" });
-      expect(await daemonB.waitForManagedDaemonForUpgrade(40)).toBe(
-        "not_ready",
-      );
+      const waitB40Before = daemonB.waitForManagedDaemonForUpgrade(40);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(await waitB40Before).toBe("not_ready");
       expect(spawnedB).toHaveLength(0);
 
-      // Wait for background teardown to detach on the 450 ms silent-frame timeout.
-      await vi.waitFor(() => expect(silentB.fake.detachCalls).toBe(1), {
-        timeout: 2_000,
-      });
-      expect(await daemonB.waitForManagedDaemonForUpgrade(40)).toBe(
-        "not_ready",
-      );
+      // Advance to the 450 ms silent-frame timeout so background teardown detaches.
+      await vi.advanceTimersByTimeAsync(350);
+      expect(silentB.fake.detachCalls).toBe(1);
+      const waitB40After = daemonB.waitForManagedDaemonForUpgrade(40);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(await waitB40After).toBe("not_ready");
       expect(spawnedB).toHaveLength(0);
 
       // Once OS exit is proved, barrier clears and managed startup succeeds cleanly.
@@ -7447,6 +7527,7 @@ setInterval(() => {}, 10_000);
       expect(await waitManagedB).toBe("ready");
       await daemonB.stop("quit");
     } finally {
+      vi.useRealTimers();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -7554,18 +7635,32 @@ setInterval(() => {}, 10_000);
       expect(daemonA.isBridgeConnected()).toBe(false);
 
       // Concurrent bounded 75 ms readiness wait times out -> MUST NOT cancel rotation.
-      const t0 = Date.now();
-      const readinessA = await daemonA.waitForManagedDaemonForUpgrade(75);
-      expect(readinessA).toBe("not_ready");
-      expect(Date.now() - t0).toBeLessThan(350);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        let readinessASettled = false;
+        const readinessAPromise = daemonA
+          .waitForManagedDaemonForUpgrade(75)
+          .then((result) => {
+            readinessASettled = true;
+            return result;
+          });
+        await vi.advanceTimersByTimeAsync(74);
+        await flushEventLoopTurns();
+        expect(readinessASettled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await readinessAPromise).toBe("not_ready");
 
-      // Rotation must still be pending (neither cancelled nor prematurely resolved).
-      await new Promise((r) => setTimeout(r, 25));
-      expect(switchSettledA).toBe(false);
-      expect(commitSeedA).not.toHaveBeenCalled();
-      expect(onSwitchCompletedA).not.toHaveBeenCalled();
-      expect(coordinatorA.hasPendingUpgrade()).toBe(true);
-      expect(spawnedA).toHaveLength(0);
+        // Rotation must still be pending (neither cancelled nor prematurely resolved).
+        await vi.advanceTimersByTimeAsync(50);
+        await flushEventLoopTurns();
+        expect(switchSettledA).toBe(false);
+        expect(commitSeedA).not.toHaveBeenCalled();
+        expect(onSwitchCompletedA).not.toHaveBeenCalled();
+        expect(coordinatorA.hasPendingUpgrade()).toBe(true);
+        expect(spawnedA).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
 
       // Releasing resolveLingerHome allows explicit binary rotation to finish cleanly.
       resolveHomeA(dir);
@@ -7683,7 +7778,7 @@ setInterval(() => {}, 10_000);
       expect(daemonB.isBridgeConnected()).toBe(false);
 
       resolveHomeB(dir);
-      await new Promise((r) => setTimeout(r, 25));
+      await flushEventLoopTurns();
       expect(spawnedB).toHaveLength(0);
       await coordinatorB.stop();
 
@@ -7817,29 +7912,35 @@ setInterval(() => {}, 10_000);
       busA.emit("computer.changed", "cmp_r5_p3_1a");
 
       // Attempt 1 stalls in resolveLingerHome and is invalidated on readiness timeout.
-      expect(await daemonA.waitForManagedDaemonForUpgrade(60)).toBe(
-        "not_ready",
-      );
-      expect(driversA).toHaveLength(0);
-      expect(spawnedA).toHaveLength(0);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const waitAttempt1 = daemonA.waitForManagedDaemonForUpgrade(60);
+        await vi.advanceTimersByTimeAsync(60);
+        expect(await waitAttempt1).toBe("not_ready");
+        expect(driversA).toHaveLength(0);
+        expect(spawnedA).toHaveLength(0);
 
-      // Attempt 2 creates a fresh driver and spawns the managed daemon cleanly.
-      const readyA = daemonA.waitForManagedDaemonForUpgrade(2_000);
-      await vi.waitFor(() => expect(spawnedA).toHaveLength(1));
-      spawnedA[0]!.status("connected", 0);
-      expect(await readyA).toBe("ready");
-      expect(driversA).toHaveLength(1);
-      expect(driversA[0]).toEqual({ starts: 1, stops: 0 });
+        // Attempt 2 creates a fresh driver and spawns the managed daemon cleanly.
+        const readyA = daemonA.waitForManagedDaemonForUpgrade(2_000);
+        await vi.waitFor(() => expect(spawnedA).toHaveLength(1));
+        spawnedA[0]!.status("connected", 0);
+        expect(await readyA).toBe("ready");
+        expect(driversA).toHaveLength(1);
+        expect(driversA[0]).toEqual({ starts: 1, stops: 0 });
 
-      // Stale Attempt 1 rejects asynchronously -> MUST NOT stop fresh driver2!
-      rejectHome1(new Error("stale resolveLingerHome failure"));
-      await new Promise((r) => setTimeout(r, 30));
-      expect(driversA[0]!.stops).toBe(0);
-      expect(daemonA.isBridgeConnected()).toBe(true);
-      expect(daemonA.state()).toBe("ready");
+        // Stale Attempt 1 rejects asynchronously -> MUST NOT stop fresh driver2!
+        rejectHome1(new Error("stale resolveLingerHome failure"));
+        await vi.advanceTimersByTimeAsync(50);
+        await flushEventLoopTurns();
+        expect(driversA[0]!.stops).toBe(0);
+        expect(daemonA.isBridgeConnected()).toBe(true);
+        expect(daemonA.state()).toBe("ready");
 
-      await daemonA.stop("quit");
-      expect(driversA[0]!.stops).toBe(1);
+        await daemonA.stop("quit");
+        expect(driversA[0]!.stops).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
 
       // Part B: Stale attempt rejects in driver1.start() AFTER a newer attempt
       // replaced this.#driver with a fresh driver2 instance.
@@ -7911,7 +8012,7 @@ setInterval(() => {}, 10_000);
 
       // Stale driver1.start() rejects asynchronously -> MUST NOT stop fresh driver2!
       rejectDriver1Start(new Error("stale driver1 start failed"));
-      await new Promise((r) => setTimeout(r, 30));
+      await flushEventLoopTurns();
       expect(driversB[1]!.stops).toBe(0);
       expect(daemonB.isBridgeConnected()).toBe(true);
       expect(daemonB.state()).toBe("ready");

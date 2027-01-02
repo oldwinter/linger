@@ -151,12 +151,18 @@ export const opsCanvasPhase3Messages = defineMessages(
     // Risk-tiered Diff View
     diffRiskBadgeLow: "Low risk",
     diffRiskBadgeElevated: "Elevated risk",
+    diffRiskBadgeBlocked: "Blocked",
     diffLowRiskTitle: "Low risk · Safe update",
     diffLowRiskSubtitle:
       "Only names, descriptions, or instructions changed. Review gates, tools, permissions, and limits stay safe.",
     diffElevatedRiskTitle: "Elevated risk · Confirmation required",
     diffElevatedRiskSubtitle:
       "This template widens permissions, raises safety caps, or removes a review gate. Review every alert below before applying.",
+    diffMalformedTitle: "Risk check incomplete · Apply blocked",
+    diffMalformedSubtitle:
+      "The risk comparison returned incomplete or unrecognized data. Re-run validation before applying this template.",
+    diffMalformedBlockedHint:
+      "Applying is blocked until a complete risk comparison succeeds.",
     diffSummarySteps: "Steps +{added} / -{removed} / ~{modified}",
     diffSummaryHandoffs: "Handoffs +{added} / -{removed} / ~{modified}",
     diffReasonsHeading: "Risk alerts ({count})",

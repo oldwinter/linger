@@ -601,4 +601,179 @@ describe("DesktopNotificationsSettings test notification diagnostics (StrictMode
     );
     unmountZh();
   });
+
+  it("P1-3: never locks Test button on A -> B -> A account switch during cooldown or in-flight sendTest", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    // Case 1: cooldown lockup on A -> B -> A
+    const fake1 = installFakeNotification({ permission: "granted" });
+    const { rerender, unmount } = render(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-A" />
+      </StrictMode>,
+    );
+
+    const btn = screen.getByTestId("desktop-notifications-test-button");
+    await act(async () => {
+      fireEvent.click(btn);
+      await Promise.resolve();
+    });
+    expect(fake1.instances).toHaveLength(1);
+    expect(btn).toBeDisabled();
+
+    // Switch A -> B -> A while cooldown timer for A was active
+    rerender(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-B" />
+      </StrictMode>,
+    );
+    rerender(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-A" />
+      </StrictMode>,
+    );
+
+    expect(
+      screen.getByTestId("desktop-notifications-test-button"),
+    ).toBeEnabled();
+    await act(async () => {
+      vi.advanceTimersByTime(1_500);
+    });
+    expect(
+      screen.getByTestId("desktop-notifications-test-button"),
+    ).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("desktop-notifications-test-button"));
+      await Promise.resolve();
+    });
+    expect(fake1.instances).toHaveLength(2);
+    unmount();
+
+    // Case 2: in-flight sendTest spinner lockup on A -> B -> A
+    let resolvePerm!: (perm: NotificationPermission) => void;
+    installFakeNotification({
+      permission: "default",
+      requestPermission: () =>
+        new Promise<NotificationPermission>((resolve) => {
+          resolvePerm = resolve;
+        }),
+    });
+
+    const { rerender: rerender2, unmount: unmount2 } = render(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-A" />
+      </StrictMode>,
+    );
+    act(() => {
+      fireEvent.click(screen.getByTestId("desktop-notifications-test-button"));
+    });
+    expect(
+      screen.getByTestId("desktop-notifications-test-button"),
+    ).toBeDisabled();
+
+    rerender2(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-B" />
+      </StrictMode>,
+    );
+    rerender2(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-A" />
+      </StrictMode>,
+    );
+
+    expect(
+      screen.getByTestId("desktop-notifications-test-button"),
+    ).toBeEnabled();
+
+    // Late resolution of stale request from prior A visit must NOT lock or mutate new state
+    await act(async () => {
+      resolvePerm("granted");
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByTestId("desktop-notifications-test-button"),
+    ).toBeEnabled();
+    unmount2();
+  });
+
+  it("P2-2: closes notification even when focusDesktopWindow throws synchronously and blocks concurrent requestPermission calls", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const syncThrowWake = vi.fn(() => {
+      throw new Error("preload bridge crashed synchronously");
+    });
+    setDesktopPlatform("darwin", syncThrowWake);
+
+    const { instances } = installFakeNotification({ permission: "granted" });
+    await sendTestDesktopNotification({ body: "Body", title: "Title" });
+    expect(() =>
+      instances[0]!.onclick?.call(
+        instances[0] as unknown as Notification,
+        new Event("click"),
+      ),
+    ).not.toThrow();
+    expect(syncThrowWake).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(0);
+    expect(instances[0]!.close).toHaveBeenCalledTimes(1);
+
+    // Concurrent permission request guard: clicking Test disables Enable and prevents double requestPermission()
+    let resolvePerm!: (perm: NotificationPermission) => void;
+    const fakeDefault = installFakeNotification({
+      permission: "default",
+      requestPermission: () =>
+        new Promise<NotificationPermission>((resolve) => {
+          resolvePerm = resolve;
+        }),
+    });
+
+    const { unmount } = render(
+      <StrictMode>
+        <DesktopNotificationsSettings accountId="acct-perm" />
+      </StrictMode>,
+    );
+
+    const enableBtn = screen.getByRole("button", { name: /Enable/i });
+    const testBtn = screen.getByTestId("desktop-notifications-test-button");
+    expect(enableBtn).toBeEnabled();
+
+    act(() => {
+      fireEvent.click(testBtn);
+    });
+    expect(enableBtn).toBeDisabled();
+    act(() => {
+      fireEvent.click(enableBtn);
+    });
+    expect(
+      fakeDefault.FakeNotification.requestPermission,
+    ).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePerm("default");
+      await Promise.resolve();
+    });
+    expect(enableBtn).toBeEnabled();
+
+    // Same-tick double-click on Enable only invokes requestPermission once
+    act(() => {
+      fireEvent.click(enableBtn);
+      fireEvent.click(enableBtn);
+    });
+    expect(
+      fakeDefault.FakeNotification.requestPermission,
+    ).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolvePerm("granted");
+      await Promise.resolve();
+    });
+    unmount();
+  });
 });
