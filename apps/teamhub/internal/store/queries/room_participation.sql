@@ -148,12 +148,83 @@ SET floor_room_seq = GREATEST(
     );
 
 -- name: ReactivateSuspendedMetaContextsForParticipation :exec
-UPDATE public.agent_execution_contexts
-SET target_residency = 'active',
-    state_revision = state_revision + 1,
-    updated_at = clock_timestamp()
-WHERE agent_actor_id = sqlc.arg(agent_actor_id)::text
-  AND context_kind = 'meta'
-  AND room_id = ANY(sqlc.arg(room_ids)::text[])
-  AND target_residency = 'suspended'
-  AND terminal_reason IS NULL;
+WITH reactivated AS (
+  UPDATE public.agent_execution_contexts
+  SET target_residency = 'active',
+      state_revision = state_revision + 1,
+      updated_at = clock_timestamp()
+  WHERE agent_actor_id = sqlc.arg(agent_actor_id)::text
+    AND context_kind = 'meta'
+    AND room_id = ANY(sqlc.arg(room_ids)::text[])
+    AND target_residency = 'suspended'
+    AND terminal_reason IS NULL
+  RETURNING room_id
+)
+INSERT INTO public.agent_execution_contexts(
+  context_key, tenant_id, agent_actor_id, agent_management_id,
+  context_kind, room_id, room_kind, membership_epoch_id, target_residency
+)
+SELECT format('[%s,%s,%s,%s]',
+         to_json('meta'::text),
+         to_json(registration.agent_management_id),
+         to_json('room'::text),
+         to_json(membership.room_id)),
+       registration.tenant_id,
+       registration.actor_id,
+       registration.agent_management_id,
+       'meta',
+       membership.room_id,
+       CASE WHEN EXISTS (
+         SELECT 1
+         FROM public.rooms direct
+         LEFT JOIN public.rooms parent
+           ON parent.id = direct.side_chat_of_room_id
+          AND parent.tenant_id = direct.tenant_id
+         WHERE direct.id = membership.room_id
+           AND direct.tenant_id = registration.tenant_id
+           AND (
+             direct.direct_agent_actor_id IS NOT NULL
+             OR direct.channel_agent_actor_id IS NOT NULL
+             OR (
+               direct.side_chat_of_room_id IS NOT NULL
+               AND parent.direct_agent_actor_id IS NOT NULL
+               AND (
+                 direct.side_chat_kind = 'standard'
+                 OR (
+                   parent.direct_agent_actor_id = registration.actor_id
+                   AND parent.direct_human_actor_id = direct.owner_human_actor_id
+                 )
+               )
+             )
+           )
+       ) THEN 'direct' ELSE 'collaboration' END,
+       membership.membership_epoch_id,
+       'active'
+FROM public.agent_registrations registration
+JOIN public.active_room_members membership
+  ON membership.actor_id = registration.actor_id
+ AND membership.tenant_id = registration.tenant_id
+WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
+  AND registration.agent_management_id IS NOT NULL
+  AND registration.status = 'active'
+  AND membership.room_id = ANY(sqlc.arg(room_ids)::text[])
+  AND room_actor_participating(membership.room_id, membership.actor_id)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.work_item_room_links work_link
+    JOIN public.work_items task
+      ON task.id = work_link.work_item_id
+     AND task.tenant_id = work_link.tenant_id
+     AND task.kind = 'task'
+    WHERE work_link.room_id = membership.room_id
+      AND work_link.tenant_id = membership.tenant_id
+      AND work_link.link_type = 'work'
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.agent_execution_contexts existing
+    WHERE existing.agent_actor_id = registration.actor_id
+      AND existing.context_kind = 'meta'
+      AND existing.room_id = membership.room_id
+  )
+ON CONFLICT DO NOTHING;

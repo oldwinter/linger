@@ -23,6 +23,8 @@ func (a *App) createOrGetMessageThread(c *gin.Context) {
 		errors.Is(err, collaboration.ErrThreadChannelRoom),
 		errors.Is(err, collaboration.ErrThreadRootInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_THREAD_ROOT", "a Thread can only be created from a parent-timeline conversation Message")
+	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
+		a.writeError(c, http.StatusForbidden, "ROOM_LEFT", "Rejoin this Room before starting a Thread.")
 	case errors.Is(err, collaboration.ErrRoomArchived):
 		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before starting a Thread.")
 	case err != nil:

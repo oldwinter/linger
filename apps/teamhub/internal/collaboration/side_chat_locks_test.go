@@ -68,8 +68,23 @@ func (tx *sideChatLockFakeTx) QueryRow(_ context.Context, sql string, args ...an
 	}
 }
 
-func (tx *sideChatLockFakeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+func (tx *sideChatLockFakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	switch {
+	case strings.Contains(sql, "-- name: ListRoomIDsInCanonicalLockOrder "):
+		ids := slices.Clone(args[0].([]string))
+		slices.SortFunc(ids, func(left, right string) int {
+			lRank := fakeRoomLockRank(tx.roomsByID[left])
+			rRank := fakeRoomLockRank(tx.roomsByID[right])
+			if lRank != rRank {
+				return lRank - rRank
+			}
+			return strings.Compare(left, right)
+		})
+		rows := make([][]any, 0, len(ids))
+		for _, id := range ids {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
 		rows := make([][]any, 0, len(tx.stdChats))
 		for _, id := range tx.stdChats {
@@ -91,6 +106,16 @@ func (tx *sideChatLockFakeTx) Query(_ context.Context, sql string, _ ...any) (pg
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
 	}
+}
+
+func fakeRoomLockRank(room store.Room) int {
+	if room.ParentRoomID.Valid {
+		return 2
+	}
+	if room.SideChatOfRoomID.Valid {
+		return 1
+	}
+	return 0
 }
 
 func TestLockSideChatParentRoomEnforcesNonEmptyAndAdvisoryLock(t *testing.T) {

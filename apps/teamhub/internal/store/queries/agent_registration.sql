@@ -87,6 +87,7 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
 -- name: ListAgentRoomIDsForDeletion :many
 SELECT membership.room_id
 FROM room_members membership
+JOIN rooms r ON r.id = membership.room_id
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
   AND NOT EXISTS (
     SELECT 1 FROM rooms direct
@@ -102,13 +103,18 @@ WHERE membership.tenant_id=$1 AND membership.actor_id=$2
         )
       )
   )
-ORDER BY membership.room_id;
+ORDER BY (r.side_chat_of_room_id IS NULL AND r.parent_room_id IS NULL) DESC,
+         (r.parent_room_id IS NULL) DESC,
+         membership.room_id ASC;
 
 -- name: ListAgentRoomIDsForPendingDecisionCheck :many
 SELECT membership.room_id
 FROM room_members membership
+JOIN rooms r ON r.id = membership.room_id
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
-ORDER BY membership.room_id;
+ORDER BY (r.side_chat_of_room_id IS NULL AND r.parent_room_id IS NULL) DESC,
+         (r.parent_room_id IS NULL) DESC,
+         membership.room_id ASC;
 
 -- name: GetActiveAgentRegistrationForAdmission :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
