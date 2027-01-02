@@ -139,13 +139,8 @@ func (a *App) forwardHerdrCoreConversationStream(ctx context.Context, c *gin.Con
 	token, account := opts.sessionRevoked.Channels()
 	checks, stopChecks := opts.sessionTicks()
 	defer stopChecks()
-	var timer *time.Timer
-	var expiry <-chan time.Time
-	if !opts.sessionExpiresAt.IsZero() {
-		timer = time.NewTimer(time.Until(opts.sessionExpiresAt))
-		defer timer.Stop()
-		expiry = timer.C
-	}
+	expiry := newStreamExpiryTimer(opts.sessionExpiresAt)
+	defer expiry.Stop()
 	writer, ok := a.newSSEWriter(c)
 	if !ok {
 		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Streaming is unavailable")
@@ -177,23 +172,29 @@ func (a *App) forwardHerdrCoreConversationStream(ctx context.Context, c *gin.Con
 		case <-ctx.Done():
 			return
 		case ev, ok := <-token:
+			if !ok {
+				token = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+				if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
 					return
 				}
 			}
 		case ev, ok := <-account:
+			if !ok {
+				account = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+				if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
 					return
 				}
 			}
-		case <-expiry:
-			if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+		case <-expiry.C():
+			if opts.checkSession == nil || !opts.validateSession(ctx, expiry) {
 				return
 			}
 		case <-checks:
-			if !opts.validateSession(ctx, timer) {
+			if !opts.validateSession(ctx, expiry) {
 				return
 			}
 		case frame, open := <-frames:

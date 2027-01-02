@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,11 +18,15 @@ import (
 
 	"github.com/flynn/noise"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 )
 
 func newSecurity3625EnterpriseMobileEnv(t *testing.T, customize func(*config.Config)) (*testEnv, *http.Client) {
@@ -1107,5 +1112,242 @@ func TestSecurity3625MultiTenantFailClosedConcurrencyAndExplain(t *testing.T) {
 			}
 		}
 		_, _ = conn.Exec(t.Context(), "SET plan_cache_mode = auto", pgx.QueryExecModeSimpleProtocol)
+	})
+}
+
+func TestSecurity3625FreshStreamPullsDeadlineInOnPolicyTighten(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, owner := newSecurity3625EnterpriseMobileEnv(t, func(c *config.Config) {
+		// Long heartbeat guarantees expiry disconnect comes from pulling the
+		// live stream timer in on session.revoked, not from heartbeat polling.
+		c.SSEHeartbeatInterval = 30 * time.Second
+	})
+
+	putSecurity3538MaxSessionTTL(t, env, owner, 720)
+	roomID := env.createRoom(owner, acmeTenant, "Tighten Pull-In Room", "sec-3625-pullin-room")
+
+	freshClient, freshSess, _ := loginAndDecodeSession(t, env, "alice@example.com", alicePassword)
+	// Backdate created_at so that under 720h the session has ~30 days left,
+	// while under 1h it remains VALID for ~900ms after UpdateSecurityPolicy.
+	createdAt := time.Now().UTC().Add(-time.Hour + 900*time.Millisecond).Truncate(time.Microsecond)
+	if _, err := env.pool.Exec(t.Context(),
+		`UPDATE auth_sessions SET created_at = $2, expires_at = $3 WHERE id = $1`,
+		freshSess.ID, createdAt, createdAt.Add(720*time.Hour),
+	); err != nil {
+		t.Fatalf("seed near-boundary fresh session: %v", err)
+	}
+
+	sseResp := openSSE(t, freshClient, eventsStreamURL(env.server.URL, roomID, 0), 10*time.Second)
+	defer sseResp.Body.Close()
+	sseReader := bufio.NewReader(sseResp.Body)
+	_ = readSSERecord(t, sseReader) // initial stream.resync
+
+	// Tighten max_session_ttl_hours from 720h to 1h. The session is still
+	// valid (~900ms remaining), so UpdateSecurityPolicy clamps expires_at and
+	// emits session.revoked; the live SSE stream must survive while within 1h
+	// AND pull its 30d expiry timer in to expire ~900ms later without waiting
+	// for the 30s heartbeat.
+	putSecurity3538MaxSessionTTL(t, env, owner, 1)
+
+	_, clampedExpires := readDBSessionTimes(t, env, freshSess.ID)
+	wantClamped := createdAt.Add(time.Hour)
+	if !clampedExpires.Equal(wantClamped) {
+		t.Fatalf("clamped expires_at=%s, want %s", clampedExpires, wantClamped)
+	}
+
+	// Prove the stream stays open and delivers live traffic while still within 1h.
+	if status, _, body := env.request(freshClient, http.MethodPost, "/v0/rooms/"+roomID+"/messages", map[string]any{
+		"raw_message": "alive-before-clamped-deadline",
+		"segments":    []map[string]any{{"type": "text", "content": "alive-before-clamped-deadline"}},
+	}, "sec-3625-pullin-msg"); status != http.StatusCreated {
+		t.Fatalf("POST room message within tightened TTL status=%d body=%s", status, body)
+	}
+
+	type streamOutcome struct {
+		sawLive    bool
+		sawExpired bool
+		err        error
+	}
+	outcomeCh := make(chan streamOutcome, 1)
+	go func() {
+		var out streamOutcome
+		for {
+			rec, err := readSSERecordResult(sseReader)
+			if err != nil {
+				out.err = err
+				outcomeCh <- out
+				return
+			}
+			if rec.Event == "room.event" || rec.Event == "message.created" ||
+				(rec.Event == "resource.invalidated" && strings.Contains(rec.Data, roomID)) {
+				out.sawLive = true
+			}
+			if rec.Event == "session.expired" && strings.Contains(rec.Data, `"SESSION_EXPIRED"`) {
+				out.sawExpired = true
+				outcomeCh <- out
+				return
+			}
+		}
+	}()
+
+	select {
+	case out := <-outcomeCh:
+		if !out.sawExpired {
+			t.Fatalf("SSE stream ended before session.expired: %+v", out)
+		}
+		if !out.sawLive {
+			t.Fatalf("SSE stream did not survive to deliver live event before clamped deadline: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fresh-but-clamped SSE stream kept old 30d timer instead of pulling deadline in on session.revoked")
+	}
+
+	// Also prove /v0/voice-sessions/:id/events/stream pulls its expiry timer in
+	// immediately on session.revoked without waiting for the 5s voice heartbeat.
+	t.Run("voice_events_sse_pulls_deadline_in", func(t *testing.T) {
+		databaseURL := newIntegrationDatabase(t)
+		pool, err := pgxpool.New(context.Background(), databaseURL)
+		if err != nil {
+			t.Fatalf("connect voice enterprise db: %v", err)
+		}
+		t.Cleanup(pool.Close)
+
+		pub, priv, err := license.GenerateKeyPair()
+		if err != nil {
+			t.Fatalf("generate voice license keypair: %v", err)
+		}
+		secretKey := make([]byte, 32)
+		if _, err := rand.Read(secretKey); err != nil {
+			t.Fatalf("generate voice secretbox key: %v", err)
+		}
+		const keyID = "sec3625-voice-k1"
+		cfg := config.ForTest(func(c *config.Config) {
+			c.DatabaseURL = databaseURL
+			c.ArtifactStorageRoot = integrationArtifactRoot(t)
+			c.SessionTTL = config.DefaultSessionTTL
+			c.CookieName = "teamhub_session"
+			c.CookieSecure = false
+			c.SSEHeartbeatInterval = 30 * time.Second
+			c.Enterprise.Mode = true
+			c.Enterprise.OrgSlug = "acme-voice"
+			c.Enterprise.OrgName = "Acme Voice Enterprise"
+			c.Enterprise.LicensePublicKey = keyID + "=" + license.EncodePublicKey(pub)
+			c.Enterprise.AuditRetentionDays = 365
+			c.ExternalApps.SecretEncryptionKey = base64.StdEncoding.EncodeToString(secretKey)
+		})
+		media := &voiceEventReadMedia{}
+		application, err := newIntegrationApp(context.Background(), cfg, withVoiceMedia(media))
+		if err != nil {
+			t.Fatalf("newIntegrationApp voice enterprise: %v", err)
+		}
+		t.Cleanup(application.Close)
+		media.service = voicemedia.New(pool, nil, nil)
+		server := httptest.NewServer(application.Handler())
+		registerIntegrationServerCleanup(t, server)
+		voiceEnv := &testEnv{
+			t:           t,
+			databaseURL: databaseURL,
+			pool:        pool,
+			server:      server,
+			application: application,
+		}
+
+		voiceOwner := voiceEnv.login("alice", alicePassword)
+		if status, _, meBody := voiceEnv.request(voiceOwner, http.MethodGet, "/v0/me", nil, ""); status != http.StatusOK || !strings.Contains(string(meBody), `"org_role":"owner"`) {
+			t.Fatalf("bootstrap voice owner /v0/me status=%d body=%s", status, meBody)
+		}
+		now := time.Now().UTC()
+		envelope, _, err := license.SignPayload(keyID, priv, license.Payload{
+			Schema:            license.PayloadSchemaV1,
+			LicenseID:         fmt.Sprintf("lic_sec3625_voice_%d", now.UnixNano()),
+			CustomerName:      "Acme Voice Enterprise",
+			CustomerOrgID:     "org_acme_sec3625_voice",
+			Edition:           license.EditionEnterprise,
+			SeatCap:           50,
+			MaxInferenceNodes: 4,
+			IssuedAt:          now.Add(-time.Hour),
+			NotBefore:         now.Add(-time.Hour),
+			ExpiresAt:         now.Add(30 * 24 * time.Hour),
+			GracePeriodDays:   14,
+			Modules:           license.AllModules(),
+		})
+		if err != nil {
+			t.Fatalf("sign voice license: %v", err)
+		}
+		if status, _, body := voiceEnv.request(voiceOwner, http.MethodPut, "/v0/tenants/"+acmeTenant+"/enterprise/license", map[string]any{
+			"envelope": map[string]any{
+				"envelope_version": envelope.EnvelopeVersion,
+				"key_id":           envelope.KeyID,
+				"payload_b64":      envelope.PayloadB64,
+				"signature_b64":    envelope.SignatureB64,
+			},
+		}, ""); status != http.StatusOK || !strings.Contains(string(body), `"state":"active"`) {
+			t.Fatalf("activate voice enterprise license status=%d body=%s", status, body)
+		}
+		putSecurity3538MaxSessionTTL(t, voiceEnv, voiceOwner, 720)
+
+		voiceRoom := voiceEnv.createRoom(voiceOwner, acmeTenant, "Voice Pull-In Room", "sec-3625-voice-pullin")
+		voiceClient, voiceSess, _ := loginAndDecodeSession(t, voiceEnv, "alice@example.com", alicePassword)
+		voiceCreated := time.Now().UTC().Add(-time.Hour + 900*time.Millisecond).Truncate(time.Microsecond)
+		if _, err := voiceEnv.pool.Exec(t.Context(),
+			`UPDATE auth_sessions SET created_at = $2, expires_at = $3 WHERE id = $1`,
+			voiceSess.ID, voiceCreated, voiceCreated.Add(720*time.Hour),
+		); err != nil {
+			t.Fatalf("seed voice session: %v", err)
+		}
+		vs, err := store.New(voiceEnv.pool).CreateVoiceSession(t.Context(), store.CreateVoiceSessionParams{
+			Client:              "web",
+			ID:                  "voice_3625_pullin",
+			AccountID:           voiceSess.AccountID,
+			AuthSessionID:       textForVoiceTest(voiceSess.ID),
+			RoomID:              voiceRoom,
+			ProviderRoomName:    "voice-3625-pullin",
+			ParticipantIdentity: "voice-3625-pullin",
+			Purpose:             "hardware_control",
+		})
+		if err != nil {
+			t.Fatalf("create voice session: %v", err)
+		}
+		baseline := readVoiceEvents(t, voiceEnv, voiceClient, vs.ID, "")
+		voiceStreamURL := voiceEnv.server.URL + "/v0/voice-sessions/" + vs.ID + "/events/stream?after=" + url.QueryEscape(baseline.NextCursor)
+		voiceResp := openSSE(t, voiceClient, voiceStreamURL, 10*time.Second)
+		defer voiceResp.Body.Close()
+		voiceReader := bufio.NewReader(voiceResp.Body)
+		nextSSEEvent(t, voiceReader, "voice.ready")
+
+		// Tighten policy from 720h to 1h; voice session still has ~900ms left.
+		// Must expire well before the 5s voice heartbeat!
+		tightenAt := time.Now()
+		putSecurity3538MaxSessionTTL(t, voiceEnv, voiceOwner, 1)
+
+		expiredCh := make(chan sseRecord, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			for {
+				rec, readErr := readSSERecordResult(voiceReader)
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				if rec.Event == "session.expired" {
+					expiredCh <- rec
+					return
+				}
+			}
+		}()
+
+		select {
+		case rec := <-expiredCh:
+			if !strings.Contains(rec.Data, `"SESSION_EXPIRED"`) {
+				t.Fatalf("voice session.expired payload = %s, want SESSION_EXPIRED", rec.Data)
+			}
+			if elapsed := time.Since(tightenAt); elapsed >= 4*time.Second {
+				t.Fatalf("voice SSE waited %s (heartbeat range) instead of pulling expiry timer in", elapsed)
+			}
+		case readErr := <-errCh:
+			t.Fatalf("voice SSE closed before session.expired: %v", readErr)
+		case <-time.After(4 * time.Second):
+			t.Fatal("fresh-but-clamped voice SSE stream did not pull expiry timer in before 5s heartbeat")
+		}
 	})
 }

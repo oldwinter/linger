@@ -49,21 +49,62 @@ func (a *App) activeStreamSession(ctx context.Context, digest []byte) (store.Get
 	return session, nil
 }
 
-func (a *App) ensureStreamSession(c *gin.Context, writer *sseWriter, digest []byte) bool {
-	code, err := a.streamSessionInvalidationCode(c.Request.Context(), digest)
-	if err != nil {
-		// A client that hangs up or shuts down during the lookup surfaces here
-		// too; that is a normal disconnect, not an operational failure worth a line.
-		if c.Request.Context().Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
-			a.logger.Error("stream_session.lookup_failed", "error", err)
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
-		return false
 	}
-	if code == "" {
-		return true
+	timer.Reset(d)
+}
+
+// streamExpiryTimer manages a single-goroutine session expiry timer that can
+// be armed lazily and pulled earlier safely when policy tightens.
+type streamExpiryTimer struct {
+	timer *time.Timer
+}
+
+func newStreamExpiryTimer(expiresAt time.Time) *streamExpiryTimer {
+	t := &streamExpiryTimer{}
+	if !expiresAt.IsZero() {
+		t.timer = time.NewTimer(max(time.Millisecond, time.Until(expiresAt)))
 	}
-	writeSessionInvalidated(writer, code)
-	return false
+	return t
+}
+
+func (t *streamExpiryTimer) C() <-chan time.Time {
+	if t == nil || t.timer == nil {
+		return nil
+	}
+	return t.timer.C
+}
+
+func (t *streamExpiryTimer) Reset(expiresAt time.Time) {
+	if t == nil || expiresAt.IsZero() {
+		return
+	}
+	d := max(time.Millisecond, time.Until(expiresAt))
+	if t.timer == nil {
+		t.timer = time.NewTimer(d)
+		return
+	}
+	resetTimer(t.timer, d)
+}
+
+func (t *streamExpiryTimer) Stop() {
+	if t == nil || t.timer == nil {
+		return
+	}
+	if !t.timer.Stop() {
+		select {
+		case <-t.timer.C:
+		default:
+		}
+	}
 }
 
 // A renewal can outlive the deadline captured when this connection opened, and
@@ -71,6 +112,8 @@ func (a *App) ensureStreamSession(c *gin.Context, writer *sseWriter, digest []by
 func (a *App) resetStreamSessionExpiry(c *gin.Context, writer *sseWriter, digest []byte, timer *time.Timer) bool {
 	session, code, err := a.validateStreamSession(c.Request.Context(), digest)
 	if err != nil {
+		// A client that hangs up or shuts down during the lookup surfaces here
+		// too; that is a normal disconnect, not an operational failure worth a line.
 		if c.Request.Context().Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
 			a.logger.Error("stream_session.lookup_failed", "error", err)
 		}
@@ -81,7 +124,7 @@ func (a *App) resetStreamSessionExpiry(c *gin.Context, writer *sseWriter, digest
 		return false
 	}
 	if session.ExpiresAt.Valid {
-		timer.Reset(max(time.Millisecond, time.Until(session.ExpiresAt.Time)))
+		resetTimer(timer, max(time.Millisecond, time.Until(session.ExpiresAt.Time)))
 	}
 	return true
 }

@@ -396,7 +396,9 @@ func (a *App) streamEvents(c *gin.Context) {
 	if !writer.writeRaw(": connected\n\n") {
 		return
 	}
-	if !a.ensureStreamSession(c, writer, principal.Token) {
+	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
+	defer expiry.Stop()
+	if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 		return
 	}
 	lastSessionCheck := time.Now()
@@ -425,8 +427,6 @@ func (a *App) streamEvents(c *gin.Context) {
 	sessionCheckInterval := min(heartbeatInterval, maxStreamSessionCheckInterval)
 	heartbeat := time.NewTicker(heartbeatInterval)
 	defer heartbeat.Stop()
-	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
-	defer expiry.Stop()
 	var streamsDoneCh <-chan struct{}
 	if a.streamsDone != nil {
 		streamsDoneCh = a.streamsDone.Done()
@@ -448,7 +448,7 @@ func (a *App) streamEvents(c *gin.Context) {
 				continue
 			}
 			if now := time.Now(); now.Sub(lastSessionCheck) >= sessionCheckInterval {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 				lastSessionCheck = now
@@ -457,6 +457,9 @@ func (a *App) streamEvents(c *gin.Context) {
 				return
 			}
 		case ev, ok := <-tokenRevokedCh:
+			if !ok {
+				tokenRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
 				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
@@ -464,6 +467,9 @@ func (a *App) streamEvents(c *gin.Context) {
 				lastSessionCheck = time.Now()
 			}
 		case ev, ok := <-accountRevokedCh:
+			if !ok {
+				accountRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
 				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
@@ -473,7 +479,7 @@ func (a *App) streamEvents(c *gin.Context) {
 		case <-heartbeat.C:
 			// The heartbeat rereads the cursor Rooms, so a lost notification
 			// delays a Room Event by at most one heartbeat.
-			if !a.ensureStreamSession(c, writer, principal.Token) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
 			lastSessionCheck = time.Now()
