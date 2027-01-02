@@ -2460,7 +2460,7 @@ func TestF3TwoStepResumeCompletionRevalidatesBoundDocAndRejectsCrossSourceMixPos
 		t.Fatal(err)
 	}
 
-	seedSlice2Capture(t, pool, tenantID, roomID, aliceAct, meetingRev, "vs_f3_rev", "object_f3000000000000000000000000000001", "", "", now.Add(-2*time.Hour), true)
+	seedSlice2Capture(t, pool, tenantID, roomID, bobAct, meetingRev, "vs_f3_rev", "object_f3000000000000000000000000000001", "", "", now.Add(-2*time.Hour), true)
 	seedSlice2Capture(t, pool, tenantID, roomID, aliceAct, meetingSw, "vs_f3_sw", "object_f3000000000000000000000000000002", "", "", now.Add(-2*time.Hour), true)
 	seedSlice2Capture(t, pool, tenantID, roomID, aliceAct, meetingMix, "vs_f3_mix", "object_f3000000000000000000000000000003", "", "", now.Add(-2*time.Hour), true)
 
@@ -2632,16 +2632,52 @@ func TestF4UnauthorizedContinuationSourceMetadataRedactedOnTranscriptAndResumePo
 		}
 	}
 
-	// Peer Bob receives fully redacted segment 1 metadata on GetTranscript!
+	// Peer Bob receives fully redacted segment 1 metadata on GetTranscript,
+	// and is strictly forbidden from resuming Alice's meeting!
 	bobWS, err := svc.GetTranscript(ctx, tenantID, bobAct, meetingID)
 	if err != nil || len(bobWS.CaptureSegments) != 2 {
 		t.Fatalf("Bob GetTranscript: len=%d err=%v", len(bobWS.CaptureSegments), err)
 	}
 	assertRedacted("bob_get_transcript", bobWS.CaptureSegments[1])
 
-	// Peer Bob ALSO receives fully redacted segment 1 metadata on ResumeMeetingCapture & CompleteResumedCaptureSegment!
-	bobResumeStart, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
+	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
 		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: meetingID,
+		IdempotencyKey: "f4-bob-noncreator-denied", Complete: false,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-creator Bob ResumeMeetingCapture on Alice meeting expected ErrForbidden, got %v", err)
+	}
+
+	// On Bob's OWN meeting, when an earlier room-shared segment's room binding is
+	// revoked, Bob's ResumeMeetingCapture & CompleteResumedCaptureSegment STILL
+	// redact segment 1's unauthorized metadata!
+	const (
+		bobMeetingID   = "cap_f4_bob_main"
+		revokedDocID   = "doc_f4_revoked_room"
+		revokedVerID   = "dver_f4_revoked_room"
+		revokedObjKey  = "object_f4000000000000000000000000000005"
+		revokedSecFile = "alice-room-revoked-secret.wav"
+	)
+	seedSlice2Capture(t, pool, tenantID, roomID, bobAct, bobMeetingID, "vs_f4_bob_main", "object_f4000000000000000000000000000004", "", "", now.Add(-time.Hour), true)
+	seedSlice2AudioDocVersion(t, pool, tenantID, aliceAct, revokedDocID, revokedVerID, revokedObjKey, "audio/wav", revokedSecFile)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status)
+		VALUES ('dcb_f4_revoked_room', $1, $2, 'room', $3, 'active')
+	`, tenantID, revokedDocID, roomID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
+		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: bobMeetingID,
+		IdempotencyKey: "f4-bob-own-seg1", Complete: true,
+		Audio: ContinuationAudioMetadata{DocumentVersionID: revokedVerID, DurationMS: 10_000},
+	}); err != nil {
+		t.Fatalf("Bob bind room-shared doc on own meeting: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE document_context_bindings SET status='suspended', access_epoch = access_epoch + 1 WHERE id='dcb_f4_revoked_room'`); err != nil {
+		t.Fatal(err)
+	}
+
+	bobResumeStart, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
+		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: bobMeetingID,
 		IdempotencyKey: "f4-bob-seg2-start", Complete: false,
 	})
 	if err != nil || len(bobResumeStart.CaptureSegments) != 3 {
@@ -2650,7 +2686,7 @@ func TestF4UnauthorizedContinuationSourceMetadataRedactedOnTranscriptAndResumePo
 	assertRedacted("bob_resume_start", bobResumeStart.CaptureSegments[1])
 
 	bobResumeComp, err := svc.CompleteResumedCaptureSegment(ctx, CompleteResumedSegmentInput{
-		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: meetingID,
+		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: bobMeetingID,
 		SegmentID: bobResumeStart.Segment.SegmentID, IdempotencyKey: "f4-bob-seg2-complete",
 		Audio: ContinuationAudioMetadata{DocumentVersionID: "dver_f4_bob_seg2", DurationMS: 10_000},
 	})
@@ -2667,7 +2703,7 @@ func TestF4UnauthorizedContinuationSourceMetadataRedactedOnTranscriptAndResumePo
 		t.Fatal(err)
 	}
 	bobWSAfterDel, err := svc.GetTranscript(ctx, tenantID, bobAct, meetingID)
-	if err != nil || len(bobWSAfterDel.CaptureSegments) != 3 {
+	if err != nil || len(bobWSAfterDel.CaptureSegments) != 2 {
 		t.Fatalf("Bob GetTranscript after delete: len=%d err=%v", len(bobWSAfterDel.CaptureSegments), err)
 	}
 	assertRedacted("bob_get_transcript_after_delete", bobWSAfterDel.CaptureSegments[1])

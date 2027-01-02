@@ -20,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 )
 
@@ -28,6 +29,7 @@ const (
 	fakeFFmpegModeEnv      = "LINGER_TEST_FAKE_FFMPEG_MODE"
 	fakeFFmpegStartFileEnv = "LINGER_TEST_FAKE_FFMPEG_STARTFILE"
 	fakeFFmpegDoneFileEnv  = "LINGER_TEST_FAKE_FFMPEG_DONEFILE"
+	fakeFFmpegArgsFileEnv  = "LINGER_TEST_FAKE_FFMPEG_ARGSFILE"
 )
 
 func dirTreeTotalBytes(root string) int64 {
@@ -113,6 +115,12 @@ func TestFakeFFmpegHelperProcess(t *testing.T) {
 	}
 
 	_, _ = os.Stderr.WriteString("fake-ffmpeg: starting deterministic pcm stream\n")
+	if argsFile := os.Getenv(fakeFFmpegArgsFileEnv); argsFile != "" {
+		if err := os.WriteFile(argsFile, []byte(strings.Join(args, "\n")), 0o600); err != nil {
+			_, _ = os.Stderr.WriteString("fake-ffmpeg: write argsfile failed\n")
+			os.Exit(3)
+		}
+	}
 	if startFile := os.Getenv(fakeFFmpegStartFileEnv); startFile != "" {
 		if err := os.WriteFile(startFile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 			_, _ = os.Stderr.WriteString("fake-ffmpeg: write startfile failed\n")
@@ -458,5 +466,220 @@ func TestSecurity3761P2_4DeletedAudioObjectDownloadMapsTo404Not503(t *testing.T)
 	app.writeLatestObjectContent(cLatest, content)
 	if recLatest.Code != http.StatusNotFound || !strings.Contains(recLatest.Body.String(), `"NOT_FOUND"`) {
 		t.Fatalf("P2-4 VIOLATION: deleted audio latest download got status=%d body=%s, want 404 NOT_FOUND", recLatest.Code, recLatest.Body.String())
+	}
+}
+
+func TestSecurity3799P1_AFFmpegDemuxerAndProtocolLockoutPortable(t *testing.T) {
+	// Always-running portable test (no system ffmpeg required): verifies
+	// #EXTM3U/ffconcat/polyglots are rejected BEFORE spawning ffmpeg, and valid
+	// containers pass explicit -f <demuxer>, -nostdin, and -protocol_whitelist.
+	installFakeFFmpegOnPath(t)
+	stateDir := t.TempDir()
+	store, err := artifactstore.NewLocalStore(t.TempDir(), 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{artifacts: store}
+
+	// 1. Malicious playlist/concat/polyglot payloads MUST fail closed BEFORE spawning ffmpeg!
+	rejectedPayloads := map[string][]byte{
+		"hls_extm3u":        []byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\n/tmp/victim.wav\n#EXT-X-ENDLIST\n"),
+		"ffconcat":          []byte("ffconcat version 1.0\nfile '/tmp/victim.wav'\n"),
+		"polyglot_id3_hls":  append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), []byte("#EXTM3U\n/tmp/victim.wav\n")...),
+		"polyglot_ftyp_hls": []byte("\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00#EXTM3U\n/tmp/victim.wav\n"),
+		"plain_text":        []byte("this is not audio"),
+	}
+	for name, payload := range rejectedPayloads {
+		startFile := filepath.Join(stateDir, "reject_"+name+".start")
+		t.Setenv(fakeFFmpegModeEnv, "small")
+		t.Setenv(fakeFFmpegStartFileEnv, startFile)
+		t.Setenv(fakeFFmpegArgsFileEnv, "")
+
+		decoded, decErr := decodeAudioReaderToPCMFile(t.Context(), bytes.NewReader(payload), "audio/mp4", name+".m4a", "", 1<<20, 1<<20)
+		if decoded != nil {
+			decoded.Close()
+		}
+		if !errors.Is(decErr, meetingworkspace.ErrInvalidInput) || !errors.Is(decErr, voicemedia.ErrUnsupportedAudioContainer) {
+			t.Fatalf("decodeAudioReaderToPCMFile(%s) err=%v, want ErrInvalidInput wrapping ErrUnsupportedAudioContainer", name, decErr)
+		}
+		if _, statErr := os.Stat(startFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("P1-A VIOLATION (%s): ffmpeg was spawned for disallowed input on decodeAudioReaderToPCMFile", name)
+		}
+
+		obj, putErr := store.Put(t.Context(), bytes.NewReader(payload))
+		if putErr != nil {
+			t.Fatal(putErr)
+		}
+		_, sliceErr := app.decodeMeetingAudioSegmentSlice(t.Context(), meetingworkspace.AudioSegmentTrimSlice{
+			AudioObjectKey: obj.Key,
+			AudioMediaType: "audio/mp4",
+			LocalStartMS:   0,
+			LocalEndMS:     1000,
+		})
+		if !errors.Is(sliceErr, meetingworkspace.ErrInvalidInput) || !errors.Is(sliceErr, voicemedia.ErrUnsupportedAudioContainer) {
+			t.Fatalf("decodeMeetingAudioSegmentSlice(%s) err=%v, want ErrInvalidInput wrapping ErrUnsupportedAudioContainer", name, sliceErr)
+		}
+		if _, statErr := os.Stat(startFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("P1-A VIOLATION (%s): ffmpeg was spawned for disallowed input on decodeMeetingAudioSegmentSlice", name)
+		}
+	}
+
+	assertArgPair := func(t *testing.T, args []string, flag, val string) {
+		t.Helper()
+		idx := slices.Index(args, flag)
+		if idx < 0 || idx+1 >= len(args) || args[idx+1] != val {
+			t.Fatalf("expected %s %s in ffmpeg args: %v", flag, val, args)
+		}
+	}
+
+	// 2. Streamable FLAC passes -nostdin, -protocol_whitelist pipe, -f flac, -i pipe:0.
+	flacArgsFile := filepath.Join(stateDir, "flac.args")
+	t.Setenv(fakeFFmpegModeEnv, "small")
+	t.Setenv(fakeFFmpegStartFileEnv, "")
+	t.Setenv(fakeFFmpegArgsFileEnv, flacArgsFile)
+	pcm, decErr := decodeAudioReaderToPCMFile(t.Context(), bytes.NewReader(bytes.Repeat([]byte("fLaC"), 64)), "audio/flac", "ok.flac", "", 1<<20, 1<<20)
+	if decErr != nil {
+		t.Fatalf("decodeAudioReaderToPCMFile(flac): %v", decErr)
+	}
+	pcm.Close()
+	flacArgsRaw, err := os.ReadFile(flacArgsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flacArgs := strings.Split(strings.TrimSpace(string(flacArgsRaw)), "\n")
+	if !slices.Contains(flacArgs, "-nostdin") {
+		t.Fatalf("flac missing -nostdin: %v", flacArgs)
+	}
+	assertArgPair(t, flacArgs, "-protocol_whitelist", "pipe")
+	assertArgPair(t, flacArgs, "-f", "flac")
+	assertArgPair(t, flacArgs, "-i", "pipe:0")
+
+	// 3. Seekable M4A passes -nostdin, -protocol_whitelist file, -enable_drefs 0, -use_absolute_path 0, -f mov.
+	m4aArgsFile := filepath.Join(stateDir, "m4a.args")
+	t.Setenv(fakeFFmpegArgsFileEnv, m4aArgsFile)
+	m4aObj, err := store.Put(t.Context(), bytes.NewReader([]byte("\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00M4A isomiso2")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.decodeMeetingAudioSegmentSlice(t.Context(), meetingworkspace.AudioSegmentTrimSlice{
+		AudioObjectKey: m4aObj.Key,
+		AudioMediaType: "audio/mp4",
+		LocalStartMS:   0,
+		LocalEndMS:     1000,
+	}); err != nil {
+		t.Fatalf("decodeMeetingAudioSegmentSlice(m4a): %v", err)
+	}
+	m4aArgsRaw, err := os.ReadFile(m4aArgsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m4aArgs := strings.Split(strings.TrimSpace(string(m4aArgsRaw)), "\n")
+	if !slices.Contains(m4aArgs, "-nostdin") {
+		t.Fatalf("m4a missing -nostdin: %v", m4aArgs)
+	}
+	assertArgPair(t, m4aArgs, "-protocol_whitelist", "file")
+	assertArgPair(t, m4aArgs, "-enable_drefs", "0")
+	assertArgPair(t, m4aArgs, "-use_absolute_path", "0")
+	assertArgPair(t, m4aArgs, "-f", "mov")
+}
+
+func TestSecurity3799P1_ARealFFmpegMeetingDecodeAndSliceHardening(t *testing.T) {
+	t.Parallel()
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("real ffmpeg binary not available on PATH: %v", err)
+	}
+
+	tmp := t.TempDir()
+	store, err := artifactstore.NewLocalStore(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{artifacts: store}
+
+	gen := func(name string, extra ...string) []byte {
+		t.Helper()
+		dst := filepath.Join(tmp, name)
+		args := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-f", "lavfi", "-i", "sine=frequency=520:sample_rate=16000:duration=2",
+		}
+		args = append(args, extra...)
+		args = append(args, dst)
+		if out, cmdErr := voicemedia.NewCommandContext(t.Context(), ffmpegPath, args...).CombinedOutput(); cmdErr != nil {
+			t.Fatalf("generate %s: %v: %s", name, cmdErr, strings.TrimSpace(string(out)))
+		}
+		raw, readErr := os.ReadFile(dst)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return raw
+	}
+
+	// Secret victim local media files in t.TempDir().
+	_ = gen("victim.wav", "-c:a", "pcm_s16le")
+	victimWAV := filepath.Join(tmp, "victim.wav")
+	_ = gen("victim.m3u8", "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0")
+	victimM3U8 := filepath.Join(tmp, "victim.m3u8")
+
+	// Spoofed #EXTM3U pointing to victim.wav and victim.m3u8 MUST fail closed on BOTH decode and slice.
+	for name, playlist := range map[string]string{
+		"extm3u_wav":  "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:2.0,\n" + victimWAV + "\n#EXT-X-ENDLIST\n",
+		"extm3u_m3u8": "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\n" + victimM3U8 + "\n",
+	} {
+		if decoded, decErr := decodeAudioReaderToPCMFile(t.Context(), strings.NewReader(playlist), "audio/mp4", name+".m4a", "", 1<<20, 1<<20); decErr == nil {
+			decoded.Close()
+			t.Fatalf("P1-A VIOLATION (%s): spoofed playlist decoded local media via retranscribe path!", name)
+		}
+		obj, putErr := store.Put(t.Context(), strings.NewReader(playlist))
+		if putErr != nil {
+			t.Fatal(putErr)
+		}
+		if pcm, sliceErr := app.decodeMeetingAudioSegmentSlice(t.Context(), meetingworkspace.AudioSegmentTrimSlice{
+			AudioObjectKey: obj.Key,
+			AudioMediaType: "audio/mp4",
+			LocalStartMS:   0,
+			LocalEndMS:     1000,
+		}); sliceErr == nil || len(pcm) > 0 {
+			t.Fatalf("P1-A VIOLATION (%s): spoofed playlist exfiltrated %d PCM bytes via export path!", name, len(pcm))
+		}
+	}
+
+	// Legitimate formats decode and slice cleanly with real ffmpeg.
+	for _, tc := range []struct {
+		name      string
+		mediaType string
+		data      []byte
+	}{
+		{"wav44k", "audio/wav", gen("legit44k.wav", "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2")},
+		{"flac", "audio/flac", gen("legit.flac", "-c:a", "flac")},
+		{"ogg", "audio/ogg", gen("legit.ogg", "-c:a", "libvorbis")},
+		{"mp3", "audio/mpeg", gen("legit.mp3", "-c:a", "libmp3lame")},
+		{"m4a_faststart", "audio/mp4", gen("legit_fast.m4a", "-c:a", "aac", "-movflags", "+faststart")},
+		{"m4a_nonfaststart", "audio/mp4", gen("legit_slow.m4a", "-c:a", "aac")},
+	} {
+		decoded, decErr := decodeAudioReaderToPCMFile(t.Context(), bytes.NewReader(tc.data), tc.mediaType, tc.name, "", 2<<20, 2<<20)
+		if decErr != nil {
+			t.Fatalf("decodeAudioReaderToPCMFile(%s): %v", tc.name, decErr)
+		}
+		gotSize := decoded.size
+		decoded.Close()
+		if gotSize < 50_000 {
+			t.Fatalf("decodeAudioReaderToPCMFile(%s) size=%d too small", tc.name, gotSize)
+		}
+
+		obj, putErr := store.Put(t.Context(), bytes.NewReader(tc.data))
+		if putErr != nil {
+			t.Fatal(putErr)
+		}
+		pcm, sliceErr := app.decodeMeetingAudioSegmentSlice(t.Context(), meetingworkspace.AudioSegmentTrimSlice{
+			AudioObjectKey: obj.Key,
+			AudioMediaType: tc.mediaType,
+			LocalStartMS:   500,
+			LocalEndMS:     1500,
+		})
+		if sliceErr != nil || len(pcm) < 28_000 {
+			t.Fatalf("decodeMeetingAudioSegmentSlice(%s) len=%d err=%v", tc.name, len(pcm), sliceErr)
+		}
 	}
 }

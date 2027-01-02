@@ -164,11 +164,6 @@ const (
 	sweepOutcomeFailed
 )
 
-type audioRetentionSegmentSnapshot struct {
-	Status    string
-	UpdatedAt time.Time
-}
-
 func (s *Service) sweepSingleAudioRetentionCandidate(
 	ctx context.Context,
 	cand store.ListAudioRetentionCandidatesRow,
@@ -235,13 +230,7 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 
 		// Snapshot original locked segments BEFORE any external delete or lock release
 		// so detached reconciliation can never falsely mark newly started segments deleted.
-		origSegSnapshot = make(map[string]audioRetentionSegmentSnapshot, len(lockedSegments))
-		for _, seg := range lockedSegments {
-			origSegSnapshot[seg.ID] = audioRetentionSegmentSnapshot{
-				Status:    seg.Status,
-				UpdatedAt: seg.UpdatedAt.Time.UTC(),
-			}
-		}
+		origSegSnapshot = snapshotAudioRetentionSegments(lockedSegments)
 
 		if target.AudioDeletedAt.Valid || !isLockedAudioRetentionTargetDue(target, lockedSegments, now) {
 			outcome = sweepOutcomeSkipped
@@ -343,7 +332,7 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 			})
 		}
 
-		if err := markCaptureAndOwnedSegmentsDeletedTx(ctx, q, target.TenantID, target.ID, ts, deletedKeysJSON, fullyDeletedSegIDs); err != nil {
+		if err := markCaptureAndOwnedSegmentsDeletedTx(ctx, q, target.ID, ts, deletedKeysJSON, fullyDeletedSegIDs); err != nil {
 			return err
 		}
 		outcome = sweepOutcomeDeleted
@@ -358,6 +347,10 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 			ctx, cand.TenantID, cand.CreatorAccountID.String, cand.ID, now, priorAttempts+1, txErr, allDeletedKeys, origSegSnapshot,
 		)
 		if reconciled == sweepOutcomeDeleted && reconcileErr == nil {
+			if syncErr := s.syncLinkedContinuationSegmentsAudioDeletedDetached(ctx, cand.TenantID, cand.ID, now); syncErr != nil {
+				s.logAudioRetentionFailure(cand.ID, policyForLog, priorAttempts+1, syncErr)
+				return sweepOutcomeFailed, fmt.Errorf("sync linked continuation segments after reconcile for %s: %w", cand.ID, syncErr)
+			}
 			return sweepOutcomeDeleted, nil
 		}
 		combinedErr := errors.Join(txErr, reconcileErr)
@@ -383,6 +376,12 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 	if txErr != nil {
 		return sweepOutcomeFailed, txErr
 	}
+	if outcome == sweepOutcomeDeleted {
+		if syncErr := s.syncLinkedContinuationSegmentsAudioDeletedDetached(ctx, cand.TenantID, cand.ID, now); syncErr != nil {
+			s.logAudioRetentionFailure(cand.ID, policyForLog, priorAttempts+1, syncErr)
+			return sweepOutcomeFailed, fmt.Errorf("sync linked continuation segments for %s: %w", cand.ID, syncErr)
+		}
+	}
 	if outcome == sweepOutcomeFailed && deleteErr != nil {
 		s.logAudioRetentionFailure(cand.ID, policyForLog, priorAttempts+1, deleteErr)
 		return sweepOutcomeFailed, deleteErr
@@ -405,7 +404,7 @@ func (s *Service) logAudioRetentionFailure(captureID, policy string, attempts in
 func markCaptureAndOwnedSegmentsDeletedTx(
 	ctx context.Context,
 	q *store.Queries,
-	tenantID, captureID string,
+	captureID string,
 	ts pgtype.Timestamptz,
 	deletedKeysJSON []byte,
 	fullyDeletedSegIDs []string,
@@ -418,19 +417,13 @@ func markCaptureAndOwnedSegmentsDeletedTx(
 		return err
 	}
 	if len(fullyDeletedSegIDs) > 0 {
-		if err := q.MarkMeetingCaptureSegmentsAudioDeletedByIDs(ctx, store.MarkMeetingCaptureSegmentsAudioDeletedByIDsParams{
+		return q.MarkMeetingCaptureSegmentsAudioDeletedByIDs(ctx, store.MarkMeetingCaptureSegmentsAudioDeletedByIDsParams{
 			CaptureSessionID: captureID,
 			DeletedAt:        ts,
 			SegmentIds:       fullyDeletedSegIDs,
-		}); err != nil {
-			return err
-		}
+		})
 	}
-	return q.MarkLinkedContinuationSegmentsAudioDeleted(ctx, store.MarkLinkedContinuationSegmentsAudioDeletedParams{
-		TenantID:                     tenantID,
-		DeletedAt:                    ts,
-		ContinuationCaptureSessionID: captureID,
-	})
+	return nil
 }
 
 func (s *Service) reconcileAudioDeletionCommittedDetached(
@@ -510,7 +503,7 @@ func (s *Service) reconcileAudioDeletionCommittedDetached(
 				continue
 			}
 			snap, existed := origSegSnapshot[seg.ID]
-			if !existed || seg.Status != snap.Status || !seg.UpdatedAt.Time.UTC().Equal(snap.UpdatedAt) {
+			if !existed || !segmentMatchesAudioRetentionSnapshot(seg, snap) {
 				hasNewOrActiveSegment = true
 				continue
 			}
@@ -519,7 +512,7 @@ func (s *Service) reconcileAudioDeletionCommittedDetached(
 
 		reconcileDeletedSegIDs := computeFullyDeletedOwnedSegmentIDs(unmodifiedOriginalSegs, segKeys, mergedSet)
 		if allTargetsGone && !hasNewOrActiveSegment {
-			if err := markCaptureAndOwnedSegmentsDeletedTx(persistCtx, q, target.TenantID, target.ID, ts, mergedKeysJSON, reconcileDeletedSegIDs); err != nil {
+			if err := markCaptureAndOwnedSegmentsDeletedTx(persistCtx, q, target.ID, ts, mergedKeysJSON, reconcileDeletedSegIDs); err != nil {
 				return err
 			}
 			resultOutcome = sweepOutcomeDeleted

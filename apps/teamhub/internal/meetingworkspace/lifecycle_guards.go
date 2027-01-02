@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -32,7 +33,145 @@ const (
 	// MaxMeetingTimelineDurationMS caps cumulative meeting timeline duration
 	// across all segments (30 days), safely preventing int64 and SQL SUM overflow.
 	MaxMeetingTimelineDurationMS int64 = 30 * 24 * 60 * 60 * 1000
+
+	maxLinkedAudioSyncAttempts = 5
+	linkedAudioSyncRetryStep   = 15 * time.Millisecond
 )
+
+func continuationGraphLockKey(tenantID string) string {
+	return "meeting_continuation_graph:" + tenantID
+}
+
+func isPGRetryableLockErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "40P01" || pgErr.Code == "40001")
+}
+
+func ensureContinuationAcyclicTx(
+	ctx context.Context,
+	q *store.Queries,
+	tenantID, sourceCaptureID, targetCaptureID string,
+) error {
+	target := strings.TrimSpace(targetCaptureID)
+	if target == "" {
+		return nil
+	}
+	if target == sourceCaptureID {
+		return fmt.Errorf("%w: continuation_capture_session_id cannot reference the same meeting", ErrInvalidInput)
+	}
+	createsCycle, err := q.CheckContinuationCaptureCreatesCycle(ctx, store.CheckContinuationCaptureCreatesCycleParams{
+		SourceCaptureSessionID: sourceCaptureID,
+		TargetCaptureSessionID: target,
+		TenantID:               tenantID,
+	})
+	if err != nil {
+		return fmt.Errorf("check continuation capture graph acyclicity: %w", err)
+	}
+	if createsCycle {
+		return fmt.Errorf("%w: continuation_capture_session_id would create a continuation cycle", ErrInvalidInput)
+	}
+	return nil
+}
+
+type audioRetentionSegmentSnapshot struct {
+	Status                       string
+	SegmentIndex                 int32
+	OwnerActorID                 string
+	ContinuationCaptureSessionID string
+	ContinuationValid            bool
+	AudioObjectKey               string
+	AudioObjectKeyValid          bool
+	AudioDocumentID              string
+	AudioDocumentIDValid         bool
+	AudioDocumentVersionID       string
+	AudioDocumentVersionIDValid  bool
+	DurationMS                   int64
+	TimelineOffsetMS             int64
+	EndedAt                      time.Time
+	EndedAtValid                 bool
+}
+
+func snapshotAudioRetentionSegments(segs []store.MeetingCaptureSegment) map[string]audioRetentionSegmentSnapshot {
+	out := make(map[string]audioRetentionSegmentSnapshot, len(segs))
+	for _, seg := range segs {
+		out[seg.ID] = audioRetentionSegmentSnapshot{
+			Status:                       seg.Status,
+			SegmentIndex:                 seg.SegmentIndex,
+			OwnerActorID:                 seg.OwnerActorID,
+			ContinuationCaptureSessionID: seg.ContinuationCaptureSessionID.String,
+			ContinuationValid:            seg.ContinuationCaptureSessionID.Valid,
+			AudioObjectKey:               seg.AudioObjectKey.String,
+			AudioObjectKeyValid:          seg.AudioObjectKey.Valid,
+			AudioDocumentID:              seg.AudioDocumentID.String,
+			AudioDocumentIDValid:         seg.AudioDocumentID.Valid,
+			AudioDocumentVersionID:       seg.AudioDocumentVersionID.String,
+			AudioDocumentVersionIDValid:  seg.AudioDocumentVersionID.Valid,
+			DurationMS:                   seg.DurationMs,
+			TimelineOffsetMS:             seg.TimelineOffsetMs,
+			EndedAt:                      seg.EndedAt.Time.UTC(),
+			EndedAtValid:                 seg.EndedAt.Valid,
+		}
+	}
+	return out
+}
+
+func segmentMatchesAudioRetentionSnapshot(seg store.MeetingCaptureSegment, snap audioRetentionSegmentSnapshot) bool {
+	if seg.Status != snap.Status ||
+		seg.SegmentIndex != snap.SegmentIndex ||
+		seg.OwnerActorID != snap.OwnerActorID ||
+		seg.DurationMs != snap.DurationMS ||
+		seg.TimelineOffsetMs != snap.TimelineOffsetMS ||
+		seg.ContinuationCaptureSessionID.Valid != snap.ContinuationValid ||
+		seg.ContinuationCaptureSessionID.String != snap.ContinuationCaptureSessionID ||
+		seg.AudioObjectKey.Valid != snap.AudioObjectKeyValid ||
+		seg.AudioObjectKey.String != snap.AudioObjectKey ||
+		seg.AudioDocumentID.Valid != snap.AudioDocumentIDValid ||
+		seg.AudioDocumentID.String != snap.AudioDocumentID ||
+		seg.AudioDocumentVersionID.Valid != snap.AudioDocumentVersionIDValid ||
+		seg.AudioDocumentVersionID.String != snap.AudioDocumentVersionID ||
+		seg.EndedAt.Valid != snap.EndedAtValid {
+		return false
+	}
+	if snap.EndedAtValid && !seg.EndedAt.Time.UTC().Equal(snap.EndedAt) {
+		return false
+	}
+	return true
+}
+
+func (s *Service) syncLinkedContinuationSegmentsAudioDeletedDetached(
+	parent context.Context,
+	tenantID, captureID string,
+	now time.Time,
+) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), audioRetentionDetachedPersistTimeout)
+	defer cancel()
+
+	ts := pgtype.Timestamptz{Time: now.UTC(), Valid: true}
+	var lastErr error
+	for attempt := range maxLinkedAudioSyncAttempts {
+		lastErr = pgx.BeginFunc(persistCtx, s.pool, func(tx pgx.Tx) error {
+			return s.queries.WithTx(tx).MarkLinkedContinuationSegmentsAudioDeleted(persistCtx, store.MarkLinkedContinuationSegmentsAudioDeletedParams{
+				TenantID:                     tenantID,
+				DeletedAt:                    ts,
+				ContinuationCaptureSessionID: captureID,
+			})
+		})
+		if lastErr == nil || !isPGRetryableLockErr(lastErr) {
+			return lastErr
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * linkedAudioSyncRetryStep)
+		select {
+		case <-persistCtx.Done():
+			timer.Stop()
+			return persistCtx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
 
 func checkedAddInt64(a, b int64) (int64, bool) {
 	if b > 0 && a > math.MaxInt64-b {

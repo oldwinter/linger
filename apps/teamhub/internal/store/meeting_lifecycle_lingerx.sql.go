@@ -596,6 +596,57 @@ func (q *Queries) CheckCaptureOwnedAudioExternalReferenceCount(ctx context.Conte
 	return external_ref_count, err
 }
 
+const checkContinuationCaptureCreatesCycle = `-- name: CheckContinuationCaptureCreatesCycle :one
+WITH RECURSIVE chain(capture_id, depth, visited) AS (
+    SELECT
+        $2::text,
+        0::integer,
+        ARRAY[$2::text]::text[]
+    UNION ALL
+    SELECT
+        seg.continuation_capture_session_id,
+        chain.depth + 1,
+        chain.visited || seg.continuation_capture_session_id
+    FROM chain
+    JOIN public.meeting_capture_segments seg
+      ON seg.tenant_id = $3::text
+     AND seg.meeting_capture_session_id = chain.capture_id
+     AND seg.continuation_capture_session_id IS NOT NULL
+    WHERE chain.depth < 64
+      AND NOT (seg.continuation_capture_session_id = ANY(chain.visited))
+)
+SELECT (
+    $1::text = $2::text
+    OR EXISTS (
+        SELECT 1
+        FROM chain
+        WHERE chain.capture_id = $1::text
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM chain
+        WHERE chain.depth >= 64
+    )
+)::boolean AS creates_cycle
+`
+
+type CheckContinuationCaptureCreatesCycleParams struct {
+	SourceCaptureSessionID string `json:"source_capture_session_id"`
+	TargetCaptureSessionID string `json:"target_capture_session_id"`
+	TenantID               string `json:"tenant_id"`
+}
+
+// Walks existing continuation links starting from target_capture_session_id
+// (bounded to 64 hops with cycle detection) to reject self-loops, 2-cycles
+// (A <-> B), and multi-hop cycles (A -> B -> C -> A) fail-closed before
+// inserting or completing a continuation link.
+func (q *Queries) CheckContinuationCaptureCreatesCycle(ctx context.Context, arg CheckContinuationCaptureCreatesCycleParams) (bool, error) {
+	row := q.db.QueryRow(ctx, checkContinuationCaptureCreatesCycle, arg.SourceCaptureSessionID, arg.TargetCaptureSessionID, arg.TenantID)
+	var creates_cycle bool
+	err := row.Scan(&creates_cycle)
+	return creates_cycle, err
+}
+
 const completeMeetingCaptureSegment = `-- name: CompleteMeetingCaptureSegment :one
 UPDATE public.meeting_capture_segments
 SET status = 'finalized',
@@ -3529,13 +3580,20 @@ func (q *Queries) MarkCaptureAudioDeleted(ctx context.Context, arg MarkCaptureAu
 }
 
 const markLinkedContinuationSegmentsAudioDeleted = `-- name: MarkLinkedContinuationSegmentsAudioDeleted :exec
-UPDATE public.meeting_capture_segments
-SET audio_deleted_at = $1::timestamptz,
-    updated_at = clock_timestamp()
-WHERE tenant_id = $2::text
-  AND continuation_capture_session_id = $3::text
-  AND status NOT IN ('recording', 'finalizing')
-  AND audio_deleted_at IS NULL
+WITH locked_links AS (
+    SELECT id
+    FROM public.meeting_capture_segments
+    WHERE tenant_id = $2::text
+      AND continuation_capture_session_id = $3::text
+      AND status NOT IN ('recording', 'finalizing')
+      AND audio_deleted_at IS NULL
+    ORDER BY id ASC
+    FOR UPDATE
+)
+UPDATE public.meeting_capture_segments seg
+SET audio_deleted_at = $1::timestamptz
+FROM locked_links
+WHERE seg.id = locked_links.id
 `
 
 type MarkLinkedContinuationSegmentsAudioDeletedParams struct {
@@ -3546,6 +3604,9 @@ type MarkLinkedContinuationSegmentsAudioDeletedParams struct {
 
 // Syncs finalized continuation segment links pointing at an independent
 // continuation capture once that capture's own retention sweep deletes its audio.
+// Locks target rows in deterministic id order and preserves updated_at so
+// external retention propagation never deadlocks or invalidates another
+// capture's segment mutation snapshot.
 func (q *Queries) MarkLinkedContinuationSegmentsAudioDeleted(ctx context.Context, arg MarkLinkedContinuationSegmentsAudioDeletedParams) error {
 	_, err := q.db.Exec(ctx, markLinkedContinuationSegmentsAudioDeleted, arg.DeletedAt, arg.TenantID, arg.ContinuationCaptureSessionID)
 	return err

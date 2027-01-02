@@ -178,6 +178,9 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 	if err != nil {
 		return ResumeCaptureResult{}, err
 	}
+	if capture.CreatedByActorID != input.OwnerActorID {
+		return ResumeCaptureResult{}, ErrForbidden
+	}
 	idemKey := idempotency.AccountKey(nonEmptyScopeID(input.AccountID, input.OwnerActorID), "resumeMeetingCapture:"+capture.ID, idemKeyStr)
 	reqHash := idempotency.HashRequest(map[string]any{
 		"tenant_id": input.TenantID, "meeting_id": capture.ID,
@@ -187,16 +190,26 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 	return s.runResumeCaptureIdempotent(ctx, input.TenantID, input.OwnerActorID, capture.ID, input.ContinuationCaptureSessionID, idemKey, reqHash, "meeting_resume_capture", func(
 		tx pgx.Tx, q *store.Queries, lockedCapture store.AuthorizeMeetingLifecycleCaptureRow, _ []string,
 	) (ResumeCaptureResult, string, bool, error) {
+		if lockedCapture.CreatedByActorID != input.OwnerActorID {
+			return ResumeCaptureResult{}, "", false, ErrForbidden
+		}
 		now := time.Now().UTC()
-		if err := reclaimBlockingActiveSegmentsTx(ctx, q, input.TenantID, lockedCapture.ID, lockedCapture.CreatedByActorID, now, input.OwnerActorID == lockedCapture.CreatedByActorID); err != nil {
+		if err := reclaimBlockingActiveSegmentsTx(ctx, q, input.TenantID, lockedCapture.ID, lockedCapture.CreatedByActorID, now, true); err != nil {
 			return ResumeCaptureResult{}, "", false, fmt.Errorf("reclaim stale continuation segments: %w", err)
 		}
 		if err := ensureCaptureResumable(ctx, q, lockedCapture); err != nil {
 			return ResumeCaptureResult{}, "", false, err
 		}
-		resolvedAudio, hasAudio, resErr := resolveAuthoritativeContinuationAudioTx(ctx, q, lockedCapture, input.OwnerActorID, input.ContinuationCaptureSessionID, input.Audio)
+		contID := strings.TrimSpace(input.ContinuationCaptureSessionID)
+		if contID != "" && contID == lockedCapture.ID {
+			return ResumeCaptureResult{}, "", false, fmt.Errorf("%w: continuation_capture_session_id cannot reference the same meeting", ErrInvalidInput)
+		}
+		resolvedAudio, hasAudio, resErr := resolveAuthoritativeContinuationAudioTx(ctx, q, lockedCapture, input.OwnerActorID, contID, input.Audio)
 		if resErr != nil {
 			return ResumeCaptureResult{}, "", false, resErr
+		}
+		if cycleErr := ensureContinuationAcyclicTx(ctx, q, input.TenantID, lockedCapture.ID, contID); cycleErr != nil {
+			return ResumeCaptureResult{}, "", false, cycleErr
 		}
 		baseDurationMS, priorSegments, freezeErr := freezeBaseDurationForResumeTx(ctx, q, &lockedCapture)
 		if freezeErr != nil {
@@ -272,6 +285,9 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 	if err != nil {
 		return ResumeCaptureResult{}, err
 	}
+	if capture.CreatedByActorID != input.OwnerActorID {
+		return ResumeCaptureResult{}, ErrForbidden
+	}
 	if capture.IsHidden || capture.HiddenAt.Valid {
 		return ResumeCaptureResult{}, ErrMeetingArchived
 	}
@@ -292,6 +308,9 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 	return s.runResumeCaptureIdempotent(ctx, input.TenantID, input.OwnerActorID, capture.ID, lockContID, idemKey, reqHash, "meeting_complete_resumed_capture", func(
 		tx pgx.Tx, q *store.Queries, lockedCapture store.AuthorizeMeetingLifecycleCaptureRow, lockedIDs []string,
 	) (ResumeCaptureResult, string, bool, error) {
+		if lockedCapture.CreatedByActorID != input.OwnerActorID {
+			return ResumeCaptureResult{}, "", false, ErrForbidden
+		}
 		if lockedCapture.IsHidden || lockedCapture.HiddenAt.Valid {
 			return ResumeCaptureResult{}, "", false, ErrMeetingArchived
 		}
@@ -327,16 +346,17 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 			return ResumeCaptureResult{}, "", false, srcErr
 		}
 		if effectiveContID != "" && !slices.Contains(lockedIDs, effectiveContID) {
-			if effectiveContID <= lockedCapture.ID {
-				return ResumeCaptureResult{}, "", false, ErrMeetingCaptureInProgress
-			}
-			if _, lockErr := tx.Exec(ctx, "SELECT id FROM public.capture_sessions WHERE id=$1 FOR UPDATE", effectiveContID); lockErr != nil {
-				return ResumeCaptureResult{}, "", false, lockErr
-			}
+			return ResumeCaptureResult{}, "", false, ErrMeetingCaptureInProgress
+		}
+		if effectiveContID != "" && effectiveContID == lockedCapture.ID {
+			return ResumeCaptureResult{}, "", false, fmt.Errorf("%w: continuation_capture_session_id cannot reference the same meeting", ErrInvalidInput)
 		}
 		resolvedAudio, hasAudio, resErr := resolveAuthoritativeContinuationAudioTx(ctx, q, lockedCapture, input.OwnerActorID, effectiveContID, effectiveAudio)
 		if resErr != nil {
 			return ResumeCaptureResult{}, "", false, resErr
+		}
+		if cycleErr := ensureContinuationAcyclicTx(ctx, q, input.TenantID, lockedCapture.ID, effectiveContID); cycleErr != nil {
+			return ResumeCaptureResult{}, "", false, cycleErr
 		}
 		_, priorSegments, freezeErr := freezeBaseDurationForResumeTx(ctx, q, &lockedCapture)
 		if freezeErr != nil {
@@ -416,6 +436,11 @@ func (s *Service) runResumeCaptureIdempotent(
 			return lockErr
 		}
 		q := s.queries.WithTx(tx)
+		if strings.TrimSpace(continuationCaptureID) != "" {
+			if lockErr := q.AcquireAdvisoryTransactionLock(ctx, continuationGraphLockKey(tenantID)); lockErr != nil {
+				return lockErr
+			}
+		}
 		lockedIDs, lockCapErr := lockCaptureSessionsAscendingTx(ctx, tx, captureID, continuationCaptureID)
 		if lockCapErr != nil {
 			return lockCapErr
