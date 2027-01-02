@@ -52,6 +52,7 @@ import {
   type DesktopDeveloperModeHost,
 } from "./desktop-ipc-developer-mode.js";
 import { registerIntranetTunnelIpc } from "./desktop-ipc-intranet-tunnel-lingerx.js";
+import { registerRelayChainIpc } from "./desktop-ipc-relay-chain-lingerx.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
 import {
   type DockVisibilityLingerxModule,
@@ -919,6 +920,18 @@ export class DesktopIpcModule implements Module {
       owns,
       serverUrl: () => ctx.config.get().serverUrl,
       token: () => this.#tunnelControlToken?.(),
+    });
+    registerRelayChainIpc(handle, {
+      owns,
+      serverUrl: () => ctx.config.get().serverUrl,
+      token: () => this.#tunnelControlToken?.(),
+      storageDir: () =>
+        this.#aboutHost?.localHomeDir?.() ??
+        localServer?.home ??
+        (typeof app?.getPath === "function"
+          ? app.getPath("userData")
+          : undefined),
+      getSafeStorage: () => safeStorage,
     });
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),

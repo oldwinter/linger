@@ -808,6 +808,7 @@ func resolveRelayProxy(ctx context.Context, targetURL *url.URL, getenv func(stri
 type relayDialOptions struct {
 	publicOnly       bool
 	spkiPins         []string
+	certPinSHA256    string
 	endpoint         string
 	ledger           *networkactivity.Ledger
 	kind             string

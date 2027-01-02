@@ -71,6 +71,9 @@ type Relay struct {
 	// digests (unpadded base64url, primary + backup for rotation). Advertised
 	// to paired phones in Welcome and pairing payloads when non-empty.
 	SPKIPins []string `json:"spki_pins,omitempty"`
+	// CertPinSHA256 is an optional canonical 64-hex SHA-256 leaf certificate or
+	// SPKI fingerprint pin used for bare-IP and self-signed custom relays.
+	CertPinSHA256 string `json:"cert_pin_sha256,omitempty"`
 	// StaticPublicKey is the optional unpadded base64url 32-byte Ed25519
 	// static identity public key of this Relay node, verified on host
 	// control-link challenges before sending the host proof.
@@ -87,6 +90,7 @@ type relayLink struct {
 	url             string
 	publicOnly      bool
 	spkiPins        []string
+	certPinSHA256   string
 	staticPublicKey string
 	authToken       string
 	cancel          context.CancelFunc
@@ -96,10 +100,11 @@ type relayLink struct {
 // Config is everything the Gateway needs; the app builds it from config.
 type Config struct {
 	// TunnelOwner resolves the deployment owner only for a live device Session.
-	TunnelOwner        func(context.Context, Phone) string
-	TunnelSettingsPath string
-	Key                StaticKey
-	ComputerName       string
+	TunnelOwner            func(context.Context, Phone) string
+	TunnelSettingsPath     string
+	RelayChainSettingsPath string
+	Key                    StaticKey
+	ComputerName           string
 	// LANAddress is where the LAN listener binds; empty turns it off.
 	LANAddress string
 	// Relays are the nodes to link to from the start; SetRelays replaces them.
@@ -127,6 +132,7 @@ type Config struct {
 // Gateway owns every live phone session.
 type Gateway struct {
 	tunnels          *tunnelManager
+	relayChain       *relayChainManager
 	key              StaticKey
 	computerName     string
 	lanAddress       string
@@ -180,7 +186,7 @@ func cloneRelays(src []Relay) []Relay {
 // New builds a Gateway that dispatches into handler. It starts nothing.
 func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *Gateway {
 	manualHosts := loadManualVirtualNetHostsFile(cfg.ManualVirtualNetHostsPath)
-	return &Gateway{
+	g := &Gateway{
 		tunnels: newTunnelManager(cfg),
 		key:     cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
@@ -193,6 +199,8 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		interfaceAddrsFn:          cfg.InterfaceAddrsFunc,
 		manualVirtualNetHosts:     manualHosts,
 	}
+	g.relayChain = newRelayChainManager(cfg, g)
+	return g
 }
 
 func (g *Gateway) effectivePendingTimeout() time.Duration {
@@ -321,6 +329,7 @@ func (g *Gateway) reconcileRelaysLocked() {
 		relay, ok := wanted[url]
 		if !ok || link.publicOnly != relay.PublicOnly ||
 			!slices.Equal(link.spkiPins, relay.SPKIPins) ||
+			link.certPinSHA256 != relay.CertPinSHA256 ||
 			link.staticPublicKey != relay.StaticPublicKey ||
 			link.authToken != relay.AuthToken {
 			link.cancel()
@@ -336,6 +345,7 @@ func (g *Gateway) reconcileRelaysLocked() {
 			url:             relay.URL,
 			publicOnly:      relay.PublicOnly,
 			spkiPins:        append([]string(nil), relay.SPKIPins...),
+			certPinSHA256:   relay.CertPinSHA256,
 			staticPublicKey: relay.StaticPublicKey,
 			authToken:       relay.AuthToken,
 			cancel:          cancel,

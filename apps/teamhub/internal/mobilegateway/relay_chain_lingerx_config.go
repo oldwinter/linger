@@ -1,0 +1,331 @@
+package mobilegateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+)
+
+const (
+	// RelayChainControlPath is the host-only Desktop control path for the
+	// multi-relay hot-standby chain. Phones and remote callers are rejected.
+	RelayChainControlPath = "/v0/local/relay-chain"
+	// RelayChainProbePath triggers bounded per-host health and RTT probing
+	// across enabled relay chain entries.
+	RelayChainProbePath = "/v0/local/relay-chain/probe"
+
+	// MaxStoredRelays is the server-enforced ceiling on saved self-hosted relay
+	// chain entries per computer.
+	MaxStoredRelays = 8
+	// MaxEnabledRelays is the server-enforced ceiling on concurrently enabled
+	// hot-standby relays per computer.
+	MaxEnabledRelays = 5
+
+	// DefaultPerHostTimeout caps every individual host or relay probe/dispatch
+	// so an offline or hung host never blocks healthy online hosts.
+	DefaultPerHostTimeout = 15 * time.Second
+	// DefaultFailbackCooldown prevents thrashing back to a higher-priority relay
+	// before it has remained healthy continuously.
+	DefaultFailbackCooldown = 30 * time.Second
+
+	// DefaultLatencySwitchMarginRatio requires a candidate in auto_best_latency
+	// mode to be at least 25% faster than the healthy active relay.
+	DefaultLatencySwitchMarginRatio = 0.25
+	// DefaultLatencySwitchMarginMS requires a candidate in auto_best_latency
+	// mode to be at least 20ms faster than the healthy active relay.
+	DefaultLatencySwitchMarginMS = int64(20)
+
+	relayChainConfigVersion  = 1
+	maxRelayChainFileBytes   = 64 * 1024
+	maxRelayChainLabelRunes  = 64
+	minFailbackCooldownSec   = 5
+	maxFailbackCooldownSec   = 300
+	defaultFailbackCooldownS = 30
+	defaultPerHostTimeoutSec = 15
+	maxPerHostTimeoutSec     = 15
+	minPerHostTimeoutSec     = 1
+)
+
+// RelaySelectionPolicy selects how the host chooses its active relay from the
+// enabled hot-standby chain.
+type RelaySelectionPolicy string
+
+const (
+	// RelaySelectionPriority uses priority-ordered hot-standby failover with
+	// automatic failback after the anti-flap cooldown.
+	RelaySelectionPriority RelaySelectionPolicy = "priority"
+	// RelaySelectionAutoBestLatency picks the lowest smoothed RTT among enabled
+	// healthy relays with hysteresis margins to avoid thrashing.
+	RelaySelectionAutoBestLatency RelaySelectionPolicy = "auto_best_latency"
+)
+
+var (
+	// ErrRelayChainInvalid identifies a malformed relay chain configuration or request.
+	ErrRelayChainInvalid = errors.New("invalid relay chain configuration")
+	// ErrRelayLimitExceeded reports that the host already stores MaxStoredRelays entries.
+	ErrRelayLimitExceeded = errors.New("relay limit exceeded")
+	// ErrEnabledRelayLimitExceeded reports that MaxEnabledRelays entries are already enabled.
+	ErrEnabledRelayLimitExceeded = errors.New("enabled relay limit exceeded")
+	// ErrRelayDuplicate reports an endpoint whose normalized host:port already exists.
+	ErrRelayDuplicate = errors.New("relay endpoint already exists")
+	// ErrRelayNotFound reports an unknown relay chain entry ID.
+	ErrRelayNotFound = errors.New("relay entry not found")
+
+	relayChainIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+// RelayChainEntry is one persisted self-hosted relay entry. Secrets such as
+// auth tokens are never stored in this struct or written to JSON; only the
+// HasAuthToken presence flag is persisted.
+type RelayChainEntry struct {
+	ID            string `json:"id"`
+	Label         string `json:"label"`
+	URL           string `json:"url"`
+	Enabled       bool   `json:"enabled"`
+	Priority      int    `json:"priority"`
+	CertPinSHA256 string `json:"cert_pin_sha256,omitempty"`
+	HasAuthToken  bool   `json:"has_auth_token"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
+}
+
+// RelayChainConfig is the complete host-local persisted multi-relay chain
+// configuration stored in an atomic 0o600 JSON sidecar file.
+type RelayChainConfig struct {
+	Version             int                  `json:"version"`
+	SelectionPolicy     RelaySelectionPolicy `json:"selection_policy"`
+	FailbackCooldownSec int                  `json:"failback_cooldown_sec"`
+	PerHostTimeoutSec   int                  `json:"per_host_timeout_sec"`
+	Relays              []RelayChainEntry    `json:"relays"`
+}
+
+// DefaultRelayChainConfig returns an empty, safe default relay chain config.
+func DefaultRelayChainConfig() RelayChainConfig {
+	return RelayChainConfig{
+		Version:             relayChainConfigVersion,
+		SelectionPolicy:     RelaySelectionPriority,
+		FailbackCooldownSec: defaultFailbackCooldownS,
+		PerHostTimeoutSec:   defaultPerHostTimeoutSec,
+		Relays:              []RelayChainEntry{},
+	}
+}
+
+func cloneRelayChainConfig(cfg RelayChainConfig) RelayChainConfig {
+	out := cfg
+	out.Relays = make([]RelayChainEntry, len(cfg.Relays))
+	copy(out.Relays, cfg.Relays)
+	return out
+}
+
+// DecodeRelayChainConfig decodes one strict JSON RelayChainConfig object,
+// rejecting unknown fields (including any attempt to store plaintext tokens)
+// and trailing data.
+func DecodeRelayChainConfig(r io.Reader) (RelayChainConfig, error) {
+	var cfg RelayChainConfig
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return RelayChainConfig{}, ErrRelayChainInvalid
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return RelayChainConfig{}, ErrRelayChainInvalid
+	}
+	if cfg.Relays == nil {
+		cfg.Relays = []RelayChainEntry{}
+	}
+	return cfg, nil
+}
+
+func normalizeRelayLabel(raw, fallbackHost string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrRelayChainInvalid
+		}
+	}
+	if trimmed == "" {
+		trimmed = fallbackHost
+	}
+	if utf8.RuneCountInString(trimmed) > maxRelayChainLabelRunes {
+		return "", ErrRelayChainInvalid
+	}
+	return trimmed, nil
+}
+
+func normalizeSelectionPolicy(policy RelaySelectionPolicy) (RelaySelectionPolicy, error) {
+	switch policy {
+	case "", RelaySelectionPriority:
+		return RelaySelectionPriority, nil
+	case RelaySelectionAutoBestLatency:
+		return RelaySelectionAutoBestLatency, nil
+	default:
+		return "", ErrRelayChainInvalid
+	}
+}
+
+// ValidateRelayChainConfig enforces all server-side invariants:
+//   - at most MaxStoredRelays (8) stored entries
+//   - at most MaxEnabledRelays (5) enabled entries
+//   - strict URL validation & canonical host:port deduplication
+//   - strict SHA-256 certificate pin normalization
+//   - per-host timeout hard-capped at 15 seconds
+func ValidateRelayChainConfig(cfg RelayChainConfig, allowInsecureLocalhost bool, now time.Time) (RelayChainConfig, error) {
+	policy, err := normalizeSelectionPolicy(cfg.SelectionPolicy)
+	if err != nil {
+		return RelayChainConfig{}, err
+	}
+	if len(cfg.Relays) > MaxStoredRelays {
+		return RelayChainConfig{}, ErrRelayLimitExceeded
+	}
+	cooldown := cfg.FailbackCooldownSec
+	if cooldown == 0 {
+		cooldown = defaultFailbackCooldownS
+	}
+	if cooldown < minFailbackCooldownSec || cooldown > maxFailbackCooldownSec {
+		return RelayChainConfig{}, ErrRelayChainInvalid
+	}
+	timeoutSec := cfg.PerHostTimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = defaultPerHostTimeoutSec
+	}
+	if timeoutSec < minPerHostTimeoutSec || timeoutSec > maxPerHostTimeoutSec {
+		return RelayChainConfig{}, ErrRelayChainInvalid
+	}
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339)
+
+	out := RelayChainConfig{
+		Version:             relayChainConfigVersion,
+		SelectionPolicy:     policy,
+		FailbackCooldownSec: cooldown,
+		PerHostTimeoutSec:   timeoutSec,
+		Relays:              make([]RelayChainEntry, 0, len(cfg.Relays)),
+	}
+	seenIDs := make(map[string]struct{}, len(cfg.Relays))
+	seenDedupe := make(map[string]struct{}, len(cfg.Relays))
+	enabledCount := 0
+
+	for idx, raw := range cfg.Relays {
+		parsed, parseErr := ParseRelayEndpointURL(raw.URL, allowInsecureLocalhost)
+		if parseErr != nil {
+			return RelayChainConfig{}, parseErr
+		}
+		if _, dup := seenDedupe[parsed.DedupeKey]; dup {
+			return RelayChainConfig{}, ErrRelayDuplicate
+		}
+		seenDedupe[parsed.DedupeKey] = struct{}{}
+
+		pin, pinErr := NormalizeCertPinSHA256(raw.CertPinSHA256)
+		if pinErr != nil {
+			return RelayChainConfig{}, pinErr
+		}
+
+		id := strings.TrimSpace(raw.ID)
+		if id == "" {
+			id = idgen.New("relay")
+		} else if !relayChainIDPattern.MatchString(id) {
+			return RelayChainConfig{}, ErrRelayChainInvalid
+		}
+		if _, dupID := seenIDs[id]; dupID {
+			return RelayChainConfig{}, ErrRelayChainInvalid
+		}
+		seenIDs[id] = struct{}{}
+
+		label, labelErr := normalizeRelayLabel(raw.Label, parsed.Host)
+		if labelErr != nil {
+			return RelayChainConfig{}, labelErr
+		}
+
+		if raw.Enabled {
+			enabledCount++
+			if enabledCount > MaxEnabledRelays {
+				return RelayChainConfig{}, ErrEnabledRelayLimitExceeded
+			}
+		}
+
+		updatedAt := strings.TrimSpace(raw.UpdatedAt)
+		if updatedAt == "" {
+			updatedAt = stamp
+		}
+		out.Relays = append(out.Relays, RelayChainEntry{
+			ID:            id,
+			Label:         label,
+			URL:           parsed.CanonicalURL,
+			Enabled:       raw.Enabled,
+			Priority:      idx,
+			CertPinSHA256: pin,
+			HasAuthToken:  raw.HasAuthToken,
+			UpdatedAt:     updatedAt,
+		})
+	}
+	return out, nil
+}
+
+func readRelayChainConfigFile(path string, allowInsecureLocalhost bool) RelayChainConfig {
+	if strings.TrimSpace(path) == "" {
+		return DefaultRelayChainConfig()
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return DefaultRelayChainConfig()
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxRelayChainFileBytes+1))
+	if err != nil || len(data) > maxRelayChainFileBytes {
+		return DefaultRelayChainConfig()
+	}
+	decoded, err := DecodeRelayChainConfig(bytes.NewReader(data))
+	if err != nil {
+		return DefaultRelayChainConfig()
+	}
+	validated, err := ValidateRelayChainConfig(decoded, allowInsecureLocalhost, time.Now().UTC())
+	if err != nil {
+		return DefaultRelayChainConfig()
+	}
+	return validated
+}
+
+func saveRelayChainConfigFile(path string, cfg RelayChainConfig) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".relay-chain-*")
+	if err != nil {
+		return err
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+
+	if err = file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	enc := json.NewEncoder(file)
+	enc.SetIndent("", "  ")
+	if err = enc.Encode(cfg); err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tempPath, path)
+}

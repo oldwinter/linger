@@ -72,6 +72,10 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 		s.rejectTunnelRequest(writer, target.Path)
 		return
 	}
+	if target.Path == RelayChainControlPath || target.Path == RelayChainProbePath {
+		s.rejectTunnelRequest(writer, TunnelControlPath)
+		return
+	}
 	if hasUnsafeGatewayPath(rawPathPart) || !allowed(method, target.Path) || strings.Contains(rawQueryPart, "%00") {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusNotFound)
