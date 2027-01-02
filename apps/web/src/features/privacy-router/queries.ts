@@ -10,9 +10,10 @@ import {
   isPlainObject,
   mergeUpdatedSavingsSnapshot,
   normalizePrivacyClassifierCompareResponse,
-  normalizePrivacyPolicyState,
+  normalizePrivacyClassifierStatus,
   normalizePrivacyRouterOverview,
-  normalizeSavingsCockpitSnapshot,
+  parseStrictPrivacyPolicyState,
+  parseStrictSavingsCockpitSnapshot,
   sanitizeGlossaryEntries,
   type DecisionChoice,
   type GlossaryEntry,
@@ -80,10 +81,10 @@ export function useUpdatePrivacyPolicyMutation(
     mutationFn: async (patch: Partial<PrivacyPolicyState>) => {
       const capturedKey = key;
       const rawPolicy = await client.updatePrivacyPolicy(patch);
-      if (!isPlainObject(rawPolicy)) {
+      const updatedPolicy = parseStrictPrivacyPolicyState(rawPolicy);
+      if (!updatedPolicy) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const updatedPolicy = normalizePrivacyPolicyState(rawPolicy);
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current ? { ...current, policy: updatedPolicy } : current,
       );
@@ -181,7 +182,7 @@ export function useSetReferenceModelMutation(
     mutationFn: async (modelId: string): Promise<SavingsCockpitSnapshot> => {
       const capturedKey = key;
       const rawSavings = await client.setReferenceModel(modelId);
-      const updatedSavings = normalizeSavingsCockpitSnapshot(rawSavings);
+      const updatedSavings = parseStrictSavingsCockpitSnapshot(rawSavings);
       if (!updatedSavings) {
         throw createInvalidPrivacyResponseError(502);
       }
@@ -216,11 +217,18 @@ export function useComparePrivacyClassifiersMutation(
       if (!report) {
         throw createInvalidPrivacyResponseError(502);
       }
-      queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
-        current
-          ? { ...current, classifier_status: report.classifier_status }
-          : current,
-      );
+      const reportedStatus = isPlainObject(rawReport)
+        ? normalizePrivacyClassifierStatus(rawReport.classifier_status)
+        : undefined;
+      if (reportedStatus) {
+        queryClient.setQueryData<PrivacyRouterOverview>(
+          capturedKey,
+          (current) =>
+            current
+              ? { ...current, classifier_status: reportedStatus }
+              : current,
+        );
+      }
       return report;
     },
   });

@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import {
   Cancel01Icon,
   CpuIcon,
@@ -25,6 +26,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   createIdempotencyKey,
@@ -35,6 +37,7 @@ import {
   MAGI_READING_PRESET_IDS,
   MAX_JURY_TOPIC_RUNES,
   MIN_JURY_PERSONAS,
+  normalizeJuryMemoryGuardStatus,
   normalizeVerdictCardForRoom,
   runeLength,
   sanitizeAndClipRunes,
@@ -179,7 +182,7 @@ export function JuryComposerDialog({
       .getGuardStatus(controller.signal)
       .then((status) => {
         if (controller.signal.aborted) return;
-        setGuard(status);
+        setGuard(normalizeJuryMemoryGuardStatus(status));
         setGuardLoading(false);
       })
       .catch((error: unknown) => {
@@ -216,7 +219,10 @@ export function JuryComposerDialog({
       if (code === "cloud_caller_unavailable") {
         return t(m.juryErrorCloudUnavailable);
       }
-      if (code === "node_services_unavailable") {
+      if (
+        code === "node_services_unavailable" ||
+        code === "daemon_proxy_failed"
+      ) {
         return t(m.juryErrorServiceUnavailable);
       }
       if (error.status === 503) {
@@ -229,12 +235,10 @@ export function JuryComposerDialog({
       }
       if (code === "stream_empty") return t(m.juryErrorStreamEmpty);
       if (code === "stream_incomplete") return t(m.juryErrorStreamIncomplete);
-      return error.message || t(m.juryErrorStreamFailed);
+      if (code === "invalid_response") return t(m.juryErrorStreamFailed);
+      return formatSafeUiError(error, t(m.juryErrorStreamFailed));
     }
-    if (error instanceof Error && error.message.trim()) {
-      return error.message;
-    }
-    return t(m.juryErrorMissingCard);
+    return formatSafeUiError(error, t(m.juryErrorStreamFailed));
   }
 
   function selectPresetPack(pack: ComposerPresetPack) {
@@ -392,6 +396,17 @@ export function JuryComposerDialog({
         format,
         idempotencyKey: key,
       });
+      if (
+        !isRecord(posted) ||
+        !isRecord(posted.message) ||
+        typeof posted.message.id !== "string" ||
+        posted.message.id.trim().length === 0
+      ) {
+        throw new LocalJuryApiError({
+          status: 502,
+          code: "invalid_response",
+        });
+      }
       onPosted?.(posted.message.id);
       onClose();
     } catch (error: unknown) {

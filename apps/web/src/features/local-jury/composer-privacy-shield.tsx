@@ -652,7 +652,7 @@ export function ComposerPrivacyShield({
   const queryComputerScope = computerId ?? "";
   const scopeKey = buildPrivacyRouterScopeKey(tenantId, queryComputerScope);
   const mountedRef = useRef(true);
-  const activeScopeKeyRef = useRef(scopeKey);
+  const activeScopeKeyRef = useRef(`${scopeKey}\0${roomId}`);
   const writeLocksRef = useRef<PrivacyRouterScopeLocks | null>(null);
   const decisionLocksRef = useRef<Set<string> | null>(null);
   const getWriteLocks = () =>
@@ -668,12 +668,12 @@ export function ComposerPrivacyShield({
   }, []);
 
   useEffect(() => {
-    activeScopeKeyRef.current = scopeKey;
+    activeScopeKeyRef.current = `${scopeKey}\0${roomId}`;
     setMutationError(null);
     setLastRemovedGlossaryEntry(null);
     setPendingDowngradeMode(null);
     setConfirmPurgeOpen(false);
-  }, [scopeKey]);
+  }, [roomId, scopeKey]);
 
   const enterprisePolicyQuery = useQuery({
     ...(teamHubClient && tenantId
@@ -1038,11 +1038,11 @@ export function ComposerPrivacyShield({
     onSuccess?: () => void,
     onAfterError?: () => void,
   ) {
-    const targetScopeKey = scopeKey;
+    const targetContextKey = `${scopeKey}\0${roomId}`;
     runScopedPrivacyWrite({
       fallbackMessage,
       isStillCurrent: () =>
-        mountedRef.current && activeScopeKeyRef.current === targetScopeKey,
+        mountedRef.current && activeScopeKeyRef.current === targetContextKey,
       lockKey,
       lockSet,
       onError: (safeMessage) => {
@@ -1167,15 +1167,16 @@ export function ComposerPrivacyShield({
 
   function handleConfirmPurgeSession() {
     if (purgeSession.isPending) return;
+    const targetRoomId = roomId;
     runScopedWrite(
       getWriteLocks().purge,
       scopeKey,
       t(uxm.shieldPurgeFailed),
-      async () => {
-        await purgeSession.mutateAsync(sessionAudit.session_id);
-        purgeVolatileAirlockMessages();
+      () => purgeSession.mutateAsync(sessionAudit.session_id),
+      () => {
+        purgeVolatileAirlockMessages(targetRoomId);
+        setConfirmPurgeOpen(false);
       },
-      () => setConfirmPurgeOpen(false),
       () => setConfirmPurgeOpen(false),
     );
   }

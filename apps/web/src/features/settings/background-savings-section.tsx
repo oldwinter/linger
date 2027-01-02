@@ -13,6 +13,7 @@ import {
   normalizeModelPricingRates,
   normalizePrivacyRouterOverview,
   normalizeSavingsCockpitSnapshot,
+  parseStrictSavingsCockpitSnapshot,
   type PrivacyRouterOverview,
 } from "@/features/privacy-router/api";
 import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
@@ -114,7 +115,7 @@ export function BackgroundSavingsSection({
           },
         ),
       );
-      const nextSavings = normalizeSavingsCockpitSnapshot(updatedSavings);
+      const nextSavings = parseStrictSavingsCockpitSnapshot(updatedSavings);
       if (!nextSavings) {
         throw createInvalidPrivacyResponseError(502);
       }
