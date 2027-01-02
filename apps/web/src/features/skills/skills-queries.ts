@@ -22,12 +22,18 @@ import type {
   TeamHubAgentSkillBindingPutRequest,
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
+  TeamHubLocalSkillCandidate,
   TeamHubLocalSkillImportRequest,
   TeamHubLocalSkillImportResult,
   TeamHubRoomMember,
   TeamHubSkillManifest,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+} from "@/lib/payload-records";
 
 import {
   isLocalSkillRuntime,
@@ -127,8 +133,8 @@ export function localSkillsScanQueryOptions(
 ) {
   return queryOptions({
     queryKey: localSkillsScanQueryKey(tenantId, computerId, runtimeType),
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const raw = await teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
           {
@@ -136,7 +142,26 @@ export function localSkillsScanQueryOptions(
             body: { runtime_type: runtimeType },
           },
         ),
-      ),
+      );
+      const rawItems =
+        isPlainRecord(raw) && Array.isArray(raw.items) ? raw.items : [];
+      const items = rawItems.flatMap((entry): TeamHubLocalSkillCandidate[] => {
+        if (!isPlainRecord(entry)) return [];
+        const name = typeof entry.name === "string" ? entry.name : undefined;
+        const ref = nonEmptyString(entry.candidate_ref);
+        if (name === undefined && !ref) return [];
+        return [
+          {
+            ...entry,
+            candidate_ref: ref ?? safeString(name),
+            description: safeString(entry.description),
+            name,
+            native_source: nonEmptyString(entry.native_source),
+          } as unknown as TeamHubLocalSkillCandidate,
+        ];
+      });
+      return { ...(isPlainRecord(raw) ? raw : {}), items } as typeof raw;
+    },
     staleTime: 5 * 60_000,
     gcTime: 10 * 60_000,
     retry: false,
@@ -432,29 +457,29 @@ export function useRoomLocalSkillOptions({
       if (!Array.isArray(candidates)) continue;
       const existingNames = new Set(
         (Array.isArray(agent.skill_bindings) ? agent.skill_bindings : []).map(
-          (skill) => (skill?.name ?? "").trim().toLocaleLowerCase(),
+          (skill) =>
+            isPlainRecord(skill)
+              ? safeString(skill.name).trim().toLocaleLowerCase()
+              : "",
         ),
       );
       const seenLocalNames = new Set<string>();
       for (const candidate of candidates) {
-        if (!candidate || candidate.native_enabled === false) continue;
-        const normalized = (candidate.name ?? "").trim().toLocaleLowerCase();
-        if (
-          !normalized ||
-          existingNames.has(normalized) ||
-          seenLocalNames.has(normalized)
-        ) {
-          continue;
-        }
+        if (!isPlainRecord(candidate)) continue;
+        if (candidate.native_enabled === false) continue;
+        const candidateName = safeString(candidate.name);
+        const normalized = candidateName.trim().toLocaleLowerCase();
+        if (!normalized || existingNames.has(normalized)) continue;
+        if (seenLocalNames.has(normalized)) continue;
         seenLocalNames.add(normalized);
         options.push({
           agent: agent.actor,
-          description: candidate.description,
-          localOrigin: candidate.native_source ?? "local",
+          description: safeString(candidate.description) || undefined,
+          localOrigin: nonEmptyString(candidate.native_source) ?? "local",
           localRuntime: runtimeType,
           manifestVersion: "",
-          name: candidate.name,
-          skillId: `local:${runtimeType}:${candidate.name}`,
+          name: candidateName,
+          skillId: `local:${runtimeType}:${candidateName}`,
           source: "local",
           structured: false,
         });
@@ -463,8 +488,8 @@ export function useRoomLocalSkillOptions({
     options.sort(
       (left, right) =>
         left.name.localeCompare(right.name) ||
-        (left.agent.display_name ?? "").localeCompare(
-          right.agent.display_name ?? "",
+        safeString(left.agent.display_name).localeCompare(
+          safeString(right.agent.display_name),
         ),
     );
     return options;

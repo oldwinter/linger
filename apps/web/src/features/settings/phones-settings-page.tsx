@@ -19,6 +19,8 @@ import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { isPlainRecord } from "@/lib/payload-records";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
@@ -66,18 +68,15 @@ export function PhonesSettingsPage() {
       return undefined;
     }
     let active = true;
-    const updateCount = (
-      next?: {
-        readonly devices?: readonly unknown[] | null;
-      } | null,
-    ) => {
-      if (!active) return;
+    const updateCount = (next: unknown) => {
+      if (!active || !isPlainRecord(next)) return;
       setCompanionPairedCount(
-        Array.isArray(next?.devices) ? next.devices.length : 0,
+        Array.isArray(next.devices) ? next.devices.length : 0,
       );
     };
     let receivedPush = false;
     const unsubscribe = companion.onState((next) => {
+      if (!isPlainRecord(next)) return;
       receivedPush = true;
       updateCount(next);
     });
@@ -220,7 +219,9 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
         <Skeleton className="h-18 w-full rounded-2xl" />
       ) : phones.isError ? (
         <div className="flex flex-col items-start gap-3">
-          <FormFeedback tone="danger">{phones.error.message}</FormFeedback>
+          <FormFeedback tone="danger">
+            {formatSafeUiError(phones.error, t(m.unreachable))}
+          </FormFeedback>
           <Button onClick={() => void phones.refetch()}>
             {t(commonMessages.retry)}
           </Button>
@@ -509,7 +510,9 @@ function RemovePhoneDialog({
     >
       {remove.isError ? (
         <div className="px-5 py-4">
-          <FormFeedback tone="danger">{remove.error.message}</FormFeedback>
+          <FormFeedback tone="danger">
+            {formatSafeUiError(remove.error, t(m.unreachable))}
+          </FormFeedback>
         </div>
       ) : null}
     </ModalDialog>

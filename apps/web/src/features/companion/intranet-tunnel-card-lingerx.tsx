@@ -21,9 +21,17 @@ import { intranetTunnelMessages as m } from "./intranet-tunnel.messages";
 
 function desktopBridge() {
   if (typeof window === "undefined") return undefined;
-  return (
+  const candidate = (
     window as { lingerDesktop?: { intranetTunnel?: IntranetTunnelBridge } }
   ).lingerDesktop?.intranetTunnel;
+  if (
+    !candidate ||
+    typeof candidate.get !== "function" ||
+    typeof candidate.set !== "function"
+  ) {
+    return undefined;
+  }
+  return candidate;
 }
 
 type Failure = Extract<TunnelResult, { ok: false }>["reason"];

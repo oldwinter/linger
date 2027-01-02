@@ -2,13 +2,19 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { CompanionGardenSection } from "./companion-garden-section";
-import { normalizeConflictList } from "./companion-payload-normalize";
+import {
+  CompanionPayloadError,
+  normalizeCompanionSyncResponse,
+  normalizeConflictList,
+  normalizePublishCompanionGardenResponse,
+} from "./companion-payload-normalize";
 import {
   companionConflictsQueryOptions,
   type CompanionStatus,
@@ -480,5 +486,88 @@ describe("companion malformed payloads (#3530)", () => {
     );
 
     expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("sanitizes saveRecoveryKit raw path errors, object messages, and null results in CompanionRecoveryDialog (#3760 P1-5 & P2/P3 #6)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/recovery-phrase",
+      () => ({
+        mnemonic:
+          "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual",
+        vault_id: "vault_qa_1",
+        verify_tag: "vtag_1",
+      }),
+    );
+
+    const responses: unknown[] = [
+      {
+        message:
+          "EACCES: permission denied, open '/Users/qa-user/.lingerx/recovery-kit.txt'",
+        ok: false,
+      },
+      { message: { bad: 1 }, ok: false },
+      null,
+    ];
+    let callIdx = 0;
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        companion: {
+          clearVaultKey: vi.fn(async () => ({ ok: true })),
+          getSettings: vi.fn(async () => ({
+            safeStorageAvailable: true,
+            vaultKeyStored: false,
+          })),
+          saveRecoveryKit: vi.fn(async () => responses[callIdx++]),
+        },
+      },
+    });
+
+    mount(
+      runtime,
+      <CompanionRecoveryDialog
+        initialMode="generate"
+        onClose={() => undefined}
+        tenantId={runtime.seed.tenant.id}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Generate 24-word phrase" }),
+    );
+    const saveBtn = await screen.findByRole("button", {
+      name: /Save Recovery Kit/i,
+    });
+
+    // 1. Raw host path error must be sanitized (no recovery-kit.txt leak).
+    fireEvent.click(saveBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByText("Could not save Recovery Kit file."),
+      ).toBeVisible(),
+    );
+    expect(document.body.textContent).not.toContain("recovery-kit.txt");
+    expect(document.body.textContent).not.toContain("/Users/qa-user");
+
+    // 2. Object message { bad: 1 } must not throw React Error #31.
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(callIdx).toBe(2));
+    expect(screen.getByText("Could not save Recovery Kit file.")).toBeVisible();
+    expect(document.body.textContent).not.toContain("[object Object]");
+
+    // 3. null result must not throw TypeError.
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(callIdx).toBe(3));
+    expect(screen.getByText("Could not save Recovery Kit file.")).toBeVisible();
+  });
+
+  it("rejects empty 200 {} responses for sync and garden publish instead of falsely reporting 0 success (#3760 P2/P3 #1)", () => {
+    expect(() => normalizeCompanionSyncResponse({})).toThrow(
+      CompanionPayloadError,
+    );
+    expect(() => normalizePublishCompanionGardenResponse({})).toThrow(
+      CompanionPayloadError,
+    );
   });
 });

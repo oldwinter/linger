@@ -21,6 +21,11 @@ import type {
   TeamHubMessage,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+} from "@/lib/payload-records";
 
 import { usePendingDecisionSince } from "../cards/use-pending-decision-since";
 
@@ -62,16 +67,19 @@ const agentRuntimeTrackers = new WeakMap<
 >();
 
 function agentRuntimeFingerprint(
-  runtime: TeamHubTenantAgent["runtime"],
+  runtime: TeamHubTenantAgent["runtime"] | null | undefined,
 ): string {
-  const placement = runtime.placement;
+  if (!isPlainRecord(runtime)) return "";
+  const placement = isPlainRecord(runtime.placement)
+    ? runtime.placement
+    : undefined;
   return JSON.stringify([
-    runtime.model,
-    runtime.reasoning_effort ?? "",
-    placement?.type ?? "",
-    placement?.computer_id ?? "",
-    placement?.runtime_type ?? "",
-    placement?.workspace_grant_id ?? "",
+    safeString(runtime.model),
+    safeString(runtime.reasoning_effort),
+    safeString(placement?.type),
+    safeString(placement?.computer_id),
+    safeString(placement?.runtime_type),
+    safeString(placement?.workspace_grant_id),
   ]);
 }
 
@@ -118,14 +126,17 @@ function getOrCreateAgentRuntimeTracker(
     }
     let snapshotChanged = false;
     for (const agent of items) {
+      if (!isPlainRecord(agent) || !isPlainRecord(agent.actor)) continue;
+      const actorId = nonEmptyString(agent.actor.id);
+      if (!actorId) continue;
       const runtimeKey = agentRuntimeFingerprint(agent.runtime);
-      const previous = observed.get(agent.actor.id);
+      const previous = observed.get(actorId);
       if (!previous) {
-        observed.set(agent.actor.id, { runtimeKey });
+        observed.set(actorId, { runtimeKey });
       } else if (previous.runtimeKey !== runtimeKey) {
-        observed.set(agent.actor.id, {
+        observed.set(actorId, {
           runtimeKey,
-          changedAt: agent.updated_at,
+          changedAt: safeString(agent.updated_at),
         });
         snapshotChanged = true;
       }

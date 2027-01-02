@@ -14,10 +14,12 @@ import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isPlainRecord, nonEmptyString } from "@/lib/payload-records";
 
 import { openFloatingLivePanel } from "./live-panel-floating-store";
 import {
@@ -118,7 +120,10 @@ export function LivePanelCreatorDialog({
     enabled: open && Boolean(tenantId),
     retry: false,
   });
-  const routines = routinesQuery.data?.items ?? [];
+  const routines = (routinesQuery.data?.items ?? []).filter(
+    (routine): routine is TeamHubRoutine =>
+      isPlainRecord(routine) && Boolean(nonEmptyString(routine.id)),
+  );
 
   async function handleCreate() {
     if (submittingRef.current || submitting) return;
@@ -298,7 +303,7 @@ export function LivePanelCreatorDialog({
                 <SelectItem value="">{t(m.creatorAutomationNone)}</SelectItem>
                 {routines.map((routine) => (
                   <SelectItem key={routine.id} value={routine.id}>
-                    {routine.name}
+                    {nonEmptyString(routine.name) ?? routine.id}
                   </SelectItem>
                 ))}
               </Select>
