@@ -14,10 +14,13 @@ import {
   probeSessionCacheKey,
   resolveVerifiedLinkedMainRoot,
   statKind,
-  validateConfinedIncludeTarget,
-  validateGitmodulesEntries,
-  validateSubmoduleConfigTree,
 } from "./git-hardening-config-parse.js";
+import { validateGitmodulesEntries } from "./git-hardening-index-parse.js";
+import {
+  validateConfinedIncludeTarget,
+  validateSiblingWorktreeConfigFile,
+  validateSubmoduleConfigTree,
+} from "./git-hardening-submodule-validate.js";
 import {
   MAX_INTERNAL_POINTER_BYTES,
   MAX_WORKTREES_SCAN_ENTRIES,
@@ -346,35 +349,17 @@ async function validateSubmoduleCoreWorktreeEntry(
   return { ok: true };
 }
 
-/**
- * Pure-FS recursive validator for repo-local `config` and `config.worktree`
- * files and their transitive `[include]` targets, failing closed BEFORE any
- * `git config --includes` process runs so external files are never opened or
- * distinguished by Git.
- */
-export async function validateRepoLocalConfigFiles(
+async function validateRootConfigQueue(
+  gitDirs: readonly string[],
+  allowedRoots: readonly string[],
+  linkedMainRoot: string | undefined,
   options: ValidateRepoLocalConfigFilesOptions,
-): Promise<GitInternalsCheckResult> {
-  const {
-    repoRootReal,
-    gitDirReal,
-    commonDirReal,
-    isVerifiedLinkedWorktree,
-    platform,
-  } = options;
+): Promise<
+  { readonly ok: true; readonly isSha256: boolean } | GitInternalsFailure
+> {
+  const { gitDirReal, commonDirReal, platform } = options;
   const reject = (): GitInternalsFailure =>
     failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-  const linkedMainRoot = resolveVerifiedLinkedMainRoot(
-    commonDirReal,
-    isVerifiedLinkedWorktree,
-    platform,
-  );
-  const allowedRoots = dedupeDirs(
-    [repoRootReal, linkedMainRoot, gitDirReal, commonDirReal],
-    platform,
-  );
-  const gitDirs = dedupeDirs([gitDirReal, commonDirReal], platform);
-
   const queue: {
     readonly fileReal: string;
     readonly depth: number;
@@ -405,9 +390,7 @@ export async function validateRepoLocalConfigFiles(
   let isSha256 = false;
   while (queue.length > 0) {
     const item = queue.shift()!;
-    processed += 1;
-    if (processed > MAX_INCLUDE_FILES) return reject();
-
+    if (++processed > MAX_INCLUDE_FILES) return reject();
     const readRes = await readConfinedRegularFileAsync(
       item.fileReal,
       MAX_CONFIG_FILE_BYTES,
@@ -419,9 +402,9 @@ export async function validateRepoLocalConfigFiles(
     ) {
       return reject();
     }
-
-    const configText = readRes.bytes.toString("utf8");
-    const parsed = parseAndValidateRepoLocalConfigText(configText);
+    const parsed = parseAndValidateRepoLocalConfigText(
+      readRes.bytes.toString("utf8"),
+    );
     if (!parsed.ok) return reject();
     if (parsed.isSha256) isSha256 = true;
 
@@ -446,7 +429,6 @@ export async function validateRepoLocalConfigFiles(
         if (!checkedWt.ok) return checkedWt;
       }
     }
-
     for (const rawInclude of parsed.includePaths) {
       if (item.depth >= MAX_INCLUDE_DEPTH) return reject();
       const target = await validateConfinedIncludeTarget(
@@ -463,6 +445,132 @@ export async function validateRepoLocalConfigFiles(
       });
     }
   }
+  return { ok: true, isSha256 };
+}
+
+async function validateSiblingWorktreesSubmodules(
+  linkedMainRoot: string | undefined,
+  options: ValidateRepoLocalConfigFilesOptions,
+): Promise<GitInternalsCheckResult> {
+  const { gitDirReal, commonDirReal, platform } = options;
+  const wtDirCheck = await checkContainedOptionalDirectory(
+    commonDirReal,
+    ["worktrees"],
+    "git worktrees",
+    platform,
+  );
+  if (!wtDirCheck.ok) return wtDirCheck;
+  if (!wtDirCheck.present) return { ok: true };
+
+  const api = pathApiFor(platform);
+  const wtEntries = await fsp
+    .readdir(wtDirCheck.dirReal, { withFileTypes: true })
+    .catch(() => undefined);
+  if (!wtEntries || wtEntries.length > MAX_WORKTREES_SCAN_ENTRIES) {
+    return failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  }
+  for (const entry of wtEntries) {
+    const childPath = api.join(wtDirCheck.dirReal, entry.name);
+    const lst = await fsp
+      .lstat(childPath, { bigint: true })
+      .catch(() => undefined);
+    if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
+    const adminReal = normalizePlatformPath(
+      await fsp.realpath(childPath).catch(() => ""),
+      platform,
+    );
+    if (
+      !adminReal ||
+      !isStrictDescendant(wtDirCheck.dirReal, adminReal, platform) ||
+      sameCanon(adminReal, gitDirReal, platform)
+    ) {
+      continue;
+    }
+    let wtOwnerRoot: string | undefined;
+    const rawGd = await readStrictPathPointerAsync(
+      api.join(adminReal, "gitdir"),
+      MAX_INTERNAL_POINTER_BYTES,
+    );
+    if (rawGd && !isMalformedInternalLiteral(rawGd, platform)) {
+      const res = await resolvePointerPathNoLexicalCollapseAsync(
+        adminReal,
+        rawGd,
+        platform,
+        { allowMissingTail: true },
+      );
+      if (res.ok && !res.leafWasSymlink && !res.traversedNonRootSymlink) {
+        wtOwnerRoot = normalizePlatformPath(
+          api.dirname(res.resolvedReal),
+          platform,
+        );
+      }
+    }
+    const wtCfgRes = await validateSiblingWorktreeConfigFile(
+      adminReal,
+      commonDirReal,
+      wtOwnerRoot,
+      platform,
+      (rawWt, originDir) =>
+        validateRepoLocalCoreWorktreeEntry(
+          rawWt,
+          originDir,
+          false,
+          linkedMainRoot,
+          {
+            ...options,
+            repoRootReal: wtOwnerRoot,
+            gitDirReal: adminReal,
+            isVerifiedLinkedWorktree: true,
+          },
+        ),
+    );
+    if (!wtCfgRes.ok) return wtCfgRes;
+    const wtModRes = await validateSubmoduleConfigTree(
+      adminReal,
+      wtOwnerRoot,
+      dedupeDirs([adminReal, commonDirReal], platform),
+      platform,
+      validateSubmoduleCoreWorktreeEntry,
+    );
+    if (!wtModRes.ok) return wtModRes;
+  }
+  return { ok: true };
+}
+
+/**
+ * Pure-FS recursive validator for repo-local `config` and `config.worktree`
+ * files and their transitive `[include]` targets, failing closed BEFORE any
+ * `git config --includes` process runs so external files are never opened or
+ * distinguished by Git.
+ */
+export async function validateRepoLocalConfigFiles(
+  options: ValidateRepoLocalConfigFilesOptions,
+): Promise<GitInternalsCheckResult> {
+  const {
+    repoRootReal,
+    gitDirReal,
+    commonDirReal,
+    isVerifiedLinkedWorktree,
+    platform,
+  } = options;
+  const linkedMainRoot = resolveVerifiedLinkedMainRoot(
+    commonDirReal,
+    isVerifiedLinkedWorktree,
+    platform,
+  );
+  const allowedRoots = dedupeDirs(
+    [repoRootReal, linkedMainRoot, gitDirReal, commonDirReal],
+    platform,
+  );
+  const gitDirs = dedupeDirs([gitDirReal, commonDirReal], platform);
+
+  const rootRes = await validateRootConfigQueue(
+    gitDirs,
+    allowedRoots,
+    linkedMainRoot,
+    options,
+  );
+  if (!rootRes.ok) return rootRes;
 
   for (const dir of gitDirs) {
     const dirOwnerRoot =
@@ -479,142 +587,18 @@ export async function validateRepoLocalConfigFiles(
     if (!modCfgRes.ok) return modCfgRes;
   }
 
-  const wtDirCheck = await checkContainedOptionalDirectory(
-    commonDirReal,
-    ["worktrees"],
-    "git worktrees",
-    platform,
+  const sibRes = await validateSiblingWorktreesSubmodules(
+    linkedMainRoot,
+    options,
   );
-  if (!wtDirCheck.ok) return wtDirCheck;
-  if (wtDirCheck.present) {
-    const api = pathApiFor(platform);
-    const wtEntries = await fsp
-      .readdir(wtDirCheck.dirReal, { withFileTypes: true })
-      .catch(() => undefined);
-    if (!wtEntries || wtEntries.length > MAX_WORKTREES_SCAN_ENTRIES) {
-      return reject();
-    }
-    for (const entry of wtEntries) {
-      const childPath = api.join(wtDirCheck.dirReal, entry.name);
-      const lst = await fsp
-        .lstat(childPath, { bigint: true })
-        .catch(() => undefined);
-      if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
-      const adminReal = normalizePlatformPath(
-        await fsp.realpath(childPath).catch(() => ""),
-        platform,
-      );
-      if (
-        !adminReal ||
-        !isStrictDescendant(wtDirCheck.dirReal, adminReal, platform) ||
-        sameCanon(adminReal, gitDirReal, platform)
-      ) {
-        continue;
-      }
-      let wtOwnerRoot: string | undefined;
-      const rawGd = await readStrictPathPointerAsync(
-        api.join(adminReal, "gitdir"),
-        MAX_INTERNAL_POINTER_BYTES,
-      );
-      if (rawGd && !isMalformedInternalLiteral(rawGd, platform)) {
-        const res = await resolvePointerPathNoLexicalCollapseAsync(
-          adminReal,
-          rawGd,
-          platform,
-          { allowMissingTail: true },
-        );
-        if (res.ok && !res.leafWasSymlink && !res.traversedNonRootSymlink) {
-          wtOwnerRoot = normalizePlatformPath(
-            api.dirname(res.resolvedReal),
-            platform,
-          );
-        }
-      }
-      const wtCfgCheck = await checkContainedOptionalRegularFile(
-        adminReal,
-        ["config.worktree"],
-        "git worktree config.worktree",
-        platform,
-        UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
-      );
-      if (!wtCfgCheck.ok) return wtCfgCheck;
-      if (wtCfgCheck.present) {
-        const wtCfgQueue: {
-          readonly fileReal: string;
-          readonly depth: number;
-        }[] = [{ fileReal: wtCfgCheck.fileReal, depth: 0 }];
-        const wtAllowedRoots = dedupeDirs(
-          [adminReal, commonDirReal, wtOwnerRoot],
-          platform,
-        );
-        let wtProcessed = 0;
-        while (wtCfgQueue.length > 0) {
-          const item = wtCfgQueue.shift()!;
-          if (++wtProcessed > MAX_INCLUDE_FILES) return reject();
-          const rr = await readConfinedRegularFileAsync(
-            item.fileReal,
-            MAX_CONFIG_FILE_BYTES,
-          );
-          if (
-            !rr.ok ||
-            rr.sizeBytes > MAX_CONFIG_FILE_BYTES ||
-            rr.bytes.includes(0)
-          ) {
-            return reject();
-          }
-          const parsedWt = parseAndValidateRepoLocalConfigText(
-            rr.bytes.toString("utf8"),
-            { allowIncludeIf: true },
-          );
-          if (!parsedWt.ok) return reject();
-          for (const rawWt of parsedWt.coreWorktreeValues) {
-            const wtChecked = await validateRepoLocalCoreWorktreeEntry(
-              rawWt,
-              normalizePlatformPath(api.dirname(item.fileReal), platform),
-              false,
-              linkedMainRoot,
-              {
-                ...options,
-                repoRootReal: wtOwnerRoot,
-                gitDirReal: adminReal,
-                isVerifiedLinkedWorktree: true,
-              },
-            );
-            if (!wtChecked.ok) return wtChecked;
-          }
-          for (const rawInc of parsedWt.includePaths) {
-            if (item.depth >= MAX_INCLUDE_DEPTH) return reject();
-            const incRes = await validateConfinedIncludeTarget(
-              item.fileReal,
-              rawInc,
-              wtAllowedRoots,
-              platform,
-            );
-            if (!incRes.ok) return incRes;
-            wtCfgQueue.push({
-              fileReal: incRes.targetReal,
-              depth: item.depth + 1,
-            });
-          }
-        }
-      }
-      const wtModRes = await validateSubmoduleConfigTree(
-        adminReal,
-        wtOwnerRoot,
-        dedupeDirs([adminReal, commonDirReal], platform),
-        platform,
-        validateSubmoduleCoreWorktreeEntry,
-      );
-      if (!wtModRes.ok) return wtModRes;
-    }
-  }
+  if (!sibRes.ok) return sibRes;
 
   if (repoRootReal) {
     const gmRes = await validateGitmodulesEntries(
       repoRootReal,
       gitDirReal,
       gitDirs,
-      isSha256 ? 32 : 20,
+      rootRes.isSha256 ? 32 : 20,
       platform,
       {
         resolvePointer: resolvePointerPathNoLexicalCollapseAsync,

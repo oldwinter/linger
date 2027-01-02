@@ -491,6 +491,124 @@ async function validateAlternatesFiles(
   return { ok: true };
 }
 
+async function validateModuleCommondirPointer(
+  curDir: string,
+  childPath: string,
+  modulesDirReal: string,
+  platform: NodeJS.Platform,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  const raw = await readStrictPathPointerAsync(
+    childPath,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule commondir pointer is invalid.",
+    );
+  }
+  const res = await resolvePointerPathNoLexicalCollapseAsync(
+    curDir,
+    raw,
+    platform,
+  );
+  if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
+    return failInternal(
+      !res.ok && isDotDotCollapseRejection(res)
+        ? res.reason
+        : "Refusing to run Git: submodule commondir target cannot be verified.",
+    );
+  }
+  const st = await fsp.lstat(res.resolvedReal).catch(() => undefined);
+  const nested = await fsp
+    .lstat(api.join(res.resolvedReal, "commondir"))
+    .then(() => true)
+    .catch(() => false);
+  if (
+    !st ||
+    st.isSymbolicLink() ||
+    !st.isDirectory() ||
+    nested ||
+    !isStrictDescendant(modulesDirReal, res.resolvedReal, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule commondir escapes verified modules directory.",
+    );
+  }
+  return { ok: true };
+}
+
+async function validateModuleGitdirPointer(
+  curDir: string,
+  childPath: string,
+  baseReal: string,
+  platform: NodeJS.Platform,
+  ownerRootReal?: string,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  const raw = await readStrictPathPointerAsync(
+    childPath,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir pointer is invalid.",
+    );
+  }
+  const res = await resolvePointerPathNoLexicalCollapseAsync(
+    curDir,
+    raw,
+    platform,
+  );
+  if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
+    return failInternal(
+      !res.ok && isDotDotCollapseRejection(res)
+        ? res.reason
+        : "Refusing to run Git: submodule gitdir pointer target cannot be verified.",
+    );
+  }
+  const targetRoot = normalizePlatformPath(
+    api.dirname(res.resolvedReal),
+    platform,
+  );
+  if (
+    api.basename(res.resolvedReal).toLowerCase() !== ".git" ||
+    isDisallowedAdminWorktreeTarget(targetRoot, platform) ||
+    !ownerRootReal ||
+    !isStrictDescendant(ownerRootReal, targetRoot, platform) ||
+    isPathWithinRoot(baseReal, targetRoot, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir pointer escapes verified repository boundary.",
+    );
+  }
+  const back = await readStrictGitDirPointerAsync(
+    res.resolvedReal,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (!back || isMalformedInternalLiteral(back, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir back-pointer is invalid.",
+    );
+  }
+  const backRes = await resolvePointerPathNoLexicalCollapseAsync(
+    targetRoot,
+    back,
+    platform,
+  );
+  if (
+    !backRes.ok ||
+    backRes.leafWasSymlink ||
+    backRes.traversedNonRootSymlink ||
+    !sameCanon(backRes.resolvedReal, curDir, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir back-pointer does not match module directory.",
+    );
+  }
+  return { ok: true };
+}
+
 async function validateModuleMetadataFile(
   curDir: string,
   curRelLower: string,
@@ -520,44 +638,12 @@ async function validateModuleMetadataFile(
     return parsed.ok ? { ok: true } : failInternal(parsed.reason);
   }
   if (lowerName === "commondir") {
-    const raw = await readStrictPathPointerAsync(
-      childPath,
-      MAX_INTERNAL_POINTER_BYTES,
-    );
-    if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
-      return failInternal(
-        "Refusing to run Git: submodule commondir pointer is invalid.",
-      );
-    }
-    const res = await resolvePointerPathNoLexicalCollapseAsync(
+    return validateModuleCommondirPointer(
       curDir,
-      raw,
+      childPath,
+      modulesDirReal,
       platform,
     );
-    if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
-      return failInternal(
-        !res.ok && isDotDotCollapseRejection(res)
-          ? res.reason
-          : "Refusing to run Git: submodule commondir target cannot be verified.",
-      );
-    }
-    const st = await fsp.lstat(res.resolvedReal).catch(() => undefined);
-    const nested = await fsp
-      .lstat(api.join(res.resolvedReal, "commondir"))
-      .then(() => true)
-      .catch(() => false);
-    if (
-      !st ||
-      st.isSymbolicLink() ||
-      !st.isDirectory() ||
-      nested ||
-      !isStrictDescendant(modulesDirReal, res.resolvedReal, platform)
-    ) {
-      return failInternal(
-        "Refusing to run Git: submodule commondir escapes verified modules directory.",
-      );
-    }
-    return { ok: true };
   }
   if (
     (lowerName === "alternates" || lowerName === "http-alternates") &&
@@ -571,66 +657,13 @@ async function validateModuleMetadataFile(
     );
   }
   if (lowerName === "gitdir") {
-    const raw = await readStrictPathPointerAsync(
-      childPath,
-      MAX_INTERNAL_POINTER_BYTES,
-    );
-    if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
-      return failInternal(
-        "Refusing to run Git: submodule gitdir pointer is invalid.",
-      );
-    }
-    const res = await resolvePointerPathNoLexicalCollapseAsync(
+    return validateModuleGitdirPointer(
       curDir,
-      raw,
+      childPath,
+      baseReal,
       platform,
+      ownerRootReal,
     );
-    if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
-      return failInternal(
-        !res.ok && isDotDotCollapseRejection(res)
-          ? res.reason
-          : "Refusing to run Git: submodule gitdir pointer target cannot be verified.",
-      );
-    }
-    const targetRoot = normalizePlatformPath(
-      api.dirname(res.resolvedReal),
-      platform,
-    );
-    if (
-      api.basename(res.resolvedReal).toLowerCase() !== ".git" ||
-      isDisallowedAdminWorktreeTarget(targetRoot, platform) ||
-      !ownerRootReal ||
-      !isStrictDescendant(ownerRootReal, targetRoot, platform) ||
-      isPathWithinRoot(baseReal, targetRoot, platform)
-    ) {
-      return failInternal(
-        "Refusing to run Git: submodule gitdir pointer escapes verified repository boundary.",
-      );
-    }
-    const back = await readStrictGitDirPointerAsync(
-      res.resolvedReal,
-      MAX_INTERNAL_POINTER_BYTES,
-    );
-    if (!back || isMalformedInternalLiteral(back, platform)) {
-      return failInternal(
-        "Refusing to run Git: submodule gitdir back-pointer is invalid.",
-      );
-    }
-    const backRes = await resolvePointerPathNoLexicalCollapseAsync(
-      targetRoot,
-      back,
-      platform,
-    );
-    if (
-      !backRes.ok ||
-      backRes.leafWasSymlink ||
-      backRes.traversedNonRootSymlink ||
-      !sameCanon(backRes.resolvedReal, curDir, platform)
-    ) {
-      return failInternal(
-        "Refusing to run Git: submodule gitdir back-pointer does not match module directory.",
-      );
-    }
   }
   return { ok: true };
 }
