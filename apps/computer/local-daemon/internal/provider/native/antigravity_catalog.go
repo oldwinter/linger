@@ -290,6 +290,17 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 			if retryResult.AuthenticationRequired {
 				return retryResult, retryErr
 			}
+			// Preserve an authoritative auth-mode or identity transition observed
+			// during the direct-connect retry (such as OAuth rejected -> API key
+			// with an empty catalog) rather than masking it with the first result.
+			if retryErr == nil && (retryResult.LoginSource == localworkspace.AntigravityStorageAPIKey ||
+				retryResult.AccountIdentityInconclusive ||
+				(retryResult.AccountIdentityKnown && retryResult.AccountKeyHash != result.AccountKeyHash)) {
+				if tryFile {
+					retryResult.FileRetry = retryResult.LoginSource == localworkspace.AntigravityStorageAPIKey
+				}
+				return retryResult, nil
+			}
 		}
 	}
 	return result, err
@@ -448,13 +459,36 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			"summary", failure.Summary,
 		)
 	}
-	if err == nil && !result.AuthenticationRequired {
-		if proc.conn.apiKeySelected.Load() {
-			// A known, empty identity prevents discovery from filling in an
-			// unrelated Google account from the host or the rejected file.
+	if !result.AuthenticationRequired {
+		if proc.conn.antigravityAPIKeySelected() {
+			// A known, empty identity prevents discovery and startup LKG from
+			// borrowing an unrelated Google account from the host or rejected
+			// file, even when catalog fetch or teardown fails after selection.
 			result.LoginSource = localworkspace.AntigravityStorageAPIKey
 			result.AccountIdentityKnown = true
-			return result, nil
+			return result, err
+		}
+		if err != nil {
+			postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
+			if opts.CustomWrapper && preRunTokenState.ModifiedComparedTo(postRunTokenState) {
+				result.LoginSource = localworkspace.AntigravityStorageFileStore
+				if login, ok := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+					result.AccountIdentityKnown = true
+					result.AccountEmail = strings.TrimSpace(login.Email)
+					result.AccountKeyHash = strings.TrimSpace(login.AccountKeyHash)
+					result.FileLogin = localworkspace.AntigravityFileLogin{
+						HasSubject:     login.Subject != "",
+						AccountKeyHash: login.AccountKeyHash,
+						Wrapper:        true,
+						Independent:    login.AccountKeyHash != "" && login.AccountKeyHash != seed.AccountKeyHash,
+					}
+				} else {
+					result.AccountIdentityInconclusive = true
+				}
+			} else if source == "" {
+				result.AccountIdentityInconclusive = true
+			}
+			return result, err
 		}
 		if source == "" {
 			// A successful session cannot tell us which store was available.
@@ -462,6 +496,13 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			return result, nil
 		}
 		postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
+		if source == localworkspace.AntigravityStorageFileStore && preRunTokenState.Exists && !postRunTokenState.Exists {
+			// Seeded file login disappeared mid-probe; fail closed rather than
+			// attributing the session to the pre-run account.
+			result.LoginSource = localworkspace.AntigravityStorageFileStore
+			result.AccountIdentityInconclusive = true
+			return result, nil
+		}
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),

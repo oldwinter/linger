@@ -181,7 +181,7 @@
     },
     {
       "id": "login-adopt-record-subject-leak",
-      "description": "Attach synthetic host quotaSubject to an adopted login 429 in OpFinishAdoptAndRecordWith (violating antigravity_identity.go:658)",
+      "description": "Attach synthetic host quotaSubject to an adopted login 429 in OpFinishAdoptAndRecordWith (violating antigravity_identity.go:642)",
       "expectedViolation": "NoCrossAccountCacheLeakage",
       "expectedTraceActionSequence": ["OpStart", "OpFinishAdoptAndRecord"],
       "replacements": [

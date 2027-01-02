@@ -128,6 +128,8 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 		return next
 	}
 	i.mu.Lock()
+	staleOwner := next.HasAntigravitySourceOwnerGen && next.AntigravitySourceOwnerGen != i.antigravityOwnerGen
+	antigravityWithdrawn := i.antigravityWithdrawn
 	previousByType := make(map[string]provider.RuntimeDiagnostic, len(i.diagnostics))
 	for _, prev := range i.diagnostics {
 		previousByType[prev.Type] = prev
@@ -143,54 +145,13 @@ func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.Discover
 		}
 		if diag.Type == "antigravity" {
 			diag.AccountObservationCached = true
+			if staleOwner || antigravityWithdrawn {
+				continue
+			}
 		}
 		if prev, ok := previousByType[diag.Type]; ok {
 			diag.PreserveInconclusiveIdentity(prev)
 		}
 	}
-	return provider.DiscoveryResult{
-		Diagnostics:   diagnostics,
-		Installations: provider.InstallationsFromDiagnostics(diagnostics),
-	}
-}
-
-func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
-	if i == nil {
-		return
-	}
-	i.mu.Lock()
-	d := i.daemon
-	i.mu.Unlock()
-	if d != nil {
-		d.ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics)
-	}
-}
-
-func (i *runtimeInventory) confirmAntigravityAfterCatalog(diagnostics []provider.RuntimeDiagnostic) {
-	if i == nil || antigravityObservationCached(diagnostics) {
-		return
-	}
-	keyHash := antigravityAccountKeyHashFromDiagnostics(diagnostics)
-	if keyHash == "" {
-		return
-	}
-	i.mu.Lock()
-	d := i.daemon
-	i.mu.Unlock()
-	if d != nil {
-		d.ConfirmAntigravityObservedAccount(keyHash)
-	}
-}
-
-func (i *runtimeInventory) syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes []string, clonedDiagnostics []provider.RuntimeDiagnostic) {
-	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
-	if antigravityObservationCached(clonedDiagnostics) {
-		return
-	}
-	nextKeyHash := antigravityAccountKeyHashFromDiagnostics(clonedDiagnostics)
-	changed := i.publishedAntigravityKeyHash != nextKeyHash
-	i.publishedAntigravityKeyHash = nextKeyHash
-	if changed && i.daemon != nil {
-		i.daemon.SyncAntigravityAccountKeyHash(nextKeyHash)
-	}
+	return next.WithDiagnostics(diagnostics)
 }
