@@ -1083,6 +1083,12 @@ export async function readWorkspaceFile(
   const readRes = await readConfinedRegularFileAsync(
     resolved.realPath,
     maxBytes,
+    {
+      rootReal: resolved.rootReal,
+      relFromRoot: resolved.relFromRoot,
+      expectedIdentity: resolved.targetIdentity,
+      isDisallowedPath: isDisallowedAutoWorkspaceRoot,
+    },
   );
   if (!readRes.ok) return readRes;
 
