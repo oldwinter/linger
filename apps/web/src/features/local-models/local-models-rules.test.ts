@@ -2241,7 +2241,7 @@ describe("hostBlocker, RAM reclaimability, and diagnostics copy", () => {
         state: "absent",
         suitability_rank: 2,
       }),
-      availability: undefined,
+      availability: undefined as never,
     };
     const nullAvailability = {
       ...localModel({
