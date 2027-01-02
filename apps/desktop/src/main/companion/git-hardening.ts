@@ -23,6 +23,7 @@ import {
   parseStrictGitDirPointerString,
   parseStrictSingleLinePointerBytes,
 } from "./git-hardening-metadata.js";
+import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
 import {
   DANGEROUS_CONFIG_PROBE_REGEX,
   GIT_CONFIG_PROBE_MAX_BUFFER,
@@ -432,10 +433,19 @@ export async function hasBrokenGitDirFile(cwd: string): Promise<boolean> {
     if (line === undefined || !line.startsWith("gitdir:")) return false;
     const target = parseStrictGitDirPointerString(line);
     if (target === undefined) return false;
-    const resolved = path.isAbsolute(target)
-      ? target
-      : path.resolve(cwd, target);
-    return !(await statKind(resolved, "dir"));
+    const cwdReal = normalizePlatformPath(
+      await fsp.realpath(cwd),
+      process.platform,
+    );
+    const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+      cwdReal,
+      target,
+      process.platform,
+    );
+    if (!resolved.ok) {
+      return resolved.kind === "not_found" && !resolved.traversedNonRootSymlink;
+    }
+    return !(await statKind(resolved.resolvedReal, "dir"));
   } catch {
     return false;
   }

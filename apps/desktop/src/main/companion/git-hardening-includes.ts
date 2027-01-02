@@ -14,6 +14,7 @@ import {
 } from "../local-models-storage.js";
 import {
   CONTROL_CHAR_RE,
+  parseCoreWorktreeValuesFromConfigText,
   parseRepoLocalIncludesFromConfigText,
 } from "./git-hardening-config-parse.js";
 import {
@@ -37,6 +38,10 @@ import {
   readStrictPathPointerSync,
 } from "./git-hardening-metadata.js";
 import {
+  resolvePointerPathNoLexicalCollapseAsync,
+  resolvePointerPathNoLexicalCollapseSync,
+} from "./git-hardening-pointer-resolve.js";
+import {
   CONFIG_AFFECTING_ENV_KEYS,
   STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
@@ -46,7 +51,6 @@ import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
   readConfinedRegularFileAsync,
-  tryNativeRealpathSync,
 } from "./workspace-path-guard.js";
 
 const MAX_CONFIG_FILE_BYTES = 256 * 1024;
@@ -139,17 +143,41 @@ export async function resolveConfigOriginFile(
   originRaw: string,
 ): Promise<string | undefined> {
   if (!originRaw) return undefined;
-  const pathApi = pathApiFor(process.platform);
-  if (pathApi.isAbsolute(originRaw)) return originRaw;
-  let dir = pathApi.resolve(cwd);
+  const platform = process.platform;
+  const pathApi = pathApiFor(platform);
+  if (isAbsolutePlatformPath(originRaw, platform)) {
+    const absRes = await resolvePointerPathNoLexicalCollapseAsync(
+      cwd,
+      originRaw,
+      platform,
+    );
+    return absRes.ok &&
+      !absRes.leafWasSymlink &&
+      (await statKind(absRes.resolvedReal, "file"))
+      ? absRes.resolvedReal
+      : undefined;
+  }
+  let dir = normalizePlatformPath(
+    await fsp.realpath(cwd).catch(() => pathApi.resolve(cwd)),
+    platform,
+  );
   let fallback: string | undefined;
   for (;;) {
-    const candidate = pathApi.resolve(dir, originRaw);
+    const res = await resolvePointerPathNoLexicalCollapseAsync(
+      dir,
+      originRaw,
+      platform,
+    );
+    if (!res.ok && res.kind === "symlink_dotdot") return undefined;
+    const candidate =
+      res.ok && !res.leafWasSymlink ? res.resolvedReal : undefined;
     try {
       await fsp.lstat(pathApi.join(dir, ".git"));
-      return (await statKind(candidate, "file")) ? candidate : undefined;
+      return candidate && (await statKind(candidate, "file"))
+        ? candidate
+        : undefined;
     } catch {
-      if (!fallback && (await statKind(candidate, "file"))) {
+      if (!fallback && candidate && (await statKind(candidate, "file"))) {
         fallback = candidate;
       }
     }
@@ -392,10 +420,34 @@ export async function validateRepoLocalConfigFiles(
       return reject();
     }
 
-    const parsed = parseRepoLocalIncludesFromConfigText(
-      readRes.bytes.toString("utf8"),
-    );
+    const configText = readRes.bytes.toString("utf8");
+    const parsed = parseRepoLocalIncludesFromConfigText(configText);
     if (!parsed.ok) return reject();
+
+    const parsedWorktrees = parseCoreWorktreeValuesFromConfigText(configText);
+    if (!parsedWorktrees.ok) return reject();
+    if (parsedWorktrees.values.length > 0) {
+      const originDir = normalizePlatformPath(
+        pathApiFor(platform).dirname(item.fileReal),
+        platform,
+      );
+      const worktreeBases = dedupeDirs(
+        [gitDirReal, commonDirReal, originDir],
+        platform,
+      );
+      for (const rawWorktree of parsedWorktrees.values) {
+        for (const baseDir of worktreeBases) {
+          const wtRes = await resolvePointerPathNoLexicalCollapseAsync(
+            baseDir,
+            rawWorktree,
+            platform,
+          );
+          if (!wtRes.ok && wtRes.kind === "symlink_dotdot") {
+            return failInternal(wtRes.reason);
+          }
+        }
+      }
+    }
 
     for (const rawInclude of parsed.includePaths) {
       if (item.depth >= MAX_INCLUDE_DEPTH) return reject();
@@ -517,9 +569,27 @@ export async function verifyConfinedLinkedWorktreeAdmin(
         "Refusing to access worktree: worktree admin gitdir pointer is invalid.",
       );
     }
-    const resolvedGitdir = isAbsolutePlatformPath(rawGitdir, platform)
-      ? rawGitdir
-      : pathApi.resolve(adminReal, rawGitdir);
+    const resolvedGitdirRes = await resolvePointerPathNoLexicalCollapseAsync(
+      adminReal,
+      rawGitdir,
+      platform,
+      { allowMissingTail: !requireExistingBackPointer },
+    );
+    if (!resolvedGitdirRes.ok) {
+      if (
+        resolvedGitdirRes.kind === "symlink_dotdot" ||
+        resolvedGitdirRes.kind === "invalid"
+      ) {
+        return failInternal(resolvedGitdirRes.reason);
+      }
+      continue;
+    }
+    if (resolvedGitdirRes.leafWasSymlink) {
+      return failInternal(
+        "Refusing to access worktree: worktree admin gitdir pointer must not target a symlink.",
+      );
+    }
+    const resolvedGitdir = resolvedGitdirRes.resolvedReal;
     const baseName = pathApi.basename(resolvedGitdir);
     if (
       (isCaseInsensitivePlatform(platform)
@@ -529,11 +599,10 @@ export async function verifyConfinedLinkedWorktreeAdmin(
       continue;
     }
 
-    const parentCandidate = pathApi.dirname(resolvedGitdir);
-    const parentResolved = await fsp
-      .realpath(parentCandidate)
-      .then((r) => normalizePlatformPath(r, platform))
-      .catch(() => normalizePlatformPath(parentCandidate, platform));
+    const parentResolved = normalizePlatformPath(
+      pathApi.dirname(resolvedGitdir),
+      platform,
+    );
     if (!sameCanon(parentResolved, normTarget, platform)) continue;
 
     const commondirCheck = await checkContainedOptionalRegularFile(
@@ -559,20 +628,19 @@ export async function verifyConfinedLinkedWorktreeAdmin(
         "Refusing to access worktree: worktree admin commondir pointer is invalid.",
       );
     }
-    const resolvedCommon = isAbsolutePlatformPath(rawCommon, platform)
-      ? rawCommon
-      : pathApi.resolve(adminReal, rawCommon);
-    let targetCommonReal: string;
-    try {
-      targetCommonReal = normalizePlatformPath(
-        await fsp.realpath(resolvedCommon),
-        platform,
-      );
-    } catch {
+    const resolvedCommonRes = await resolvePointerPathNoLexicalCollapseAsync(
+      adminReal,
+      rawCommon,
+      platform,
+    );
+    if (!resolvedCommonRes.ok) {
       return failInternal(
-        "Refusing to access worktree: worktree admin commondir target cannot be resolved.",
+        resolvedCommonRes.kind === "symlink_dotdot"
+          ? resolvedCommonRes.reason
+          : "Refusing to access worktree: worktree admin commondir target cannot be resolved.",
       );
     }
+    const targetCommonReal = resolvedCommonRes.resolvedReal;
     if (!sameCanon(targetCommonReal, normCommon, platform)) {
       return failInternal(
         "Refusing to access worktree: worktree admin commondir does not match main repository.",
@@ -638,20 +706,19 @@ export async function verifyConfinedLinkedWorktreeAdmin(
       "Refusing to access worktree: target worktree .git pointer target is malformed.",
     );
   }
-  const backResolved = isAbsolutePlatformPath(backTarget, platform)
-    ? backTarget
-    : pathApi.resolve(normTarget, backTarget);
-  let backReal: string;
-  try {
-    backReal = normalizePlatformPath(
-      await fsp.realpath(backResolved),
-      platform,
-    );
-  } catch {
+  const backResolvedRes = await resolvePointerPathNoLexicalCollapseAsync(
+    normTarget,
+    backTarget,
+    platform,
+  );
+  if (!backResolvedRes.ok) {
     return failInternal(
-      "Refusing to access worktree: target worktree .git pointer target cannot be resolved.",
+      backResolvedRes.kind === "symlink_dotdot"
+        ? backResolvedRes.reason
+        : "Refusing to access worktree: target worktree .git pointer target cannot be resolved.",
     );
   }
+  const backReal = backResolvedRes.resolvedReal;
   if (!sameCanon(backReal, matchedAdminReal, platform)) {
     return failInternal(
       "Refusing to access worktree: target worktree .git does not point back to verified repository admin directory.",
@@ -693,7 +760,13 @@ export function isRegisteredLinkedWorktreeSync(
       return "";
     }
     const rawCommon = readStrictPathPointerSync(commonFile);
-    return rawCommon ? p.resolve(gd, rawCommon) : "";
+    if (!rawCommon) return "";
+    const resolved = resolvePointerPathNoLexicalCollapseSync(
+      gd,
+      rawCommon,
+      platform,
+    );
+    return resolved.ok ? resolved.resolvedReal : "";
   };
   const isReftableDir = (cd: string) =>
     isDir(p.join(cd, "reftable")) &&
@@ -725,7 +798,14 @@ export function isRegisteredLinkedWorktreeSync(
         common = isGitDir(dg);
       } else if (s.isFile()) {
         const gitdirTarget = readStrictGitDirPointerSync(dg);
-        if (gitdirTarget) common = isGitDir(p.resolve(d, gitdirTarget));
+        if (gitdirTarget) {
+          const resolved = resolvePointerPathNoLexicalCollapseSync(
+            d,
+            gitdirTarget,
+            platform,
+          );
+          if (resolved.ok) common = isGitDir(resolved.resolvedReal);
+        }
       }
       if (common || !s.isDirectory()) break;
     }
@@ -737,10 +817,27 @@ export function isRegisteredLinkedWorktreeSync(
   for (const e of safe(() => fs.readdirSync(wtDir, { withFileTypes: true })) ??
     []) {
     if (e.isSymbolicLink() || !e.isDirectory()) continue;
-    const raw = readStrictPathPointerSync(p.join(wtDir, e.name, "gitdir"));
-    const f = raw ? p.resolve(wtDir, e.name, raw) : "";
-    if (p.basename(f) !== ".git") continue;
-    const dir = safe(() => tryNativeRealpathSync(p.dirname(f)));
+    const adminDir = p.join(wtDir, e.name);
+    const raw = readStrictPathPointerSync(p.join(adminDir, "gitdir"));
+    if (!raw) continue;
+    const resolved = resolvePointerPathNoLexicalCollapseSync(
+      adminDir,
+      raw,
+      platform,
+      { allowMissingTail: true },
+    );
+    if (!resolved.ok || resolved.leafWasSymlink) continue;
+    const base = p.basename(resolved.resolvedReal);
+    if (
+      (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !==
+      ".git"
+    ) {
+      continue;
+    }
+    const dir = normalizePlatformPath(
+      p.dirname(resolved.resolvedReal),
+      platform,
+    );
     if (dir && sameCanon(dir, target, platform)) return true;
   }
   return false;

@@ -1,0 +1,1044 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  assertSafeUxV3GitControlFiles,
+  resolveSafeUxV3GitDirs,
+} from "../herdr-core/ux-v3-git-guard.js";
+import { silentLog } from "../test-support.js";
+import { CompanionGateway } from "./gateway.js";
+import {
+  createGitHardeningSession,
+  hasBrokenGitDirFile,
+  isRegisteredLinkedWorktreeSync,
+  probeDynamicGitConfigOverrides,
+  staticHardenedGitConfigPairs,
+  validateRepoDotGitBoundary,
+  verifyConfinedLinkedWorktreeAdmin,
+} from "./git-hardening.js";
+import { validateWorkspaceGitControlFiles } from "./git-hardening-metadata.js";
+import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
+import {
+  resolvePointerPathNoLexicalCollapseAsync,
+  resolvePointerPathNoLexicalCollapseSync,
+} from "./git-hardening-pointer-resolve.js";
+import { PROBE_STATIC_CONFIG_OVERRIDES } from "./git-hardening-policy.js";
+import { validateRepoLocalCoreWorktree } from "./git-hardening-worktree.js";
+import { PairingManager, ensureHostId } from "./pairing.js";
+import {
+  inspectWorkspaceGit,
+  type ResolvedWorkspaceRoot,
+} from "./workspace-inspector.js";
+
+function runSetupGit(cwd: string, args: readonly string[]): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Tester",
+      GIT_AUTHOR_EMAIL: "tester@linger.dev",
+      GIT_COMMITTER_NAME: "Tester",
+      GIT_COMMITTER_EMAIL: "tester@linger.dev",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+function initRepo(
+  baseDir: string,
+  name: string,
+  files: Readonly<Record<string, string>>,
+  extraInitArgs: readonly string[] = [],
+  commitMessage = "feat: seed",
+): string {
+  const repoDir = path.join(baseDir, name);
+  mkdirSync(repoDir, { recursive: true });
+  runSetupGit(repoDir, ["init", "-b", "main", ...extraInitArgs]);
+  runSetupGit(repoDir, ["config", "commit.gpgsign", "false"]);
+  for (const [relPath, content] of Object.entries(files)) {
+    const absPath = path.join(repoDir, relPath);
+    mkdirSync(path.dirname(absPath), { recursive: true });
+    writeFileSync(absPath, content, "utf8");
+    runSetupGit(repoDir, ["add", "--", relPath]);
+  }
+  runSetupGit(repoDir, ["commit", "-m", commitMessage]);
+  return realpathSync.native(repoDir);
+}
+
+function makeWs(repoDir: string, id: string): ResolvedWorkspaceRoot {
+  const rootReal = realpathSync.native(repoDir);
+  return {
+    id,
+    name: path.basename(rootReal),
+    rootReal,
+    rootBasename: path.basename(rootReal),
+    source: "configured",
+  };
+}
+
+function tryMkfifo(fifoPath: string): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    execFileSync("mkfifo", [fifoPath]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function supportsReftableInit(baseDir: string): boolean {
+  const probeDir = path.join(baseDir, "reftable-cap-probe");
+  mkdirSync(probeDir, { recursive: true });
+  try {
+    runSetupGit(probeDir, ["init", "--ref-format=reftable", "-b", "main"]);
+    return existsSync(path.join(probeDir, ".git", "reftable", "tables.list"));
+  } catch {
+    return false;
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Builds a structurally valid Git MIDX v1 binary with custom PNAM packfile
+ * names and a real SHA-1 trailing checksum so both real `git` and the static
+ * validator parse it identically.
+ */
+function buildSyntheticMidxV1(
+  packNames: readonly string[],
+  options?: {
+    readonly declaredPackCount?: number;
+    readonly omitPnamChunk?: boolean;
+    readonly rawPnamBytes?: Buffer;
+    readonly version?: number;
+    readonly magic?: string;
+  },
+): Buffer {
+  const header = Buffer.alloc(12);
+  header.write(options?.magic ?? "MIDX", 0, 4, "ascii");
+  header[4] = options?.version ?? 1;
+  header[5] = 1; // SHA-1
+  const chunks: { readonly id: string; readonly data: Buffer }[] = [];
+
+  if (!options?.omitPnamChunk) {
+    let pnam: Buffer;
+    if (options?.rawPnamBytes) {
+      pnam = options.rawPnamBytes;
+    } else {
+      const raw = Buffer.from(packNames.map((n) => `${n}\0`).join(""), "utf8");
+      const pad = (4 - (raw.byteLength % 4)) % 4;
+      pnam = pad === 0 ? raw : Buffer.concat([raw, Buffer.alloc(pad)]);
+    }
+    chunks.push({ id: "PNAM", data: pnam });
+  }
+  // Minimal valid OIDF (256 * 4 = 1024 bytes), OIDL (0), OOFF (0) chunks.
+  chunks.push({ id: "OIDF", data: Buffer.alloc(1024) });
+  chunks.push({ id: "OIDL", data: Buffer.alloc(0) });
+  chunks.push({ id: "OOFF", data: Buffer.alloc(0) });
+
+  header[6] = chunks.length;
+  header[7] = 0; // base count
+  header.writeUInt32BE(options?.declaredPackCount ?? packNames.length, 8);
+
+  const table = Buffer.alloc((chunks.length + 1) * 12);
+  let cursor = BigInt(12 + table.byteLength);
+  for (let i = 0; i < chunks.length; i += 1) {
+    const ch = chunks[i]!;
+    table.write(ch.id, i * 12, 4, "ascii");
+    table.writeBigUInt64BE(cursor, i * 12 + 4);
+    cursor += BigInt(ch.data.byteLength);
+  }
+  // Terminating sentinel chunk entry (id = 0x00000000, offset = end of chunks).
+  table.writeUInt32BE(0, chunks.length * 12);
+  table.writeBigUInt64BE(cursor, chunks.length * 12 + 4);
+
+  const body = Buffer.concat([header, table, ...chunks.map((c) => c.data)]);
+  const checksum = crypto.createHash("sha1").update(body).digest();
+  return Buffer.concat([body, checksum]);
+}
+
+const unsafe403 = { ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" };
+
+describe("Issue #3708: P0 symlink/.. lexical collapse, P1-1 multi-pack-index PNAM traversal, P1-2 rebase/sequencer/rr-cache FIFO DoS, and P3-2/P3-3 hardening", () => {
+  const cleanups: (() => Promise<void> | void)[] = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function makeTempDir(prefix = "linger-3708-"): string {
+    const dir = realpathSync.native(
+      mkdtempSync(path.join(os.tmpdir(), prefix)),
+    );
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  async function assertBlockedFastZeroSpawns(
+    repoDir: string,
+    label: string,
+    secretToken?: string,
+  ): Promise<void> {
+    const t0 = Date.now();
+    const boundary = await validateRepoDotGitBoundary(repoDir);
+    expect(boundary.ok, `${label}: validateRepoDotGitBoundary`).toBe(false);
+
+    const session = createGitHardeningSession();
+    const probe = await probeDynamicGitConfigOverrides(repoDir, {
+      probeSession: session,
+    });
+    expect(probe.ok, `${label}: probeDynamicGitConfigOverrides`).toBe(false);
+    expect(session.probeSpawns, `${label}: 0 probe spawns`).toBe(0);
+
+    const insp = await inspectWorkspaceGit(makeWs(repoDir, `ws_${label}`), {});
+    expect(insp, `${label}: inspectWorkspaceGit 403`).toMatchObject(unsafe403);
+    if (secretToken) {
+      expect(JSON.stringify(insp)).not.toContain(secretToken);
+    }
+
+    await expect(
+      assertSafeUxV3GitControlFiles(repoDir),
+      `${label}: assertSafeUxV3GitControlFiles`,
+    ).rejects.toThrow();
+    await expect(
+      resolveSafeUxV3GitDirs(repoDir),
+      `${label}: resolveSafeUxV3GitDirs`,
+    ).rejects.toThrow();
+
+    expect(Date.now() - t0, `${label}: fast fail < 500ms`).toBeLessThan(500);
+  }
+
+  async function startCompanion(baseDir: string, repoDir: string) {
+    const gwDir = path.join(baseDir, `gw-${cleanups.length}`);
+    mkdirSync(gwDir, { recursive: true });
+    const hostId = ensureHostId(gwDir);
+
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    const upstreamPort = await new Promise<number>((resolve, reject) => {
+      upstream.once("error", reject);
+      upstream.listen(0, "127.0.0.1", () =>
+        resolve((upstream.address() as AddressInfo).port),
+      );
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.close(() => resolve());
+          upstream.closeAllConnections();
+        }),
+    );
+
+    const gwRef: { current?: CompanionGateway } = {};
+    const pairing = new PairingManager({
+      directory: gwDir,
+      hostId,
+      getHostName: () => "Host3708",
+      getTlsFingerprint: () => "",
+      getTenantId: () => "tenant_3708",
+      mintDeviceSession: async () => ({
+        sessionCookie: "sess_3708",
+        sessionMode: "dedicated",
+        tenantId: "tenant_3708",
+      }),
+      onDeviceRevoked: (id) => gwRef.current?.revokeDeviceConnections(id),
+      log: silentLog,
+    });
+    const gateway = new CompanionGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      tls: false,
+      pairing,
+      hostId,
+      getHostName: () => "Host3708",
+      desktopVersion: "0.18.0",
+      hostname: "host-3708.local",
+      getAddresses: () => ({
+        lan: ["127.0.0.1"],
+        tailscale: [],
+        allIps: ["127.0.0.1"],
+      }),
+      getTeamHubBaseUrl: () => `http://127.0.0.1:${upstreamPort}`,
+      getDocumentRuntimeUrl: () => `http://127.0.0.1:${upstreamPort}`,
+      getStatusSnapshot: () => ({
+        computer_id: "comp_3708",
+        daemon_connection: "online",
+        runtime_state: "ready",
+        active_operations: 0,
+        prevent_sleep: false,
+        local_server_phase: "ready",
+        local_models_degraded: false,
+        server_url_mode: "local",
+      }),
+      getWorkspaceRoots: () => [{ path: repoDir, name: "WS3708" }],
+      log: silentLog,
+    });
+    gwRef.current = gateway;
+    const port = await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const win = pairing.openPairingWindow();
+    const pairRes = await fetch(`http://127.0.0.1:${port}/companion/v1/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code: win.pair_secret,
+        device_name: "Phone",
+        platform: "ios",
+        app_version: "1.0.0",
+      }),
+    });
+    expect(pairRes.status).toBe(200);
+    const { token } = (await pairRes.json()) as {
+      token: string;
+    };
+    const wsRes = await fetch(
+      `http://127.0.0.1:${port}/companion/v1/workspaces`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    expect(wsRes.status).toBe(200);
+    const wsBody = (await wsRes.json()) as {
+      workspaces: readonly { id: string }[];
+    };
+    const wsId = wsBody.workspaces[0]!.id;
+    return {
+      fetchGit: () =>
+        fetch(`http://127.0.0.1:${port}/companion/v1/workspaces/${wsId}/git`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+    };
+  }
+
+  it("Group 1 (P0 + P3-2): blocks symlink/.. lexical collapse across all Git pointers (.git gitdir, commondir, alternates, core.worktree, reverse gitdir) with 0 spawns and 0 index.lock writes while preserving benign controls", async () => {
+    const baseDir = makeTempDir("linger-3708-p0-");
+    const hostSecret = "HOST_NON_GIT_SECRET_3708_TOKEN";
+    const victimSecret = "VICTIM_REPO_SECRET_3708_TOKEN";
+
+    // Victim 1: non-Git plain host directory (PoC A5 target).
+    const victimPlain = path.join(baseDir, "victim-plain");
+    mkdirSync(path.join(victimPlain, "sub"), { recursive: true });
+    writeFileSync(path.join(victimPlain, "host-secret.txt"), `${hostSecret}\n`);
+
+    // Victim 2: outside Files-backend Git repository (PoC A1a/A3/A4 target).
+    const victimRepo = initRepo(
+      baseDir,
+      "victim-repo",
+      { "secret.txt": `${victimSecret}\n`, "sub/keep.txt": "ok\n" },
+      [],
+      `secret commit ${victimSecret}`,
+    );
+
+    // PoC A5: [core] worktree = ../jump/.. (and absolute <ws>/jump/..) -> 0 git spawns, 0 plaintext leak.
+    const repoA5 = initRepo(baseDir, "ws-a5-worktree", {
+      "host-secret.txt": "decoy\n",
+    });
+    symlinkSync(path.join(victimPlain, "sub"), path.join(repoA5, "jump"));
+    writeFileSync(
+      path.join(repoA5, ".git", "config"),
+      "\n[core]\n\tworktree = ../jump/..\n",
+      { flag: "a" },
+    );
+    await assertBlockedFastZeroSpawns(
+      repoA5,
+      "poc_a5_rel_worktree",
+      hostSecret,
+    );
+    const compA5 = await startCompanion(baseDir, repoA5);
+    const resA5 = await compA5.fetchGit();
+    expect(resA5.status).toBe(403);
+    expect(await resA5.text()).not.toContain(hostSecret);
+
+    // Direct call to validateRepoLocalCoreWorktree with synthetic probe (covers lines 552 & 561).
+    const directA5 = await validateRepoLocalCoreWorktree({
+      cwd: repoA5,
+      platform: process.platform,
+      env: process.env,
+      timeout: 3_000,
+      execConfigProbe: async () => ({
+        stdout: Buffer.from(
+          "local\0file:.git/config\0core.worktree\n../jump/..\0",
+        ),
+        stderr: Buffer.alloc(0),
+      }),
+      decodeProbeEntries: (raw) => ({
+        ok: true,
+        entries: Buffer.from(raw).toString("utf8").split("\0").filter(Boolean),
+      }),
+      resolveOriginFile: async () => undefined,
+      formatExecDetail: (_e, fallback) => fallback,
+    });
+    expect(directA5.ok).toBe(false);
+
+    // Absolute [core] worktree = <ws>/jump/.. (raw string, no path.join lexical collapse!)
+    const repoA5Abs = initRepo(baseDir, "ws-a5-abs-worktree", {
+      "host-secret.txt": "decoy\n",
+    });
+    symlinkSync(path.join(victimPlain, "sub"), path.join(repoA5Abs, "jump"));
+    writeFileSync(
+      path.join(repoA5Abs, ".git", "config"),
+      `\n[core]\n\tworktree = ${repoA5Abs}/jump/..\n`,
+      { flag: "a" },
+    );
+    await assertBlockedFastZeroSpawns(
+      repoA5Abs,
+      "poc_a5_abs_worktree",
+      hostSecret,
+    );
+
+    // External separate-gitdir config with [core] worktree = ../jump/.. (exercises resolveConfigCoreWorktreeSingleRoot).
+    const sepGd = path.join(baseDir, "sep-a5-gd");
+    const sepWs = path.join(baseDir, "sep-a5-ws");
+    mkdirSync(sepWs, { recursive: true });
+    runSetupGit(sepWs, ["init", "-b", "main", `--separate-git-dir=${sepGd}`]);
+    runSetupGit(sepWs, ["config", "commit.gpgsign", "false"]);
+    writeFileSync(path.join(sepWs, "a.txt"), "seed\n");
+    runSetupGit(sepWs, ["add", "."]);
+    runSetupGit(sepWs, ["commit", "-m", "seed"]);
+    symlinkSync(path.join(victimPlain, "sub"), path.join(baseDir, "jump-sep"));
+    writeFileSync(
+      path.join(sepGd, "config"),
+      "\n[core]\n\tworktree = ../jump-sep/..\n",
+      { flag: "a" },
+    );
+    await assertBlockedFastZeroSpawns(
+      sepWs,
+      "poc_a5_sep_gitdir_worktree",
+      hostSecret,
+    );
+
+    // PoC A1a & P3-2: .git gitdir: nested/jump/../.git (relative & absolute) -> 0 spawns, 0 index.lock in victim!
+    const decoyTemplate = initRepo(baseDir, "decoy-template", {
+      "README.md": "benign\n",
+    });
+    for (const mode of ["relative", "absolute"] as const) {
+      const ws = path.join(baseDir, `ws-a1a-${mode}`);
+      mkdirSync(path.join(ws, "nested"), { recursive: true });
+      cpSync(
+        path.join(decoyTemplate, ".git"),
+        path.join(ws, "nested", ".git"),
+        { recursive: true },
+      );
+      symlinkSync(
+        path.join(victimRepo, "sub"),
+        path.join(ws, "nested", "jump"),
+      );
+      const pointerTarget =
+        mode === "relative"
+          ? "nested/jump/../.git"
+          : `${ws}/nested/jump/../.git`;
+      writeFileSync(path.join(ws, ".git"), `gitdir: ${pointerTarget}\n`);
+
+      expect(
+        await hasBrokenGitDirFile(ws),
+        `a1a_${mode}: must not be treated as broken gitdir`,
+      ).toBe(false);
+      await assertBlockedFastZeroSpawns(ws, `poc_a1a_${mode}`, victimSecret);
+      expect(
+        existsSync(path.join(victimRepo, ".git", "index.lock")),
+        `a1a_${mode}: zero index.lock in victim`,
+      ).toBe(false);
+      expect(
+        isRegisteredLinkedWorktreeSync(
+          ws,
+          ws,
+          process.platform,
+          (dir) => path.resolve(dir) === path.parse(dir).root,
+        ),
+      ).toBe(false);
+    }
+
+    // PoC A1c: Reftable outside victim repo via gitdir: nested/jump/../.git.
+    if (supportsReftableInit(baseDir)) {
+      const reftableVictim = initRepo(
+        baseDir,
+        "victim-reftable",
+        { "secret.txt": `${victimSecret}\n`, "sub/keep.txt": "ok\n" },
+        ["--ref-format=reftable"],
+        `reftable secret ${victimSecret}`,
+      );
+      const wsA1c = path.join(baseDir, "ws-a1c-reftable");
+      mkdirSync(path.join(wsA1c, "nested"), { recursive: true });
+      cpSync(
+        path.join(decoyTemplate, ".git"),
+        path.join(wsA1c, "nested", ".git"),
+        { recursive: true },
+      );
+      symlinkSync(
+        path.join(reftableVictim, "sub"),
+        path.join(wsA1c, "nested", "jump"),
+      );
+      writeFileSync(path.join(wsA1c, ".git"), "gitdir: nested/jump/../.git\n");
+      expect(await hasBrokenGitDirFile(wsA1c)).toBe(false);
+      await assertBlockedFastZeroSpawns(
+        wsA1c,
+        "poc_a1c_reftable",
+        victimSecret,
+      );
+      expect(existsSync(path.join(reftableVictim, ".git", "index.lock"))).toBe(
+        false,
+      );
+    }
+
+    // PoC A1b: .git gitdir: jump/../real_gd -> outside FIFO [include] rejected FAST (< 500ms, not 3s hang!).
+    const outsideA1b = path.join(baseDir, "outside-a1b");
+    mkdirSync(path.join(outsideA1b, "sub"), { recursive: true });
+    cpSync(path.join(decoyTemplate, ".git"), path.join(outsideA1b, "real_gd"), {
+      recursive: true,
+    });
+    const fifoA1b = path.join(outsideA1b, "hang.fifo");
+    if (process.platform !== "win32") {
+      expect(tryMkfifo(fifoA1b)).toBe(true);
+      writeFileSync(
+        path.join(outsideA1b, "real_gd", "config"),
+        `\n[include]\n\tpath = ${fifoA1b}\n`,
+        { flag: "a" },
+      );
+    }
+    const wsA1b = path.join(baseDir, "ws-a1b-fifo");
+    mkdirSync(wsA1b, { recursive: true });
+    cpSync(path.join(decoyTemplate, ".git"), path.join(wsA1b, "real_gd"), {
+      recursive: true,
+    });
+    symlinkSync(path.join(outsideA1b, "sub"), path.join(wsA1b, "jump"));
+    writeFileSync(path.join(wsA1b, ".git"), "gitdir: jump/../real_gd\n");
+    expect(await hasBrokenGitDirFile(wsA1b)).toBe(false);
+    await assertBlockedFastZeroSpawns(wsA1b, "poc_a1b_fifo_include");
+
+    // PoC A3: worktree commondir = ../../../jump/../.git -> rejected from both wt and main.
+    const mainA3 = initRepo(baseDir, "main-a3", { "a.txt": "1\n" });
+    const wtA3Raw = path.join(baseDir, "wt-a3");
+    runSetupGit(mainA3, ["worktree", "add", "-b", "feat/a3", wtA3Raw]);
+    const wtA3 = realpathSync.native(wtA3Raw);
+    const wtA3Admin = path.join(
+      mainA3,
+      ".git",
+      "worktrees",
+      readdirSync(path.join(mainA3, ".git", "worktrees"))[0]!,
+    );
+    symlinkSync(path.join(victimRepo, "sub"), path.join(mainA3, "jump"));
+    writeFileSync(path.join(wtA3Admin, "commondir"), "../../../jump/../.git\n");
+    await assertBlockedFastZeroSpawns(
+      wtA3,
+      "poc_a3_commondir_wt",
+      victimSecret,
+    );
+    await assertBlockedFastZeroSpawns(
+      mainA3,
+      "poc_a3_commondir_main",
+      victimSecret,
+    );
+    const wtAdminCheckA3 = await verifyConfinedLinkedWorktreeAdmin({
+      commonDirReal: path.join(mainA3, ".git"),
+      targetWorktreeReal: wtA3,
+      platform: process.platform,
+      requireExistingBackPointer: true,
+    });
+    expect(wtAdminCheckA3.ok).toBe(false);
+    expect(
+      isRegisteredLinkedWorktreeSync(
+        wtA3,
+        wtA3,
+        process.platform,
+        (dir) => path.resolve(dir) === path.parse(dir).root,
+      ),
+    ).toBe(false);
+
+    // PoC A4: objects/info/alternates = ../../jump/../.git/objects -> rejected fail-closed.
+    const repoA4 = initRepo(baseDir, "repo-a4-alternates", { "a.txt": "1\n" });
+    symlinkSync(path.join(victimRepo, "sub"), path.join(repoA4, "jump"));
+    writeFileSync(
+      path.join(repoA4, ".git", "objects", "info", "alternates"),
+      "../../jump/../.git/objects\n",
+    );
+    await assertBlockedFastZeroSpawns(
+      repoA4,
+      "poc_a4_alternates",
+      victimSecret,
+    );
+
+    // Worktree admin reverse gitdir pointer with symlink/.. (both absolute and relative) -> rejected across all checks.
+    const mainRev = initRepo(baseDir, "main-rev-gitdir", { "a.txt": "1\n" });
+    const wtRevRaw = path.join(baseDir, "wt-rev-gitdir");
+    runSetupGit(mainRev, ["worktree", "add", "-b", "feat/rev", wtRevRaw]);
+    const wtRev = realpathSync.native(wtRevRaw);
+    const wtRevAdmin = path.join(
+      mainRev,
+      ".git",
+      "worktrees",
+      readdirSync(path.join(mainRev, ".git", "worktrees"))[0]!,
+    );
+    symlinkSync(path.join(victimRepo, "sub"), path.join(wtRev, "jump"));
+    symlinkSync(path.join(victimRepo, "sub"), path.join(mainRev, "jump"));
+    for (const [revMode, rawPointer] of [
+      ["abs", `${wtRev}/jump/../.git\n`],
+      ["rel", "../../../jump/../.git\n"],
+    ] as const) {
+      writeFileSync(path.join(wtRevAdmin, "gitdir"), rawPointer);
+      await assertBlockedFastZeroSpawns(
+        wtRev,
+        `rev_gitdir_${revMode}_wt`,
+        victimSecret,
+      );
+      await assertBlockedFastZeroSpawns(
+        mainRev,
+        `rev_gitdir_${revMode}_main`,
+        victimSecret,
+      );
+      const wtAdminCheckRev = await verifyConfinedLinkedWorktreeAdmin({
+        commonDirReal: path.join(mainRev, ".git"),
+        targetWorktreeReal: wtRev,
+        platform: process.platform,
+        requireExistingBackPointer: true,
+      });
+      expect(wtAdminCheckRev.ok, `rev_gitdir_${revMode}: wtAdminCheck`).toBe(
+        false,
+      );
+      expect(
+        isRegisteredLinkedWorktreeSync(
+          mainRev,
+          wtRev,
+          process.platform,
+          (dir) => path.resolve(dir) === path.parse(dir).root,
+        ),
+        `rev_gitdir_${revMode}: isRegisteredLinkedWorktreeSync`,
+      ).toBe(false);
+    }
+
+    // Direct resolver unit checks (sync + async): nonexistent/.., file/.., macOS /var/.. & /var/./.. rejected.
+    const fileRes = await resolvePointerPathNoLexicalCollapseAsync(
+      decoyTemplate,
+      "README.md/..",
+      process.platform,
+    );
+    expect(fileRes.ok).toBe(false);
+    const missingDotDot = resolvePointerPathNoLexicalCollapseSync(
+      decoyTemplate,
+      "no-such-dir/../.git",
+      process.platform,
+      { allowMissingTail: true },
+    );
+    expect(missingDotDot.ok).toBe(false);
+    if (process.platform === "darwin") {
+      const varDotDot = await resolvePointerPathNoLexicalCollapseAsync(
+        "/",
+        "/var/..",
+        "darwin",
+      );
+      expect(varDotDot.ok).toBe(false);
+      const varDotDotViaDot = resolvePointerPathNoLexicalCollapseSync(
+        "/",
+        "/var/./..",
+        "darwin",
+      );
+      expect(varDotDotViaDot.ok).toBe(false);
+    }
+
+    // Benign controls: normal linked worktree (relative & absolute), benign core.worktree, benign alternates.
+    const benignMain = initRepo(baseDir, "benign-main", { "ok.txt": "ok\n" });
+    const benignWtRaw = path.join(baseDir, "benign-wt");
+    runSetupGit(benignMain, ["worktree", "add", "-b", "feat/ok", benignWtRaw]);
+    const benignWt = realpathSync.native(benignWtRaw);
+    writeFileSync(
+      path.join(benignMain, ".git", "objects", "info", "alternates"),
+      `${path.join(benignMain, ".git", "objects")}\n`,
+    );
+    writeFileSync(
+      path.join(benignMain, ".git", "config"),
+      "\n[core]\n\tworktree = ..\n",
+      { flag: "a" },
+    );
+
+    expect((await validateRepoDotGitBoundary(benignMain)).ok).toBe(true);
+    expect((await validateRepoDotGitBoundary(benignWt)).ok).toBe(true);
+    const inspMain = await inspectWorkspaceGit(
+      makeWs(benignMain, "ws_ok_m"),
+      {},
+    );
+    expect(inspMain).toMatchObject({ ok: true, data: { is_git: true } });
+    const inspWt = await inspectWorkspaceGit(makeWs(benignWt, "ws_ok_wt"), {});
+    expect(inspWt).toMatchObject({ ok: true, data: { is_git: true } });
+    expect(
+      isRegisteredLinkedWorktreeSync(
+        benignMain,
+        benignWt,
+        process.platform,
+        (dir) => path.resolve(dir) === path.parse(dir).root,
+      ),
+    ).toBe(true);
+    const compBenign = await startCompanion(baseDir, benignWt);
+    const resBenign = await compBenign.fetchGit();
+    expect(resBenign.status).toBe(200);
+  });
+
+  it("Group 2 (P1-1): neutralizes core.multiPackIndex=false and blocks multi-pack-index binary PNAM traversal, external FIFO .idx, and incremental multi-pack-index.d/ chain traversal while allowing real git multi-pack-index repos", async () => {
+    // Layer 1: verify core.multiPackIndex=false across all platforms.
+    for (const plat of ["darwin", "linux", "win32"] as const) {
+      expect(staticHardenedGitConfigPairs(plat)).toContainEqual([
+        "core.multiPackIndex",
+        "false",
+      ]);
+    }
+    expect(PROBE_STATIC_CONFIG_OVERRIDES).toContain(
+      "core.multiPackIndex=false",
+    );
+
+    const baseDir = makeTempDir("linger-3708-p1-midx-");
+    const midxSecret = "MIDX_CROSS_REPO_SECRET_3708_TOKEN";
+
+    // Victim packed repo with secret commit and packfile.
+    const victimRepo = initRepo(
+      baseDir,
+      "midx-victim",
+      { "vault.txt": `${midxSecret}\n` },
+      [],
+      `secret pack ${midxSecret}`,
+    );
+    runSetupGit(victimRepo, ["repack", "-ad"]);
+    const victimPackDir = path.join(victimRepo, ".git", "objects", "pack");
+    const victimIdx = readdirSync(victimPackDir).find((f) =>
+      f.endsWith(".idx"),
+    );
+    expect(victimIdx).toBeTruthy();
+
+    // PoC M1: binary multi-pack-index PNAM pointing via ../../../../ to victim's .idx (0 symlinks, 0 hardlinks, 0 config).
+    const repoM1 = initRepo(baseDir, "ws-m1-midx", { "app.txt": "clean\n" });
+    runSetupGit(repoM1, ["repack", "-ad"]);
+    const relTraversalIdx = path.posix.join(
+      "..",
+      "..",
+      "..",
+      "..",
+      "midx-victim",
+      ".git",
+      "objects",
+      "pack",
+      victimIdx!,
+    );
+    writeFileSync(
+      path.join(repoM1, ".git", "objects", "pack", "multi-pack-index"),
+      buildSyntheticMidxV1([relTraversalIdx]),
+    );
+    await assertBlockedFastZeroSpawns(repoM1, "poc_m1_midx_pnam", midxSecret);
+    const compM1 = await startCompanion(baseDir, repoM1);
+    const resM1 = await compM1.fetchGit();
+    expect(resM1.status).toBe(403);
+    expect(await resM1.text()).not.toContain(midxSecret);
+
+    // Linked worktree sharing hostile multi-pack-index in commonDir/objects/pack.
+    const wtM1Raw = path.join(baseDir, "wt-m1-midx");
+    runSetupGit(repoM1, ["worktree", "add", "-b", "feat/m1", wtM1Raw]);
+    const wtM1 = realpathSync.native(wtM1Raw);
+    await assertBlockedFastZeroSpawns(wtM1, "poc_m1_midx_wt", midxSecret);
+
+    // PoC M2: external FIFO .idx referenced from binary multi-pack-index PNAM -> rejected FAST (< 500ms, not 5s hang).
+    if (process.platform !== "win32") {
+      const outsideFifoDir = path.join(baseDir, "outside-midx-fifo");
+      mkdirSync(outsideFifoDir, { recursive: true });
+      const fifoIdx = path.join(outsideFifoDir, "hang.idx");
+      expect(tryMkfifo(fifoIdx)).toBe(true);
+      const repoM2 = initRepo(baseDir, "ws-m2-midx-fifo", { "a.txt": "1\n" });
+      runSetupGit(repoM2, ["repack", "-ad"]);
+      writeFileSync(
+        path.join(repoM2, ".git", "objects", "pack", "multi-pack-index"),
+        buildSyntheticMidxV1(["../../../../outside-midx-fifo/hang.idx"]),
+      );
+      await assertBlockedFastZeroSpawns(repoM2, "poc_m2_midx_fifo");
+    }
+
+    // Incremental multi-pack-index.d/ attacks: chain traversal & .midx PNAM traversal.
+    const repoChainTrav = initRepo(baseDir, "ws-midx-chain-trav", {
+      "a.txt": "1\n",
+    });
+    runSetupGit(repoChainTrav, ["repack", "-ad"]);
+    const chainDirTrav = path.join(
+      repoChainTrav,
+      ".git",
+      "objects",
+      "pack",
+      "multi-pack-index.d",
+    );
+    mkdirSync(chainDirTrav, { recursive: true });
+    writeFileSync(
+      path.join(chainDirTrav, "multi-pack-index-chain"),
+      "../../../../midx-victim/evil\n",
+    );
+    await assertBlockedFastZeroSpawns(repoChainTrav, "midx_chain_traversal");
+
+    const repoIncrPnam = initRepo(baseDir, "ws-midx-incr-pnam", {
+      "a.txt": "1\n",
+    });
+    runSetupGit(repoIncrPnam, ["repack", "-ad"]);
+    const incrDir = path.join(
+      repoIncrPnam,
+      ".git",
+      "objects",
+      "pack",
+      "multi-pack-index.d",
+    );
+    mkdirSync(incrDir, { recursive: true });
+    const fakeHash = "a".repeat(40);
+    writeFileSync(
+      path.join(incrDir, `multi-pack-index-${fakeHash}.midx`),
+      buildSyntheticMidxV1([relTraversalIdx]),
+    );
+    writeFileSync(
+      path.join(incrDir, "multi-pack-index-chain"),
+      `${fakeHash}\n`,
+    );
+    await assertBlockedFastZeroSpawns(
+      repoIncrPnam,
+      "midx_incremental_pnam_traversal",
+      midxSecret,
+    );
+
+    // Malformed MIDX edge cases: missing PNAM, header/PNAM count mismatch, bad magic, missing .idx.
+    const malRepo = initRepo(baseDir, "ws-midx-malformed", { "a.txt": "1\n" });
+    runSetupGit(malRepo, ["repack", "-ad"]);
+    const malPackDir = path.join(malRepo, ".git", "objects", "pack");
+    const malIdx = readdirSync(malPackDir).find((f) => f.endsWith(".idx"))!;
+    const malMidxPath = path.join(malPackDir, "multi-pack-index");
+
+    for (const [label, buf] of [
+      ["bad_magic", buildSyntheticMidxV1([malIdx], { magic: "NOPE" })],
+      ["bad_version", buildSyntheticMidxV1([malIdx], { version: 2 })],
+      ["omit_pnam", buildSyntheticMidxV1([malIdx], { omitPnamChunk: true })],
+      [
+        "count_mismatch",
+        buildSyntheticMidxV1([malIdx], { declaredPackCount: 2 }),
+      ],
+      ["missing_idx", buildSyntheticMidxV1(["pack-nonexistent.idx"])],
+      ["truncated", Buffer.from("MIDX\x01\x01")],
+    ] as const) {
+      writeFileSync(malMidxPath, buf);
+      const res = await validateMultiPackIndexFiles(
+        malPackDir,
+        process.platform,
+      );
+      expect(res.ok, `malformed_${label}`).toBe(false);
+    }
+
+    // Benign controls: real `git multi-pack-index write` (1 pack, 2 packs + bitmap, and --incremental).
+    const benignMidx = initRepo(baseDir, "benign-midx", { "a.txt": "one\n" });
+    runSetupGit(benignMidx, ["repack", "-d"]);
+    writeFileSync(path.join(benignMidx, "b.txt"), "two\n");
+    runSetupGit(benignMidx, ["add", "."]);
+    runSetupGit(benignMidx, ["commit", "-m", "feat: second pack"]);
+    runSetupGit(benignMidx, ["repack", "-d"]);
+    runSetupGit(benignMidx, ["multi-pack-index", "write", "--bitmap"]);
+    expect(
+      existsSync(
+        path.join(benignMidx, ".git", "objects", "pack", "multi-pack-index"),
+      ),
+    ).toBe(true);
+    expect((await validateRepoDotGitBoundary(benignMidx)).ok).toBe(true);
+    const inspBenignMidx = await inspectWorkspaceGit(
+      makeWs(benignMidx, "ws_benign_midx"),
+      {},
+    );
+    expect(inspBenignMidx).toMatchObject({ ok: true, data: { is_git: true } });
+    const compMidx = await startCompanion(baseDir, benignMidx);
+    expect((await compMidx.fetchGit()).status).toBe(200);
+
+    // Benign real incremental multi-pack-index.d/ repo.
+    const benignIncr = initRepo(baseDir, "benign-midx-incr", {
+      "a.txt": "one\n",
+    });
+    runSetupGit(benignIncr, ["repack", "-d"]);
+    runSetupGit(benignIncr, ["multi-pack-index", "write", "--incremental"]);
+    writeFileSync(path.join(benignIncr, "b.txt"), "two\n");
+    runSetupGit(benignIncr, ["add", "."]);
+    runSetupGit(benignIncr, ["commit", "-m", "feat: incr pack"]);
+    runSetupGit(benignIncr, ["repack", "-d"]);
+    runSetupGit(benignIncr, ["multi-pack-index", "write", "--incremental"]);
+    expect(
+      existsSync(
+        path.join(
+          benignIncr,
+          ".git",
+          "objects",
+          "pack",
+          "multi-pack-index.d",
+          "multi-pack-index-chain",
+        ),
+      ),
+    ).toBe(true);
+    expect((await validateRepoDotGitBoundary(benignIncr)).ok).toBe(true);
+    const inspIncr = await inspectWorkspaceGit(
+      makeWs(benignIncr, "ws_benign_incr"),
+      {},
+    );
+    expect(inspIncr).toMatchObject({ ok: true, data: { is_git: true } });
+  });
+
+  it("Group 3 (P1-2): blocks FIFOs, symlinks, and hardlinks inside rebase-merge, rebase-apply, sequencer, rr-cache, and worktrees/<wt>/* fast (< 500ms, 0 spawns) while allowing benign active rebase state", async () => {
+    const baseDir = makeTempDir("linger-3708-p1-rebase-");
+    const outsideTarget = path.join(baseDir, "outside-secret.txt");
+    writeFileSync(outsideTarget, "OUTSIDE_REBASE_SECRET_3708\n");
+
+    const stateVectors: readonly {
+      readonly label: string;
+      readonly relPath: readonly string[];
+    }[] = [
+      { label: "d1a_rebase_merge", relPath: ["rebase-merge", "head-name"] },
+      {
+        label: "d1a_rebase_merge_nested",
+        relPath: ["rebase-merge", "rewritten", "entry"],
+      },
+      { label: "d1b_rebase_apply", relPath: ["rebase-apply", "head-name"] },
+      { label: "d1c_sequencer", relPath: ["sequencer", "todo"] },
+      { label: "rr_cache", relPath: ["rr-cache", "deadbeef", "preimage"] },
+    ];
+
+    for (const vec of stateVectors) {
+      // Symlink vector
+      const symRepo = initRepo(baseDir, `repo-sym-${vec.label}`, {
+        "a.txt": "1\n",
+      });
+      const symTarget = path.join(symRepo, ".git", ...vec.relPath);
+      mkdirSync(path.dirname(symTarget), { recursive: true });
+      symlinkSync(outsideTarget, symTarget);
+      await assertBlockedFastZeroSpawns(symRepo, `${vec.label}_symlink`);
+
+      // Hardlink vector
+      const hlRepo = initRepo(baseDir, `repo-hl-${vec.label}`, {
+        "a.txt": "1\n",
+      });
+      const hlTarget = path.join(hlRepo, ".git", ...vec.relPath);
+      mkdirSync(path.dirname(hlTarget), { recursive: true });
+      linkSync(outsideTarget, hlTarget);
+      await assertBlockedFastZeroSpawns(hlRepo, `${vec.label}_hardlink`);
+
+      // FIFO vector (POSIX)
+      if (process.platform !== "win32") {
+        const fifoRepo = initRepo(baseDir, `repo-fifo-${vec.label}`, {
+          "a.txt": "1\n",
+        });
+        const fifoTarget = path.join(fifoRepo, ".git", ...vec.relPath);
+        mkdirSync(path.dirname(fifoTarget), { recursive: true });
+        expect(tryMkfifo(fifoTarget)).toBe(true);
+        await assertBlockedFastZeroSpawns(fifoRepo, `${vec.label}_fifo`);
+      }
+    }
+
+    // D1d: .git/worktrees/<wt>/rebase-merge/head-name FIFO -> blocked on both linked worktree and main repo.
+    if (process.platform !== "win32") {
+      const mainWt = initRepo(baseDir, "main-d1d", { "a.txt": "1\n" });
+      const wtRaw = path.join(baseDir, "wt-d1d");
+      runSetupGit(mainWt, ["worktree", "add", "-b", "feat/d1d", wtRaw]);
+      const wtDir = realpathSync.native(wtRaw);
+      const wtAdmin = path.join(
+        mainWt,
+        ".git",
+        "worktrees",
+        readdirSync(path.join(mainWt, ".git", "worktrees"))[0]!,
+      );
+      const wtRebaseMerge = path.join(wtAdmin, "rebase-merge");
+      mkdirSync(wtRebaseMerge, { recursive: true });
+      expect(tryMkfifo(path.join(wtRebaseMerge, "head-name"))).toBe(true);
+
+      await assertBlockedFastZeroSpawns(wtDir, "d1d_wt_rebase_merge_fifo");
+      await assertBlockedFastZeroSpawns(mainWt, "d1d_main_rebase_merge_fifo");
+    }
+
+    // Benign control: single-link regular active rebase-merge and rr-cache files remain allowed.
+    const benignRebase = initRepo(baseDir, "benign-rebase", { "a.txt": "1\n" });
+    mkdirSync(path.join(benignRebase, ".git", "rebase-merge"), {
+      recursive: true,
+    });
+    writeFileSync(
+      path.join(benignRebase, ".git", "rebase-merge", "head-name"),
+      "refs/heads/main\n",
+    );
+    mkdirSync(path.join(benignRebase, ".git", "rr-cache", "deadbeef"), {
+      recursive: true,
+    });
+    writeFileSync(
+      path.join(benignRebase, ".git", "rr-cache", "deadbeef", "preimage"),
+      "conflict\n",
+    );
+    expect((await validateRepoDotGitBoundary(benignRebase)).ok).toBe(true);
+    const inspRebase = await inspectWorkspaceGit(
+      makeWs(benignRebase, "ws_benign_rebase"),
+      {},
+    );
+    expect(inspRebase).toMatchObject({ ok: true, data: { is_git: true } });
+  });
+
+  it("Group 4 (P3-3): inspects nested sub/.git/.gitignore and sub/.git/.gitattributes hardlinks and FIFOs while skipping only root .git at depth 0", async () => {
+    const baseDir = makeTempDir("linger-3708-p3-3-");
+    const outsideTarget = path.join(baseDir, "outside-ignore.txt");
+    writeFileSync(outsideTarget, "*.log\n");
+
+    // Hardlink at sub/.git/.gitignore -> rejected fail-closed.
+    const hlRepo = initRepo(baseDir, "repo-p3-hl-ignore", { "a.txt": "1\n" });
+    mkdirSync(path.join(hlRepo, "sub", ".git"), { recursive: true });
+    linkSync(outsideTarget, path.join(hlRepo, "sub", ".git", ".gitignore"));
+    expect((await validateWorkspaceGitControlFiles(hlRepo)).ok).toBe(false);
+    await assertBlockedFastZeroSpawns(hlRepo, "p3_3_nested_dotgit_hl_ignore");
+
+    // Hardlink at sub/.git/.gitattributes -> rejected fail-closed.
+    const attrRepo = initRepo(baseDir, "repo-p3-hl-attr", { "a.txt": "1\n" });
+    mkdirSync(path.join(attrRepo, "sub", ".git"), { recursive: true });
+    linkSync(
+      outsideTarget,
+      path.join(attrRepo, "sub", ".git", ".gitattributes"),
+    );
+    expect((await validateWorkspaceGitControlFiles(attrRepo)).ok).toBe(false);
+    await assertBlockedFastZeroSpawns(attrRepo, "p3_3_nested_dotgit_hl_attr");
+
+    // FIFO at sub/.git/.gitignore -> rejected fail-closed FAST (< 500ms).
+    if (process.platform !== "win32") {
+      const fifoRepo = initRepo(baseDir, "repo-p3-fifo-ignore", {
+        "a.txt": "1\n",
+      });
+      mkdirSync(path.join(fifoRepo, "sub", ".git"), { recursive: true });
+      expect(tryMkfifo(path.join(fifoRepo, "sub", ".git", ".gitignore"))).toBe(
+        true,
+      );
+      expect((await validateWorkspaceGitControlFiles(fifoRepo)).ok).toBe(false);
+      await assertBlockedFastZeroSpawns(
+        fifoRepo,
+        "p3_3_nested_dotgit_fifo_ignore",
+      );
+    }
+
+    // Benign nested sub/.git/.gitignore single-link regular file -> allowed.
+    const benignNested = initRepo(baseDir, "repo-p3-benign", {
+      "a.txt": "1\n",
+    });
+    mkdirSync(path.join(benignNested, "sub", ".git"), { recursive: true });
+    writeFileSync(
+      path.join(benignNested, "sub", ".git", ".gitignore"),
+      "*.tmp\n",
+    );
+    expect((await validateWorkspaceGitControlFiles(benignNested)).ok).toBe(
+      true,
+    );
+    expect((await validateRepoDotGitBoundary(benignNested)).ok).toBe(true);
+  });
+});

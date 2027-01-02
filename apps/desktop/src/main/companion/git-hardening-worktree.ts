@@ -26,6 +26,7 @@ import {
   checkNonBlockingRegularOrAbsent,
   validateWorkspaceGitControlFiles,
 } from "./git-hardening-metadata.js";
+import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
 import {
   KNOWN_GIT_CONFIG_SCOPES,
   MAX_DYNAMIC_GIT_DRIVERS,
@@ -181,7 +182,6 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
     platform,
     resolveOriginFile,
   } = options;
-  const pathApi = platformPathApi(platform);
   const unverified = {
     ok: false as const,
     reason:
@@ -202,19 +202,42 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
     !standaloneGitDir &&
     DOT_GIT_RELATIVE_ORIGIN_RE.test(originRaw);
 
+  const baseDirs: string[] = [];
   if (isAbsOrigin) {
-    pushCandidate(originRaw);
+    baseDirs.push(gitDirReal);
   } else if (isDotGitRelative && repoRootReal) {
     // Git emits `.git/...` origins relative to the repository worktree root
     // even when invoked from a nested subdirectory.
-    pushCandidate(pathApi.resolve(repoRootReal, originRaw));
+    baseDirs.push(repoRootReal);
   } else {
-    pushCandidate(pathApi.resolve(gitDirReal, originRaw));
-    pushCandidate(pathApi.resolve(commonDirReal, originRaw));
+    pushUniquePath(baseDirs, gitDirReal, platform);
+    pushUniquePath(baseDirs, commonDirReal, platform);
     if (!standaloneGitDir) {
-      if (repoRootReal) pushCandidate(pathApi.resolve(repoRootReal, originRaw));
-      pushCandidate(pathApi.resolve(cwdReal, originRaw));
+      pushUniquePath(baseDirs, repoRootReal, platform);
+      pushUniquePath(baseDirs, cwdReal, platform);
     }
+  }
+
+  for (const baseDir of baseDirs) {
+    const resolved = await resolvePointerPathNoLexicalCollapseAsync(
+      baseDir,
+      originRaw,
+      platform,
+    );
+    if (!resolved.ok) {
+      if (resolved.kind === "symlink_dotdot" || resolved.kind === "invalid") {
+        return { ok: false, reason: resolved.reason };
+      }
+      continue;
+    }
+    if (resolved.leafWasSymlink) {
+      return {
+        ok: false,
+        reason:
+          "Refusing to run Git: local core.worktree config origin must be a regular non-symlink, non-hardlinked file.",
+      };
+    }
+    pushCandidate(resolved.resolvedReal);
   }
 
   for (const candidate of candidates) {
@@ -547,18 +570,41 @@ export async function validateRepoLocalCoreWorktree(
       });
 
     // Per git-config(1), relative core.worktree resolves against GIT_DIR.
-    const isAbs = pathApi.isAbsolute(rawValue);
-    const gitDirCheck = await checkCandidate(
-      isAbs ? rawValue : pathApi.resolve(relativeBaseGitDir, rawValue),
+    const isAbs = isAbsolutePlatformPath(rawValue, options.platform);
+    const resolvedGitDirTarget = await resolvePointerPathNoLexicalCollapseAsync(
+      relativeBaseGitDir,
+      rawValue,
+      options.platform,
     );
+    if (!resolvedGitDirTarget.ok) {
+      return fail(
+        resolvedGitDirTarget.kind === "symlink_dotdot"
+          ? resolvedGitDirTarget.reason
+          : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
+      );
+    }
+    const gitDirCheck = await checkCandidate(resolvedGitDirTarget.resolvedReal);
     if (!gitDirCheck.ok) return gitDirCheck;
 
     if (
       !isAbs &&
       !sameCanonicalPath(originDirReal, relativeBaseGitDir, options.platform)
     ) {
+      const resolvedOriginTarget =
+        await resolvePointerPathNoLexicalCollapseAsync(
+          originDirReal,
+          rawValue,
+          options.platform,
+        );
+      if (!resolvedOriginTarget.ok) {
+        return fail(
+          resolvedOriginTarget.kind === "symlink_dotdot"
+            ? resolvedOriginTarget.reason
+            : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
+        );
+      }
       const originTargetCheck = await checkCandidate(
-        pathApi.resolve(originDirReal, rawValue),
+        resolvedOriginTarget.resolvedReal,
       );
       if (!originTargetCheck.ok) return originTargetCheck;
     }
