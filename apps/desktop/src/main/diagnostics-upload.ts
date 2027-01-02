@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { open } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import path from "node:path";
 
 import { z } from "zod";
 
@@ -14,6 +15,11 @@ import {
   isDesktopAirgapEnabled,
   recordDesktopAirgapBlocked,
 } from "./airgap-guard.js";
+import {
+  isSafeSingleBasename,
+  openPinnedConfinedDirectory,
+  openRegularFileInPinnedDir,
+} from "./confined-dirfd-fs.js";
 import { dialogMessages as m } from "./dialogs.messages.js";
 import { hasControlChars } from "./navigation.js";
 import { createSafeDirectLookup } from "./update-fetch.js";
@@ -37,6 +43,7 @@ export const HOSTED_DIAGNOSTICS_UPLOAD_URL: string | undefined =
 
 // Receivers may accept less; this keeps a runaway log from leaving at all.
 export const MAX_DIAGNOSTICS_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_BUFFERED_DIAGNOSTICS_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_TICKET_RESPONSE_BYTES = 64 * 1024;
 const MAX_UPLOAD_HEADERS = 32;
 const MAX_UPLOAD_HEADER_VALUE_BYTES = 4096;
@@ -123,6 +130,7 @@ export interface DiagnosticsUploadOptions {
   readonly endpoint: string;
   readonly file: string;
   readonly bytes: number;
+  readonly allowedRootDir?: string;
   readonly client: {
     readonly version: string;
     readonly platform: string;
@@ -130,45 +138,150 @@ export interface DiagnosticsUploadOptions {
   readonly onProgress?: (sent: number) => void;
 }
 
-const readOnlyNoFollowFlags = (): number =>
-  fsConstants.O_RDONLY |
-  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0)) |
-  (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-
 export async function openRegularBundleFile(
   file: string,
-): Promise<Awaited<ReturnType<typeof open>>> {
-  const handle = await open(file, readOnlyNoFollowFlags());
+  allowedRootDir?: string,
+): Promise<FileHandle> {
+  const resolvedFile = path.resolve(file);
+  const parentDir = path.dirname(resolvedFile);
+  const leafName = path.basename(resolvedFile);
+  if (!isSafeSingleBasename(leafName)) {
+    throw new DiagnosticsUploadError(
+      "The diagnostics bundle path is not confined to a regular directory",
+      false,
+    );
+  }
+  const pinnedParent =
+    allowedRootDir !== undefined
+      ? await openPinnedConfinedDirectory(allowedRootDir, parentDir, {
+          allowSameDir: true,
+        })
+      : path.dirname(parentDir) === parentDir
+        ? await openPinnedConfinedDirectory(parentDir, parentDir, {
+            allowSameDir: true,
+          })
+        : await openPinnedConfinedDirectory(path.dirname(parentDir), parentDir);
+  if (!pinnedParent) {
+    throw new DiagnosticsUploadError(
+      "The diagnostics bundle path is not confined to a regular directory",
+      false,
+    );
+  }
   try {
-    const info = await handle.stat({ bigint: true });
-    if (!info.isFile() || info.nlink !== 1n) {
+    const opened = await openRegularFileInPinnedDir(
+      pinnedParent,
+      leafName,
+      MAX_DIAGNOSTICS_UPLOAD_BYTES,
+    );
+    if (!opened.ok) {
+      if (opened.reason === "hardlinked") {
+        throw new DiagnosticsUploadError(
+          "The diagnostics bundle must not be hardlinked",
+          false,
+        );
+      }
+      if (opened.reason === "not_regular_file") {
+        throw new DiagnosticsUploadError(
+          "The diagnostics bundle is not a regular file",
+          false,
+        );
+      }
+      if (opened.reason === "too_large") {
+        throw new DiagnosticsUploadError(
+          `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB`,
+          false,
+        );
+      }
+      if (opened.reason === "not_found") {
+        throw new DiagnosticsUploadError(
+          "The diagnostics bundle could not be found",
+          false,
+        );
+      }
       throw new DiagnosticsUploadError(
-        info.isFile()
-          ? "The diagnostics bundle must not be hardlinked"
-          : "The diagnostics bundle is not a regular file",
+        "The diagnostics bundle path is not confined to a regular directory",
         false,
       );
     }
-    return handle;
-  } catch (error) {
-    await handle.close().catch(() => undefined);
-    throw error;
+    return opened.handle;
+  } finally {
+    await pinnedParent.close();
   }
 }
 
-const sha256File = async (file: string): Promise<string> => {
-  const handle = await openRegularBundleFile(file);
+interface VerifiedBundleSnapshot {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+const matchesBundleSnapshot = (
+  stat: BigIntStats,
+  snap: VerifiedBundleSnapshot,
+): boolean =>
+  stat.isFile() &&
+  stat.nlink === 1n &&
+  stat.dev === snap.dev &&
+  BigInt.asUintN(64, stat.ino) === snap.ino &&
+  stat.size === snap.size &&
+  stat.size <= BigInt(MAX_DIAGNOSTICS_UPLOAD_BYTES) &&
+  stat.mtimeNs === snap.mtimeNs &&
+  stat.ctimeNs === snap.ctimeNs;
+
+const readAndHashHandle = async (
+  handle: FileHandle,
+  expectedBytes: number,
+  snapshot: VerifiedBundleSnapshot,
+): Promise<{ readonly sha256: string; readonly buffered?: Buffer }> => {
   const hash = createHash("sha256");
-  const stream = handle.createReadStream({ autoClose: true });
-  try {
-    for await (const chunk of stream) {
-      hash.update(chunk as Buffer);
+  const shouldBuffer = expectedBytes <= MAX_BUFFERED_DIAGNOSTICS_UPLOAD_BYTES;
+  const buffered = shouldBuffer ? Buffer.allocUnsafe(expectedBytes) : undefined;
+  const scratch = shouldBuffer
+    ? undefined
+    : Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, expectedBytes)));
+  let offset = 0;
+  while (offset < expectedBytes) {
+    const toRead = Math.min(64 * 1024, expectedBytes - offset);
+    const { bytesRead } = buffered
+      ? await handle.read(buffered, offset, toRead, offset)
+      : await handle.read(scratch!, 0, toRead, offset);
+    if (bytesRead <= 0) {
+      throw new DiagnosticsUploadError(
+        "The diagnostics bundle changed while reading",
+        false,
+      );
     }
-    return hash.digest("hex");
-  } catch (error) {
-    stream.destroy();
-    throw error;
+    const slice = buffered
+      ? buffered.subarray(offset, offset + bytesRead)
+      : scratch!.subarray(0, bytesRead);
+    hash.update(slice);
+    offset += bytesRead;
   }
+  const extraProbe = Buffer.allocUnsafe(1);
+  const { bytesRead: extraBytes } = await handle.read(
+    extraProbe,
+    0,
+    1,
+    expectedBytes,
+  );
+  if (extraBytes > 0) {
+    throw new DiagnosticsUploadError(
+      "The diagnostics bundle changed while reading",
+      false,
+    );
+  }
+  const postHashStat = await handle.stat({ bigint: true });
+  if (!matchesBundleSnapshot(postHashStat, snapshot)) {
+    throw new DiagnosticsUploadError(
+      "The diagnostics bundle changed while reading",
+      false,
+    );
+  }
+  return buffered
+    ? { sha256: hash.digest("hex"), buffered }
+    : { sha256: hash.digest("hex") };
 };
 
 const readBoundedJson = async (
@@ -269,82 +382,153 @@ export const uploadDiagnostics = async (
       `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB`,
       false,
     );
-  const sha256 = await sha256File(options.file);
-  let response: Response;
-  try {
-    response = await fetch(options.endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify({
-        schema: DIAGNOSTICS_UPLOAD_SCHEMA,
-        size: options.bytes,
-        sha256,
-        client: { name: "linger-desktop", ...options.client },
-      }),
-      // A redirect could leave https; receivers answer directly.
-      redirect: "error",
-      signal: AbortSignal.timeout(30_000),
-    });
-  } catch (error) {
-    throw new DiagnosticsUploadError(
-      `Couldn't reach ${new URL(options.endpoint).host}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-      true,
-    );
-  }
-  if (!response.ok) throw await refusal(response);
-  const ticket = uploadTicket.safeParse(
-    await readBoundedJson(response, MAX_TICKET_RESPONSE_BYTES),
+  // Hold ONE verified regular-file handle across sha256 -> POST -> PUT so
+  // mid-POST directory swaps can never redirect PUT to an external file.
+  const handle = await openRegularBundleFile(
+    options.file,
+    options.allowedRootDir,
   );
-  if (!ticket.success)
-    throw new DiagnosticsUploadError(
-      "The server gave an answer this version of LingerX doesn't understand",
-      false,
-    );
-  const endpointUrl = new URL(options.endpoint);
-  const uploadTargetUrl = new URL(ticket.data.upload.url);
-  // Prevent a remote HTTPS receiver from downgrading the upload to plaintext
-  // HTTP or pivoting into loopback / private-network / cloud-metadata services.
-  const endpointIsPublic = !isRestrictedNetworkHost(endpointUrl.hostname);
-  if (
-    (endpointUrl.protocol === "https:" &&
-      uploadTargetUrl.protocol !== "https:") ||
-    (endpointIsPublic && isRestrictedNetworkHost(uploadTargetUrl.hostname))
-  ) {
-    throw new DiagnosticsUploadError(
-      "The server gave an answer this version of LingerX doesn't understand",
-      false,
-    );
-  }
-  const headers: Record<string, string> = {};
-  let headerCount = 0;
-  for (const [name, value] of Object.entries(ticket.data.upload.headers)) {
-    if (headerCount >= MAX_UPLOAD_HEADERS) break;
+  try {
+    const initialStat = await handle.stat({ bigint: true });
+    const initialIno = BigInt.asUintN(64, initialStat.ino);
     if (
-      RESERVED_HEADERS.has(name.toLowerCase()) ||
-      !HEADER_NAME_RE.test(name) ||
-      HEADER_VALUE_UNSAFE_RE.test(value) ||
-      Buffer.byteLength(value, "utf8") > MAX_UPLOAD_HEADER_VALUE_BYTES
-    )
-      continue;
-    headers[name] = value;
-    headerCount += 1;
+      !initialStat.isFile() ||
+      initialStat.nlink !== 1n ||
+      initialStat.dev < 0n ||
+      initialIno === 0n
+    ) {
+      throw new DiagnosticsUploadError(
+        "The diagnostics bundle is not a valid regular file",
+        false,
+      );
+    }
+    if (initialStat.size > BigInt(MAX_DIAGNOSTICS_UPLOAD_BYTES)) {
+      throw new DiagnosticsUploadError(
+        `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB`,
+        false,
+      );
+    }
+    if (initialStat.size !== BigInt(options.bytes)) {
+      throw new DiagnosticsUploadError(
+        "The diagnostics bundle size changed before upload",
+        false,
+      );
+    }
+
+    const initialSnap: VerifiedBundleSnapshot = {
+      dev: initialStat.dev,
+      ino: initialIno,
+      size: initialStat.size,
+      mtimeNs: initialStat.mtimeNs,
+      ctimeNs: initialStat.ctimeNs,
+    };
+
+    const { sha256, buffered } = await readAndHashHandle(
+      handle,
+      options.bytes,
+      initialSnap,
+    );
+    let response: Response;
+    try {
+      response = await fetch(options.endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+          size: options.bytes,
+          sha256,
+          client: { name: "linger-desktop", ...options.client },
+        }),
+        // A redirect could leave https; receivers answer directly.
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (error) {
+      throw new DiagnosticsUploadError(
+        `Couldn't reach ${new URL(options.endpoint).host}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        true,
+      );
+    }
+    if (!response.ok) throw await refusal(response);
+    const ticket = uploadTicket.safeParse(
+      await readBoundedJson(response, MAX_TICKET_RESPONSE_BYTES),
+    );
+    if (!ticket.success)
+      throw new DiagnosticsUploadError(
+        "The server gave an answer this version of LingerX doesn't understand",
+        false,
+      );
+    const endpointUrl = new URL(options.endpoint);
+    const uploadTargetUrl = new URL(ticket.data.upload.url);
+    // Prevent a remote HTTPS receiver from downgrading the upload to plaintext
+    // HTTP or pivoting into loopback / private-network / cloud-metadata services.
+    const endpointIsPublic = !isRestrictedNetworkHost(endpointUrl.hostname);
+    if (
+      (endpointUrl.protocol === "https:" &&
+        uploadTargetUrl.protocol !== "https:") ||
+      (endpointIsPublic && isRestrictedNetworkHost(uploadTargetUrl.hostname))
+    ) {
+      throw new DiagnosticsUploadError(
+        "The server gave an answer this version of LingerX doesn't understand",
+        false,
+      );
+    }
+    const headers: Record<string, string> = {};
+    let headerCount = 0;
+    for (const [name, value] of Object.entries(ticket.data.upload.headers)) {
+      if (headerCount >= MAX_UPLOAD_HEADERS) break;
+      if (
+        RESERVED_HEADERS.has(name.toLowerCase()) ||
+        !HEADER_NAME_RE.test(name) ||
+        HEADER_VALUE_UNSAFE_RE.test(value) ||
+        Buffer.byteLength(value, "utf8") > MAX_UPLOAD_HEADER_VALUE_BYTES
+      )
+        continue;
+      headers[name] = value;
+      headerCount += 1;
+    }
+
+    const prePutStat = await handle.stat({ bigint: true });
+    if (!matchesBundleSnapshot(prePutStat, initialSnap)) {
+      throw new DiagnosticsUploadError(
+        "The diagnostics bundle changed before upload",
+        false,
+      );
+    }
+
+    await put(ticket.data.upload.url, headers, options, endpointIsPublic, {
+      handle,
+      snapshot: initialSnap,
+      expectedSha256: sha256,
+      ...(buffered !== undefined ? { buffered } : {}),
+    });
+    return ticket.data.reportId;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
-  await put(ticket.data.upload.url, headers, options, endpointIsPublic);
-  return ticket.data.reportId;
 };
 
-// Streams the file with a Content-Length, which object stores require of
-// a presigned PUT, and reports the bytes sent.
+interface VerifiedPutSource {
+  readonly handle: FileHandle;
+  readonly snapshot: VerifiedBundleSnapshot;
+  readonly expectedSha256: string;
+  readonly buffered?: Buffer;
+}
+
+// Streams from the immutable verified Buffer (<= 16 MiB) or from the
+// already-opened verified handle (> 16 MiB, verifying streaming SHA-256 and
+// post-stream BigInt fstat) with a Content-Length for presigned PUT.
 const put = async (
   url: string,
   headers: Record<string, string>,
   options: DiagnosticsUploadOptions,
   enforcePublicDialGuard: boolean,
+  source: VerifiedPutSource,
 ): Promise<void> => {
   if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(url)) {
     recordDesktopAirgapBlocked("sync", "diagnostics", url);
@@ -353,75 +537,155 @@ const put = async (
       false,
     );
   }
-  const handle = await openRegularBundleFile(options.file);
-  const source = handle.createReadStream({ autoClose: true });
-  return new Promise((resolve, reject) => {
-    const target = new URL(url);
-    let settled = false;
-    const totalTimer = setTimeout(() => {
-      request.destroy(new Error("The upload timed out"));
-    }, TOTAL_UPLOAD_TIMEOUT_MS);
-    totalTimer.unref?.();
+  let aborted = false;
+  let wakeDrain: (() => void) | undefined;
+  let pumpPromise: Promise<void> = Promise.resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const target = new URL(url);
+      let settled = false;
+      const totalTimer = setTimeout(() => {
+        request.destroy(new Error("The upload timed out"));
+      }, TOTAL_UPLOAD_TIMEOUT_MS);
+      totalTimer.unref?.();
 
-    const cleanup = () => {
-      clearTimeout(totalTimer);
-      if (!source.destroyed) source.destroy();
-    };
-    const succeed = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve();
-    };
-    const fail = (message: string, retryable = true) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new DiagnosticsUploadError(message, retryable));
-    };
+      const cleanup = () => {
+        aborted = true;
+        clearTimeout(totalTimer);
+        wakeDrain?.();
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const fail = (message: string, retryable = true) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DiagnosticsUploadError(message, retryable));
+      };
 
-    const requestOptions: https.RequestOptions = {
-      method: "PUT",
-      headers: { ...headers, "content-length": String(options.bytes) },
-      ...(enforcePublicDialGuard ? { lookup: createSafeDirectLookup() } : {}),
-    };
-    const request = (target.protocol === "https:" ? https : http).request(
-      target,
-      requestOptions,
-      (response) => {
-        response.resume();
-        const status = response.statusCode ?? 0;
-        if (status >= 200 && status < 300) {
-          succeed();
-        } else {
-          if (!request.destroyed) request.destroy();
-          fail(
-            `The upload was refused (HTTP ${status})`,
-            status >= 500 || status === 403,
-          );
+      const requestOptions: https.RequestOptions = {
+        method: "PUT",
+        headers: { ...headers, "content-length": String(options.bytes) },
+        ...(enforcePublicDialGuard ? { lookup: createSafeDirectLookup() } : {}),
+      };
+      const request = (target.protocol === "https:" ? https : http).request(
+        target,
+        requestOptions,
+        (response) => {
+          response.resume();
+          const status = response.statusCode ?? 0;
+          if (status >= 200 && status < 300) {
+            succeed();
+          } else {
+            if (!request.destroyed) request.destroy();
+            fail(
+              `The upload was refused (HTTP ${status})`,
+              status >= 500 || status === 403,
+            );
+          }
+        },
+      );
+      request.setTimeout(60_000, () =>
+        request.destroy(new Error("The upload stalled")),
+      );
+      request.on("error", (error: NodeJS.ErrnoException) =>
+        fail(
+          `The upload failed: ${error.message}`,
+          error.code !== "ERR_UPDATE_RESTRICTED_IP",
+        ),
+      );
+
+      const writeChunkWithBackpressure = async (
+        chunk: Buffer,
+      ): Promise<void> => {
+        if (!request.write(chunk) && !aborted) {
+          await new Promise<void>((res) => {
+            const done = () => {
+              wakeDrain = undefined;
+              request.off("drain", done);
+              request.off("close", done);
+              request.off("error", done);
+              res();
+            };
+            wakeDrain = done;
+            request.once("drain", done);
+            request.once("close", done);
+            request.once("error", done);
+          });
         }
-      },
-    );
-    request.setTimeout(60_000, () =>
-      request.destroy(new Error("The upload stalled")),
-    );
-    request.on("error", (error: NodeJS.ErrnoException) =>
-      fail(
-        `The upload failed: ${error.message}`,
-        error.code !== "ERR_UPDATE_RESTRICTED_IP",
-      ),
-    );
-    let sent = 0;
-    source.on("data", (chunk) => {
-      sent += chunk.length;
-      options.onProgress?.(sent);
+      };
+
+      pumpPromise = (async () => {
+        if (source.buffered !== undefined) {
+          let offset = 0;
+          while (!aborted && offset < source.buffered.length) {
+            const end = Math.min(offset + 64 * 1024, source.buffered.length);
+            const chunk = source.buffered.subarray(offset, end);
+            offset = end;
+            options.onProgress?.(offset);
+            await writeChunkWithBackpressure(chunk);
+          }
+          if (!aborted) request.end();
+          return;
+        }
+
+        const chunkSize = Math.min(64 * 1024, Math.max(1, options.bytes));
+        const buf = Buffer.allocUnsafe(chunkSize);
+        const putHash = createHash("sha256");
+        let offset = 0;
+        while (!aborted && offset < options.bytes) {
+          const toRead = Math.min(buf.length, options.bytes - offset);
+          const { bytesRead } = await source.handle.read(
+            buf,
+            0,
+            toRead,
+            offset,
+          );
+          if (aborted) return;
+          if (bytesRead <= 0) {
+            const err = new Error(
+              "Unexpected EOF while reading diagnostics bundle",
+            );
+            fail("The diagnostics bundle changed during upload", false);
+            request.destroy(err);
+            return;
+          }
+          const chunk = Buffer.from(buf.subarray(0, bytesRead));
+          putHash.update(chunk);
+          offset += bytesRead;
+          options.onProgress?.(offset);
+          await writeChunkWithBackpressure(chunk);
+        }
+        if (aborted) return;
+        const postStreamStat = await source.handle.stat({ bigint: true });
+        if (
+          putHash.digest("hex") !== source.expectedSha256 ||
+          !matchesBundleSnapshot(postStreamStat, source.snapshot)
+        ) {
+          const err = new Error(
+            "Diagnostics bundle digest or metadata mutated during upload",
+          );
+          fail("The diagnostics bundle changed during upload", false);
+          request.destroy(err);
+          return;
+        }
+        if (!aborted) request.end();
+      })().catch((error: unknown) => {
+        if (aborted) return;
+        const err = error instanceof Error ? error : new Error(String(error));
+        request.destroy(err);
+        fail(`The upload failed: ${err.message}`);
+      });
     });
-    source.on("error", (error) => {
-      request.destroy(error);
-      fail(`The upload failed: ${error.message}`);
-    });
-    source.pipe(request);
-  });
+  } finally {
+    aborted = true;
+    wakeDrain?.();
+    await pumpPromise.catch(() => undefined);
+  }
 };
 
 const PROGRESS_INTERVAL_MS = 150;
