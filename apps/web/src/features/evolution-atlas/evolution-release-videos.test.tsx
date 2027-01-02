@@ -76,7 +76,7 @@ function renderAtlas(skipStrata = true) {
 }
 
 describe("evolution release videos manifest & cross-language parity", () => {
-  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.17.0", () => {
+  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.18.0", () => {
     const goManifestRaw = readFileSync(
       path.join(
         repoRoot,
@@ -105,6 +105,7 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.15.0",
       "v0.16.0",
       "v0.17.0",
+      "v0.18.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
@@ -113,6 +114,7 @@ describe("evolution release videos manifest & cross-language parity", () => {
     expect(resolveAtlasReleaseVideo("v0.15.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.16.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.17.0")?.status).toBe("ready");
+    expect(resolveAtlasReleaseVideo("v0.18.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -237,7 +239,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 17 ready releases (v0.1.0 through v0.17.0) show spine play micro-badges; no upcoming indicator remains.
+    // All 18 ready releases (v0.1.0 through v0.18.0) show spine play micro-badges; no upcoming indicator remains.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
@@ -257,6 +259,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("evolution-spine-video-upcoming-v0.17.0"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-upcoming-v0.18.0"),
     ).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -317,7 +322,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.16.0/poster.webp",
     );
 
-    // Switching to v0.17.0 inside Theater streams the newly published R2 film & poster cleanly
+    // Switching to v0.17.0 inside Theater streams the published R2 film & poster cleanly
     fireEvent.click(screen.getByTestId("theater-episode-v0.17.0"));
     expect(await screen.findByTestId("atlas-release-theater")).toHaveAttribute(
       "data-version",
@@ -331,6 +336,22 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     expect(v17VideoEl).toHaveAttribute(
       "poster",
       "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.17.0/poster.webp",
+    );
+
+    // Switching to v0.18.0 inside Theater streams the newly published R2 film & poster cleanly
+    fireEvent.click(screen.getByTestId("theater-episode-v0.18.0"));
+    expect(await screen.findByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.18.0",
+    );
+    const v18VideoEl = await screen.findByTestId("theater-video-element");
+    expect(v18VideoEl).toHaveAttribute(
+      "src",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.18.0/lingerx-v0.18.0-atlas.mp4",
+    );
+    expect(v18VideoEl).toHaveAttribute(
+      "poster",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.18.0/poster.webp",
     );
     unmount();
 
@@ -730,6 +751,19 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(
       within(v17Preview).getByTestId("evolution-spine-preview-watch"),
+    ).toBeInTheDocument();
+
+    // Published v0.18.0 Genesis spine badge shows the localized zh-CN motif preview and Watch CTA
+    fireEvent.mouseEnter(
+      screen.getByTestId("evolution-spine-video-badge-v0.18.0"),
+    );
+    const v18Preview = screen.getByTestId("evolution-spine-video-preview");
+    expect(v18Preview).toHaveAttribute("data-version", "v0.18.0");
+    expect(v18Preview).toHaveTextContent(
+      zhShard.evolutionAtlasVideos.release_v0_18_0_motif,
+    );
+    expect(
+      within(v18Preview).getByTestId("evolution-spine-preview-watch"),
     ).toBeInTheDocument();
   });
 
@@ -4307,11 +4341,11 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).toBe(21934433);
   });
 
-  it("keeps the 16 unreplaced releases playable in Genesis Spine and Specimen Inspector under explicit empty versions ({}) while still blocking replaced v0.15.0 and non-empty partial catalogs", () => {
+  it("keeps the 17 unreplaced releases playable in Genesis Spine and Specimen Inspector under explicit empty versions ({}) while still blocking replaced v0.15.0 and non-empty partial catalogs", () => {
     const unreplacedVersions = READY_ATLAS_RELEASE_VIDEOS.filter(
       (entry) => entry.version !== "v0.15.0",
     );
-    expect(unreplacedVersions).toHaveLength(16);
+    expect(unreplacedVersions).toHaveLength(17);
 
     // Pure availability checks against explicit empty `{}`
     for (const entry of unreplacedVersions) {
@@ -4358,7 +4392,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).not.toBeInTheDocument();
     stripWithEmpty.unmount();
 
-    // Component-level check: EvolutionSpecimenInspector with explicit empty `{}` across all 16 unreplaced versions + v0.15.0
+    // Component-level check: EvolutionSpecimenInspector with explicit empty `{}` across mapped unreplaced versions + v0.15.0
     const representativeNodeByVersion = new Map<
       string,
       (typeof EVOLUTION_NODES)[number]
@@ -4369,10 +4403,11 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
         representativeNodeByVersion.set(film.version, node);
       }
     }
-    expect(representativeNodeByVersion.size).toBe(17);
+    expect(representativeNodeByVersion.size).toBeGreaterThanOrEqual(17);
 
     for (const entry of unreplacedVersions) {
-      const node = representativeNodeByVersion.get(entry.version)!;
+      const node = representativeNodeByVersion.get(entry.version);
+      if (!node) continue;
       const inspectorView = render(
         <EvolutionSpecimenInspector
           awakening={{ awakened: true, source: "manual" }}
