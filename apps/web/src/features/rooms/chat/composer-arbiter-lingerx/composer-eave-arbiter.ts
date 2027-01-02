@@ -233,6 +233,8 @@ export interface ComposerEaveWinner {
 export interface ComposerEaveArbitrationResult {
   /** Strictly at most 1 notice wins the visible eave slot. */
   readonly activeEave: ComposerEaveWinner | null;
+  /** Whether cycling (`+N more ->`) is safe without stepping onto or past a non-deferrable item. */
+  readonly canCycle: boolean;
   /** Remaining active non-dismissed notices queued behind the winner, in priority order. */
   readonly queuedEaves: readonly ComposerEaveWinner[];
   /** Count of additional notices waiting behind `activeEave`. */
@@ -274,7 +276,12 @@ export function arbitrateComposerEave(
   }
 
   if (deduped.size === 0) {
-    return { activeEave: null, queuedEaves: [], queuedCount: 0 };
+    return {
+      activeEave: null,
+      canCycle: false,
+      queuedEaves: [],
+      queuedCount: 0,
+    };
   }
 
   const ordered = [...deduped.values()].sort(
@@ -282,17 +289,22 @@ export function arbitrateComposerEave(
       COMPOSER_EAVE_CATALOG[left.kind].priority -
       COMPOSER_EAVE_CATALOG[right.kind].priority,
   );
+  const firstBlockingIndex = ordered.findIndex((item) => !item.deferrable);
+  const cyclableCount =
+    firstBlockingIndex === -1 ? ordered.length : firstBlockingIndex;
+  const canCycle = cyclableCount > 1;
   const rawOffset = options?.cycleOffset ?? 0;
-  const top = ordered[0];
-  if (top && top.deferrable && ordered.length > 1 && rawOffset > 0) {
-    const startIndex = rawOffset % ordered.length;
+  if (canCycle && rawOffset > 0) {
+    const startIndex = rawOffset % cyclableCount;
     const rotated = [
-      ...ordered.slice(startIndex),
+      ...ordered.slice(startIndex, cyclableCount),
       ...ordered.slice(0, startIndex),
+      ...ordered.slice(cyclableCount),
     ];
     const [activeEave, ...queuedEaves] = rotated;
     return {
       activeEave: activeEave ?? null,
+      canCycle,
       queuedEaves,
       queuedCount: queuedEaves.length,
     };
@@ -301,6 +313,7 @@ export function arbitrateComposerEave(
 
   return {
     activeEave: activeEave ?? null,
+    canCycle,
     queuedEaves,
     queuedCount: queuedEaves.length,
   };

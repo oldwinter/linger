@@ -580,6 +580,7 @@ export interface ComposerEaveHostProps {
   };
   readonly airlockOverview: PrivacyRouterOverview | undefined;
   readonly busy: boolean;
+  readonly canCycleEave?: boolean;
   readonly client: TeamHubClient;
   readonly computerNotice: ReactNode;
   readonly currentActorId?: string;
@@ -903,6 +904,7 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
               {isModelRecoveryActive && activeEave ? (
                 <ComposerEaveQueueControls
                   activeEave={activeEave}
+                  canCycle={props.canCycleEave}
                   onCycleNext={props.onCycleNextEave}
                   onDeferCurrent={props.onDeferCurrentEave}
                   queuedCount={queuedCount}
@@ -937,6 +939,7 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
         <Suspense fallback={null}>
           <ComposerEaveStrip
             activeEave={activeEave}
+            canCycle={props.canCycleEave}
             onCycleNext={props.onCycleNextEave}
             onDeferCurrent={props.onDeferCurrentEave}
             queuedCount={queuedCount}

@@ -1755,6 +1755,7 @@ export function RoomChatComposerSection({
           }}
           airlockOverview={airlockOverview}
           busy={busy}
+          canCycleEave={eaveArbitration.canCycle}
           client={client}
           computerNotice={computer.notice}
           currentActorId={currentActorId}

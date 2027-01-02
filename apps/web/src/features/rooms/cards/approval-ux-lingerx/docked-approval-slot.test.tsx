@@ -1104,6 +1104,7 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
             }}
             airlockOverview={undefined}
             busy={false}
+            canCycleEave={arbitration.canCycle}
             client={{} as never}
             computerNotice={null}
             currentActorId={HUMAN.id}

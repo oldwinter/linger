@@ -2,7 +2,7 @@ import {
   lazy,
   Suspense,
   useCallback,
-  useEffect,
+  useLayoutEffect,
   useState,
   type ReactNode,
 } from "react";
@@ -84,7 +84,7 @@ export function DockedApprovalSlot({
   const atBottom = Boolean(state.timeline && !state.timeline.awayFromLatest);
   const eligible = atBottom && hasPendingCardCandidate(state.orderedMessages);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!eligible) {
       onAvailabilityChange?.({ active: false, decisionKey: null });
     }
