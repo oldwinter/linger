@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -34,7 +33,9 @@ type ReplyInput struct {
 
 type replyMutationInput struct {
 	PrincipalID string
-	ThreadID    string
+	// AgentManagementID is set for Agent replies and empty for Human replies.
+	AgentManagementID string
+	ThreadID          string
 	// IdempotencyKey deduplicates an Agent reply; a Human reply carries none.
 	IdempotencyKey  string
 	ParentCommentID *string
@@ -185,7 +186,11 @@ func (s *CommentService) reply(
 		return CommentResult{}, err
 	}
 	defer tx.Rollback(ctx)
-	if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
+	if input.AgentManagementID != "" {
+		if err := revalidateAgentCommentAuthority(ctx, tx, "", input.AgentManagementID); err != nil {
+			return CommentResult{}, err
+		}
+	} else if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
 		if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
 			return CommentResult{}, ErrCommentForbidden
 		}
@@ -200,17 +205,22 @@ func (s *CommentService) reply(
 		if err != nil {
 			return CommentResult{}, err
 		}
-		authority, authErr := resolve(ctx, queries, input.ThreadID)
-		if authErr != nil {
-			return CommentResult{}, authErr
-		}
-		switch authority.ActorKind {
-		case "human":
-			if entErr := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); entErr != nil {
+		if input.AgentManagementID != "" {
+			if entErr := revalidateAgentCommentAuthority(ctx, tx, "", input.AgentManagementID); entErr != nil {
 				return CommentResult{}, entErr
 			}
-		case "agent":
-			if entErr := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); entErr != nil {
+		}
+		authority, authErr := resolve(ctx, queries, input.ThreadID)
+		if authErr != nil {
+			if input.AgentManagementID != "" && errors.Is(authErr, pgx.ErrNoRows) {
+				if entErr := revalidateAgentCommentAuthority(ctx, tx, "", input.AgentManagementID); entErr != nil {
+					return CommentResult{}, entErr
+				}
+			}
+			return CommentResult{}, authErr
+		}
+		if authority.ActorKind == "human" {
+			if entErr := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); entErr != nil {
 				return CommentResult{}, entErr
 			}
 		}
@@ -229,6 +239,11 @@ func (s *CommentService) reply(
 	}
 	lockedAuthority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
+		if input.AgentManagementID != "" && errors.Is(err, pgx.ErrNoRows) {
+			if entErr := revalidateAgentCommentAuthority(ctx, tx, "", input.AgentManagementID); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		}
 		return CommentResult{}, err
 	}
 	candidateRoomID := ""
@@ -241,26 +256,26 @@ func (s *CommentService) reply(
 	// Re-read reply authority and active Enterprise membership in independent
 	// READ COMMITTED statements once Thread, Room, and Document row locks are
 	// held so changes committed while waiting on any row lock are observed.
+	if lockedAuthority.ActorKind == "agent" {
+		if entErr := revalidateAgentCommentAuthority(ctx, tx, lockedAuthority.TenantID, input.AgentManagementID); entErr != nil {
+			return CommentResult{}, entErr
+		}
+	}
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
+		if lockedAuthority.ActorKind == "agent" && errors.Is(err, pgx.ErrNoRows) {
+			if entErr := revalidateAgentCommentAuthority(ctx, tx, lockedAuthority.TenantID, input.AgentManagementID); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		}
 		return CommentResult{}, err
 	}
 	if !sameReplyAuthority(lockedAuthority, authority) ||
 		(preflightDocumentID != "" && authority.DocumentID != preflightDocumentID) {
 		return CommentResult{}, pgx.ErrNoRows
 	}
-	switch authority.ActorKind {
-	case "human":
+	if authority.ActorKind == "human" {
 		if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); err != nil {
-			return CommentResult{}, err
-		}
-	case "agent":
-		if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
-			if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
-				return CommentResult{}, ErrCommentForbidden
-			}
-		}
-		if err := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); err != nil {
 			return CommentResult{}, err
 		}
 	}
@@ -320,7 +335,7 @@ func (s *CommentService) reply(
 	if authority.ActorKind == "human" {
 		commitCheck.AccountID = input.PrincipalID
 	} else {
-		commitCheck.AgentManagementID = strings.TrimPrefix(input.PrincipalID, "agent:")
+		commitCheck.AgentManagementID = input.AgentManagementID
 	}
 	if err := confirmCommentCommitAuthority(ctx, tx, queries, commitCheck); err != nil {
 		return CommentResult{}, err
