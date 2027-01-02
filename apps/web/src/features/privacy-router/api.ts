@@ -1,7 +1,49 @@
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 import { ENTITY_CATEGORIES, type EntityCategory } from "./entity-categories";
+import {
+  HYBRID_TASK_KINDS,
+  isPlainObject,
+  nonEmptyTrimmed,
+  nonNegativeFiniteInt,
+  nonNegativeFiniteNumber,
+  normalizeAirlockAuditEvents,
+  normalizeHybridRuntimeAvailability,
+  normalizeModelPricingRates,
+  normalizeSavingsCockpitSnapshot,
+  normalizeSessionAuditSummary,
+  PRIVACY_CLASSIFIER_ENGINES,
+  sanitizeEntityCountsMap,
+  sanitizeRecordNumberMap,
+  type AirlockAuditEvent,
+  type HybridRuntimeAvailability,
+  type HybridTaskKind,
+  type ModelPricingRate,
+  type PrivacyClassifierEngine,
+  type SavingsCockpitSnapshot,
+  type SessionAuditSummary,
+  type TaskSavingsBreakdown,
+} from "./overview-normalizer";
 
-export { ENTITY_CATEGORIES, type EntityCategory };
+export {
+  ENTITY_CATEGORIES,
+  HYBRID_TASK_KINDS,
+  isPlainObject,
+  normalizeAirlockAuditEvents,
+  normalizeModelPricingRates,
+  normalizeSavingsCockpitSnapshot,
+  normalizeSessionAuditSummary,
+  PRIVACY_CLASSIFIER_ENGINES,
+  type AirlockAuditEvent,
+  type EntityCategory,
+  type HybridRuntimeAvailability,
+  type HybridTaskKind,
+  type ModelPricingRate,
+  type PrivacyClassifierEngine,
+  type SavingsCockpitSnapshot,
+  type SessionAuditSummary,
+  type TaskSavingsBreakdown,
+};
 
 export const PRIVACY_POLICY_MODES = [
   "standard",
@@ -17,31 +59,12 @@ export type DecisionChoice =
   | "fallback_local"
   | "abort";
 
-export const HYBRID_TASK_KINDS = [
-  "background_memory",
-  "wiki_refresh",
-  "proactive_shadow",
-  "meeting_notes",
-  "title_generation",
-  "tool_review",
-  "interactive_chat",
-  "deep_coding",
-  "task_delegation",
-] as const;
-
-export type HybridTaskKind = (typeof HYBRID_TASK_KINDS)[number];
-
 export interface GlossaryEntry {
   readonly term: string;
   readonly category: EntityCategory;
   readonly case_sensitive?: boolean;
   readonly whole_word?: boolean;
 }
-
-export const PRIVACY_CLASSIFIER_ENGINES = ["l1_only", "hot_llm"] as const;
-
-export type PrivacyClassifierEngine =
-  (typeof PRIVACY_CLASSIFIER_ENGINES)[number];
 
 export interface PrivacyPolicyState {
   readonly mode: PrivacyPolicyMode;
@@ -111,18 +134,6 @@ export function normalizeClassifierEngine(
   return policy?.local_classifier_enabled ? "hot_llm" : "l1_only";
 }
 
-export interface SessionAuditSummary {
-  readonly session_id: string;
-  readonly total_requests: number;
-  readonly pseudonymized_count: number;
-  readonly blocked_count: number;
-  readonly allowed_count: number;
-  readonly total_masked: number;
-  readonly total_rehydrated: number;
-  readonly entity_counts: Readonly<Partial<Record<EntityCategory, number>>>;
-  readonly last_activity: string;
-}
-
 export interface PendingAirlockDecision {
   readonly decision_id: string;
   readonly session_id: string;
@@ -169,12 +180,6 @@ const VALID_AUTO_RESUME_REASONS: ReadonlySet<AirlockAutoResumeReason> = new Set(
     "invalid_receipt",
   ],
 );
-
-function nonEmptyTrimmed(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
 
 /**
  * Normalizes a decision-submit response into a fail-closed structured receipt.
@@ -271,65 +276,6 @@ export function normalizeAirlockDecisionReceipt(
   };
 }
 
-export interface AirlockAuditEvent {
-  readonly id: string;
-  readonly timestamp: string;
-  readonly action: "pseudonymize" | "block" | "allow";
-  readonly endpoint?: string;
-  readonly total_masked: number;
-  readonly rehydrated_count: number;
-  readonly entity_counts?: Readonly<Partial<Record<EntityCategory, number>>>;
-  readonly blocked_reason?: string;
-  readonly decision_choice?: string;
-  readonly route_from?: string;
-  readonly route_to?: string;
-  readonly engine_used?: PrivacyClassifierEngine;
-}
-
-export interface ModelPricingRate {
-  readonly modelId: string;
-  readonly displayName: string;
-  readonly inputUsdPerMillion: number;
-  readonly outputUsdPerMillion: number;
-}
-
-export interface TaskSavingsBreakdown {
-  readonly taskKind: HybridTaskKind;
-  readonly localCalls: number;
-  readonly cloudCalls: number;
-  readonly escalatedCalls: number;
-  readonly localInputTokens: number;
-  readonly localOutputTokens: number;
-  readonly cloudInputTokens: number;
-  readonly cloudOutputTokens: number;
-  readonly savedUsd: number;
-  readonly cloudSpentUsd: number;
-}
-
-export interface SavingsCockpitSnapshot {
-  readonly monthKey: string;
-  readonly referenceModelId: string;
-  readonly month_saved_usd: number;
-  readonly total_saved_tokens: number;
-  readonly local_offload_ratio_pct: number;
-  readonly month_cloud_spent_usd: number;
-  readonly total_local_calls: number;
-  readonly total_cloud_calls: number;
-  readonly total_escalated_calls: number;
-  readonly per_task: readonly TaskSavingsBreakdown[];
-  readonly updated_at: string;
-}
-
-export interface HybridRuntimeAvailability {
-  readonly localModelAvailable: boolean;
-  readonly memoryArbiterYielded: boolean;
-  readonly effectiveLocalAvailable: boolean;
-  readonly privacyAirlockEnabled: boolean;
-  readonly activeLocalModelId: string | null;
-  readonly activeLocalModelBytes: number;
-  readonly updatedAt: string;
-}
-
 export interface PrivacyRouterOverview {
   readonly computer_id: string;
   readonly policy: PrivacyPolicyState;
@@ -343,6 +289,17 @@ export interface PrivacyRouterOverview {
   readonly classifier_status?: PrivacyClassifierStatus;
 }
 
+function sanitizePrivacyRouterErrorMessage(
+  rawMessage: unknown,
+  code: string | undefined,
+): string {
+  if (code === "DAEMON_PROXY_FAILED") return "";
+  if (typeof rawMessage !== "string") return "";
+  const trimmed = rawMessage.trim();
+  if (!trimmed || hasUnsafeErrorDetail(trimmed)) return "";
+  return trimmed;
+}
+
 export class PrivacyRouterApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -352,7 +309,7 @@ export class PrivacyRouterApiError extends Error {
     readonly message: string;
     readonly code?: string;
   }) {
-    super(options.message);
+    super(sanitizePrivacyRouterErrorMessage(options.message, options.code));
     this.name = "PrivacyRouterApiError";
     this.status = options.status;
     this.code = options.code;
@@ -405,12 +362,6 @@ const VALID_POLICY_MODES: ReadonlySet<PrivacyPolicyMode> = new Set(
 
 const VALID_ENTITY_CATEGORIES: ReadonlySet<string> = new Set(ENTITY_CATEGORIES);
 
-export function isPlainObject(
-  value: unknown,
-): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 export function createInvalidPrivacyResponseError(
   status = 502,
 ): PrivacyRouterApiError {
@@ -419,41 +370,6 @@ export function createInvalidPrivacyResponseError(
     code: "INVALID_RESPONSE",
     message: "",
   });
-}
-
-function nonNegativeFiniteNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : 0;
-}
-
-function nonNegativeFiniteInt(value: unknown): number {
-  return Math.floor(nonNegativeFiniteNumber(value));
-}
-
-function sanitizeEntityCountsMap(
-  raw: unknown,
-): Partial<Record<EntityCategory, number>> {
-  if (!isPlainObject(raw)) return {};
-  const counts: Partial<Record<EntityCategory, number>> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (!VALID_ENTITY_CATEGORIES.has(key)) continue;
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-      counts[key as EntityCategory] = Math.floor(value);
-    }
-  }
-  return counts;
-}
-
-function sanitizeRecordNumberMap(raw: unknown): Record<string, number> {
-  if (!isPlainObject(raw)) return {};
-  const counts: Record<string, number> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-      counts[key] = Math.floor(value);
-    }
-  }
-  return counts;
 }
 
 export function normalizePrivacyPolicyState(raw: unknown): PrivacyPolicyState {
@@ -651,36 +567,29 @@ export function mergeUpdatedSavingsSnapshot(
   current: PrivacyRouterOverview,
   updatedSavings: unknown,
 ): PrivacyRouterOverview {
-  if (!isPlainObject(updatedSavings)) return current;
-  const nextSavings = {
-    ...(updatedSavings as unknown as SavingsCockpitSnapshot),
-    per_task: Array.isArray(updatedSavings.per_task)
-      ? (updatedSavings.per_task as SavingsCockpitSnapshot["per_task"])
-      : [],
-  };
-  const existing = isPlainObject(current.savings) ? current.savings : null;
+  const nextSavings = normalizeSavingsCockpitSnapshot(updatedSavings);
+  if (!nextSavings) return current;
+  const existing = normalizeSavingsCockpitSnapshot(current.savings);
   if (!existing) {
     return { ...current, savings: nextSavings };
   }
   const incomingEmpty =
-    nonNegativeFiniteNumber(nextSavings.total_local_calls) === 0 &&
-    nonNegativeFiniteNumber(nextSavings.total_cloud_calls) === 0 &&
-    nonNegativeFiniteNumber(nextSavings.total_saved_tokens) === 0 &&
-    nonNegativeFiniteNumber(nextSavings.month_saved_usd) === 0;
+    nextSavings.total_local_calls === 0 &&
+    nextSavings.total_cloud_calls === 0 &&
+    nextSavings.total_saved_tokens === 0 &&
+    nextSavings.month_saved_usd === 0;
   const existingHasData =
-    nonNegativeFiniteNumber(existing.total_local_calls) > 0 ||
-    nonNegativeFiniteNumber(existing.total_cloud_calls) > 0 ||
-    nonNegativeFiniteNumber(existing.total_saved_tokens) > 0 ||
-    nonNegativeFiniteNumber(existing.month_saved_usd) > 0;
+    existing.total_local_calls > 0 ||
+    existing.total_cloud_calls > 0 ||
+    existing.total_saved_tokens > 0 ||
+    existing.month_saved_usd > 0;
   if (incomingEmpty && existingHasData) {
     return {
       ...current,
       savings: {
-        ...current.savings,
+        ...existing,
         referenceModelId:
-          typeof nextSavings.referenceModelId === "string"
-            ? nextSavings.referenceModelId
-            : current.savings.referenceModelId,
+          nextSavings.referenceModelId || existing.referenceModelId,
       },
     };
   }
@@ -690,19 +599,19 @@ export function mergeUpdatedSavingsSnapshot(
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let code: string | undefined;
-    let message = `Request failed with HTTP ${String(response.status)}`;
+    let message = "";
     try {
       const payload: unknown = await response.json();
       if (isPlainObject(payload) && isPlainObject(payload.error)) {
-        if (typeof payload.error.message === "string") {
-          message = payload.error.message;
-        }
         if (typeof payload.error.code === "string") {
           code = payload.error.code;
         }
+        if (typeof payload.error.message === "string") {
+          message = payload.error.message;
+        }
       }
     } catch {
-      // Fall back to status-based message when error body is not JSON.
+      // Leave message empty so sanitized UI fallbacks apply when error body is not JSON.
     }
     throw new PrivacyRouterApiError({
       status: response.status,
@@ -724,14 +633,14 @@ export function normalizePrivacyRouterOverview(
   raw: PrivacyRouterOverview | null | undefined,
 ): PrivacyRouterOverview {
   const safeRaw: Record<string, unknown> = isPlainObject(raw) ? raw : {};
-  const savings = isPlainObject(safeRaw.savings)
-    ? (safeRaw.savings as unknown as SavingsCockpitSnapshot)
-    : undefined;
+  const savings = normalizeSavingsCockpitSnapshot(safeRaw.savings);
   const classifierStatus = normalizePrivacyClassifierStatus(
     safeRaw.classifier_status,
   );
+  const runtimeAvailability = normalizeHybridRuntimeAvailability(
+    safeRaw.runtime_availability,
+  );
   return {
-    ...safeRaw,
     ...(classifierStatus ? { classifier_status: classifierStatus } : {}),
     computer_id:
       typeof safeRaw.computer_id === "string" ? safeRaw.computer_id : "",
@@ -740,22 +649,13 @@ export function normalizePrivacyRouterOverview(
       safeRaw.pending_decisions,
     ),
     policy: normalizePrivacyPolicyState(safeRaw.policy),
-    pricing_models: Array.isArray(safeRaw.pricing_models)
-      ? safeRaw.pricing_models.filter((item): item is ModelPricingRate =>
-          isPlainObject(item),
-        )
-      : [],
-    recent_events: Array.isArray(safeRaw.recent_events)
-      ? safeRaw.recent_events.filter((item): item is AirlockAuditEvent =>
-          isPlainObject(item),
-        )
-      : [],
-    savings: savings
-      ? {
-          ...savings,
-          per_task: Array.isArray(savings.per_task) ? savings.per_task : [],
-        }
-      : savings,
+    pricing_models: normalizeModelPricingRates(safeRaw.pricing_models),
+    recent_events: normalizeAirlockAuditEvents(safeRaw.recent_events),
+    ...(runtimeAvailability
+      ? { runtime_availability: runtimeAvailability }
+      : {}),
+    savings,
+    session_audit: normalizeSessionAuditSummary(safeRaw.session_audit),
   } as unknown as PrivacyRouterOverview;
 }
 
@@ -846,31 +746,35 @@ export function createPrivacyRouterClient(
           choice,
         });
       }
-      let raw: unknown = undefined;
-      try {
-        const text = await response.text();
-        if (text.trim().length > 0) {
-          raw = JSON.parse(text) as unknown;
-        }
-      } catch {
-        raw = undefined;
+      const text = await response.text();
+      const trimmed = text.trim();
+      if (trimmed.length === 0) {
+        return normalizeAirlockDecisionReceipt(undefined, {
+          decisionId,
+          choice,
+        });
       }
-      return normalizeAirlockDecisionReceipt(raw, { decisionId, choice });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed) as unknown;
+      } catch {
+        throw createInvalidPrivacyResponseError(response.status);
+      }
+      if (!isPlainObject(parsed)) {
+        throw createInvalidPrivacyResponseError(response.status);
+      }
+      return normalizeAirlockDecisionReceipt(parsed, { decisionId, choice });
     },
     async setReferenceModel(modelId: string) {
       const raw = await requestJson<unknown>("/savings/reference-model", {
         method: "PUT",
         body: JSON.stringify({ model_id: modelId }),
       });
-      if (!isPlainObject(raw)) {
+      const normalized = normalizeSavingsCockpitSnapshot(raw);
+      if (!normalized) {
         throw createInvalidPrivacyResponseError(200);
       }
-      return {
-        ...(raw as unknown as SavingsCockpitSnapshot),
-        per_task: Array.isArray(raw.per_task)
-          ? (raw.per_task as SavingsCockpitSnapshot["per_task"])
-          : [],
-      };
+      return normalized;
     },
     async compareClassifiers(text: string) {
       const raw = await requestJson<unknown>("/compare", {

@@ -3,15 +3,17 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   createInvalidPrivacyResponseError,
   isPlainObject,
   mergeUpdatedSavingsSnapshot,
-  type ModelPricingRate,
+  normalizeModelPricingRates,
+  normalizePrivacyRouterOverview,
+  normalizeSavingsCockpitSnapshot,
   type PrivacyRouterOverview,
-  type SavingsCockpitSnapshot,
 } from "@/features/privacy-router/api";
 import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
 import { SavingsCockpitCard } from "@/features/privacy-router/savings-cockpit-card";
@@ -19,6 +21,8 @@ import { buildPrivacyRouterScopeKey } from "@/features/privacy-router/scope-isol
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { systemModelsMessages as m } from "./system-models.messages";
 
@@ -48,6 +52,9 @@ export function BackgroundSavingsSection({
   const [inFlightByScope, setInFlightByScope] = useState<
     Record<string, boolean>
   >({});
+  const [errorByScope, setErrorByScope] = useState<
+    Record<string, string | null>
+  >({});
 
   useEffect(() => {
     mountedRef.current = true;
@@ -65,8 +72,8 @@ export function BackgroundSavingsSection({
 
   const overviewQuery = useQuery({
     enabled: queryEnabled,
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const raw = await teamHubData(
         client.api.GET(
           "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router",
           {
@@ -74,7 +81,14 @@ export function BackgroundSavingsSection({
             signal,
           },
         ),
-      ),
+      );
+      if (!isPlainObject(raw)) {
+        return undefined;
+      }
+      return normalizePrivacyRouterOverview(
+        raw as unknown as PrivacyRouterOverview,
+      );
+    },
     queryKey: privacyRouterOverviewQueryKey(tenantId, activeComputerId),
     refetchOnWindowFocus: false,
     retry: false,
@@ -100,14 +114,14 @@ export function BackgroundSavingsSection({
           },
         ),
       );
-      if (!isPlainObject(updatedSavings)) {
+      const nextSavings = normalizeSavingsCockpitSnapshot(updatedSavings);
+      if (!nextSavings) {
         throw createInvalidPrivacyResponseError(502);
       }
       const key = privacyRouterOverviewQueryKey(
         input.tenantId,
         input.computerId,
       );
-      const nextSavings = updatedSavings as unknown as SavingsCockpitSnapshot;
       queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
         current ? mergeUpdatedSavingsSnapshot(current, nextSavings) : current,
       );
@@ -126,6 +140,9 @@ export function BackgroundSavingsSection({
     inFlightScopes.add(targetScopeKey);
     if (mountedRef.current) {
       setInFlightByScope((prev) => ({ ...prev, [targetScopeKey]: true }));
+      setErrorByScope((prev) =>
+        prev[targetScopeKey] ? { ...prev, [targetScopeKey]: null } : prev,
+      );
     }
     void (async () => {
       try {
@@ -134,8 +151,21 @@ export function BackgroundSavingsSection({
           modelId,
           tenantId: targetTenantId,
         });
-      } catch {
-        // Error is surfaced through React Query state without uncaught rejections.
+      } catch (error) {
+        if (mountedRef.current) {
+          const isProxyFail =
+            error !== null &&
+            typeof error === "object" &&
+            "code" in error &&
+            error.code === "DAEMON_PROXY_FAILED";
+          const safeMessage = isProxyFail
+            ? t(uxm.shieldMutationFailed)
+            : formatSafeUiError(error, t(uxm.shieldMutationFailed));
+          setErrorByScope((prev) => ({
+            ...prev,
+            [targetScopeKey]: safeMessage,
+          }));
+        }
       } finally {
         inFlightScopes.delete(targetScopeKey);
         if (mountedRef.current) {
@@ -152,15 +182,11 @@ export function BackgroundSavingsSection({
   const privacyRouterUrl = activeComputerId
     ? `/t/${encodeURIComponent(tenantId)}/settings/privacy-router?computer=${encodeURIComponent(activeComputerId)}`
     : `/t/${encodeURIComponent(tenantId)}/settings/privacy-router`;
-  const overview = overviewQuery.data as unknown as
-    | PrivacyRouterOverview
-    | undefined;
-  const pricingModels: readonly ModelPricingRate[] = Array.isArray(
-    overview?.pricing_models,
-  )
-    ? overview.pricing_models
-    : [];
+  const overview = overviewQuery.data;
+  const savingsSnapshot = normalizeSavingsCockpitSnapshot(overview?.savings);
+  const pricingModels = normalizeModelPricingRates(overview?.pricing_models);
   const isUpdatingReferenceModel = Boolean(inFlightByScope[scopeKey]);
+  const referenceModelError = errorByScope[scopeKey] ?? null;
 
   return (
     <section
@@ -184,18 +210,22 @@ export function BackgroundSavingsSection({
         </Link>
       </div>
 
+      {referenceModelError ? (
+        <FormFeedback tone="danger">{referenceModelError}</FormFeedback>
+      ) : null}
+
       {!online || !activeComputerId ? (
         <div className="rounded-2xl bg-muted/30 px-4 py-3 text-xs text-muted-foreground shadow-outline">
           {t(m.savingsOfflineHint)}
         </div>
       ) : overviewQuery.isLoading ? (
         <Skeleton className="h-44 w-full rounded-2xl" />
-      ) : overview?.savings ? (
+      ) : savingsSnapshot ? (
         <SavingsCockpitCard
           isUpdatingReferenceModel={isUpdatingReferenceModel}
           onSelectReferenceModel={handleSelectReferenceModel}
           pricingModels={pricingModels}
-          snapshot={overview.savings}
+          snapshot={savingsSnapshot}
         />
       ) : (
         <div className="rounded-2xl bg-muted/30 px-4 py-3 text-xs text-muted-foreground shadow-outline">
