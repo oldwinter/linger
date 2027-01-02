@@ -79,6 +79,14 @@ func verifyExistingRegularSingleLinkFile(target string) error {
 }
 
 func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, true)
+}
+
+func readBoundedRegularFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, false)
+}
+
+func readBoundedRegularFileInternal(target string, maxBytes int64, requireSingleLink bool) ([]byte, error) {
 	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -92,7 +100,7 @@ func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, er
 		_ = syscall.Close(fd)
 		return nil, errors.New("not a regular file")
 	}
-	if precheckStatNlinkUint64(fst.Nlink) != 1 {
+	if requireSingleLink && precheckStatNlinkUint64(fst.Nlink) != 1 {
 		_ = syscall.Close(fd)
 		return nil, errors.New("hard-link file is forbidden")
 	}
@@ -110,4 +118,34 @@ func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, er
 		return nil, errors.New("metadata file exceeds size limit")
 	}
 	return data, nil
+}
+
+func readRegularFilePrefix(target string, prefixLen int) ([]byte, error) {
+	if prefixLen <= 0 {
+		return nil, errors.New("invalid prefix length")
+	}
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var fst syscall.Stat_t
+	if err := syscall.Fstat(fd, &fst); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, errors.New("not a regular file")
+	}
+	if fst.Size < int64(prefixLen) {
+		_ = syscall.Close(fd)
+		return nil, errors.New("metadata file shorter than required header")
+	}
+	f := os.NewFile(uintptr(fd), target)
+	defer f.Close()
+	buf := make([]byte, prefixLen)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }

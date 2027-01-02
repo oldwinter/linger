@@ -362,11 +362,15 @@ func isGitReftableDirRelPath(childRel, childPath string) bool {
 	}
 	if rest, ok := strings.CutPrefix(childRel, "worktrees/"); ok {
 		wtName, tail, hasSlash := strings.Cut(rest, "/")
-		return hasSlash && wtName != "" && tail == "reftable"
+		if hasSlash && wtName != "" && tail == "reftable" {
+			return true
+		}
 	}
-	if strings.HasPrefix(childRel, "modules/") && strings.HasSuffix(childRel, "/reftable") {
+	if (strings.HasPrefix(childRel, "worktrees/") || strings.HasPrefix(childRel, "modules/")) &&
+		strings.HasSuffix(childRel, "/reftable") {
 		parentRel := strings.TrimSuffix(childRel, "/reftable")
-		if !strings.Contains(parentRel, "/refs/") {
+		if parentRel != "worktrees" && parentRel != "modules" &&
+			!strings.Contains(parentRel, "/refs/") && !strings.HasSuffix(parentRel, "/refs") {
 			if _, err := os.Lstat(joinSingleRawSegment(filepath.Dir(childPath), "HEAD")); err == nil {
 				return true
 			}
