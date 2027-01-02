@@ -23,13 +23,20 @@ import { Crew } from "./crew-director";
 import { Resonance } from "./resonance";
 import { Camera, overview } from "./camera";
 import { plan } from "./plan";
+import { mountOrClaimTowerStage, releaseTowerStage } from "./use-tower-stage";
+import type { StudioStageKeepalivePool } from "@/features/live-studio/studio-stage-keepalive";
+
+type ModelInstanceResult = Awaited<ReturnType<Models["instance"]>>;
 
 const gpu = vi.hoisted(() => ({
   render: vi.fn(),
+  compile: vi.fn(),
+  compileAsync: vi.fn(),
   shadow: { needsUpdate: false },
   release: vi.fn(),
   loss: vi.fn(),
   environment: vi.fn(),
+  renderTarget: null as T.WebGLRenderTarget | null,
 }));
 vi.mock("three", async (original) => {
   const three = await original<typeof import("three")>();
@@ -41,6 +48,14 @@ vi.mock("three", async (original) => {
       dispose = gpu.release;
       forceContextLoss = gpu.loss;
       render = gpu.render;
+      compile = gpu.compile;
+      compileAsync = gpu.compileAsync;
+      getRenderTarget() {
+        return gpu.renderTarget;
+      }
+      setRenderTarget(target: T.WebGLRenderTarget | null) {
+        gpu.renderTarget = target;
+      }
       setPixelRatio() {}
       setSize() {}
     },
@@ -1557,5 +1572,566 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
 
     expect(activeListeners.length).toBeGreaterThanOrEqual(16);
     expect(activeListeners.every((count) => count === 0)).toBe(true);
+  });
+
+  it("parks at 0 FPS without disposing WebGL and reattaches cleanly on return with 0 rebuilds", () => {
+    const controller = new AgentTowerStageController(host, events);
+    const host2 = document.createElement("div");
+    Object.defineProperties(host2, {
+      clientWidth: { configurable: true, value: 1120 },
+      clientHeight: { configurable: true, value: 800 },
+    });
+    const events2 = { select: vi.fn(), fail: vi.fn(), focus: vi.fn() };
+    try {
+      controller.updateScene(scene);
+      vi.advanceTimersByTime(32);
+      const canvas = host.querySelector("canvas");
+      expect(canvas).not.toBeNull();
+      expect(controller.rebuilds).toBe(1);
+      expect(gpu.environment).toHaveBeenCalledTimes(1);
+
+      // Park controller: 0 draws, 0 dispose, canvas detached, reset hotkey ignored.
+      controller.park();
+      expect(host.childElementCount).toBe(0);
+      expect(gpu.release).not.toHaveBeenCalled();
+      gpu.render.mockClear();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "0" }));
+      vi.advanceTimersByTime(3000);
+      expect(gpu.render).not.toHaveBeenCalled();
+      expect(events.focus).not.toHaveBeenCalled();
+
+      // Reattach to new host: reuses exact same canvas + WebGL2 + PMREM with 0 rebuilds.
+      controller.attach(host2, events2);
+      controller.updateScene(scene);
+      vi.advanceTimersByTime(32);
+      expect(host2.querySelector("canvas")).toBe(canvas);
+      expect(controller.rebuilds).toBe(1);
+      expect(gpu.environment).toHaveBeenCalledTimes(1);
+      expect(gpu.render).toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+    expect(gpu.release).toHaveBeenCalledOnce();
+    expect(gpu.loss).toHaveBeenCalledOnce();
+  });
+
+  it("preserves Crew on theme, season, and night window switches and avoids redundant measureControls on identical elements", async () => {
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const model = { pivot: new T.Group(), animate: vi.fn(), stride: 1 };
+    const instanceSpy = vi
+      .spyOn(Models.prototype, "instance")
+      .mockResolvedValue(model);
+    const overlayEl = document.createElement("div");
+    const rectSpy = vi.spyOn(overlayEl, "getBoundingClientRect");
+
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      const baseInput: SceneInput = {
+        ...scene,
+        plan: office,
+        controls: [overlayEl],
+        reduce: true,
+      };
+      controller.updateScene(baseInput);
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Fresh array with same control node must NOT trigger measureControls().
+      controller.updateScene({ ...baseInput, controls: [overlayEl] });
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Night window switch & season switch must NOT trigger full tower rebuild or Crew reload.
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        season: "spring",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+
+      // Theme switch rebuilds shell incrementally while keeping Crew body mounted,
+      // and defers disposing the previous theme's rendered materials until after
+      // the next render so Three.js programCache refcounts never hit 0 mid-swap.
+      const prevScene = gpu.render.mock.calls.at(-1)?.[0] as
+        | T.Scene
+        | undefined;
+      const oldMaterials = new Set<T.Material>();
+      prevScene?.traverse((node) => {
+        if (node instanceof T.Mesh) {
+          const mats = Array.isArray(node.material)
+            ? node.material
+            : [node.material];
+          for (const m of mats) oldMaterials.add(m);
+        }
+      });
+      expect(oldMaterials.size).toBeGreaterThan(0);
+
+      const disposeOrder: string[] = [];
+      const renderImpl = gpu.render.getMockImplementation();
+      gpu.render.mockImplementation((...args) => {
+        disposeOrder.push("render");
+        return renderImpl?.(...args);
+      });
+      const matDisposeSpy = vi
+        .spyOn(T.Material.prototype, "dispose")
+        .mockImplementation(function (this: T.Material) {
+          if (oldMaterials.has(this)) disposeOrder.push("old-dispose");
+        });
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        season: "spring",
+        theme: "midnight",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+      expect(model.pivot.parent).not.toBeNull();
+      expect(disposeOrder[0]).toBe("render");
+      expect(disposeOrder.includes("old-dispose")).toBe(true);
+      matDisposeSpy.mockRestore();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("uses synchronous compile() in warmup so immediate dispose or rebuildTheme never throws in dangling compileAsync timers (P0-2)", () => {
+    gpu.compileAsync.mockImplementation(() => {
+      window.setTimeout(() => {
+        throw new TypeError("dangling compileAsync poller");
+      }, 10);
+      return Promise.resolve();
+    });
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({ ...scene, reduce: true });
+      vi.advanceTimersByTime(32);
+      // Fire idle warmup timeout (120ms fallback in jsdom), then dispose immediately.
+      vi.advanceTimersByTime(150);
+      expect(gpu.compile).toHaveBeenCalled();
+      expect(gpu.compileAsync).not.toHaveBeenCalled();
+      expect(gpu.renderTarget).toBeNull();
+    } finally {
+      controller.dispose();
+    }
+    expect(() => vi.advanceTimersByTime(100)).not.toThrow();
+  });
+
+  it("wakes 0-FPS still sleep on resize, async asset arrival, hover highlight, and reduced-motion SSE updates (P0-3)", async () => {
+    let resolveModel!: (value: ModelInstanceResult) => void;
+    const pendingModel = new Promise<ModelInstanceResult>((resolve) => {
+      resolveModel = resolve;
+    });
+    vi.spyOn(Models.prototype, "instance").mockReturnValueOnce(pendingModel);
+
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({ ...scene, plan: office, reduce: false });
+      // Settle past 9s calm into 0-FPS still sleep (no needs_you alerts).
+      vi.advanceTimersByTime(12_000);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(gpu.render).not.toHaveBeenCalled();
+
+      // 1. ResizeObserver / measure() in still sleep MUST repaint the cleared canvas.
+      resize();
+      vi.advanceTimersByTime(32);
+      expect(gpu.render).toHaveBeenCalled();
+
+      // Return to still sleep, then resolve async model arrival.
+      vi.advanceTimersByTime(1_000);
+      gpu.render.mockClear();
+      resolveModel({ pivot: new T.Group(), animate: vi.fn(), stride: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(32);
+      expect(gpu.render).toHaveBeenCalled();
+
+      // 2. Under reduced-motion, highlight() and SSE online/perspective/plaque/state updates MUST paint.
+      controller.updateScene({ ...scene, plan: office, reduce: true });
+      vi.advanceTimersByTime(32);
+      gpu.render.mockClear();
+      controller.highlight(office.slots[0]!.key);
+      vi.advanceTimersByTime(32);
+      expect(gpu.render).toHaveBeenCalled();
+
+      gpu.render.mockClear();
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        online: true,
+        perspective: true,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(gpu.render).toHaveBeenCalled();
+
+      gpu.render.mockClear();
+      const updatedOffice = plan(
+        {
+          people: [{ id: "a", name: "Ada", outfit: "codex" }],
+          home: "Studio",
+          rooms: [
+            {
+              id: "r0",
+              title: "Lab Renamed",
+              state: "working",
+              members: ["a"],
+            },
+          ],
+          signals: [{ actor: "a", room: "r0", state: "working", task: "t2" }],
+        },
+        "auto",
+      );
+      controller.updateScene({
+        ...scene,
+        plan: updatedOffice,
+        online: true,
+        perspective: true,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(gpu.render).toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("keeps needs_you approval pulses alive in idle, settles calm scenes to 0-FPS still, and converges SSE chair/yaw transitions (P1-1)", async () => {
+    const animate = vi.fn();
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue({
+      pivot: new T.Group(),
+      animate,
+      stride: 1,
+    });
+    const alertPlan = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "needs_you", members: ["a"] }],
+        signals: [
+          { actor: "a", room: "r0", state: "needs_you", decision: "d1" },
+        ],
+      },
+      "auto",
+    );
+    const calmPlan = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const donePlan = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "done", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "done", task: "t1" }],
+      },
+      "auto",
+    );
+
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      // With needs_you slot: past 9.5s stays in 12fps idle (pulse never freezes).
+      controller.updateScene({ ...scene, plan: alertPlan });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      vi.advanceTimersByTime(11_000);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(1_000);
+      expect(gpu.render.mock.calls.length).toBeGreaterThanOrEqual(8);
+
+      // Without alerts (calm): past 9.5s settles cleanly to 0-FPS still.
+      controller.updateScene({ ...scene, plan: calmPlan });
+      vi.advanceTimersByTime(12_000);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(gpu.render).not.toHaveBeenCalled();
+
+      // SSE state change from still (idle -> done) wakes live briefly so chair/pose converge fully.
+      animate.mockClear();
+      controller.updateScene({ ...scene, plan: donePlan });
+      vi.advanceTimersByTime(1_500);
+      expect(animate.mock.calls.length).toBeGreaterThanOrEqual(5);
+      // After convergence and 9.5s calm, settles back to 0-FPS still.
+      vi.advanceTimersByTime(11_000);
+      gpu.render.mockClear();
+      vi.advanceTimersByTime(2_000);
+      expect(gpu.render).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("updates Office Bot poses on state transitions under reduced-motion and keeps bowing bots dirty without additive neck drift (P1-2)", async () => {
+    const head = new T.Object3D();
+    head.name = "Head";
+    const pivot = new T.Group();
+    pivot.add(head);
+    const markDirty = vi.fn();
+    const animate = vi.fn(() => {
+      // Real rig restores sampled Head quaternion every animate() call.
+      head.quaternion.identity();
+    });
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue({
+      pivot,
+      animate,
+      markDirty,
+      stride: 1,
+    });
+
+    const mkPlan = (state: "idle" | "needs_you" | "working" | "done") =>
+      plan(
+        {
+          people: [{ id: "a", name: "Ada", outfit: "codex" }],
+          home: "Studio",
+          rooms: [{ id: "r0", title: "Lab", state, members: ["a"] }],
+          signals: [
+            {
+              actor: "a",
+              room: "r0",
+              state,
+              task: "t1",
+              ...(state === "done"
+                ? { completedAt: "2027-01-02T00:00:05Z" }
+                : {}),
+            },
+          ],
+          snapshotAt:
+            state === "done" ? "2027-01-02T00:00:06Z" : "2027-01-02T00:00:01Z",
+        },
+        "auto",
+      );
+
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      // Under reduce: true, every state transition (idle -> needs_you -> working) must re-animate.
+      controller.updateScene({ ...scene, plan: mkPlan("idle"), reduce: true });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      vi.advanceTimersByTime(32);
+      expect(animate).toHaveBeenCalledWith(
+        "idle",
+        expect.any(Number),
+        expect.any(Number),
+        10,
+      );
+
+      animate.mockClear();
+      controller.updateScene({
+        ...scene,
+        plan: mkPlan("needs_you"),
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(animate).toHaveBeenCalledWith(
+        "needs_you",
+        expect.any(Number),
+        expect.any(Number),
+        10,
+      );
+
+      animate.mockClear();
+      controller.updateScene({
+        ...scene,
+        plan: mkPlan("working"),
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(animate).toHaveBeenCalledWith(
+        "working",
+        expect.any(Number),
+        expect.any(Number),
+        10,
+      );
+
+      // Normal motion completion bow: non-selected bot runs animate() every frame
+      // while bowing (no additive Head rotation accumulation) and marks skeleton dirty.
+      controller.updateScene({
+        ...scene,
+        plan: mkPlan("working"),
+        reduce: false,
+      });
+      vi.advanceTimersByTime(32);
+      animate.mockClear();
+      markDirty.mockClear();
+      controller.updateScene({ ...scene, plan: mkPlan("done"), reduce: false });
+      for (let f = 0; f < 5; f++) {
+        vi.advanceTimersByTime(16);
+      }
+      expect(animate.mock.calls.length).toBeGreaterThanOrEqual(4);
+      expect(markDirty).toHaveBeenCalled();
+      // Peak nod is 0.32 rad; without per-frame reset it would accumulate > 0.6 rad.
+      expect(Math.abs(head.rotation.x)).toBeLessThanOrEqual(0.35);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("refuses to park/reattach closed or context-lost stages and routes Crew loading to the newly attached host (P1-3)", async () => {
+    let resolveModel!: (value: ModelInstanceResult) => void;
+    vi.spyOn(Models.prototype, "instance").mockImplementation(
+      () =>
+        new Promise<ModelInstanceResult>((resolve) => {
+          resolveModel = resolve;
+        }),
+    );
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+
+    const loading1 = vi.fn();
+    const loading2 = vi.fn();
+    const host2 = document.createElement("div");
+    Object.defineProperties(host2, {
+      clientWidth: { configurable: true, value: 1120 },
+      clientHeight: { configurable: true, value: 800 },
+    });
+
+    const controller = new AgentTowerStageController(host, {
+      ...events,
+      loading: loading1,
+    });
+    try {
+      controller.updateScene({ ...scene, plan: office, reduce: true });
+      vi.advanceTimersByTime(32);
+      expect(controller.canPark()).toBe(true);
+      controller.park();
+
+      // Reattach to Mount #2: syncs progress immediately and routes future arrivals to loading2.
+      loading1.mockClear();
+      expect(controller.attach(host2, { ...events, loading: loading2 })).toBe(
+        true,
+      );
+      expect(loading2).toHaveBeenCalledWith({ loaded: 0, total: 1 });
+
+      resolveModel({ pivot: new T.Group(), animate: vi.fn(), stride: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(loading2).toHaveBeenCalledWith({ loaded: 1, total: 1 });
+      expect(loading1).not.toHaveBeenCalled();
+
+      // WebGL context loss makes canPark() false and attach() fail so helper recreates stage.
+      const canvas = host2.querySelector("canvas")!;
+      canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+      expect(controller.canPark()).toBe(false);
+
+      const poolPark = vi.fn();
+      const fakePool: StudioStageKeepalivePool = {
+        claim: <T>() => controller as unknown as T,
+        park: poolPark,
+        disposeIfOtherTenant: vi.fn(),
+        disposeAll: vi.fn(),
+      };
+      releaseTowerStage(fakePool, "t1", controller);
+      expect(poolPark).not.toHaveBeenCalled();
+      expect(gpu.release).toHaveBeenCalledTimes(1);
+
+      // Even if a closed controller were returned by claim(), mountOrClaimTowerStage builds a fresh one.
+      const fresh = mountOrClaimTowerStage(fakePool, "t1", host2, {
+        focus: vi.fn(),
+        select: vi.fn(),
+        pocket: vi.fn(),
+        loading: vi.fn(),
+        overflow: vi.fn(),
+        fail: vi.fn(),
+      });
+      expect(fresh).not.toBe(controller);
+      expect(fresh.canPark()).toBe(true);
+      fresh.dispose();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("initializes replacement floor scale.y from active focus floor on rebuildTheme to prevent upper-floor pop-in (P3-2)", () => {
+    const multiFloor = plan(
+      {
+        people: [
+          { id: "a", name: "Ada", outfit: "codex" },
+          { id: "b", name: "Bob", outfit: "codex" },
+          { id: "c", name: "Cal", outfit: "codex" },
+          { id: "d", name: "Dee", outfit: "codex" },
+        ],
+        home: "Studio",
+        rooms: [
+          { id: "r0", title: "Room A", state: "working", members: ["a"] },
+          { id: "r1", title: "Room B", state: "working", members: ["b"] },
+          { id: "r2", title: "Room C", state: "working", members: ["c"] },
+          { id: "r3", title: "Room D", state: "working", members: ["d"] },
+        ],
+        signals: [],
+      },
+      "tower",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({
+        ...scene,
+        plan: multiFloor,
+        focus: { floor: 1, room: null },
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+
+      // Switch theme while focused on floor 1: upper floors must immediately be scale.y = 0, visible = false.
+      controller.updateScene({
+        ...scene,
+        plan: multiFloor,
+        focus: { floor: 1, room: null },
+        theme: "midnight",
+        reduce: false,
+      });
+      vi.advanceTimersByTime(32);
+      const renderedScene = gpu.render.mock.calls.at(-1)?.[0] as T.Scene;
+      const hiddenUpperFloors: number[] = [];
+      renderedScene.traverse((obj) => {
+        if (obj.scale.y === 0 && !obj.visible) {
+          hiddenUpperFloors.push(obj.id);
+        }
+      });
+      expect(hiddenUpperFloors.length).toBeGreaterThan(0);
+    } finally {
+      controller.dispose();
+    }
   });
 });

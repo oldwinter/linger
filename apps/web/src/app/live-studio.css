@@ -436,7 +436,7 @@
 
 .live-studio-handoff-core[data-kind="recent_handoff"] {
   stroke-dasharray: 7 6;
-  animation: live-studio-handoff-dash 1.8s linear infinite;
+  animation: live-studio-handoff-dash 1.8s steps(13, end) infinite;
 }
 
 .live-studio-handoff-core[data-kind="protocol"] {
@@ -476,32 +476,42 @@
   fill: var(--studio-lane-protocol-active);
 }
 
+.live-studio-handoff-flight-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 21;
+  overflow: visible;
+  pointer-events: none;
+  contain: layout style;
+}
+
 .live-studio-handoff-tail {
-  fill: var(--studio-lane-live);
+  border-radius: 9999px;
+  background: var(--studio-lane-live);
 }
 
 .live-studio-paper-plane-motion {
-  offset-rotate: auto;
-  animation: live-studio-handoff-flight var(--handoff-flight-dur, 3.2s) linear
-    infinite;
-  animation-delay: var(--handoff-flight-delay, 0s);
-  will-change: offset-distance;
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
 }
 
+.live-studio-paper-plane-node {
+  display: flex;
+  width: 19px;
+  height: 14px;
+  align-items: center;
+  justify-content: center;
+}
+
+.live-studio-handoff-flight-layer[data-paused="true"]
+  .live-studio-paper-plane-motion,
 .live-studio-handoff-overlay[data-paused="true"]
   .live-studio-paper-plane-motion,
 .live-studio-handoff-overlay[data-paused="true"] .live-studio-handoff-core,
 .live-studio-handoff-overlay[data-paused="true"] .live-studio-ripple-ring {
   animation-play-state: paused;
-}
-
-@keyframes live-studio-handoff-flight {
-  from {
-    offset-distance: 0%;
-  }
-  to {
-    offset-distance: 100%;
-  }
 }
 
 .live-studio-paper-plane-wing {

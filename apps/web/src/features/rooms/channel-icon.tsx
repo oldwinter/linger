@@ -24,13 +24,18 @@ export function ChannelBrandIcon({
   size = 16,
   className = "",
 }: ChannelBrandIconProps) {
-  if (normalizeChannelProvider(channel)) {
-    return renderChannelBrandSvg({ channel, className, size });
+  const safeChannel = typeof channel === "string" ? channel.trim() : "";
+  if (normalizeChannelProvider(safeChannel)) {
+    return renderChannelBrandSvg({ channel: safeChannel, className, size });
   }
 
-  if (channel && !channel.startsWith("plugin.")) {
+  if (safeChannel && !safeChannel.startsWith("plugin.")) {
     return (
-      <ServerChannelIcon channel={channel} size={size} className={className} />
+      <ServerChannelIcon
+        channel={safeChannel}
+        size={size}
+        className={className}
+      />
     );
   }
   return <GenericChannelIcon size={size} className={className} />;
@@ -49,7 +54,9 @@ function ServerChannelIcon({
     retry: false,
     select: (data) =>
       sanitizeClientSvgDataUrl(
-        data.plugins?.find((p) => p.id === channel)?.icon_svg,
+        Array.isArray(data?.plugins)
+          ? data.plugins.find((p) => p?.id === channel)?.icon_svg
+          : undefined,
       ),
   });
   if (icon)

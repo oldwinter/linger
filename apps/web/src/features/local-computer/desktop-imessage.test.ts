@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  normalizeDesktopIMessageError,
-  normalizeDesktopIMessageStatus,
-} from "./desktop-imessage";
+import { normalizeDesktopIMessageStatus } from "./desktop-imessage";
+import { normalizeDesktopIMessageError } from "./desktop-imessage-hook";
 
 describe("normalizeDesktopIMessageStatus", () => {
   it("returns null for non-plain-object IPC payloads", () => {

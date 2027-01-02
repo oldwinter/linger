@@ -39,30 +39,81 @@ import { deskRefresh } from "./pocket/desk-refresh";
 const subscribe = (notify: () => void) => onlineManager.subscribe(notify);
 const connected = () => onlineManager.isOnline() && navigator.onLine !== false;
 
-function serializeRunningTasks(tasks: readonly TenantRunningTask[]): string {
-  if (!tasks.length) return "[]";
-  return JSON.stringify(
-    tasks.map((task) => ({
-      task_id: task.task_id,
-      status: task.status,
-      work_item_id: task.work_item_id,
-      origin_room_id: task.origin_room_id,
-      assignee_room_id: task.assignee_room_id,
-      assignee_agent_id: task.assignee_agent_id,
-      assignee_name: task.assignee_name,
-    })),
-  );
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
-function serializeFailedRooms(rooms: readonly TenantFailedRoomRun[]): string {
-  if (!rooms.length) return "[]";
-  return JSON.stringify(
-    rooms.map((room) => ({
-      room_id: room.room_id,
-      agent_actor_id: room.agent_actor_id,
-      agent_display_name: room.agent_display_name,
-    })),
-  );
+function sameStringRecord<T extends Record<string, string | undefined>>(
+  a: T,
+  b: T,
+): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i]!;
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function sameRunningTasks(
+  a: readonly TenantRunningTask[],
+  b: readonly TenantRunningTask[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.task_id !== y.task_id ||
+      x.status !== y.status ||
+      x.work_item_id !== y.work_item_id ||
+      x.origin_room_id !== y.origin_room_id ||
+      x.assignee_room_id !== y.assignee_room_id ||
+      x.assignee_agent_id !== y.assignee_agent_id ||
+      x.assignee_name !== y.assignee_name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameFailedRooms(
+  a: readonly TenantFailedRoomRun[],
+  b: readonly TenantFailedRoomRun[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.room_id !== y.room_id ||
+      x.agent_actor_id !== y.agent_actor_id ||
+      x.agent_display_name !== y.agent_display_name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function useStableValue<T>(value: T, isEqual: (a: T, b: T) => boolean): T {
+  const [stable, setStable] = useState(value);
+  if (!isEqual(stable, value)) {
+    setStable(value);
+    return value;
+  }
+  return stable;
 }
 
 function isStaleAtMount(
@@ -148,39 +199,14 @@ export function useTower(
     failedRoomIds,
   } = useRoomActivity(tenantId, visible);
 
-  // Stabilize volatile array/record inputs via primitive serialization keys
-  // so identical polling snapshots keep `building` referentially stable.
-  const runningRoomIdsJson = JSON.stringify(runningRoomIds);
-  const runningTasksJson = serializeRunningTasks(runningTasks);
-  const failedRoomsJson = serializeFailedRooms(failedRooms);
-  const failedRoomIdsJson = JSON.stringify(failedRoomIds);
-  const clothesJson = JSON.stringify(clothes);
-  const figuresJson = JSON.stringify(figures);
-
-  const stableRunningRoomIds = useMemo(
-    () => JSON.parse(runningRoomIdsJson) as string[],
-    [runningRoomIdsJson],
-  );
-  const stableRunningTasks = useMemo(
-    () => JSON.parse(runningTasksJson) as TenantRunningTask[],
-    [runningTasksJson],
-  );
-  const stableFailedRooms = useMemo(
-    () => JSON.parse(failedRoomsJson) as TenantFailedRoomRun[],
-    [failedRoomsJson],
-  );
-  const stableFailedRoomIds = useMemo(
-    () => JSON.parse(failedRoomIdsJson) as string[],
-    [failedRoomIdsJson],
-  );
-  const stableClothes = useMemo(
-    () => JSON.parse(clothesJson) as Clothes,
-    [clothesJson],
-  );
-  const stableFigures = useMemo(
-    () => JSON.parse(figuresJson) as FigureOverrides,
-    [figuresJson],
-  );
+  // Stabilize volatile array/record inputs via structural equality without
+  // JSON.stringify / JSON.parse churn on every render or SSE snapshot.
+  const stableRunningRoomIds = useStableValue(runningRoomIds, sameStringArray);
+  const stableRunningTasks = useStableValue(runningTasks, sameRunningTasks);
+  const stableFailedRooms = useStableValue(failedRooms, sameFailedRooms);
+  const stableFailedRoomIds = useStableValue(failedRoomIds, sameStringArray);
+  const stableClothes = useStableValue(clothes, sameStringRecord);
+  const stableFigures = useStableValue(figures, sameStringRecord);
 
   const homeTitle = t(m.studio);
   const fallbackTitle = t(m.assistant);

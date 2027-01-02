@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+// Pure status types, preload bridge reader, and payload normalizers for the
+// macOS desktop iMessage IPC bridge (`window.lingerDesktop.imessage`).
+// Kept free of React hooks so non-Settings room/sidebar modules never pull in
+// the Settings-only `useDesktopIMessage` hook (`./desktop-imessage-hook`).
 
-// The iMessage part of the desktop shell API (`window.lingerDesktop.imessage`),
-// present only in the macOS desktop app.
 export interface DesktopIMessageStatus {
   readonly enabled: boolean;
   readonly handles: readonly string[];
@@ -60,28 +61,14 @@ export type DesktopIMessageAction =
   | "retry_install"
   | "start_pairing";
 
-export interface DesktopIMessageApi {
+export interface DesktopIMessageBridgeApi {
   getStatus(): Promise<DesktopIMessageStatus>;
   onStatus(callback: (status: DesktopIMessageStatus) => void): () => void;
-  set(patch: DesktopIMessagePatch): Promise<DesktopIMessageSetResult>;
-  act(action: DesktopIMessageAction): Promise<DesktopIMessageStatus>;
 }
 
-function desktopIMessageApi(): DesktopIMessageApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate: unknown = (
-    window as { lingerDesktop?: { imessage?: unknown } }
-  ).lingerDesktop?.imessage;
-  if (
-    !isPlainRecord(candidate) ||
-    typeof candidate.getStatus !== "function" ||
-    typeof candidate.onStatus !== "function" ||
-    typeof candidate.set !== "function" ||
-    typeof candidate.act !== "function"
-  ) {
-    return undefined;
-  }
-  return candidate as unknown as DesktopIMessageApi;
+export interface DesktopIMessageApi extends DesktopIMessageBridgeApi {
+  set(patch: DesktopIMessagePatch): Promise<DesktopIMessageSetResult>;
+  act(action: DesktopIMessageAction): Promise<DesktopIMessageStatus>;
 }
 
 export interface DesktopIMessage {
@@ -135,24 +122,37 @@ const VALID_BRIDGES = new Set<DesktopIMessageStatus["bridge"]>([
   "error",
 ]);
 
-const VALID_ERRORS = new Set<DesktopIMessageError>([
-  "invalid_handle",
-  "too_many_handles",
-  "failed",
-]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(
+  value: unknown,
+): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function pickEnum<T extends string>(
+export function pickEnum<T extends string, F = T>(
   value: unknown,
   allowed: ReadonlySet<T>,
-  fallback: T,
-): T {
+  fallback: F,
+): T | F {
   return typeof value === "string" && allowed.has(value as T)
     ? (value as T)
     : fallback;
+}
+
+export function readDesktopIMessageBridge():
+  | DesktopIMessageBridgeApi
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate: unknown = (
+    window as { lingerDesktop?: { imessage?: unknown } }
+  ).lingerDesktop?.imessage;
+  if (
+    !isPlainRecord(candidate) ||
+    typeof candidate.getStatus !== "function" ||
+    typeof candidate.onStatus !== "function"
+  ) {
+    return undefined;
+  }
+  return candidate as unknown as DesktopIMessageBridgeApi;
 }
 
 function normalizePairing(
@@ -166,46 +166,37 @@ function normalizePairing(
     : { code: raw.code, expiresAt };
 }
 
-export function normalizeDesktopIMessageError(
-  raw: unknown,
-): DesktopIMessageError {
-  return pickEnum(raw, VALID_ERRORS, "failed");
-}
-
 // Normalizes untrusted preload IPC payloads into a valid status shape so
 // malformed fields from older or newer desktop shells never crash rendering.
 export function normalizeDesktopIMessageStatus(
   raw: unknown,
 ): DesktopIMessageStatus | null {
-  if (!isPlainRecord(raw)) return null;
-  if (raw.ok === false) return null;
-  if (typeof raw.enabled !== "boolean") return null;
-  const hasKnownRuntime =
-    typeof raw.runtime === "string" &&
-    VALID_RUNTIMES.has(raw.runtime as DesktopIMessageStatus["runtime"]);
-  const hasKnownBridge =
-    typeof raw.bridge === "string" &&
-    VALID_BRIDGES.has(raw.bridge as DesktopIMessageStatus["bridge"]);
-  if (!hasKnownRuntime && !hasKnownBridge) return null;
+  if (
+    !isPlainRecord(raw) ||
+    raw.ok === false ||
+    typeof raw.enabled !== "boolean"
+  )
+    return null;
+  const runtime = pickEnum(raw.runtime, VALID_RUNTIMES, undefined);
+  const bridge = pickEnum(raw.bridge, VALID_BRIDGES, undefined);
+  if (!runtime && !bridge) return null;
   const handles = Array.isArray(raw.handles)
     ? raw.handles.filter(
         (handle): handle is string => typeof handle === "string",
       )
     : [];
-  const runtimeError =
-    typeof raw.runtimeError === "string" &&
-    VALID_RUNTIME_ERRORS.has(
-      raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>,
-    )
-      ? (raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>)
-      : undefined;
+  const runtimeError = pickEnum(
+    raw.runtimeError,
+    VALID_RUNTIME_ERRORS,
+    undefined,
+  );
   const iMessageAccount =
     typeof raw.iMessageAccount === "string" ? raw.iMessageAccount : undefined;
   const pairing = normalizePairing(raw.pairing);
   return {
-    enabled: raw.enabled === true,
+    enabled: raw.enabled,
     handles,
-    runtime: pickEnum(raw.runtime, VALID_RUNTIMES, "missing"),
+    runtime: runtime ?? "missing",
     ...(runtimeError !== undefined ? { runtimeError } : {}),
     fullDisk: pickEnum(raw.fullDisk, VALID_FULL_DISK, "unknown"),
     messagesAutomation: pickEnum(
@@ -221,151 +212,6 @@ export function normalizeDesktopIMessageStatus(
     ...(iMessageAccount !== undefined ? { iMessageAccount } : {}),
     ready: raw.ready === true,
     ...(pairing !== undefined ? { pairing } : {}),
-    bridge: pickEnum(raw.bridge, VALID_BRIDGES, "stopped"),
+    bridge: bridge ?? "stopped",
   };
-}
-
-// iMessage on this Mac, or undefined in a browser and off macOS. The main
-// process checks again on every status read, so the status refreshes on
-// mount and whenever the window regains focus (after System Settings).
-export function useDesktopIMessage(): DesktopIMessage | undefined {
-  const [api] = useState(desktopIMessageApi);
-  const [status, setStatus] = useState<DesktopIMessageStatus>();
-  const [error, setError] = useState<DesktopIMessageError>();
-  const [pending, setPending] = useState(false);
-  const mountedRef = useRef(true);
-  const setInFlightRef = useRef(false);
-  const inFlightActions = useRef(
-    new Map<DesktopIMessageAction, Promise<void>>(),
-  );
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      setInFlightRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!api) return;
-    let active = true;
-    const applyStatus = (next: unknown): void => {
-      const normalized = normalizeDesktopIMessageStatus(next);
-      if (active && normalized) setStatus(normalized);
-    };
-    const refresh = (): void => {
-      try {
-        void Promise.resolve(api.getStatus())
-          .then(applyStatus)
-          .catch(() => undefined);
-      } catch {
-        // Fail closed when the preload bridge throws synchronously.
-      }
-    };
-    refresh();
-    let off: unknown;
-    try {
-      off = api.onStatus(applyStatus);
-    } catch {
-      off = undefined;
-    }
-    window.addEventListener("focus", refresh);
-    return () => {
-      active = false;
-      window.removeEventListener("focus", refresh);
-      if (typeof off === "function") {
-        try {
-          off();
-        } catch {
-          // Ignore disposer errors during unmount.
-        }
-      }
-    };
-  }, [api]);
-
-  const clearError = useCallback(() => {
-    if (mountedRef.current) setError(undefined);
-  }, []);
-
-  const set = useCallback(
-    async (patch: DesktopIMessagePatch): Promise<boolean> => {
-      if (!api || setInFlightRef.current) return false;
-      setInFlightRef.current = true;
-      if (mountedRef.current) {
-        setPending(true);
-        setError(undefined);
-      }
-      try {
-        const result: unknown = await Promise.resolve(api.set(patch));
-        if (!isPlainRecord(result) || result.ok !== true) {
-          const rawCode = isPlainRecord(result) ? result.code : undefined;
-          if (mountedRef.current) {
-            setError(normalizeDesktopIMessageError(rawCode));
-          }
-          return false;
-        }
-        const normalized = normalizeDesktopIMessageStatus(result.status);
-        if (!normalized) {
-          if (mountedRef.current) setError("failed");
-          return false;
-        }
-        if (mountedRef.current) setStatus(normalized);
-        return true;
-      } catch {
-        if (mountedRef.current) setError("failed");
-        return false;
-      } finally {
-        setInFlightRef.current = false;
-        if (mountedRef.current) {
-          setPending(false);
-        }
-      }
-    },
-    [api],
-  );
-
-  const act = useCallback(
-    (action: DesktopIMessageAction): Promise<void> => {
-      if (!api) return Promise.resolve();
-      const existing = inFlightActions.current.get(action);
-      if (existing) return existing;
-      if (mountedRef.current) setError(undefined);
-      let call: Promise<unknown>;
-      try {
-        call = Promise.resolve(api.act(action));
-      } catch {
-        if (mountedRef.current) setError("failed");
-        return Promise.resolve();
-      }
-      const promise = call
-        .then((next: unknown) => {
-          if (!mountedRef.current) return;
-          if (isPlainRecord(next) && next.ok === false) {
-            setError(normalizeDesktopIMessageError(next.code));
-            return;
-          }
-          const normalized = normalizeDesktopIMessageStatus(next);
-          if (!normalized) {
-            setError("failed");
-            return;
-          }
-          setStatus(normalized);
-        })
-        .catch(() => {
-          if (mountedRef.current) setError("failed");
-        })
-        .finally(() => {
-          inFlightActions.current.delete(action);
-        });
-      inFlightActions.current.set(action, promise);
-      return promise;
-    },
-    [api],
-  );
-
-  return useMemo(
-    () => (api ? { status, error, pending, set, act, clearError } : undefined),
-    [api, status, error, pending, set, act, clearError],
-  );
 }
