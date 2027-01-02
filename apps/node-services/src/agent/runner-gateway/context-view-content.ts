@@ -6,6 +6,15 @@ import path from "node:path";
 import { mediaTypeForExtension } from "@linger/document-files/media-type";
 import { sha256Hex } from "@linger/service-kit/node";
 
+import {
+  isCanonicalPathStrictlyInsideRoot,
+  pinConfinedChildDir,
+  pinParentDir,
+  resolveConfinedFileUnderRoot,
+  verifyLinuxFdConfinement,
+  verifyParentConfinement,
+  type PinnedParentDir,
+} from "../../confined-file-io.js";
 import type { StaticPrefixBundle } from "../prompt/static-prefixes.js";
 import type { RuntimeViewPlan } from "../executor/workspace.js";
 import type { ContextViewByteSummary } from "./estimated-context-breakdown.js";
@@ -20,6 +29,12 @@ const RUNTIME_WORKSPACE = "/workspace";
 const MAX_FILE_COUNT = 10_000;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const MAX_WALK_DEPTH = 64;
+const READ_CHUNK_BYTES = 64 * 1024;
+const OPEN_SOURCE_READ_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0);
 const SOURCE_DIGEST_CACHE_LIMIT = 200_000;
 // Match USER_MEMORY_FULL_INLINE_MAX_BYTES and AGENT_MEMORY_NOTE_MAX_BYTES so
 // pre-send estimates reflect only prompt-injected memory baselines, never
@@ -107,6 +122,7 @@ export interface ContextViewContent {
 
 interface DirectoryPublishedFile {
   readonly sourcePath: string;
+  readonly confinedRoot: PinnedParentDir;
   readonly sizeBytes: number;
 }
 
@@ -194,11 +210,35 @@ export function createContextViewContent(options: {
   const digestFile = async (
     sourcePath: string,
     relativePath: string,
+    confinedRoot: PinnedParentDir,
   ): Promise<SourceDigest> => {
-    const before = await lstat(sourcePath, { bigint: true });
-    if (!before.isFile() || before.size > BigInt(MAX_FILE_BYTES))
+    const { resolvedPath, parentDir, pinnedParent } =
+      await resolveConfinedFileUnderRoot(
+        sourcePath,
+        confinedRoot,
+        `Context View file (${relativePath})`,
+      );
+    const before = await lstat(resolvedPath, { bigint: true });
+    if (
+      before.isSymbolicLink() ||
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.size > BigInt(MAX_FILE_BYTES)
+    )
       throw new Error(`Context View file is invalid: ${relativePath}`);
-    const cached = digests.get(sourcePath);
+    await verifyParentConfinement(
+      parentDir,
+      pinnedParent,
+      "Context View source",
+    );
+    if (pinnedParent !== confinedRoot) {
+      await verifyParentConfinement(
+        confinedRoot.parentDir,
+        confinedRoot,
+        "Context View source",
+      );
+    }
+    const cached = digests.get(resolvedPath);
     if (
       cached &&
       sameSource(cached, before) &&
@@ -206,7 +246,7 @@ export function createContextViewContent(options: {
         RACY_SOURCE_WINDOW_NS
     )
       return cached;
-    const content = await readStable(sourcePath, relativePath);
+    const content = await readStable(resolvedPath, relativePath, confinedRoot);
     const digest: SourceDigest = {
       dev: before.dev,
       ino: before.ino,
@@ -218,7 +258,7 @@ export function createContextViewContent(options: {
     };
     if (sameSource(digest, content.stats)) {
       if (digests.size >= SOURCE_DIGEST_CACHE_LIMIT) digests.clear();
-      digests.set(sourcePath, digest);
+      digests.set(resolvedPath, digest);
     }
     return digest;
   };
@@ -249,17 +289,25 @@ export function createContextViewContent(options: {
           ? Object.entries(mapping.inlineFiles)
               .filter(([relativePath]) => !isNestedTarget(relativePath, nested))
               .map(([relativePath, text]) => ({ relativePath, text }))
-          : walkDirectory({
-              root: await realDirectory(mapping.sourcePath),
-              relativeRoot: "",
-              skip: nested,
-              fileLinkRoots: mapping.fileLinkRootPaths
+          : await (async () => {
+              const pinnedRoot = await realDirectory(mapping.sourcePath);
+              const pinnedLinkRoots = mapping.fileLinkRootPaths
                 ? await Promise.all(
-                    mapping.fileLinkRootPaths.map((root) => realpath(root)),
+                    mapping.fileLinkRootPaths.map((root) =>
+                      pinParentDir(root, "Context View file link root"),
+                    ),
                   )
-                : undefined,
-              signal: input.signal,
-            });
+                : undefined;
+              return walkDirectory({
+                root: pinnedRoot,
+                currentDir: pinnedRoot,
+                relativeRoot: "",
+                skip: nested,
+                ...(pinnedLinkRoots ? { fileLinkRoots: pinnedLinkRoots } : {}),
+                signal: input.signal,
+                depth: 0,
+              });
+            })();
         for await (const source of sources) {
           input.signal.throwIfAborted();
           const inline = "text" in source;
@@ -269,7 +317,11 @@ export function createContextViewContent(options: {
                 size: Buffer.byteLength(source.text),
                 executable: false,
               }
-            : await digestFile(source.sourcePath, source.relativePath);
+            : await digestFile(
+                source.sourcePath,
+                source.relativePath,
+                source.confinedRoot,
+              );
           const sizeBytes = Number(digest.size);
           if (sizeBytes > MAX_FILE_BYTES)
             throw new Error(
@@ -296,7 +348,11 @@ export function createContextViewContent(options: {
               digest.sha256,
               inline
                 ? { text: source.text, sizeBytes }
-                : { sourcePath: source.sourcePath, sizeBytes },
+                : {
+                    sourcePath: source.sourcePath,
+                    confinedRoot: source.confinedRoot,
+                    sizeBytes,
+                  },
             );
           }
           mappingFiles.push({
@@ -460,7 +516,7 @@ export function createContextViewContent(options: {
         bytes =
           "text" in file
             ? Buffer.from(file.text)
-            : (await readStable(file.sourcePath, id)).bytes;
+            : (await readStable(file.sourcePath, id, file.confinedRoot)).bytes;
       } catch {
         return changed();
       }
@@ -480,6 +536,7 @@ export function createContextViewContent(options: {
 interface SourceFile {
   readonly relativePath: string;
   readonly sourcePath: string;
+  readonly confinedRoot: PinnedParentDir;
 }
 
 function isNestedTarget(
@@ -493,16 +550,32 @@ function isNestedTarget(
 }
 
 async function* walkDirectory(options: {
-  readonly root: string;
+  readonly root: PinnedParentDir;
+  readonly currentDir: PinnedParentDir;
   readonly relativeRoot: string;
   readonly skip: readonly string[];
-  readonly fileLinkRoots?: readonly string[];
+  readonly fileLinkRoots?: readonly PinnedParentDir[];
   readonly signal: AbortSignal;
+  readonly depth: number;
 }): AsyncGenerator<SourceFile> {
-  const directory = options.relativeRoot
-    ? path.join(options.root, ...options.relativeRoot.split("/"))
-    : options.root;
-  const entries = await readdir(directory, { withFileTypes: true });
+  if (options.depth > MAX_WALK_DEPTH) {
+    throw new TypeError("Context View source nesting exceeds maximum depth");
+  }
+  await verifyParentConfinement(
+    options.currentDir.parentDir,
+    options.currentDir,
+    "Context View source",
+  );
+  if (options.currentDir !== options.root) {
+    await verifyParentConfinement(
+      options.root.parentDir,
+      options.root,
+      "Context View source",
+    );
+  }
+  const entries = await readdir(options.currentDir.canonicalPath, {
+    withFileTypes: true,
+  });
   entries.sort((left, right) => (left.name < right.name ? -1 : 1));
   for (const entry of entries) {
     options.signal.throwIfAborted();
@@ -510,67 +583,205 @@ async function* walkDirectory(options: {
       ? `${options.relativeRoot}/${entry.name}`
       : entry.name;
     if (isNestedTarget(relativePath, options.skip)) continue;
-    const absolutePath = path.join(directory, entry.name);
+    const absolutePath = path.join(
+      options.currentDir.canonicalPath,
+      entry.name,
+    );
     let sourcePath = absolutePath;
-    let metadata = await lstat(absolutePath);
-    if (metadata.isSymbolicLink()) {
+    let confinedRoot = options.root;
+    let metadata = await lstat(absolutePath, { bigint: true });
+    if (entry.isSymbolicLink() || metadata.isSymbolicLink()) {
       if (!options.fileLinkRoots)
         throw new TypeError(
           `Context View source contains a symlink: ${relativePath}`,
         );
       sourcePath = await realpath(absolutePath);
-      metadata = await lstat(sourcePath);
-      if (
-        !options.fileLinkRoots.some((root) => isWithin(root, sourcePath)) ||
-        !metadata.isFile()
-      )
+      const matchedRoot = options.fileLinkRoots.find((linkRoot) =>
+        isCanonicalPathStrictlyInsideRoot(linkRoot.canonicalPath, sourcePath),
+      );
+      if (!matchedRoot) {
         throw new TypeError(
           `Context View source contains an invalid file link: ${relativePath}`,
         );
-    }
-    if (metadata.isDirectory()) {
-      yield* walkDirectory({ ...options, relativeRoot: relativePath });
+      }
+      await resolveConfinedFileUnderRoot(
+        sourcePath,
+        matchedRoot,
+        "Context View file link",
+      );
+      metadata = await lstat(sourcePath, { bigint: true });
+      if (
+        metadata.isSymbolicLink() ||
+        !metadata.isFile() ||
+        metadata.nlink !== 1n
+      ) {
+        throw new TypeError(
+          `Context View source contains an invalid file link: ${relativePath}`,
+        );
+      }
+      confinedRoot = matchedRoot;
+    } else if (metadata.isDirectory()) {
+      const pinnedChild = await pinConfinedChildDir(
+        options.currentDir,
+        entry.name,
+        "Context View source",
+      );
+      if (
+        !pinnedChild ||
+        pinnedChild.dev !== metadata.dev ||
+        pinnedChild.ino !== metadata.ino ||
+        !isCanonicalPathStrictlyInsideRoot(
+          options.root.canonicalPath,
+          pinnedChild.canonicalPath,
+        )
+      ) {
+        throw new TypeError(
+          `Context View source escaped confined directory: ${relativePath}`,
+        );
+      }
+      yield* walkDirectory({
+        ...options,
+        currentDir: pinnedChild,
+        relativeRoot: relativePath,
+        depth: options.depth + 1,
+      });
       continue;
-    }
-    if (!metadata.isFile())
+    } else if (!metadata.isFile()) {
       throw new TypeError(
         `Context View source contains a non-file: ${relativePath}`,
       );
-    yield { relativePath, sourcePath };
+    } else if (metadata.nlink !== 1n) {
+      throw new TypeError(
+        `Context View source contains a hard-linked file: ${relativePath}`,
+      );
+    }
+    yield { relativePath, sourcePath, confinedRoot };
   }
 }
 
 async function readStable(
   sourcePath: string,
   label: string,
+  confinedRoot: PinnedParentDir,
 ): Promise<{ readonly bytes: Buffer; readonly stats: BigIntStats }> {
-  const handle = await open(
-    sourcePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW,
+  const { resolvedPath, parentDir, baseName, pinnedParent } =
+    await resolveConfinedFileUnderRoot(
+      sourcePath,
+      confinedRoot,
+      `Context View file (${label})`,
+    );
+  const expectedCanonicalFilePath = path.join(
+    pinnedParent.canonicalPath,
+    baseName,
   );
+  if (
+    !isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      expectedCanonicalFilePath,
+    )
+  ) {
+    throw new Error(`Context View file escaped confined root: ${label}`);
+  }
+
+  const preStat = await lstat(resolvedPath, { bigint: true });
+  if (
+    preStat.isSymbolicLink() ||
+    !preStat.isFile() ||
+    preStat.nlink !== 1n ||
+    preStat.size > BigInt(MAX_FILE_BYTES)
+  ) {
+    throw new Error(`Context View file is invalid: ${label}`);
+  }
+
+  const handle = await open(resolvedPath, OPEN_SOURCE_READ_FLAGS);
   try {
     const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || before.size > BigInt(MAX_FILE_BYTES))
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.size > BigInt(MAX_FILE_BYTES) ||
+      before.dev !== preStat.dev ||
+      before.ino !== preStat.ino
+    ) {
       throw new Error(`Context View file is invalid: ${label}`);
-    const bytes = await handle.readFile();
+    }
+
+    await verifyLinuxFdConfinement(handle.fd, expectedCanonicalFilePath, {
+      mode: "read",
+      label: `Context View file (${label})`,
+    });
+    await verifyParentConfinement(
+      parentDir,
+      pinnedParent,
+      "Context View source",
+    );
+    if (pinnedParent !== confinedRoot) {
+      await verifyParentConfinement(
+        confinedRoot.parentDir,
+        confinedRoot,
+        "Context View source",
+      );
+    }
+
+    const readLimit = MAX_FILE_BYTES + 1;
+    const chunkSize = Math.min(readLimit, READ_CHUNK_BYTES);
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    while (totalRead < readLimit) {
+      const toRead = Math.min(chunkSize, readLimit - totalRead);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, totalRead);
+      if (bytesRead === 0) {
+        break;
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+      totalRead += bytesRead;
+      if (totalRead > MAX_FILE_BYTES) {
+        throw new Error(`Context View file exceeds maximum size: ${label}`);
+      }
+    }
+    const bytes = Buffer.concat(chunks, totalRead);
+
     const after = await handle.stat({ bigint: true });
     if (
+      !after.isFile() ||
+      after.nlink !== 1n ||
       !sameSourceStats(before, after) ||
       BigInt(bytes.byteLength) !== after.size
-    )
+    ) {
       throw new Error(`Context View source changed while reading: ${label}`);
+    }
+
+    const postStat = await lstat(resolvedPath, { bigint: true });
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isFile() ||
+      postStat.nlink !== 1n ||
+      postStat.dev !== after.dev ||
+      postStat.ino !== after.ino
+    ) {
+      throw new Error(`Context View source changed after reading: ${label}`);
+    }
+    await verifyParentConfinement(
+      parentDir,
+      pinnedParent,
+      "Context View source",
+    );
+    if (pinnedParent !== confinedRoot) {
+      await verifyParentConfinement(
+        confinedRoot.parentDir,
+        confinedRoot,
+        "Context View source",
+      );
+    }
     return { bytes, stats: after };
   } finally {
-    await handle.close();
+    await handle.close().catch(() => undefined);
   }
 }
 
-async function realDirectory(sourcePath: string): Promise<string> {
-  const root = await realpath(sourcePath);
-  const metadata = await lstat(root);
-  if (!metadata.isDirectory())
-    throw new TypeError("Context View source must resolve to a real directory");
-  return root;
+async function realDirectory(sourcePath: string): Promise<PinnedParentDir> {
+  return pinParentDir(sourcePath, "Context View source");
 }
 
 function promptInjectedMemoryFileBytes(
@@ -615,6 +826,7 @@ function sameSourceStats(left: BigIntStats, right: BigIntStats): boolean {
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&
+    left.nlink === right.nlink &&
     left.size === right.size &&
     left.mtimeNs === right.mtimeNs
   );
@@ -622,14 +834,6 @@ function sameSourceStats(left: BigIntStats, right: BigIntStats): boolean {
 
 function latestChangeNs(stats: BigIntStats): bigint {
   return stats.mtimeNs > stats.ctimeNs ? stats.mtimeNs : stats.ctimeNs;
-}
-
-function isWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
 }
 
 function notFound(): Response {

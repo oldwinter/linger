@@ -1,9 +1,19 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, readFile, readdir } from "node:fs/promises";
-import { posix, resolve } from "node:path";
+import { lstat, readdir } from "node:fs/promises";
+import { join, posix, resolve } from "node:path";
+
+import { sha256Hex } from "@linger/service-kit/node";
+
+import {
+  ensureConfinedParentDir,
+  isCanonicalPathStrictlyInsideRoot,
+  pinConfinedChildDir,
+  readConfinedRegularFileBuffer,
+  verifyParentConfinement,
+  type PinnedParentDir,
+} from "../../confined-file-io.js";
 
 export const MAX_WIKI_PAGE_BYTES = 16 * 1024 * 1024;
+const MAX_WIKI_TREE_DEPTH = 64;
 
 export function isWikiPageKey(value: string): boolean {
   return (
@@ -37,7 +47,8 @@ interface TreeEntry {
 export async function scanGeneratedWiki(
   directory: string,
 ): Promise<{ files: GeneratedWorkspaceFile[]; pageCount: number }> {
-  const entries = [...(await scanTree(directory)).values()];
+  const { pinnedRoot, entries: treeEntries } = await scanTree(directory);
+  const entries = [...treeEntries.values()];
   if (!entries.some((entry) => entry.relativePath === "index.md")) {
     throw new Error("Wiki candidate is missing index.md");
   }
@@ -58,13 +69,27 @@ export async function scanGeneratedWiki(
     }
   }
   const files = await Promise.all(
-    publishedEntries.map(async (entry) => ({
-      content: await readFile(
-        resolveWorkspacePath(directory, entry.relativePath),
-      ),
-      mediaType: "text/markdown" as const,
-      relativePath: entry.relativePath,
-    })),
+    publishedEntries.map(async (entry) => {
+      const read = await readConfinedRegularFileBuffer(
+        resolveWorkspacePath(pinnedRoot.canonicalPath, entry.relativePath),
+        {
+          maxBytes: MAX_WIKI_PAGE_BYTES,
+          allowEmpty: false,
+          label: `Wiki page (${entry.relativePath})`,
+          confinedRoot: pinnedRoot,
+        },
+      );
+      if (sha256Hex(read.content) !== entry.sha256) {
+        throw new Error(
+          `Wiki page changed concurrently during scan: ${entry.relativePath}`,
+        );
+      }
+      return {
+        content: new Uint8Array(read.content),
+        mediaType: "text/markdown" as const,
+        relativePath: entry.relativePath,
+      };
+    }),
   );
   return { files, pageCount: publishedEntries.length };
 }
@@ -72,23 +97,50 @@ export async function scanGeneratedWiki(
 export async function checkpointTree(
   directory: string,
 ): Promise<Map<string, string>> {
+  const { entries } = await scanTree(directory);
   return new Map(
-    [...(await scanTree(directory)).values()].map(
-      ({ relativePath, sha256 }) => [relativePath, sha256],
-    ),
+    [...entries.values()].map(({ relativePath, sha256 }) => [
+      relativePath,
+      sha256,
+    ]),
   );
 }
 
-async function scanTree(root: string): Promise<Map<string, TreeEntry>> {
+async function scanTree(root: string): Promise<{
+  readonly pinnedRoot: PinnedParentDir;
+  readonly entries: Map<string, TreeEntry>;
+}> {
   const files = new Map<string, TreeEntry>();
   const collisionKeys = new Set<string>();
-  await mkdir(root, { recursive: true });
+  const pinnedRoot = await ensureConfinedParentDir(
+    root,
+    "Wiki workspace",
+    0o700,
+  );
 
-  const visit = async (relativeDirectory: string): Promise<void> => {
-    const directory = relativeDirectory
-      ? resolveWorkspacePath(root, relativeDirectory)
-      : root;
-    const entries = await readdir(directory, { withFileTypes: true });
+  const visit = async (
+    pinnedDir: PinnedParentDir,
+    relativeDirectory: string,
+    depth: number,
+  ): Promise<void> => {
+    if (depth > MAX_WIKI_TREE_DEPTH) {
+      throw new Error("Wiki workspace directory nesting exceeds maximum depth");
+    }
+    await verifyParentConfinement(
+      pinnedDir.parentDir,
+      pinnedDir,
+      "Wiki workspace",
+    );
+    if (pinnedDir !== pinnedRoot) {
+      await verifyParentConfinement(
+        pinnedRoot.parentDir,
+        pinnedRoot,
+        "Wiki workspace",
+      );
+    }
+    const entries = await readdir(pinnedDir.canonicalPath, {
+      withFileTypes: true,
+    });
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
       const relativePath = normalizeRelativePath(
@@ -99,18 +151,48 @@ async function scanTree(root: string): Promise<Map<string, TreeEntry>> {
         throw new Error(`Workspace path collision: ${relativePath}`);
       }
       collisionKeys.add(collisionKey);
-      const absolutePath = resolveWorkspacePath(root, relativePath);
-      const metadata = await lstat(absolutePath);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Workspace contains a symlink: ${relativePath}`);
+      }
+      const absolutePath = join(pinnedDir.canonicalPath, entry.name);
+      const metadata = await lstat(absolutePath, { bigint: true });
       if (metadata.isSymbolicLink()) {
         throw new Error(`Workspace contains a symlink: ${relativePath}`);
       }
       if (metadata.isDirectory()) {
-        await visit(relativePath);
+        const pinnedChild = await pinConfinedChildDir(
+          pinnedDir,
+          entry.name,
+          "Wiki workspace",
+        );
+        if (
+          !pinnedChild ||
+          pinnedChild.dev !== metadata.dev ||
+          pinnedChild.ino !== metadata.ino ||
+          !isCanonicalPathStrictlyInsideRoot(
+            pinnedRoot.canonicalPath,
+            pinnedChild.canonicalPath,
+          )
+        ) {
+          throw new Error(
+            `Workspace directory escaped confined root: ${relativePath}`,
+          );
+        }
+        await visit(pinnedChild, relativePath, depth + 1);
       } else if (metadata.isFile()) {
+        if (metadata.nlink !== 1n) {
+          throw new Error(
+            `Workspace contains a hard-linked file: ${relativePath}`,
+          );
+        }
+        if (metadata.size > BigInt(MAX_WIKI_PAGE_BYTES)) {
+          throw new Error(`Invalid Wiki page size: ${relativePath}`);
+        }
+        const hashed = await hashFile(absolutePath, pinnedRoot, relativePath);
         files.set(relativePath, {
           relativePath,
-          sha256: await hashFile(absolutePath),
-          sizeBytes: metadata.size,
+          sha256: hashed.sha256,
+          sizeBytes: hashed.sizeBytes,
         });
       } else {
         throw new Error(`Workspace contains a special file: ${relativePath}`);
@@ -118,8 +200,8 @@ async function scanTree(root: string): Promise<Map<string, TreeEntry>> {
     }
   };
 
-  await visit("");
-  return files;
+  await visit(pinnedRoot, "", 0);
+  return { pinnedRoot, entries: files };
 }
 
 function resolveWorkspacePath(root: string, relativePath: string): string {
@@ -142,8 +224,18 @@ function normalizeRelativePath(value: string): string {
   return value;
 }
 
-async function hashFile(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
-  return hash.digest("hex");
+async function hashFile(
+  filePath: string,
+  pinnedRoot: PinnedParentDir,
+  relativePath: string,
+): Promise<{ readonly sha256: string; readonly sizeBytes: number }> {
+  const result = await readConfinedRegularFileBuffer(filePath, {
+    maxBytes: MAX_WIKI_PAGE_BYTES,
+    label: `Wiki workspace file (${relativePath})`,
+    confinedRoot: pinnedRoot,
+  });
+  return {
+    sha256: sha256Hex(result.content),
+    sizeBytes: result.content.byteLength,
+  };
 }

@@ -1,39 +1,32 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 
 import { randomUUID } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-  type BigIntStats,
-  type Dirent,
-} from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
+import { lstatSync, readdirSync, type Dirent } from "node:fs";
+import { readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { sha256Hex } from "@linger/service-kit/node";
 
+import type { PinnedParentDir } from "../../../confined-file-io.js";
 import { redactSensitiveText } from "../../../sensitive-text.js";
+import {
+  formatBigIntStatSignature,
+  hasConfinedRegularFileSync,
+  isSafeSoulGrowthFilename,
+  pinConfinedChildDirSync,
+  quarantineCorruptRegistrySync,
+  readConfinedTenantTextIfExists,
+  readConfinedTenantTextIfExistsSync,
+  resolveExistingTenantDirSync,
+  resolveExistingTenantsDir,
+  resolveExistingTenantsDirSync,
+  SoulGrowthSymlinkError,
+  statRegularFileSignatureSync,
+  TENANTS_DIRNAME,
+  writeConfinedTenantFileAtomic,
+  writeConfinedTenantFileAtomicSync,
+  writeConfinedTenantFileWithPreRenameCheck,
+} from "./store-fs.js";
 import {
   applyTraitUpdate,
   assertValidSoulGrowthAgentId,
@@ -52,6 +45,8 @@ import {
   type ParsedTraitsDocument,
 } from "./traits-md.js";
 
+export { SoulGrowthSymlinkError } from "./store-fs.js";
+
 export const DEFAULT_SOUL_GROWTH_ENABLED = true;
 export const DEFAULT_SOUL_GROWTH_EVERY_DAYS = 3;
 export const MIN_SOUL_GROWTH_EVERY_DAYS = 1;
@@ -61,30 +56,16 @@ export const MAX_DIRECT_MESSAGE_CHARS = 500;
 export const MAX_CONVERSATION_TOTAL_CHARS = 24_000;
 export const MAX_PERSISTED_AGENT_INSTRUCTIONS_RUNES = 50_000;
 
-const TENANTS_DIRNAME = "tenants";
 const REGISTRY_FILENAME = "registry.json";
 const MAX_RENAME_RACE_RETRIES = 3;
 const OWNERSHIP_CACHE_TTL_MS = 5_000;
 const MAX_OWNERSHIP_SCAN_TENANTS = 256;
 const EMPTY_OWNED_AGENTS: ReadonlySet<string> = new Set();
-const NOFOLLOW_FLAG =
-  typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 
 interface CachedTenantOwnership {
   readonly cachedAtMs: number;
   readonly signature: string;
   readonly ownedAgents: ReadonlySet<string>;
-}
-
-function formatBigIntStatSignature(stat: BigIntStats): string {
-  return `${stat.dev}:${stat.ino}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-}
-
-export class SoulGrowthSymlinkError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SoulGrowthSymlinkError";
-  }
 }
 
 export type SoulGrowthOutcome =
@@ -450,40 +431,17 @@ function parseMessagesFile(rawText: string): SoulGrowthDirectMessage[] {
   return items.slice(-MAX_STORED_DIRECT_MESSAGES);
 }
 
-function isSafeFilename(filename: string): boolean {
-  return !(
-    !filename ||
-    filename.includes("..") ||
-    filename.includes("/") ||
-    filename.includes("\\") ||
-    filename.includes("\0")
-  );
-}
-
-function assertSafeFilename(filename: string): void {
-  if (!isSafeFilename(filename)) {
-    throw new RangeError("Soul-growth filename escaped tenant directory");
-  }
-}
-
-function isEnoent(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
-}
-
-function isSymlinkOpenError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ELOOP" || code === "EMLINK";
-}
-
 /**
  * Local independent tenant-scoped sidecar store:
  * `<rootDir>/tenants/<tenantId>/state.json`,
  * `<rootDir>/tenants/<tenantId>/<agentId>.md`, and
  * `<rootDir>/tenants/<tenantId>/<agentId>.messages.json`.
  *
- * Enforces `0o700` directory mode, `0o600` file mode, atomic temp-file renames,
- * segment-by-segment `lstat` + `O_NOFOLLOW` symlink rejection (both async and
- * synchronous), pre-rename race verification, and serialized mutations.
+ * Enforces `0o700` directory mode, `0o600` file mode via descriptor `fchmod`,
+ * atomic temp-file renames, full ancestor symlink rejection above `rootDir`,
+ * `O_NOFOLLOW | O_NONBLOCK` reads/writes, `nlink === 1n` single-link checks,
+ * Linux `/proc/self/fd` dentry verification, bounded file sizes, pre-rename
+ * race verification, and serialized mutations.
  */
 export class SoulGrowthStore {
   readonly #rootDir: string;
@@ -501,32 +459,6 @@ export class SoulGrowthStore {
 
   #invalidateOwnershipCache(): void {
     this.#ownershipCache.clear();
-  }
-
-  #findExactDirEntrySync(
-    parentDir: string,
-    expectedName: string,
-  ): Dirent | undefined {
-    const entries = readdirSync(parentDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name === expectedName) {
-        return entry;
-      }
-    }
-    return undefined;
-  }
-
-  async #findExactDirEntry(
-    parentDir: string,
-    expectedName: string,
-  ): Promise<Dirent | undefined> {
-    const entries = await readdir(parentDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name === expectedName) {
-        return entry;
-      }
-    }
-    return undefined;
   }
 
   get rootDir(): string {
@@ -547,513 +479,44 @@ export class SoulGrowthStore {
     return run;
   }
 
-  async #assertNonSymlinkDir(dirPath: string): Promise<void> {
-    const info = await lstat(dirPath);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to traverse symlink or non-directory in soul-growth dir",
-      );
-    }
-  }
-
-  #assertNonSymlinkDirSync(dirPath: string): void {
-    const info = lstatSync(dirPath);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to traverse symlink or non-directory in soul-growth dir",
-      );
-    }
-  }
-
-  async #ensureSafeDir(dirPath: string): Promise<void> {
-    try {
-      await this.#assertNonSymlinkDir(dirPath);
-    } catch (error) {
-      if (!isEnoent(error)) throw error;
-      await mkdir(dirPath, { recursive: true, mode: 0o700 });
-      await this.#assertNonSymlinkDir(dirPath);
-    }
-    await chmod(dirPath, 0o700).catch(() => undefined);
-  }
-
-  #ensureSafeDirSync(dirPath: string): void {
-    try {
-      this.#assertNonSymlinkDirSync(dirPath);
-    } catch (error) {
-      if (!isEnoent(error)) throw error;
-      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-      this.#assertNonSymlinkDirSync(dirPath);
-    }
-    try {
-      chmodSync(dirPath, 0o700);
-    } catch {
-      // Ignore chmod errors on platforms without POSIX permission bits.
-    }
-  }
-
-  #ensureTenantDirSync(rawTenantId: string): string {
-    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    this.#ensureSafeDirSync(this.#rootDir);
-    const realRoot = realpathSync(this.#rootDir);
-
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    this.#ensureSafeDirSync(tenantsDir);
-
-    const tenantDir = path.resolve(tenantsDir, tenantId);
-    const relTenant = path.relative(tenantsDir, tenantDir);
-    if (
-      !relTenant ||
-      relTenant.startsWith("..") ||
-      path.isAbsolute(relTenant) ||
-      relTenant.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth tenant path escaped storage root");
-    }
-    const exactEntry = this.#findExactDirEntrySync(tenantsDir, tenantId);
-    if (exactEntry) {
-      if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to traverse symlink or non-directory in soul-growth dir",
-        );
-      }
-      this.#ensureSafeDirSync(tenantDir);
-      return tenantDir;
-    }
-    // No exact case-sensitive entry exists: guard against case-insensitive FS alias collision.
-    try {
-      const collisionInfo = lstatSync(tenantDir);
-      if (collisionInfo.isSymbolicLink() || !collisionInfo.isDirectory()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to traverse symlink or non-directory in soul-growth dir",
-        );
-      }
-      throw new RangeError("Case-insensitive tenant directory collision");
-    } catch (error) {
-      if (!isEnoent(error)) throw error;
-    }
-    this.#ensureSafeDirSync(tenantDir);
-    return tenantDir;
-  }
-
   #writeAtomicFileSync(
     rawTenantId: string,
     filename: string,
     content: string,
   ): void {
-    assertSafeFilename(filename);
-    const tenantDir = this.#ensureTenantDirSync(rawTenantId);
-    const targetPath = path.resolve(tenantDir, filename);
-    const relative = path.relative(tenantDir, targetPath);
-    if (
-      !relative ||
-      relative.startsWith("..") ||
-      path.isAbsolute(relative) ||
-      relative.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth path escaped tenant directory");
-    }
-    const assertTargetNotSymlink = (): void => {
-      const exactEntry = this.#findExactDirEntrySync(tenantDir, filename);
-      if (exactEntry) {
-        if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
-          throw new SoulGrowthSymlinkError(
-            "Refusing to access non-regular file in soul-growth dir",
-          );
-        }
-      } else {
-        try {
-          const info = lstatSync(targetPath);
-          if (info.isSymbolicLink() || !info.isFile()) {
-            throw new SoulGrowthSymlinkError(
-              "Refusing to access non-regular file in soul-growth dir",
-            );
-          }
-          throw new RangeError("Case-insensitive filename collision");
-        } catch (error) {
-          if (!isEnoent(error)) {
-            throw error;
-          }
-        }
-      }
-      try {
-        const info = lstatSync(targetPath);
-        if (info.isSymbolicLink() || !info.isFile()) {
-          throw new SoulGrowthSymlinkError(
-            "Refusing to access non-regular file in soul-growth dir",
-          );
-        }
-      } catch (error) {
-        if (!isEnoent(error)) {
-          throw error;
-        }
-      }
-    };
-    assertTargetNotSymlink();
-
-    const tempPath = path.join(
-      tenantDir,
-      `.${filename}.${process.pid}.${randomUUID()}.tmp`,
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    writeConfinedTenantFileAtomicSync(
+      this.#rootDir,
+      tenantId,
+      filename,
+      content,
     );
-    let moved = false;
-    try {
-      const fd = openSync(
-        tempPath,
-        fsConstants.O_WRONLY |
-          fsConstants.O_CREAT |
-          fsConstants.O_EXCL |
-          NOFOLLOW_FLAG,
-        0o600,
-      );
-      try {
-        writeFileSync(fd, content, "utf8");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      try {
-        chmodSync(tempPath, 0o600);
-      } catch {
-        // Ignore chmod errors on platforms without POSIX permission bits.
-      }
-      assertTargetNotSymlink();
-      renameSync(tempPath, targetPath);
-      moved = true;
-      this.#invalidateOwnershipCache();
-    } finally {
-      if (!moved) {
-        try {
-          unlinkSync(tempPath);
-        } catch {
-          // Best-effort temp cleanup.
-        }
-      }
-    }
-  }
-
-  async #ensureTenantDir(rawTenantId: string): Promise<string> {
-    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    await this.#ensureSafeDir(this.#rootDir);
-    const realRoot = await realpath(this.#rootDir);
-
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    await this.#ensureSafeDir(tenantsDir);
-
-    const tenantDir = path.resolve(tenantsDir, tenantId);
-    const relTenant = path.relative(tenantsDir, tenantDir);
-    if (
-      !relTenant ||
-      relTenant.startsWith("..") ||
-      path.isAbsolute(relTenant) ||
-      relTenant.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth tenant path escaped storage root");
-    }
-    const exactEntry = await this.#findExactDirEntry(tenantsDir, tenantId);
-    if (exactEntry) {
-      if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to traverse symlink or non-directory in soul-growth dir",
-        );
-      }
-      await this.#ensureSafeDir(tenantDir);
-      return tenantDir;
-    }
-    // No exact case-sensitive entry exists: guard against case-insensitive FS alias collision.
-    try {
-      const collisionInfo = await lstat(tenantDir);
-      if (collisionInfo.isSymbolicLink() || !collisionInfo.isDirectory()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to traverse symlink or non-directory in soul-growth dir",
-        );
-      }
-      throw new RangeError("Case-insensitive tenant directory collision");
-    } catch (error) {
-      if (!isEnoent(error)) throw error;
-    }
-    await this.#ensureSafeDir(tenantDir);
-    return tenantDir;
-  }
-
-  async #resolveExistingTenantDir(
-    rawTenantId: string,
-  ): Promise<string | undefined> {
-    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    try {
-      await this.#assertNonSymlinkDir(this.#rootDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-    const realRoot = await realpath(this.#rootDir);
-
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    try {
-      await this.#assertNonSymlinkDir(tenantsDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-
-    const exactEntry = await this.#findExactDirEntry(tenantsDir, tenantId);
-    if (!exactEntry) return undefined;
-    if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to traverse symlink or non-directory in soul-growth dir",
-      );
-    }
-
-    const tenantDir = path.resolve(tenantsDir, tenantId);
-    const relTenant = path.relative(tenantsDir, tenantDir);
-    if (
-      !relTenant ||
-      relTenant.startsWith("..") ||
-      path.isAbsolute(relTenant) ||
-      relTenant.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth tenant path escaped storage root");
-    }
-    try {
-      await this.#assertNonSymlinkDir(tenantDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-    return tenantDir;
-  }
-
-  #resolveExistingTenantDirSync(rawTenantId: string): string | undefined {
-    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    try {
-      this.#assertNonSymlinkDirSync(this.#rootDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-    const realRoot = realpathSync(this.#rootDir);
-
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    try {
-      this.#assertNonSymlinkDirSync(tenantsDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-
-    const exactEntry = this.#findExactDirEntrySync(tenantsDir, tenantId);
-    if (!exactEntry) return undefined;
-    if (exactEntry.isSymbolicLink() || !exactEntry.isDirectory()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to traverse symlink or non-directory in soul-growth dir",
-      );
-    }
-
-    const tenantDir = path.resolve(tenantsDir, tenantId);
-    const relTenant = path.relative(tenantsDir, tenantDir);
-    if (
-      !relTenant ||
-      relTenant.startsWith("..") ||
-      path.isAbsolute(relTenant) ||
-      relTenant.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth tenant path escaped storage root");
-    }
-    try {
-      this.#assertNonSymlinkDirSync(tenantDir);
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      throw error;
-    }
-    return tenantDir;
-  }
-
-  async #resolveSafeChild(
-    rawTenantId: string,
-    filename: string,
-  ): Promise<string> {
-    assertSafeFilename(filename);
-    const tenantDir = await this.#ensureTenantDir(rawTenantId);
-    const targetPath = path.resolve(tenantDir, filename);
-    const relative = path.relative(tenantDir, targetPath);
-    if (
-      !relative ||
-      relative.startsWith("..") ||
-      path.isAbsolute(relative) ||
-      relative.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth path escaped tenant directory");
-    }
-    const exactEntry = await this.#findExactDirEntry(tenantDir, filename);
-    if (exactEntry) {
-      if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to access non-regular file in soul-growth dir",
-        );
-      }
-    } else {
-      try {
-        const info = await lstat(targetPath);
-        if (info.isSymbolicLink() || !info.isFile()) {
-          throw new SoulGrowthSymlinkError(
-            "Refusing to access non-regular file in soul-growth dir",
-          );
-        }
-        throw new RangeError("Case-insensitive filename collision");
-      } catch (error) {
-        if (!isEnoent(error)) {
-          throw error;
-        }
-      }
-    }
-    try {
-      const info = await lstat(targetPath);
-      if (info.isSymbolicLink() || !info.isFile()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to access non-regular file in soul-growth dir",
-        );
-      }
-    } catch (error) {
-      if (!isEnoent(error)) {
-        throw error;
-      }
-    }
-    return targetPath;
+    this.#invalidateOwnershipCache();
   }
 
   async #readTextIfExists(
     rawTenantId: string,
     filename: string,
   ): Promise<string | undefined> {
-    assertSafeFilename(filename);
-    const tenantDir = await this.#resolveExistingTenantDir(rawTenantId);
-    if (!tenantDir) return undefined;
-    const exactEntry = await this.#findExactDirEntry(tenantDir, filename);
-    if (!exactEntry) return undefined;
-    if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to read non-regular file in soul-growth dir",
-      );
-    }
-    const targetPath = path.resolve(tenantDir, filename);
-    const relative = path.relative(tenantDir, targetPath);
-    if (
-      !relative ||
-      relative.startsWith("..") ||
-      path.isAbsolute(relative) ||
-      relative.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth path escaped tenant directory");
-    }
-    try {
-      const info = await lstat(targetPath);
-      if (info.isSymbolicLink() || !info.isFile()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to read non-regular file in soul-growth dir",
-        );
-      }
-      const handle = await open(
-        targetPath,
-        fsConstants.O_RDONLY | NOFOLLOW_FLAG,
-      );
-      try {
-        const fdInfo = await handle.stat();
-        if (!fdInfo.isFile()) {
-          throw new SoulGrowthSymlinkError(
-            "Refusing to read non-regular file descriptor in soul-growth dir",
-          );
-        }
-        return await handle.readFile({ encoding: "utf8" });
-      } finally {
-        await handle.close();
-      }
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      if (isSymlinkOpenError(error)) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to follow symlink in soul-growth dir",
-        );
-      }
-      throw error;
-    }
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    return readConfinedTenantTextIfExists(this.#rootDir, tenantId, filename);
   }
 
   /**
-   * Synchronous symlink-safe file reader for `prepareInput` cache hydration.
-   * Verifies every path segment (`rootDir` -> `tenants` -> `<tenantId>` ->
-   * `<filename>`) via exact directory entry matching + `lstatSync` and opens
-   * with `O_NOFOLLOW` + `fstatSync`.
+   * Synchronous confined file reader for `prepareInput` cache hydration.
+   * Rejects symlink ancestors above `rootDir`, symlinks, hardlinks
+   * (`nlink > 1n`), FIFOs, and oversized files via `confined-file-io`.
    */
   readTextIfExistsSync(
     rawTenantId: string,
     filename: string,
   ): string | undefined {
-    assertSafeFilename(filename);
-    const tenantDir = this.#resolveExistingTenantDirSync(rawTenantId);
-    if (!tenantDir) return undefined;
-    const exactEntry = this.#findExactDirEntrySync(tenantDir, filename);
-    if (!exactEntry) return undefined;
-    if (exactEntry.isSymbolicLink() || !exactEntry.isFile()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to read non-regular file in soul-growth dir",
-      );
-    }
-    const targetPath = path.resolve(tenantDir, filename);
-    const relative = path.relative(tenantDir, targetPath);
-    if (
-      !relative ||
-      relative.startsWith("..") ||
-      path.isAbsolute(relative) ||
-      relative.includes(path.sep)
-    ) {
-      throw new RangeError("Soul-growth path escaped tenant directory");
-    }
-    try {
-      const info = lstatSync(targetPath);
-      if (info.isSymbolicLink() || !info.isFile()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to read non-regular file in soul-growth dir",
-        );
-      }
-      const fd = openSync(targetPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
-      try {
-        const fdInfo = fstatSync(fd);
-        if (!fdInfo.isFile()) {
-          throw new SoulGrowthSymlinkError(
-            "Refusing to read non-regular file descriptor in soul-growth dir",
-          );
-        }
-        return readFileSync(fd, "utf8");
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      if (isEnoent(error)) return undefined;
-      if (isSymlinkOpenError(error)) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to follow symlink in soul-growth dir",
-        );
-      }
-      throw error;
-    }
-  }
-
-  async #writeTempFileAndSync(
-    tempPath: string,
-    content: string,
-  ): Promise<void> {
-    const handle = await open(
-      tempPath,
-      fsConstants.O_WRONLY |
-        fsConstants.O_CREAT |
-        fsConstants.O_EXCL |
-        NOFOLLOW_FLAG,
-      0o600,
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    return readConfinedTenantTextIfExistsSync(
+      this.#rootDir,
+      tenantId,
+      filename,
     );
-    try {
-      await handle.writeFile(content, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
   }
 
   async #writeAtomicFile(
@@ -1061,24 +524,14 @@ export class SoulGrowthStore {
     filename: string,
     content: string,
   ): Promise<void> {
-    const targetPath = await this.#resolveSafeChild(rawTenantId, filename);
-    const dir = path.dirname(targetPath);
-    const tempPath = path.join(
-      dir,
-      `.${filename}.${process.pid}.${randomUUID()}.tmp`,
+    const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
+    await writeConfinedTenantFileAtomic(
+      this.#rootDir,
+      tenantId,
+      filename,
+      content,
     );
-    let moved = false;
-    try {
-      await this.#writeTempFileAndSync(tempPath, content);
-      await chmod(tempPath, 0o600).catch(() => undefined);
-      await rename(tempPath, targetPath);
-      moved = true;
-      this.#invalidateOwnershipCache();
-    } finally {
-      if (!moved) {
-        await unlink(tempPath).catch(() => undefined);
-      }
-    }
+    this.#invalidateOwnershipCache();
   }
 
   async readState(rawTenantId: string): Promise<SoulGrowthStateFile> {
@@ -1102,16 +555,9 @@ export class SoulGrowthStore {
 
   hasRegistryFileSync(rawTenantId: string): boolean {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
-    if (!tenantDir) return false;
-    const entry = this.#findExactDirEntrySync(tenantDir, REGISTRY_FILENAME);
-    if (!entry) return false;
-    if (entry.isSymbolicLink() || !entry.isFile()) {
-      throw new SoulGrowthSymlinkError(
-        "Refusing to access non-regular file in soul-growth dir",
-      );
-    }
-    return true;
+    const pinnedTenant = resolveExistingTenantDirSync(this.#rootDir, tenantId);
+    if (!pinnedTenant) return false;
+    return hasConfinedRegularFileSync(pinnedTenant, REGISTRY_FILENAME);
   }
 
   readPersistedAgentSync(
@@ -1186,25 +632,17 @@ export class SoulGrowthStore {
     }
 
     if (current.status === "corrupt") {
-      const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
-      if (tenantDir) {
-        const corruptEntry = this.#findExactDirEntrySync(
-          tenantDir,
+      const backupName = `${REGISTRY_FILENAME}.corrupt-${String(Date.now())}-${randomUUID().slice(0, 8)}`;
+      if (
+        quarantineCorruptRegistrySync(
+          this.#rootDir,
+          tenantId,
           REGISTRY_FILENAME,
-        );
-        if (
-          corruptEntry &&
-          !corruptEntry.isSymbolicLink() &&
-          corruptEntry.isFile()
-        ) {
-          const backupName = `${REGISTRY_FILENAME}.corrupt-${String(Date.now())}-${randomUUID().slice(0, 8)}`;
-          renameSync(
-            path.join(tenantDir, REGISTRY_FILENAME),
-            path.join(tenantDir, backupName),
-          );
-          this.#invalidateOwnershipCache();
-          options?.onCorruptQuarantined?.(backupName);
-        }
+          backupName,
+        )
+      ) {
+        this.#invalidateOwnershipCache();
+        options?.onCorruptQuarantined?.(backupName);
       }
     }
 
@@ -1240,8 +678,8 @@ export class SoulGrowthStore {
    */
   hasPersistedTenantSync(rawTenantId: string): boolean {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
-    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
-    if (!tenantDir) return false;
+    const pinnedTenant = resolveExistingTenantDirSync(this.#rootDir, tenantId);
+    if (!pinnedTenant) return false;
 
     const registry = this.readRegistrySync(tenantId);
     if (registry.valid && Object.keys(registry.file.agents).length > 0) {
@@ -1253,14 +691,16 @@ export class SoulGrowthStore {
       return true;
     }
 
-    const entries = readdirSync(tenantDir, { withFileTypes: true });
+    const entries = readdirSync(pinnedTenant.canonicalPath, {
+      withFileTypes: true,
+    });
     for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isFile()) continue;
       if (!entry.name.endsWith(".md")) continue;
-      if (!isSafeFilename(entry.name)) continue;
+      if (!isSafeSoulGrowthFilename(entry.name)) continue;
       const base = entry.name.slice(0, -3);
       if (!isValidSoulGrowthAgentId(base)) continue;
-      // Confirm regular non-symlink target before authorizing tenant scope.
+      // Confirm regular single-link non-symlink target before authorizing tenant scope.
       try {
         if (this.readTextIfExistsSync(tenantId, entry.name) !== undefined) {
           return true;
@@ -1279,8 +719,8 @@ export class SoulGrowthStore {
   hasPersistedAgentSync(rawTenantId: string, rawAgentId: string): boolean {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
-    const tenantDir = this.#resolveExistingTenantDirSync(tenantId);
-    if (!tenantDir) return false;
+    const pinnedTenant = resolveExistingTenantDirSync(this.#rootDir, tenantId);
+    if (!pinnedTenant) return false;
 
     const registry = this.readRegistrySync(tenantId);
     if (
@@ -1316,31 +756,31 @@ export class SoulGrowthStore {
     return false;
   }
 
-  #statRegularFileSignatureSync(filePath: string): string {
-    try {
-      const info = lstatSync(filePath, { bigint: true });
-      if (info.isSymbolicLink() || !info.isFile()) {
-        return "non-regular";
-      }
-      return formatBigIntStatSignature(info);
-    } catch (error) {
-      if (isEnoent(error)) return "missing";
-      throw error;
-    }
-  }
-
-  #inspectTenantOwnershipMetadataSync(otherTenantDir: string):
+  #inspectTenantOwnershipMetadataSync(
+    pinnedTenants: PinnedParentDir,
+    otherTenantId: string,
+  ):
     | {
         readonly signature: string;
         readonly childEntries: readonly Dirent[];
       }
     | undefined {
-    const dirInfo = lstatSync(otherTenantDir, { bigint: true });
+    const pinnedTenant = pinConfinedChildDirSync(
+      pinnedTenants,
+      otherTenantId,
+      "Soul-growth tenant",
+    );
+    if (!pinnedTenant) {
+      return undefined;
+    }
+    const dirInfo = lstatSync(pinnedTenant.canonicalPath, { bigint: true });
     if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
       return undefined;
     }
 
-    const childEntries = readdirSync(otherTenantDir, { withFileTypes: true });
+    const childEntries = readdirSync(pinnedTenant.canonicalPath, {
+      withFileTypes: true,
+    });
     let hasRegistry = false;
     let hasState = false;
     const mdNames: string[] = [];
@@ -1348,7 +788,7 @@ export class SoulGrowthStore {
 
     for (const child of childEntries) {
       if (child.isSymbolicLink() || !child.isFile()) continue;
-      if (!isSafeFilename(child.name)) continue;
+      if (!isSafeSoulGrowthFilename(child.name)) continue;
       if (child.name === REGISTRY_FILENAME) {
         hasRegistry = true;
       } else if (child.name === "state.json") {
@@ -1370,18 +810,13 @@ export class SoulGrowthStore {
     messageFilenames.sort();
 
     const registrySig = hasRegistry
-      ? this.#statRegularFileSignatureSync(
-          path.join(otherTenantDir, REGISTRY_FILENAME),
-        )
+      ? statRegularFileSignatureSync(pinnedTenant, REGISTRY_FILENAME)
       : "missing";
     const stateSig = hasState
-      ? this.#statRegularFileSignatureSync(
-          path.join(otherTenantDir, "state.json"),
-        )
+      ? statRegularFileSignatureSync(pinnedTenant, "state.json")
       : "missing";
     const messageSigs = messageFilenames.map(
-      (name) =>
-        `${name}=${this.#statRegularFileSignatureSync(path.join(otherTenantDir, name))}`,
+      (name) => `${name}=${statRegularFileSignatureSync(pinnedTenant, name)}`,
     );
 
     const signature = [
@@ -1396,13 +831,15 @@ export class SoulGrowthStore {
   }
 
   #getTenantOwnedAgentsSync(
-    tenantsDir: string,
+    pinnedTenants: PinnedParentDir,
     otherTenantId: string,
     nowMs: number,
   ): ReadonlySet<string> {
-    const otherTenantDir = path.join(tenantsDir, otherTenantId);
     try {
-      const metadata = this.#inspectTenantOwnershipMetadataSync(otherTenantDir);
+      const metadata = this.#inspectTenantOwnershipMetadataSync(
+        pinnedTenants,
+        otherTenantId,
+      );
       if (!metadata) {
         this.#ownershipCache.delete(otherTenantId);
         return EMPTY_OWNED_AGENTS;
@@ -1442,7 +879,7 @@ export class SoulGrowthStore {
 
       for (const child of metadata.childEntries) {
         if (child.isSymbolicLink() || !child.isFile()) continue;
-        if (!isSafeFilename(child.name)) continue;
+        if (!isSafeSoulGrowthFilename(child.name)) continue;
         if (child.name.endsWith(".md")) {
           const base = child.name.slice(0, -3);
           if (
@@ -1494,33 +931,15 @@ export class SoulGrowthStore {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
 
-    try {
-      this.#assertNonSymlinkDirSync(this.#rootDir);
-    } catch (error) {
-      if (isEnoent(error)) {
-        this.#invalidateOwnershipCache();
-        return false;
-      }
-      throw error;
-    }
-    const realRoot = realpathSync(this.#rootDir);
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    try {
-      const tenantsDirInfo = lstatSync(tenantsDir);
-      if (tenantsDirInfo.isSymbolicLink() || !tenantsDirInfo.isDirectory()) {
-        throw new SoulGrowthSymlinkError(
-          "Refusing to traverse symlink or non-directory in soul-growth dir",
-        );
-      }
-    } catch (error) {
-      if (isEnoent(error)) {
-        this.#invalidateOwnershipCache();
-        return false;
-      }
-      throw error;
+    const pinnedTenants = resolveExistingTenantsDirSync(this.#rootDir);
+    if (!pinnedTenants) {
+      this.#invalidateOwnershipCache();
+      return false;
     }
 
-    const entries = readdirSync(tenantsDir, { withFileTypes: true });
+    const entries = readdirSync(pinnedTenants.canonicalPath, {
+      withFileTypes: true,
+    });
     const activeTenants: string[] = [];
     const activeTenantSet = new Set<string>();
     for (const entry of entries) {
@@ -1541,7 +960,7 @@ export class SoulGrowthStore {
     for (const otherTenantId of activeTenants) {
       if (otherTenantId === tenantId) continue;
       const ownedAgents = this.#getTenantOwnedAgentsSync(
-        tenantsDir,
+        pinnedTenants,
         otherTenantId,
         nowMs,
       );
@@ -1684,47 +1103,36 @@ export class SoulGrowthStore {
           return result;
         }
 
-        const targetPath = await this.#resolveSafeChild(tenantId, filename);
-        const dir = path.dirname(targetPath);
-        const tempPath = path.join(
-          dir,
-          `.${filename}.${process.pid}.${randomUUID()}.tmp`,
-        );
-        let moved = false;
-        try {
-          await this.#writeTempFileAndSync(
-            tempPath,
-            renderTraitsMarkdown(result.doc),
-          );
-          await chmod(tempPath, 0o600).catch(() => undefined);
-
-          if (this.#beforeAtomicRenameForTest) {
-            await this.#beforeAtomicRenameForTest(targetPath);
-          }
-
-          // Re-verify disk hash immediately before atomic rename.
-          const freshRaw =
-            (await this.#readTextIfExists(tenantId, filename)) ?? "";
-          if (sha256Hex(freshRaw) !== currentDoc.contentHash) {
-            sawPostReadRace = true;
-            continue;
-          }
-
-          await rename(tempPath, targetPath);
-          moved = true;
-          this.#invalidateOwnershipCache();
-          if (result.status === "added" && sawPostReadRace) {
-            return {
-              ...result,
-              downgradedReplace: true,
-            };
-          }
-          return result;
-        } finally {
-          if (!moved) {
-            await unlink(tempPath).catch(() => undefined);
-          }
+        const committed = await writeConfinedTenantFileWithPreRenameCheck({
+          rootDir: this.#rootDir,
+          tenantId,
+          filename,
+          content: renderTraitsMarkdown(result.doc),
+          shouldCommit: async (targetPath) => {
+            if (this.#beforeAtomicRenameForTest) {
+              await this.#beforeAtomicRenameForTest(targetPath);
+            }
+            // Re-verify disk hash immediately before atomic rename.
+            const freshRaw =
+              (await this.#readTextIfExists(tenantId, filename)) ?? "";
+            if (sha256Hex(freshRaw) !== currentDoc.contentHash) {
+              sawPostReadRace = true;
+              return false;
+            }
+            return true;
+          },
+        });
+        if (!committed) {
+          continue;
         }
+        this.#invalidateOwnershipCache();
+        if (result.status === "added" && sawPostReadRace) {
+          return {
+            ...result,
+            downgradedReplace: true,
+          };
+        }
+        return result;
       }
 
       return {
@@ -1962,22 +1370,19 @@ export class SoulGrowthStore {
   }
 
   async listStoredAgentScopes(): Promise<readonly SoulGrowthAgentScope[]> {
+    let pinnedTenants: PinnedParentDir | undefined;
     try {
-      await this.#assertNonSymlinkDir(this.#rootDir);
+      pinnedTenants = await resolveExistingTenantsDir(this.#rootDir);
     } catch {
       return [];
     }
-    const realRoot = await realpath(this.#rootDir);
-    const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    try {
-      await this.#assertNonSymlinkDir(tenantsDir);
-    } catch {
+    if (!pinnedTenants) {
       return [];
     }
 
-    const entries = await readdir(tenantsDir, { withFileTypes: true }).catch(
-      () => [],
-    );
+    const entries = await readdir(pinnedTenants.canonicalPath, {
+      withFileTypes: true,
+    }).catch(() => []);
     const scopes: SoulGrowthAgentScope[] = [];
     for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
