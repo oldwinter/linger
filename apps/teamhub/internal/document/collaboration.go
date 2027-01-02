@@ -19,10 +19,16 @@ type CollaborationCredential struct {
 	ExpiresAt                           time.Time
 }
 
+// ErrSessionInactive reports that the caller's auth_sessions row was revoked
+// or expired before a collaboration credential could be signed.
+var ErrSessionInactive = errors.New("session is inactive or expired")
+
+// IssueCollaborationCredentialInput specifies the subject, target Document,
+// and upper expiration bound for a stateless collaboration credential.
 type IssueCollaborationCredentialInput struct {
-	AccountID, DocumentID string
-	ExpiresAt             time.Time
-	Background            bool // Open only: session maintenance or a separately tracked panel.
+	AccountID, DocumentID, SessionID string
+	ExpiresAt                        time.Time
+	Background                       bool // Open only: session maintenance or a separately tracked panel.
 }
 
 // ConfigureConnectionTokens sets the key that signs Document connection
@@ -151,7 +157,29 @@ func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 		return CollaborationCredential{}, ErrNotFound
 	}
 	actorID := access.ActorID
-	if !input.ExpiresAt.After(databaseNow) {
+	expiresAt := input.ExpiresAt
+	if input.SessionID != "" {
+		bounds, boundsErr := store.New(tx).GetAuthSessionBoundsByID(ctx, store.GetAuthSessionBoundsByIDParams{
+			ID:        input.SessionID,
+			AccountID: input.AccountID,
+		})
+		if errors.Is(boundsErr, pgx.ErrNoRows) {
+			return CollaborationCredential{}, ErrSessionInactive
+		}
+		if boundsErr != nil {
+			return CollaborationCredential{}, boundsErr
+		}
+		if bounds.RevokedAt.Valid || !bounds.ExpiresAt.Valid || !bounds.ExpiresAt.Time.After(databaseNow) {
+			return CollaborationCredential{}, ErrSessionInactive
+		}
+		if bounds.ExpiresAt.Time.Before(expiresAt) {
+			expiresAt = bounds.ExpiresAt.Time
+		}
+	}
+	if !expiresAt.After(databaseNow) {
+		if input.SessionID != "" {
+			return CollaborationCredential{}, ErrSessionInactive
+		}
 		return CollaborationCredential{}, ErrInvalidInput
 	}
 	signingKey, err := s.signingConnectionTokenKey()
@@ -160,7 +188,7 @@ func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 	}
 	token, err := signConnectionToken(signingKey, ConnectionTokenClaims{
 		SessionID: "document_session_" + uuid.NewString(), DocumentID: input.DocumentID,
-		ActorID: actorID, Mode: accessMode, ExpiresAtMillis: input.ExpiresAt.UnixMilli(),
+		ActorID: actorID, Mode: accessMode, ExpiresAtMillis: expiresAt.UnixMilli(),
 		PermissionCount: permissionCount,
 	})
 	if err != nil {
@@ -168,6 +196,6 @@ func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 	}
 	return CollaborationCredential{
 		DocumentID: input.DocumentID, CollaborationCredential: token,
-		ExpiresAt: input.ExpiresAt,
+		ExpiresAt: expiresAt,
 	}, nil
 }

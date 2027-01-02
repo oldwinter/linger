@@ -63,6 +63,9 @@ func (a *App) registerEnterprise(cfg config.Config, deps Deps) error {
 	}
 	if a.pairedPhones != nil {
 		a.pairedPhones.SetSessionLifetimePolicy(a.enterpriseSessionMaxLifetime)
+		if cfg.Enterprise.Mode {
+			a.pairedPhones.SetAccountAccessChecker(a.checkMobilePhoneAccountAccess)
+		}
 	}
 	if cfg.Enterprise.Mode && a.enterprise != nil {
 		a.enterpriseActivityUnreg = a.activity.ledger.RegisterSink(a.enterprise.HandleNetworkActivity)

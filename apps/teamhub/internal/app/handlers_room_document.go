@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -35,9 +36,14 @@ func (a *App) openDocument(c *gin.Context) {
 	principal := currentPrincipal(c)
 	opened, err := a.documents.Open(c.Request.Context(), document.IssueCollaborationCredentialInput{
 		AccountID: principal.Session.AccountID, DocumentID: c.Param("documentId"),
+		SessionID: principal.Session.ID,
 		ExpiresAt: principal.Session.ExpiresAt.Time, Background: params.Background != nil && *params.Background,
 	})
 	c.Header("Cache-Control", "private, no-store")
+	if errors.Is(err, document.ErrSessionInactive) {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication is invalid or expired")
+		return
+	}
 	if a.writeUnifiedDocumentError(c, "open Document", err) {
 		return
 	}
@@ -59,8 +65,13 @@ func (a *App) createRoomDocumentCollaborationCredential(c *gin.Context) {
 	principal := currentPrincipal(c)
 	credential, err := a.documents.IssueCollaborationCredential(c.Request.Context(), document.IssueCollaborationCredentialInput{
 		AccountID: principal.Session.AccountID, DocumentID: c.Param("documentId"),
+		SessionID: principal.Session.ID,
 		ExpiresAt: principal.Session.ExpiresAt.Time,
 	})
+	if errors.Is(err, document.ErrSessionInactive) {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication is invalid or expired")
+		return
+	}
 	if a.writeUnifiedDocumentError(c, "issue Document collaboration credential", err) {
 		return
 	}
@@ -74,8 +85,13 @@ func (a *App) createDocumentReadSessionCredential(c *gin.Context) {
 	principal := currentPrincipal(c)
 	credential, err := a.documents.IssueReadCollaborationCredential(c.Request.Context(), document.IssueCollaborationCredentialInput{
 		AccountID: principal.Session.AccountID, DocumentID: c.Param("documentId"),
+		SessionID: principal.Session.ID,
 		ExpiresAt: principal.Session.ExpiresAt.Time,
 	})
+	if errors.Is(err, document.ErrSessionInactive) {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication is invalid or expired")
+		return
+	}
 	if a.writeUnifiedDocumentError(c, "issue Document read session credential", err) {
 		return
 	}

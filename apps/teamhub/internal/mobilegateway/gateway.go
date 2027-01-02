@@ -6,6 +6,7 @@
 package mobilegateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -30,7 +31,27 @@ type Phone struct {
 	// control frames.
 	Pending          bool
 	ConfirmationCode string
+	// AccountID, SessionID, and SessionExpiresAt describe the live device
+	// Session backing an approved phone connection so the Gateway can enforce
+	// clamped expiry timers and revalidate live sessions on policy changes or
+	// member offboarding.
+	AccountID        string
+	SessionID        string
+	SessionExpiresAt time.Time
 }
+
+// SessionStatus describes the live authorization state of a Paired Phone's
+// backing auth_sessions row and paired_phones record.
+type SessionStatus struct {
+	AccountID string
+	SessionID string
+	ExpiresAt time.Time
+}
+
+// SessionValidator synchronously validates a live Paired Phone's device
+// Session against durable auth_sessions, paired_phones, and active enterprise
+// security and membership policies. Returning any non-nil error fails closed.
+type SessionValidator func(ctx context.Context, phone Phone) (SessionStatus, error)
 
 // PairRequest is the first handshake payload of a phone that pairs.
 type PairRequest struct {
@@ -101,7 +122,11 @@ type relayLink struct {
 // Config is everything the Gateway needs; the app builds it from config.
 type Config struct {
 	// TunnelOwner resolves the deployment owner only for a live device Session.
-	TunnelOwner            func(context.Context, Phone) string
+	TunnelOwner func(context.Context, Phone) string
+	// ValidateSession synchronously validates a live phone's device Session
+	// before opening privileged socket streams (/v1/voice-bridge, intranet
+	// tunnels) and when policy updates or revocations require revalidation.
+	ValidateSession        SessionValidator
 	TunnelSettingsPath     string
 	RelayChainSettingsPath string
 	Key                    StaticKey
@@ -144,6 +169,7 @@ type Gateway struct {
 	airGapped        atomic.Bool
 	handler          http.Handler
 	phones           Phones
+	sessionValidator SessionValidator
 	logger           *slog.Logger
 
 	pairing *rateLimiter
@@ -193,7 +219,8 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
-		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
+		sessionValidator: cfg.ValidateSession,
+		logger:           logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
 		pairing:                   newRateLimiter(pairingPerMinute, time.Minute),
 		pendingTimeout:            cfg.PendingTimeout,
 		manualVirtualNetHostsPath: cfg.ManualVirtualNetHostsPath,
@@ -404,6 +431,12 @@ func (g *Gateway) Run(ctx context.Context) {
 // Approve lets a pending phone's live sessions work with its new device
 // Session.
 func (g *Gateway) Approve(phoneID string, digest []byte) {
+	g.ApproveSession(phoneID, digest, "", "", time.Time{})
+}
+
+// ApproveSession lets a pending phone's live sessions work with its new device
+// Session and installs the session's account, ID, and expiration deadline.
+func (g *Gateway) ApproveSession(phoneID string, digest []byte, accountID, sessionID string, expiresAt time.Time) {
 	g.mu.Lock()
 	var matched []*session
 	for s := range g.sessions {
@@ -413,7 +446,97 @@ func (g *Gateway) Approve(phoneID string, digest []byte) {
 	}
 	g.mu.Unlock()
 	for _, s := range matched {
-		s.approve(digest)
+		s.approveWithSession(digest, accountID, sessionID, expiresAt)
+	}
+}
+
+// RevalidateSessionToken rechecks live phone sessions matching digest after a
+// session revocation or security policy clamp. Expired or revoked sessions are
+// disconnected immediately along with their active tunnels and socket bridges;
+// still-valid sessions pull their live expiry timer in to the clamped deadline.
+func (g *Gateway) RevalidateSessionToken(ctx context.Context, digest []byte) {
+	if g == nil || len(digest) == 0 {
+		return
+	}
+	g.mu.Lock()
+	var matched []*session
+	for s := range g.sessions {
+		if s.isClosing() {
+			continue
+		}
+		if bytes.Equal(s.currentPhone().SessionDigest, digest) {
+			matched = append(matched, s)
+		}
+	}
+	g.mu.Unlock()
+	for _, s := range matched {
+		g.revalidateSession(ctx, s)
+	}
+}
+
+// RevalidateAccountSessions rechecks live phone sessions owned by accountID
+// after a security policy clamp, password change, suspension, or offboarding.
+func (g *Gateway) RevalidateAccountSessions(ctx context.Context, accountID string) {
+	if g == nil || accountID == "" {
+		return
+	}
+	g.mu.Lock()
+	var matched []*session
+	for s := range g.sessions {
+		if s.isClosing() {
+			continue
+		}
+		p := s.currentPhone()
+		if p.AccountID == accountID || (p.AccountID == "" && g.sessionValidator != nil) {
+			matched = append(matched, s)
+		}
+	}
+	g.mu.Unlock()
+	for _, s := range matched {
+		g.revalidateSession(ctx, s)
+	}
+}
+
+func (g *Gateway) revalidateSession(ctx context.Context, s *session) {
+	if s == nil || s.isClosing() {
+		return
+	}
+	phone := s.currentPhone()
+	if phone.Pending {
+		if g.phones != nil && len(s.phoneKey) > 0 {
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			latest, err := g.phones.Resume(checkCtx, s.phoneKey)
+			cancel()
+			switch {
+			case errors.Is(err, ErrPhoneRevoked) || errors.Is(err, ErrUnknownPhone):
+				s.expireNow(ErrPhoneRevoked, "PHONE_REMOVED")
+			case errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrPairingExpired):
+				s.expireNow(err, "SESSION_EXPIRED")
+			case err == nil && !latest.Pending:
+				s.approveWithSession(latest.SessionDigest, latest.AccountID, latest.SessionID, latest.SessionExpiresAt)
+			}
+		}
+		return
+	}
+	if g.sessionValidator == nil {
+		// Fail closed when no live validator is configured to prove the
+		// session survived revocation or policy tightening.
+		s.expireNow(ErrSessionExpired, "SESSION_EXPIRED")
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	status, err := g.sessionValidator(checkCtx, phone)
+	cancel()
+	if err != nil {
+		if errors.Is(err, ErrPhoneRevoked) {
+			s.expireNow(ErrPhoneRevoked, "PHONE_REMOVED")
+			return
+		}
+		s.expireNow(ErrSessionExpired, "SESSION_EXPIRED")
+		return
+	}
+	if s.updateSessionMetadata(status.AccountID, status.SessionID, status.ExpiresAt) {
+		s.expireNow(ErrSessionExpired, "SESSION_EXPIRED")
 	}
 }
 
@@ -628,7 +751,9 @@ func (g *Gateway) Connected() map[string]bool {
 	defer g.mu.Unlock()
 	connected := map[string]bool{}
 	for s := range g.sessions {
-		connected[s.currentPhone().ID] = true
+		if !s.isClosing() {
+			connected[s.currentPhone().ID] = true
+		}
 	}
 	return connected
 }

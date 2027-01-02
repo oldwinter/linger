@@ -138,7 +138,7 @@ func (a *App) removePairedPhone(c *gin.Context) {
 
 func (a *App) approvePairedPhone(c *gin.Context) {
 	phoneID := c.Param("phoneId")
-	digest, err := a.pairedPhones.Approve(c.Request.Context(), currentPrincipal(c).Session.AccountID, phoneID)
+	approved, err := a.pairedPhones.ApproveWithSession(c.Request.Context(), currentPrincipal(c).Session.AccountID, phoneID)
 	if errors.Is(err, pairedphone.ErrNotFound) {
 		a.writeError(c, http.StatusNotFound, "PHONE_NOT_PENDING", "No phone with this ID is waiting for approval")
 		return
@@ -148,7 +148,7 @@ func (a *App) approvePairedPhone(c *gin.Context) {
 		return
 	}
 	if a.mobileGateway != nil {
-		a.mobileGateway.Approve(phoneID, digest)
+		a.mobileGateway.ApproveSession(phoneID, approved.SessionDigest, approved.AccountID, approved.SessionID, approved.SessionExpiresAt)
 	}
 	c.Status(http.StatusNoContent)
 }

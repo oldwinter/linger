@@ -109,13 +109,26 @@ func (s *session) dispatchTunnel(st *stream, raw []byte, path string) {
 	// Never expose policy state or allocate a device budget before authorization.
 	check, finish := context.WithTimeout(st.ctx, 5*time.Second)
 	owner = m.owner(check, phone)
+	var sessionErr error
+	var sessionStatus SessionStatus
+	if owner != "" && check.Err() == nil && g.sessionValidator != nil {
+		sessionStatus, sessionErr = g.sessionValidator(check, phone)
+	}
 	expired := check.Err() != nil
 	finish()
-	if owner == "" || expired || !bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
+	if owner == "" || sessionErr != nil || expired || !bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
 		reject("OWNER_REQUIRED")
 		return
 	}
-	ctx, cancel := context.WithTimeout(st.ctx, m.lifetime)
+	if !sessionStatus.ExpiresAt.IsZero() && s.updateSessionMetadata(sessionStatus.AccountID, sessionStatus.SessionID, sessionStatus.ExpiresAt) {
+		reject("OWNER_REQUIRED")
+		return
+	}
+	lifetime := m.lifetime
+	if rem := s.sessionRemaining(); rem > 0 && rem < lifetime {
+		lifetime = rem
+	}
+	ctx, cancel := context.WithTimeout(st.ctx, lifetime)
 	defer cancel()
 	if code := m.admit(phone.ID, st, cancel); code != "" {
 		reject(code)

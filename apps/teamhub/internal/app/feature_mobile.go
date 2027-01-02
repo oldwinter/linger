@@ -2,14 +2,17 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
@@ -47,6 +50,9 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 	}
 	a.pairedPhones = pairedphone.NewWithReviewInvite(a.pool, reviewInvite)
 	a.pairedPhones.SetSessionLifetimePolicy(a.enterpriseSessionMaxLifetime)
+	if a.cfg.Enterprise.Mode {
+		a.pairedPhones.SetAccountAccessChecker(a.checkMobilePhoneAccountAccess)
+	}
 	a.mobileRelays = mobilerelay.New(a.pool)
 	a.mobileRelayEnvironment = cfg.RelayURL
 	a.mobileRelayLinksOff = cfg.RelayLinksOff
@@ -78,6 +84,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		TunnelSettingsPath:        tunnelPath,
 		RelayChainSettingsPath:    relayChainPath,
 		TunnelOwner:               a.intranetTunnelOwner,
+		ValidateSession:           a.validateMobilePhoneSession,
 		AirGapped: func() bool {
 			return airgap.Enabled() || a.isCompanionAirGapped(context.Background())
 		},
@@ -87,6 +94,76 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 	if a.proactive != nil {
 		a.proactive.SetBlockedTerminalPushEnqueuer(proactive.EnqueueBlockedTerminalPushTx)
 	}
+}
+
+// checkMobilePhoneAccountAccess verifies that accountID still holds an active
+// enterprise membership in tenantID before Paired Phone pairing, approval, or
+// Noise session resume can proceed.
+func (a *App) checkMobilePhoneAccountAccess(ctx context.Context, tenantID, accountID string) error {
+	if a == nil || !a.cfg.Enterprise.Mode {
+		return nil
+	}
+	if a.enterprise == nil {
+		return errors.New("enterprise service is not configured")
+	}
+	if _, mErr := a.enterprise.ResolvePrincipalMembership(ctx, tenantID, accountID); mErr != nil {
+		if errors.Is(mErr, ent.ErrMemberOffboarded) {
+			return mobilegateway.ErrPhoneRevoked
+		}
+		if errors.Is(mErr, ent.ErrMemberSuspended) {
+			return mobilegateway.ErrSessionExpired
+		}
+		return mErr
+	}
+	return nil
+}
+
+// validateMobilePhoneSession verifies that a live Paired Phone still holds an
+// active, unclamped device Session, a non-removed paired_phones record, and
+// active enterprise membership when enterprise mode is enabled. Any error or
+// inactive state fails closed so privileged socket streams and live Noise
+// connections never outlive session revocation, policy tightening, or
+// member offboarding.
+func (a *App) validateMobilePhoneSession(ctx context.Context, phone mobilegateway.Phone) (mobilegateway.SessionStatus, error) {
+	if phone.Pending || phone.ID == "" || len(phone.SessionDigest) == 0 || a.pairedPhones == nil || a.sessions == nil {
+		return mobilegateway.SessionStatus{}, mobilegateway.ErrSessionExpired
+	}
+	sess, err := a.activeStreamSession(ctx, phone.SessionDigest)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return mobilegateway.SessionStatus{}, mobilegateway.ErrSessionExpired
+		}
+		return mobilegateway.SessionStatus{}, err
+	}
+	if sess.ID == "" || sess.AccountID == "" {
+		return mobilegateway.SessionStatus{}, mobilegateway.ErrSessionExpired
+	}
+	if a.cfg.Enterprise.Mode {
+		if a.enterprise == nil {
+			return mobilegateway.SessionStatus{}, errors.New("enterprise service is not configured")
+		}
+		if _, mErr := a.enterprise.ResolvePrincipalMembership(ctx, sess.HumanTenantID, sess.AccountID); mErr != nil {
+			if errors.Is(mErr, ent.ErrMemberOffboarded) || errors.Is(mErr, ent.ErrMemberSuspended) {
+				return mobilegateway.SessionStatus{}, mobilegateway.ErrPhoneRevoked
+			}
+			return mobilegateway.SessionStatus{}, mErr
+		}
+	}
+	pairedPhoneID, err := a.pairedPhones.PhoneForSession(ctx, sess.ID)
+	if err != nil {
+		if errors.Is(err, pairedphone.ErrNotFound) {
+			return mobilegateway.SessionStatus{}, mobilegateway.ErrPhoneRevoked
+		}
+		return mobilegateway.SessionStatus{}, err
+	}
+	if pairedPhoneID != phone.ID {
+		return mobilegateway.SessionStatus{}, mobilegateway.ErrPhoneRevoked
+	}
+	return mobilegateway.SessionStatus{
+		AccountID: sess.AccountID,
+		SessionID: sess.ID,
+		ExpiresAt: sess.ExpiresAt.Time.UTC(),
+	}, nil
 }
 
 // startMobileRelays seeds an explicit operator URL, then reconciles links.

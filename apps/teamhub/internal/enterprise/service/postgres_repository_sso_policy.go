@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
@@ -536,6 +537,8 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 			return UpsertSecurityPolicyResult{}, mapPGError(clampErr)
 		}
 		clamped = make([]ClampedSession, 0, len(clampedRows))
+		affectedAccounts := make([]string, 0, len(clampedRows))
+		seenAccounts := make(map[string]struct{}, len(clampedRows))
 		for _, cr := range clampedRows {
 			clamped = append(clamped, ClampedSession{
 				SessionID:  cr.ID,
@@ -544,6 +547,19 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 				ExpiresAt:  cr.ExpiresAt.Time.UTC(),
 				ExpiredNow: cr.ExpiredNow,
 			})
+			if cr.AccountID != "" {
+				if _, seen := seenAccounts[cr.AccountID]; !seen {
+					seenAccounts[cr.AccountID] = struct{}{}
+					affectedAccounts = append(affectedAccounts, cr.AccountID)
+				}
+			}
+		}
+		if len(affectedAccounts) > 0 {
+			if revokeErr := document.RevokeTenantAccountsDocumentCollaborationTx(
+				ctx, tx, row.TenantID, affectedAccounts, pol.UpdatedByAccountID,
+			); revokeErr != nil {
+				return UpsertSecurityPolicyResult{}, mapPGError(revokeErr)
+			}
 		}
 	}
 
