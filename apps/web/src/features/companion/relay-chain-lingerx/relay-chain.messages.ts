@@ -28,12 +28,13 @@ export const relayChainLingerxMessages = defineMessages("relayChainLingerx", {
   enableToggleLabel: "Enable relay {name}",
   updateAction: "Update relay...",
   removeAction: "Remove",
+  confirmRemoveAction: "Confirm remove",
   emptyState:
     "No self-hosted relays saved yet. Add relays for automatic hot-standby failover with isolated 15-second per-host timeouts.",
   perHostTimeoutNote:
     "Multi-host checks enforce a 15-second per-host timeout so offline nodes never block online hosts.",
   enableCapHint:
-    "5 of 5 relays are already enabled. Turn one off before enabling another.",
+    "Simultaneous enabled limit reached ({enabled}/{maxEnabled}). Disable another relay first to enable a different one.",
   addHeading: "Add self-hosted relay",
   addLimitHint:
     "You have reached the 8-relay limit. Remove an older entry before adding another.",
@@ -53,6 +54,7 @@ export const relayChainLingerxMessages = defineMessages("relayChainLingerx", {
     "Optional; stored encrypted in OS keychain only and never displayed again",
   addAction: "Add to chain",
   updateDialogTitle: "Update relay address",
+  updateDialogTitleWithName: "Update relay address · {name}",
   updateDialogDescription:
     "Replace the relay address in place without re-pairing connected devices. Paired phones and end-to-end encryption keys remain intact.",
   clearPinLabel: "Clear pinned certificate fingerprint (for domain certs)",

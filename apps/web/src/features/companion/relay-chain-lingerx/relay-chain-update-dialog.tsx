@@ -36,6 +36,7 @@ export function RelayChainUpdateDialog({
   onSubmit,
 }: RelayChainUpdateDialogProps) {
   const t = useT();
+  const formId = useId();
   const urlId = useId();
   const pinId = useId();
   const tokenId = useId();
@@ -83,7 +84,9 @@ export function RelayChainUpdateDialog({
       setLocalError("invalid");
       return;
     }
-    if (!clearPin && !isValidRelayCertPinInput(certPin)) {
+    const shouldClearPin =
+      clearPin || (Boolean(entry.certPinSha256) && !certPin.trim());
+    if (!shouldClearPin && !isValidRelayCertPinInput(certPin)) {
       setLocalError("relay_pin_invalid");
       return;
     }
@@ -91,7 +94,7 @@ export function RelayChainUpdateDialog({
     onSubmit({
       id: entry.id,
       url: url.trim(),
-      ...(clearPin
+      ...(shouldClearPin
         ? { clearPin: true }
         : certPin.trim()
           ? { certPinSha256: certPin.trim() }
@@ -104,14 +107,22 @@ export function RelayChainUpdateDialog({
     });
   }
 
+  const trimmedLabel = entry.label.trim();
+
   return (
     <ModalDialog
       closeDisabled={pending}
+      closeOnBackdrop
       description={t(m.updateDialogDescription)}
       onClose={onClose}
       open
       size="md"
-      title={t(m.updateDialogTitle)}
+      title={
+        trimmedLabel
+          ? t(m.updateDialogTitleWithName, { name: trimmedLabel })
+          : t(m.updateDialogTitle)
+      }
+      trapFocus
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
@@ -123,8 +134,9 @@ export function RelayChainUpdateDialog({
             {t(m.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={pending || !url.trim()}
-            form="relay-chain-update-form"
+            form={formId}
             loading={pending}
             size="compact"
             tone="primary"
@@ -138,7 +150,7 @@ export function RelayChainUpdateDialog({
       <form
         className="space-y-3 px-5 py-4"
         data-testid="relay-chain-update-dialog-form"
-        id="relay-chain-update-form"
+        id={formId}
         onSubmit={handleSubmit}
       >
         <div className="space-y-1.5">
@@ -198,6 +210,7 @@ export function RelayChainUpdateDialog({
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
                 checked={clearPin}
+                data-voice-risk="never"
                 disabled={pending}
                 onChange={(e) => setClearPin(e.target.checked)}
                 type="checkbox"
@@ -229,6 +242,7 @@ export function RelayChainUpdateDialog({
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
                 checked={clearAuthToken}
+                data-voice-risk="never"
                 disabled={pending}
                 onChange={(e) => setClearAuthToken(e.target.checked)}
                 type="checkbox"

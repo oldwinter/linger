@@ -7,13 +7,12 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
-import { StatusDot } from "@/features/local-computer/computer-row";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -38,6 +37,22 @@ import {
 } from "./relay-chain-bridge";
 import { relayChainLingerxMessages as m } from "./relay-chain.messages";
 import { RelayChainUpdateDialog } from "./relay-chain-update-dialog";
+
+function renderColonFingerprint(canonicalHex: string) {
+  const formatted = formatColonFingerprint(canonicalHex);
+  const segments = formatted.split(":");
+  if (segments.length <= 1) return formatted;
+  return segments.map((segment, idx) => (
+    <Fragment key={`${idx}-${segment}`}>
+      {segment}
+      {idx < segments.length - 1 ? (
+        <>
+          :<wbr />
+        </>
+      ) : null}
+    </Fragment>
+  ));
+}
 
 export function RelayChainCard({
   airGapped,
@@ -64,6 +79,7 @@ export function RelayChainCard({
   const [draftToken, setDraftToken] = useState("");
   const [problem, setProblem] = useState<RelayChainFailureCode>();
   const [notice, setNotice] = useState<string>();
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
     readonly entry: RelayChainEntryView;
     readonly prefillPin?: string;
@@ -83,6 +99,21 @@ export function RelayChainCard({
     bridge && chainQuery.data?.ok ? chainQuery.data.snapshot : undefined;
   const loading = Boolean(bridge && chainQuery.isPending);
 
+  const [prevAirGapped, setPrevAirGapped] = useState(airGapped);
+  if (prevAirGapped !== airGapped) {
+    setPrevAirGapped(airGapped);
+    if (airGapped) {
+      setConfirmRemoveId(null);
+    }
+  }
+
+  const relayIdsKey = snapshot?.relays.map((item) => item.id).join("\0") ?? "";
+  const [prevRelayIdsKey, setPrevRelayIdsKey] = useState(relayIdsKey);
+  if (prevRelayIdsKey !== relayIdsKey) {
+    setPrevRelayIdsKey(relayIdsKey);
+    setConfirmRemoveId(null);
+  }
+
   function applyResult(
     result: RelayChainResult,
     options?: {
@@ -95,8 +126,10 @@ export function RelayChainCard({
       if (options?.closeDialog) {
         setDialogError(result.reason);
       } else {
+        setNotice(undefined);
         setProblem(result.reason);
       }
+      setConfirmRemoveId(null);
       void chainQuery.refetch();
       return;
     }
@@ -104,6 +137,7 @@ export function RelayChainCard({
     void invalidateCompanionQueries(queryClient, tenantId);
     setProblem(undefined);
     setDialogError(undefined);
+    setConfirmRemoveId(null);
     if (options?.clearForm) {
       setDraftUrl("");
       setDraftLabel("");
@@ -113,9 +147,7 @@ export function RelayChainCard({
     if (options?.closeDialog) {
       setEditing(null);
     }
-    if (options?.successNotice) {
-      setNotice(options.successNotice);
-    }
+    setNotice(options?.successNotice);
   }
 
   const addMutation = useMutation({
@@ -124,7 +156,10 @@ export function RelayChainCard({
       return bridge.add(input);
     },
     onSuccess: (res) => applyResult(res, { clearForm: true }),
-    onError: () => setProblem("unavailable"),
+    onError: () => {
+      setNotice(undefined);
+      setProblem("unavailable");
+    },
   });
 
   const removeMutation = useMutation({
@@ -133,7 +168,11 @@ export function RelayChainCard({
       return bridge.remove({ id });
     },
     onSuccess: (res) => applyResult(res),
-    onError: () => setProblem("unavailable"),
+    onError: () => {
+      setNotice(undefined);
+      setProblem("unavailable");
+    },
+    onSettled: () => setConfirmRemoveId(null),
   });
 
   const toggleMutation = useMutation({
@@ -145,7 +184,10 @@ export function RelayChainCard({
       return bridge.setEnabled(input);
     },
     onSuccess: (res) => applyResult(res),
-    onError: () => setProblem("unavailable"),
+    onError: () => {
+      setNotice(undefined);
+      setProblem("unavailable");
+    },
   });
 
   const reorderMutation = useMutation({
@@ -154,7 +196,10 @@ export function RelayChainCard({
       return bridge.reorder({ ids });
     },
     onSuccess: (res) => applyResult(res),
-    onError: () => setProblem("unavailable"),
+    onError: () => {
+      setNotice(undefined);
+      setProblem("unavailable");
+    },
   });
 
   const policyMutation = useMutation({
@@ -163,7 +208,10 @@ export function RelayChainCard({
       return bridge.setPolicy({ policy });
     },
     onSuccess: (res) => applyResult(res),
-    onError: () => setProblem("unavailable"),
+    onError: () => {
+      setNotice(undefined);
+      setProblem("unavailable");
+    },
   });
 
   const updateEndpointMutation = useMutation({
@@ -267,7 +315,7 @@ export function RelayChainCard({
   }
 
   function handleMove(index: number, delta: -1 | 1) {
-    if (!snapshot || busy) return;
+    if (!snapshot || busy || airGapped) return;
     const nextIndex = index + delta;
     if (nextIndex < 0 || nextIndex >= snapshot.relays.length) return;
     const ids = snapshot.relays.map((item) => item.id);
@@ -276,12 +324,14 @@ export function RelayChainCard({
     if (!current || !swapped) return;
     ids[index] = swapped;
     ids[nextIndex] = current;
+    setConfirmRemoveId(null);
+    setNotice(undefined);
     reorderMutation.mutate(ids);
   }
 
   function handleAdd(event: React.FormEvent) {
     event.preventDefault();
-    if (!snapshot || busy) return;
+    if (!snapshot || busy || airGapped) return;
     if (atStoredCap) {
       setProblem("relay_limit_exceeded");
       return;
@@ -294,6 +344,7 @@ export function RelayChainCard({
       setProblem("relay_pin_invalid");
       return;
     }
+    setConfirmRemoveId(null);
     setProblem(undefined);
     setNotice(undefined);
     addMutation.mutate({
@@ -311,14 +362,40 @@ export function RelayChainCard({
       data-testid="relay-chain-card"
       divided={false}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 className="flex items-center gap-2 text-sm font-medium text-foreground">
-            <Icon icon={Shield01Icon} size={17} />
-            <span>{t(m.title)}</span>
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
+            <Icon className="shrink-0" icon={Shield01Icon} size={17} />
+            <span className="truncate">{t(m.title)}</span>
           </h3>
           {snapshot ? (
-            <span data-testid="relay-chain-counter">
+            <Button
+              disabled={
+                airGapped ||
+                probeMutation.isPending ||
+                snapshot.enabledCount === 0
+              }
+              loading={probeMutation.isPending}
+              onClick={() => {
+                setConfirmRemoveId(null);
+                setNotice(undefined);
+                probeMutation.mutate();
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              <span>
+                {probeMutation.isPending
+                  ? t(m.probingAction)
+                  : t(m.probeAction)}
+              </span>
+            </Button>
+          ) : null}
+        </div>
+        {snapshot ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tabular-nums" data-testid="relay-chain-counter">
               <StatusPill
                 tone={snapshot.enabledCount > 0 ? "success" : "neutral"}
               >
@@ -330,30 +407,11 @@ export function RelayChainCard({
                 })}
               </StatusPill>
             </span>
-          ) : loading ? (
+          </div>
+        ) : loading ? (
+          <div className="flex flex-wrap items-center gap-2">
             <StatusPill tone="neutral">{t(m.loading)}</StatusPill>
-          ) : null}
-        </div>
-        {snapshot ? (
-          <Button
-            disabled={
-              airGapped ||
-              probeMutation.isPending ||
-              snapshot.enabledCount === 0
-            }
-            loading={probeMutation.isPending}
-            onClick={() => {
-              setNotice(undefined);
-              probeMutation.mutate();
-            }}
-            size="compact"
-            tone="secondary"
-          >
-            <Icon icon={RefreshIcon} size={14} />
-            <span>
-              {probeMutation.isPending ? t(m.probingAction) : t(m.probeAction)}
-            </span>
-          </Button>
+          </div>
         ) : null}
       </div>
 
@@ -380,7 +438,11 @@ export function RelayChainCard({
                 { id: "priority", label: t(m.policyPriority) },
                 { id: "auto_best_latency", label: t(m.policyAutoLatency) },
               ]}
-              onChange={(nextPolicy) => policyMutation.mutate(nextPolicy)}
+              onChange={(nextPolicy) => {
+                setConfirmRemoveId(null);
+                setNotice(undefined);
+                policyMutation.mutate(nextPolicy);
+              }}
               value={snapshot.selectionPolicy}
             />
           </div>
@@ -399,6 +461,8 @@ export function RelayChainCard({
                 const badge = healthBadge(entry);
                 const disableEnable =
                   busy || airGapped || (!entry.enabled && atEnabledCap);
+                const confirmingRemove =
+                  !airGapped && confirmRemoveId === entry.id;
                 return (
                   <li
                     className={cn(
@@ -413,16 +477,9 @@ export function RelayChainCard({
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-[11px] font-semibold text-muted-foreground">
+                          <span className="font-mono text-[11px] font-semibold tabular-nums text-muted-foreground">
                             #{index + 1}
                           </span>
-                          <StatusDot
-                            tone={
-                              entry.active && entry.health === "healthy"
-                                ? "success"
-                                : "neutral"
-                            }
-                          />
                           <span className="truncate text-xs font-medium text-foreground">
                             {entry.label}
                           </span>
@@ -436,7 +493,7 @@ export function RelayChainCard({
                                 : t(m.disabledBadge)}
                           </StatusPill>
                           <StatusPill tone={badge.tone}>
-                            {badge.label}
+                            <span className="tabular-nums">{badge.label}</span>
                           </StatusPill>
                         </div>
 
@@ -468,8 +525,8 @@ export function RelayChainCard({
                             <summary className="cursor-pointer select-none hover:text-foreground">
                               {t(m.advancedPinDetails)}
                             </summary>
-                            <p className="mt-1 break-all rounded-md border border-border bg-card px-2 py-1 font-mono text-[10px] text-foreground">
-                              {formatColonFingerprint(entry.certPinSha256)}
+                            <p className="mt-1 break-words rounded-md border border-border bg-card px-2 py-1 font-mono text-[10px] text-foreground">
+                              {renderColonFingerprint(entry.certPinSha256)}
                             </p>
                           </details>
                         ) : null}
@@ -479,12 +536,13 @@ export function RelayChainCard({
                         entry.observedCertSha256 ? (
                           <div className="mt-2 space-y-1.5 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] p-2.5 text-[11px] text-[var(--app-status-warning-text)]">
                             <p>{t(m.observedPinHint)}</p>
-                            <p className="break-all font-mono text-[10px]">
-                              {formatColonFingerprint(entry.observedCertSha256)}
+                            <p className="break-words font-mono text-[10px]">
+                              {renderColonFingerprint(entry.observedCertSha256)}
                             </p>
                             <Button
-                              disabled={busy}
+                              disabled={busy || airGapped}
                               onClick={() => {
+                                setConfirmRemoveId(null);
                                 setDialogError(undefined);
                                 setEditing({
                                   entry,
@@ -503,7 +561,7 @@ export function RelayChainCard({
                       <div className="flex shrink-0 flex-wrap items-center gap-1">
                         <Button
                           aria-label={`${t(m.moveUp)} ${entry.label}`}
-                          disabled={busy || index === 0}
+                          disabled={busy || airGapped || index === 0}
                           onClick={() => handleMove(index, -1)}
                           size="compact"
                           tone="ghost"
@@ -517,7 +575,9 @@ export function RelayChainCard({
                         <Button
                           aria-label={`${t(m.moveDown)} ${entry.label}`}
                           disabled={
-                            busy || index === snapshot.relays.length - 1
+                            busy ||
+                            airGapped ||
+                            index === snapshot.relays.length - 1
                           }
                           onClick={() => handleMove(index, 1)}
                           size="compact"
@@ -533,18 +593,22 @@ export function RelayChainCard({
                           checked={entry.enabled}
                           className="agent-connector-switch mx-1 shrink-0"
                           disabled={disableEnable}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            setConfirmRemoveId(null);
+                            setNotice(undefined);
                             toggleMutation.mutate({
                               id: entry.id,
                               enabled: e.target.checked,
-                            })
-                          }
+                            });
+                          }}
                           role="switch"
                           type="checkbox"
                         />
                         <Button
-                          disabled={busy}
+                          aria-label={`${t(m.updateAction)} ${entry.label}`}
+                          disabled={busy || airGapped}
                           onClick={() => {
+                            setConfirmRemoveId(null);
                             setDialogError(undefined);
                             setEditing({ entry });
                           }}
@@ -555,14 +619,45 @@ export function RelayChainCard({
                           <span>{t(m.updateAction)}</span>
                         </Button>
                         <Button
-                          aria-label={`${t(m.removeAction)} ${entry.label}`}
-                          disabled={busy}
-                          onClick={() => removeMutation.mutate(entry.id)}
+                          aria-label={
+                            confirmingRemove
+                              ? `${t(m.cancel)} ${entry.label}`
+                              : `${t(m.removeAction)} ${entry.label}`
+                          }
+                          data-voice-risk={
+                            confirmingRemove ? undefined : "never"
+                          }
+                          disabled={busy || airGapped}
+                          onClick={() =>
+                            setConfirmRemoveId(
+                              confirmingRemove ? null : entry.id,
+                            )
+                          }
                           size="compact"
                           tone="ghost"
                         >
-                          <Icon icon={Delete02Icon} size={13} />
+                          {confirmingRemove ? (
+                            t(m.cancel)
+                          ) : (
+                            <Icon icon={Delete02Icon} size={13} />
+                          )}
                         </Button>
+                        {confirmingRemove ? (
+                          <Button
+                            aria-label={`${t(m.confirmRemoveAction)} ${entry.label}`}
+                            data-voice-risk="never"
+                            disabled={busy || airGapped}
+                            loading={removeMutation.isPending}
+                            onClick={() => {
+                              setNotice(undefined);
+                              removeMutation.mutate(entry.id);
+                            }}
+                            size="compact"
+                            tone="danger"
+                          >
+                            {t(m.confirmRemoveAction)}
+                          </Button>
+                        ) : null}
                       </div>
                     </div>
                   </li>
@@ -572,8 +667,11 @@ export function RelayChainCard({
           )}
 
           {atEnabledCap ? (
-            <p className="text-[11px] text-muted-foreground">
-              {t(m.enableCapHint)}
+            <p className="text-[11px] tabular-nums text-muted-foreground">
+              {t(m.enableCapHint, {
+                enabled: snapshot.enabledCount,
+                maxEnabled: snapshot.maxEnabledRelays,
+              })}
             </p>
           ) : null}
 
@@ -690,6 +788,7 @@ export function RelayChainCard({
                     />
                   </div>
                   <Button
+                    data-voice-risk="never"
                     disabled={busy || airGapped || !draftUrl.trim()}
                     loading={addMutation.isPending}
                     tone="primary"
