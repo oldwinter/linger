@@ -6,16 +6,19 @@ public struct TownUnderlineTabItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let label: String
     public let count: Int?
+    public let isAttention: Bool
 
-    public init(id: String, label: String, count: Int? = nil) {
+    public init(id: String, label: String, count: Int? = nil, isAttention: Bool = false) {
         self.id = id
         self.label = label
         self.count = count
+        self.isAttention = isAttention
     }
 }
 
 public struct TownUnderlineTabs: View {
     @Environment(\.townColors) private var colors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let items: [TownUnderlineTabItem]
     public let selectedId: String
@@ -35,38 +38,50 @@ public struct TownUnderlineTabs: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 18) {
+                    HStack(spacing: 14) {
                         ForEach(items) { item in
                             let selected = item.id == selectedId
                             Button {
                                 onSelect(item.id)
                             } label: {
-                                VStack(spacing: 7) {
+                                VStack(spacing: 8) {
                                     HStack(spacing: 5) {
                                         Text(item.label)
                                             .font(TownTypography.button.weight(selected ? .semibold : .regular))
                                             .foregroundStyle(selected ? colors.ink : colors.inkMuted)
                                             .lineLimit(1)
                                         if let count = item.count, count > 0 {
-                                            Text("\(count)")
+                                            let pillFill: Color = item.isAttention
+                                                ? colors.needsYouBg
+                                                : (selected ? colors.ink : colors.muted)
+                                            let pillInk: Color = item.isAttention
+                                                ? colors.needsYouInk
+                                                : (selected ? colors.onPrimary : colors.inkSecondary)
+                                            let pillStroke: Color = item.isAttention
+                                                ? colors.needsYouBorder
+                                                : Color.clear
+                                            Text(TownBottomTabPresentation.formatCompactBadgeCount(count))
                                                 .font(TownTypography.badge.weight(.semibold))
                                                 .monospacedDigit()
-                                                .foregroundStyle(selected ? colors.onPrimary : colors.inkSecondary)
+                                                .foregroundStyle(pillInk)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1.5)
                                                 .background(
                                                     Capsule()
-                                                        .fill(selected ? colors.ink : colors.muted)
+                                                        .fill(pillFill)
+                                                        .overlay(
+                                                            Capsule().stroke(pillStroke, lineWidth: item.isAttention ? 0.5 : 0)
+                                                        )
                                                 )
                                         }
                                     }
-                                    .padding(.top, 8)
+                                    .padding(.top, 9)
 
                                     Rectangle()
                                         .fill(selected ? colors.ink : Color.clear)
                                         .frame(height: 2)
                                 }
-                                .frame(minHeight: 40)
+                                .frame(minHeight: TownSpacing.touchTarget)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -74,19 +89,24 @@ public struct TownUnderlineTabs: View {
                             .accessibilityAddTraits(selected ? [.isSelected] : [])
                         }
                     }
-                    .padding(.horizontal, 17)
+                    .padding(.horizontal, 16)
                 }
                 .onAppear {
                     proxy.scrollTo(selectedId, anchor: .center)
                 }
                 .onChange(of: selectedId) { _, next in
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    if reduceMotion {
                         proxy.scrollTo(next, anchor: .center)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(next, anchor: .center)
+                        }
                     }
                 }
             }
-            TownHairline()
+            TownHairline(color: colors.borderHairline)
         }
+        .sensoryFeedback(.selection, trigger: selectedId)
     }
 }
 

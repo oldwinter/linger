@@ -135,11 +135,22 @@ export function sanitizeEntityCountsMap(
   return counts;
 }
 
+function isForbiddenObjectKey(key: string): boolean {
+  const trimmed = key.trim();
+  return (
+    !trimmed ||
+    FORBIDDEN_OBJECT_KEYS.has(key) ||
+    FORBIDDEN_OBJECT_KEYS.has(trimmed) ||
+    Object.prototype.hasOwnProperty.call(Object.prototype, key) ||
+    Object.prototype.hasOwnProperty.call(Object.prototype, trimmed)
+  );
+}
+
 export function sanitizeRecordNumberMap(raw: unknown): Record<string, number> {
   if (!isPlainObject(raw)) return {};
   const counts: Record<string, number> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+    if (isForbiddenObjectKey(key)) continue;
     if (typeof value === "number" && Number.isFinite(value) && value > 0) {
       counts[key] = Math.floor(value);
     }
@@ -167,6 +178,30 @@ function normalizeTaskSavingsBreakdown(
   };
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Checks that a write-endpoint savings payload carries at least one valid
+ * snapshot signal so `200 OK {}` is rejected instead of silently defaulting.
+ */
+export function hasValidSavingsSnapshotPayload(
+  raw: unknown,
+): raw is Record<string, unknown> {
+  if (!isPlainObject(raw)) return false;
+  return (
+    nonEmptyTrimmed(raw.referenceModelId) !== undefined ||
+    nonEmptyTrimmed(raw.reference_model_id) !== undefined ||
+    nonEmptyTrimmed(raw.monthKey) !== undefined ||
+    nonEmptyTrimmed(raw.month_key) !== undefined ||
+    isFiniteNumber(raw.total_local_calls) ||
+    isFiniteNumber(raw.total_cloud_calls) ||
+    isFiniteNumber(raw.month_saved_usd) ||
+    isFiniteNumber(raw.total_saved_tokens)
+  );
+}
+
 /**
  * Normalizes a SavingsCockpitSnapshot payload strictly at the client boundary.
  * Rejects non-plain-object values (primitives, arrays, nullish) and drops
@@ -188,20 +223,33 @@ export function normalizeSavingsCockpitSnapshot(
       100,
       nonNegativeFiniteNumber(raw.local_offload_ratio_pct),
     ),
-    monthKey: typeof raw.monthKey === "string" ? raw.monthKey.trim() : "",
+    monthKey:
+      nonEmptyTrimmed(raw.monthKey) ?? nonEmptyTrimmed(raw.month_key) ?? "",
     month_cloud_spent_usd: nonNegativeFiniteNumber(raw.month_cloud_spent_usd),
     month_saved_usd: nonNegativeFiniteNumber(raw.month_saved_usd),
     per_task: perTask,
     referenceModelId:
-      typeof raw.referenceModelId === "string"
-        ? raw.referenceModelId.trim()
-        : "",
+      nonEmptyTrimmed(raw.referenceModelId) ??
+      nonEmptyTrimmed(raw.reference_model_id) ??
+      "",
     total_cloud_calls: nonNegativeFiniteInt(raw.total_cloud_calls),
     total_escalated_calls: nonNegativeFiniteInt(raw.total_escalated_calls),
     total_local_calls: nonNegativeFiniteInt(raw.total_local_calls),
     total_saved_tokens: nonNegativeFiniteInt(raw.total_saved_tokens),
     updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
   };
+}
+
+/**
+ * Strict boundary parser for savings write responses (`PUT /reference-model`):
+ * requires structural snapshot signals before normalizing defaults.
+ */
+export function parseStrictSavingsCockpitSnapshot(
+  raw: unknown,
+): SavingsCockpitSnapshot | undefined {
+  return hasValidSavingsSnapshotPayload(raw)
+    ? normalizeSavingsCockpitSnapshot(raw)
+    : undefined;
 }
 
 /**

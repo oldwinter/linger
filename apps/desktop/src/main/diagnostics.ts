@@ -874,6 +874,7 @@ export class DiagnosticsModule implements Module {
           endpoint,
           file: bundle.file,
           bytes: bundle.bytes,
+          allowedRootDir: options.outbox,
           client: {
             version: options.version,
             platform: `${process.platform}-${process.arch}`,

@@ -618,4 +618,143 @@ describe("#3710 global dictation capsule BCP-47 and non-empty catalog hardening"
       zhCN.globalDictationCapsule.expandAction,
     );
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "rejects sparse, partial, and prototype-key catalogs in localized mode and recovers cleanly (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const page = mountCapsulePage({ language });
+      page.pushState(samplePayload({ expanded: false }));
+
+      const expectedExpand =
+        language === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand";
+      const validOther = resolvePageMessages(
+        globalDictationCapsuleMessages,
+        otherLanguage,
+      ).messages;
+      const partialMissingOne = { ...validOther } as Record<string, unknown>;
+      delete partialMissingOne.expandAction;
+      const protoOnly = JSON.parse(
+        `{"__proto__":["${otherLanguage}","x"],"constructor":["${otherLanguage}","x"]}`,
+      ) as Record<string, unknown>;
+      const fullWithProto = JSON.parse(
+        JSON.stringify(validOther).replace(
+          /^\{/u,
+          `{"__proto__":["${otherLanguage}","x"],`,
+        ),
+      ) as Record<string, unknown>;
+
+      for (const badMessages of [
+        { bogusKey: [otherLanguage, "x"] },
+        protoOnly,
+        fullWithProto,
+        partialMissingOne,
+      ]) {
+        expect(() =>
+          page.pushRawLanguage({
+            language: otherLanguage,
+            messages: badMessages,
+          }),
+        ).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        expectedExpand,
+      );
+
+      page.pushRawLanguage({ language: otherLanguage, messages: validOther });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand",
+      );
+    },
+  );
+
+  it("rejects sparse, partial, and prototype-key catalogs and hostile interpolation values in standalone mode", () => {
+    const page = mountCapsulePage({ standalone: true, language: "en" });
+    page.pushState(samplePayload({ expanded: false }));
+
+    const validZh = resolvePageMessages(
+      globalDictationCapsuleMessages,
+      "zh-CN",
+    ).messages;
+    const validEn = resolvePageMessages(
+      globalDictationCapsuleMessages,
+      "en",
+    ).messages;
+    const partialMissingOne = { ...validZh } as Record<string, unknown>;
+    delete partialMissingOne.expandAction;
+    const protoOnly = JSON.parse(
+      '{"__proto__":["zh-CN","x"],"constructor":["zh-CN","x"]}',
+    ) as Record<string, unknown>;
+    const fullWithProto = JSON.parse(
+      JSON.stringify(validZh).replace(/^\{/u, '{"__proto__":["zh-CN","x"],'),
+    ) as Record<string, unknown>;
+
+    for (const badMessages of [
+      { bogusKey: ["zh-CN", "x"] },
+      protoOnly,
+      fullWithProto,
+      partialMissingOne,
+    ]) {
+      expect(() =>
+        page.pushRawLanguage({ language: "zh-CN", messages: badMessages }),
+      ).not.toThrow();
+    }
+
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+
+    // Hostile interpolation values in standalone mode never throw.
+    for (const hostile of [
+      { toString: null },
+      { toString: null, valueOf: null },
+      Object.create(null),
+      Symbol("engine"),
+    ]) {
+      expect(() =>
+        page.pushState(
+          samplePayload({
+            expanded: true,
+            transcriptionDestination: "local",
+            providerLabel: hostile as unknown as string,
+          }),
+        ),
+      ).not.toThrow();
+    }
+
+    // Hostile TOCTOU getter on messages (passes validation read, throws on clone read)
+    // leaves standalone language and DOM completely unchanged.
+    page.pushState(samplePayload({ expanded: false }));
+    let getterReads = 0;
+    const throwingPayload: Record<string, unknown> = { language: "zh-CN" };
+    Object.defineProperty(throwingPayload, "messages", {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        if (getterReads === 1) return validZh;
+        throw new Error("boom");
+      },
+    });
+    expect(() => page.pushRawLanguage(throwingPayload)).not.toThrow();
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+
+    // Valid full catalogs switch cleanly in both directions.
+    page.pushState(samplePayload({ expanded: false }));
+    page.pushRawLanguage({ language: "zh-CN", messages: validZh });
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.getElementById("expand-btn")?.textContent).toBe(
+      zhCN.globalDictationCapsule.expandAction,
+    );
+
+    page.pushRawLanguage({ language: "en", messages: validEn });
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+  });
 });

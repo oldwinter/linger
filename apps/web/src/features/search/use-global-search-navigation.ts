@@ -27,6 +27,7 @@ export function useActiveRow({
   onClose,
   onRemoveRecentQuery,
   openResult,
+  openSecondaryResult,
   query,
   rows,
   rowsKey,
@@ -38,6 +39,7 @@ export function useActiveRow({
   onClose: () => void;
   onRemoveRecentQuery: (text: string) => void;
   openResult: (result: SearchResult) => Promise<void>;
+  openSecondaryResult?: (result: SearchResult) => Promise<void> | void;
   query: string;
   rows: SearchResult[];
   rowsKey: string;
@@ -131,7 +133,12 @@ export function useActiveRow({
     } else if (event.key === "Enter") {
       event.preventDefault();
       const row = rows[activeIndex] ?? rows[0];
-      if (row) void openResult(row);
+      if (!row) return;
+      if ((event.metaKey || event.ctrlKey) && openSecondaryResult) {
+        void openSecondaryResult(row);
+      } else {
+        void openResult(row);
+      }
     }
   }
 

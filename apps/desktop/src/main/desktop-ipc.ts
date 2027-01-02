@@ -52,6 +52,7 @@ import {
   type DesktopDeveloperModeHost,
 } from "./desktop-ipc-developer-mode.js";
 import { registerIntranetTunnelIpc } from "./desktop-ipc-intranet-tunnel-lingerx.js";
+import { registerDeviceAuditIpc } from "./desktop-ipc-device-audit-lingerx.js";
 import { registerRelayChainIpc } from "./desktop-ipc-relay-chain-lingerx.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
 import {
@@ -921,17 +922,24 @@ export class DesktopIpcModule implements Module {
       serverUrl: () => ctx.config.get().serverUrl,
       token: () => this.#tunnelControlToken?.(),
     });
+    const relayStorageDir = () =>
+      this.#aboutHost?.localHomeDir?.() ??
+      localServer?.home ??
+      (typeof app?.getPath === "function"
+        ? app.getPath("userData")
+        : undefined);
     registerRelayChainIpc(handle, {
       owns,
       serverUrl: () => ctx.config.get().serverUrl,
       token: () => this.#tunnelControlToken?.(),
-      storageDir: () =>
-        this.#aboutHost?.localHomeDir?.() ??
-        localServer?.home ??
-        (typeof app?.getPath === "function"
-          ? app.getPath("userData")
-          : undefined),
+      storageDir: relayStorageDir,
       getSafeStorage: () => safeStorage,
+    });
+    registerDeviceAuditIpc(handle, {
+      owns,
+      serverUrl: () => ctx.config.get().serverUrl,
+      token: () => this.#tunnelControlToken?.(),
+      storageDir: relayStorageDir,
     });
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),

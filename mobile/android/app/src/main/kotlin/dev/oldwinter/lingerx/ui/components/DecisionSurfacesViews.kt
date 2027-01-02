@@ -218,6 +218,7 @@ fun MailCanvasReviewSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.decisions_mail_canvas_title),
         subtitle = uiState.mail?.subject?.takeIf { it.isNotBlank() },
+        centerHeader = true,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
     ) {
         Column(

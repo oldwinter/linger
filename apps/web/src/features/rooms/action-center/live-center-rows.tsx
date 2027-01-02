@@ -230,7 +230,7 @@ function LiveCenterDraftBadge() {
   const { t } = useTranslation();
   return (
     <span
-      className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[10px] leading-3.5 font-medium text-foreground/80"
+      className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[11px] leading-4 font-medium text-foreground/80"
       data-testid="live-center-row-draft"
     >
       {t(pm.draftBadge)}
@@ -377,7 +377,7 @@ export function LiveCenterWorkItemRow({
   const liveExecutionBadge = liveExecutionState ? (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[10px] leading-3.5 font-medium",
+        "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums",
         liveExecutionState === "waiting_for_approval"
           ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
           : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
@@ -437,13 +437,12 @@ export function LiveCenterWorkItemRow({
   return (
     <div
       className={cn(
-        "group/item relative flex flex-col gap-1.5 rounded-lg px-2 py-1.5 transition-colors",
-        primaryDecision &&
-          "border border-border/80 bg-card/85 px-2.5 py-2 hover:border-border-hover",
+        "group/item relative flex flex-col gap-1.5 border-b border-border/50 px-2 py-2 transition-colors duration-150 last:border-b-0 rounded-lg",
         selected
-          ? "bg-accent ring-1 ring-inset ring-border-hover"
+          ? "bg-accent"
           : "hover:bg-accent focus-within:bg-accent has-[[aria-expanded=true]]:bg-accent",
       )}
+      data-frameless-row="true"
       data-item-number={item.number}
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-work-item-${item.id}`}
@@ -817,11 +816,10 @@ export function LiveCenterDecisionCard({
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
-        selected
-          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
-          : "border-border/85 hover:border-border-hover",
+        "flex flex-col gap-2 border-b border-border/50 px-2 py-2.5 transition-colors duration-150 last:border-b-0 rounded-lg",
+        selected ? "bg-accent/70" : "hover:bg-accent/55",
       )}
+      data-frameless-row="true"
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-decision-${decision.decision_id}`}
       role="listitem"
@@ -974,11 +972,10 @@ export function LiveCenterRunningTaskRow({
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 rounded-xl border p-2.5 transition-colors",
-        selected
-          ? "border-border-hover bg-accent/65 ring-1 ring-inset ring-border-hover"
-          : "border-border/80 bg-app-surface-soft/50 hover:border-border-hover",
+        "flex flex-col gap-2 border-b border-border/50 px-2 py-2.5 transition-colors duration-150 last:border-b-0 rounded-lg",
+        selected ? "bg-accent/70" : "hover:bg-accent/55",
       )}
+      data-frameless-row="true"
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-running-task-${task.task_id}`}
       role="listitem"
@@ -1154,11 +1151,10 @@ export function LiveCenterActiveRoomRow({
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 rounded-xl border p-2.5 transition-colors",
-        selected
-          ? "border-border-hover bg-accent/65 ring-1 ring-inset ring-border-hover"
-          : "border-border/80 bg-app-surface-soft/50 hover:border-border-hover",
+        "flex flex-col gap-2 border-b border-border/50 px-2 py-2.5 transition-colors duration-150 last:border-b-0 rounded-lg",
+        selected ? "bg-accent/70" : "hover:bg-accent/55",
       )}
+      data-frameless-row="true"
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-active-room-${room.id}`}
       role="listitem"
@@ -1366,11 +1362,10 @@ export function LiveCenterAttentionRoomRow({
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
-        selected
-          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
-          : "border-border/80 hover:border-border-hover",
+        "flex flex-col gap-2 border-b border-border/50 px-2 py-2.5 transition-colors duration-150 last:border-b-0 rounded-lg",
+        selected ? "bg-accent/70" : "hover:bg-accent/55",
       )}
+      data-frameless-row="true"
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-attention-room-${room.id}`}
       role="listitem"
@@ -2029,11 +2024,10 @@ export function LiveCenterDueTrackingRow({
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
-        selected
-          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
-          : "border-border/80 hover:border-border-hover",
+        "flex flex-col gap-2 border-b border-border/50 px-2 py-2.5 transition-colors duration-150 last:border-b-0 rounded-lg",
+        selected ? "bg-accent/70" : "hover:bg-accent/55",
       )}
+      data-frameless-row="true"
       data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-tracking-${item.id}`}
       role="listitem"

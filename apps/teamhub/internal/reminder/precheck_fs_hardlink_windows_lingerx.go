@@ -119,9 +119,17 @@ func verifyExistingRegularSingleLinkFile(target string) error {
 }
 
 func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, true)
+}
+
+func readBoundedRegularFile(target string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileInternal(target, maxBytes, false)
+}
+
+func openVerifiedRegularWindowsFile(target string, requireSingleLink bool) (windows.Handle, int64, error) {
 	utf16Path, err := windows.UTF16PtrFromString(target)
 	if err != nil {
-		return nil, err
+		return 0, 0, err
 	}
 	handle, err := windows.CreateFile(
 		utf16Path,
@@ -133,28 +141,41 @@ func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, er
 		0,
 	)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) ||
+			errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return 0, 0, os.ErrNotExist
+		}
+		return 0, 0, err
 	}
 	fileType, typeErr := windows.GetFileType(handle)
 	if typeErr != nil || fileType != windows.FILE_TYPE_DISK {
 		_ = windows.CloseHandle(handle)
-		return nil, errors.New("not a regular file")
+		return 0, 0, errors.New("not a regular file")
 	}
 	var byHandle windows.ByHandleFileInformation
 	if err := precheckGetFileInfoByHandle(handle, &byHandle); err != nil {
 		_ = windows.CloseHandle(handle)
-		return nil, err
+		return 0, 0, err
 	}
 	if byHandle.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 		byHandle.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		_ = windows.CloseHandle(handle)
-		return nil, errors.New("not a regular file")
+		return 0, 0, errors.New("not a regular file")
 	}
-	if byHandle.NumberOfLinks != 1 {
+	if requireSingleLink && byHandle.NumberOfLinks != 1 {
 		_ = windows.CloseHandle(handle)
-		return nil, errors.New("hard-link file is forbidden")
+		return 0, 0, errors.New("hard-link file is forbidden")
 	}
 	fileSize := (int64(byHandle.FileSizeHigh) << 32) | int64(byHandle.FileSizeLow)
+	return handle, fileSize, nil
+}
+
+func readBoundedRegularFileInternal(target string, maxBytes int64, requireSingleLink bool) ([]byte, error) {
+	handle, fileSize, err := openVerifiedRegularWindowsFile(target, requireSingleLink)
+	if err != nil {
+		return nil, err
+	}
 	if fileSize < 0 || fileSize > maxBytes {
 		_ = windows.CloseHandle(handle)
 		return nil, errors.New("metadata file exceeds size limit")
@@ -169,4 +190,25 @@ func readBoundedRegularSingleLinkFile(target string, maxBytes int64) ([]byte, er
 		return nil, errors.New("metadata file exceeds size limit")
 	}
 	return data, nil
+}
+
+func readRegularFilePrefix(target string, prefixLen int) ([]byte, error) {
+	if prefixLen <= 0 {
+		return nil, errors.New("invalid prefix length")
+	}
+	handle, fileSize, err := openVerifiedRegularWindowsFile(target, false)
+	if err != nil {
+		return nil, err
+	}
+	if fileSize < int64(prefixLen) {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("metadata file shorter than required header")
+	}
+	f := os.NewFile(uintptr(handle), target)
+	defer f.Close()
+	buf := make([]byte, prefixLen)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }

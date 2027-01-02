@@ -2805,7 +2805,7 @@ describe("UpdaterModule deferred startup cleanup", () => {
 
   it("coalesces a concurrent check() onto an in-flight timer cleanup before downloading", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { rm: realRm } =
+    const { unlink: realUnlink } =
       await vi.importActual<typeof import("node:fs/promises")>(
         "node:fs/promises",
       );
@@ -2848,15 +2848,19 @@ describe("UpdaterModule deferred startup cleanup", () => {
       writeFileSync(staleFile, "stale setup");
 
       rmSpy = vi
-        .spyOn(fsPromises, "rm")
-        .mockImplementation(async (target, options) => {
-          if (String(target) === staleFile) {
+        .spyOn(fsPromises, "unlink")
+        .mockImplementation(async (target) => {
+          const targetStr = String(target);
+          if (
+            targetStr === staleFile ||
+            path.basename(targetStr) === path.basename(staleFile)
+          ) {
             staleRmCalls += 1;
             await new Promise<void>((resolve) => {
               releaseCleanup = resolve;
             });
           }
-          return realRm(target, options);
+          return realUnlink(target);
         });
 
       await win.host.start();
@@ -3016,7 +3020,7 @@ describe("UpdaterModule deferred startup cleanup", () => {
   });
 
   it("exits check() without downloading if stop() races in-flight cleanup", async () => {
-    const { rm: realRm } =
+    const { unlink: realUnlink } =
       await vi.importActual<typeof import("node:fs/promises")>(
         "node:fs/promises",
       );
@@ -3034,14 +3038,18 @@ describe("UpdaterModule deferred startup cleanup", () => {
       seedLeftovers(applications, downloads);
       const staleDownload = path.join(downloads, "LingerX-0.16.0-stale.tar.gz");
       rmSpy = vi
-        .spyOn(fsPromises, "rm")
-        .mockImplementation(async (target, options) => {
-          if (String(target) === staleDownload) {
+        .spyOn(fsPromises, "unlink")
+        .mockImplementation(async (target) => {
+          const targetStr = String(target);
+          if (
+            targetStr === staleDownload ||
+            path.basename(targetStr) === path.basename(staleDownload)
+          ) {
             await new Promise<void>((resolve) => {
               releaseCleanup = resolve;
             });
           }
-          return realRm(target, options);
+          return realUnlink(target);
         });
 
       await host.start();

@@ -1,0 +1,30 @@
+{
+  "navInboxLingerx": {
+    "railSettings": "设置",
+    "shadowFooterAria": "最近规则提示",
+    "rowSignalNeedsYouAria": "{name}：需要你",
+    "searchPeekRegion": "结果预览",
+    "searchPeekOpenAction": "打开",
+    "searchPeekOpenNewTab": "新标签页打开",
+    "searchPeekEmptyTitle": "预览",
+    "searchPeekEmptyDetail": "选择任意结果即可在不离开搜索的情况下查看上下文。",
+    "searchPeekMessageContext": "来自 {room} 的消息",
+    "searchPeekDocumentContext": "资料库文档",
+    "searchPeekRoomContext": "Room",
+    "searchPeekAgentContext": "Agent",
+    "searchPeekActionContext": "快捷操作",
+    "searchPeekPlaceContext": "前往页面",
+    "searchPeekScopeContext": "搜索范围",
+    "searchPeekRecentContext": "最近搜索",
+    "searchPeekRecentHint": "按 Enter 重新搜索，或按 Delete 移除记录。",
+    "searchPeekScopeHint": "按 Tab 或 Enter 将结果限定在此分类。",
+    "searchLegendSecondaryOpen": "新标签页",
+    "searchLegendClose": "关闭",
+    "liveCenterFilterViewHeading": "视图",
+    "inboxZeroTitle": "收件箱已清空",
+    "inboxZeroMorning": "清晨很安静，去走走吧。",
+    "inboxZeroAfternoon": "午后清爽，都处理完了。",
+    "inboxZeroEvening": "傍晚宁静，暂无待处理事项。",
+    "inboxZeroNight": "夜色已深，安心休息吧。"
+  }
+}

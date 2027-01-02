@@ -154,6 +154,7 @@ export function PrivacyAirlockControls({
     useState<GlossaryEntry | null>(null);
   const mountedRef = useRef(true);
   const submittedGlossaryTermRef = useRef<string | null>(null);
+  const undoingGlossaryRef = useRef(false);
   const purgeConfirmedRef = useRef(false);
 
   useEffect(() => {
@@ -294,14 +295,50 @@ export function PrivacyAirlockControls({
   }
 
   function handleUndoRemoveGlossaryTerm() {
-    if (!lastRemovedGlossaryEntry) return;
+    if (
+      !lastRemovedGlossaryEntry ||
+      isUpdatingGlossary ||
+      undoingGlossaryRef.current
+    ) {
+      return;
+    }
     const restored = lastRemovedGlossaryEntry;
-    setLastRemovedGlossaryEntry(null);
     const alreadyPresent = safeGlossary.some(
       (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
     );
-    if (alreadyPresent) return;
-    void onUpdateGlossary([...safeGlossary, restored]);
+    if (alreadyPresent) {
+      setLastRemovedGlossaryEntry(null);
+      return;
+    }
+    undoingGlossaryRef.current = true;
+    const result = onUpdateGlossary([...safeGlossary, restored]);
+    if (result === false) {
+      undoingGlossaryRef.current = false;
+      return;
+    }
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof (result as PromiseLike<boolean>).then === "function"
+    ) {
+      void Promise.resolve(result)
+        .then((ok) => {
+          if (mountedRef.current && ok !== false) {
+            setLastRemovedGlossaryEntry((current) =>
+              current?.term.toLowerCase() === restored.term.toLowerCase()
+                ? null
+                : current,
+            );
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          undoingGlossaryRef.current = false;
+        });
+      return;
+    }
+    undoingGlossaryRef.current = false;
+    setLastRemovedGlossaryEntry(null);
   }
 
   return (

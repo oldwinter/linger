@@ -39,6 +39,7 @@ from .state import (
     read_active_job,
     read_json_bounded,
     recover_interrupted_swap,
+    replace_path,
     safe_rmtree,
     terminate_process_group,
     utc_now_iso,
@@ -1287,7 +1288,7 @@ def _download_file_with_metadata(
         except ValueError as exc:
             _cleanup_part_files(part_path, part_meta_path)
             raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
-    os.replace(part_path, dest)
+    replace_path(part_path, dest)
     try:
         part_meta_path.unlink(missing_ok=True)
     except OSError:
@@ -1395,7 +1396,7 @@ def _try_reuse_verified_local_file(
             tmp_dest.unlink(missing_ok=True)
             return None
         assert_no_symlink_in_tree(dest, trusted_root)
-        os.replace(tmp_dest, dest)
+        replace_path(tmp_dest, dest)
         return copied, norm_sha
     except OSError:
         try:
@@ -1689,7 +1690,9 @@ def download_model(
     )
 
     tracker = _TransferTracker()
-    last_emit = 0.0
+    last_disk_emit = 0.0
+    last_stdout_emit = 0.0
+    last_stdout_bytes = 0
     started_mono = time.monotonic()
 
     def _emit_terminal_transfers(status: str) -> List[Dict[str, Any]]:
@@ -1708,32 +1711,45 @@ def download_model(
         return transfers
 
     def record_progress(phase: str, done: int, total: int, source: str, force: bool = False) -> None:
-        nonlocal last_emit
+        nonlocal last_disk_emit, last_stdout_emit, last_stdout_bytes
         now = time.monotonic()
-        if not force and (now - last_emit) < PROGRESS_EMIT_INTERVAL_SECONDS:
+        disk_due = force or (now - last_disk_emit) >= PROGRESS_EMIT_INTERVAL_SECONDS
+        crossed_chunk = (done // CHUNK_SIZE_BYTES) > (last_stdout_bytes // CHUNK_SIZE_BYTES)
+        reached_total = total > 0 and done >= total and done > last_stdout_bytes
+        stdout_due = (
+            disk_due
+            or (now - last_stdout_emit) >= PROGRESS_EMIT_INTERVAL_SECONDS
+            or crossed_chunk
+            or reached_total
+        )
+        if not stdout_due:
             return
-        last_emit = now
         elapsed = max(0.001, now - started_mono)
         bps = int(done / elapsed) if done > 0 else 0
-        write_job_record(
-            paths,
-            "model",
-            spec.id,
-            {
-                "id": job_id,
-                "pid": os.getpid(),
-                "target_type": "model",
-                "target_id": spec.id,
-                "action": "download",
-                "status": "running",
-                "phase": phase,
-                "done_bytes": done,
-                "total_bytes": total,
-                "bytes_per_second": bps,
-                "source": source,
-                "started_at": started_at,
-            },
-        )
+        if disk_due:
+            last_disk_emit = now
+            write_job_record(
+                paths,
+                "model",
+                spec.id,
+                {
+                    "id": job_id,
+                    "pid": os.getpid(),
+                    "target_type": "model",
+                    "target_id": spec.id,
+                    "action": "download",
+                    "status": "running",
+                    "phase": phase,
+                    "done_bytes": done,
+                    "total_bytes": total,
+                    "bytes_per_second": bps,
+                    "source": source,
+                    "started_at": started_at,
+                },
+            )
+        last_stdout_emit = now
+        if done > last_stdout_bytes:
+            last_stdout_bytes = done
         emit(
             {
                 "schema": SCHEMA_EVENT,

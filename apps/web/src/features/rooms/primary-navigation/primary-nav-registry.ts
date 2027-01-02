@@ -11,10 +11,11 @@ export const PRIMARY_NAV_ITEM_IDS = [
   "messages",
   "action-center",
   "library",
-  "pulse",
-  "wiki",
   "dashboard",
   "routines",
+  "settings",
+  "pulse",
+  "wiki",
   "connectors",
   "briefing",
   "studio",
@@ -67,13 +68,13 @@ const DEFINITION_BY_ID: Readonly<
   dashboard: {
     id: "dashboard",
     kind: "route",
-    defaultPlacement: "hidden",
+    defaultPlacement: "primary",
     lockedVisible: false,
   },
   routines: {
     id: "routines",
     kind: "route",
-    defaultPlacement: "hidden",
+    defaultPlacement: "primary",
     lockedVisible: false,
   },
   connectors: {
@@ -98,6 +99,12 @@ const DEFINITION_BY_ID: Readonly<
     id: "action-center",
     kind: "panel",
     defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  settings: {
+    id: "settings",
+    kind: "route",
+    defaultPlacement: "utility",
     lockedVisible: false,
   },
 };
@@ -184,36 +191,67 @@ function uniqueValidOrderIds(raw: unknown): PrimaryNavItemId[] {
   return result;
 }
 
-const LEGACY_DEFAULT_ORDERS: readonly (readonly PrimaryNavItemId[])[] = [
-  [
-    "messages",
-    "library",
-    "pulse",
-    "wiki",
-    "dashboard",
-    "connectors",
-    "briefing",
-    "studio",
-    "action-center",
-  ],
-  [
-    "messages",
-    "library",
-    "pulse",
-    "wiki",
-    "dashboard",
-    "briefing",
-    "studio",
-    "connectors",
-    "action-center",
-  ],
-];
-const LEGACY_DEFAULT_UTILITY_IDS: readonly PrimaryNavItemId[] = [
-  "action-center",
-];
-const LEGACY_DEFAULT_HIDDEN_IDS: readonly PrimaryNavItemId[] = [
-  "briefing",
-  "studio",
+interface LegacyDefaultSnapshot {
+  readonly order: readonly PrimaryNavItemId[];
+  readonly utilityIds: readonly PrimaryNavItemId[];
+  readonly hiddenIds: readonly PrimaryNavItemId[];
+}
+
+const LEGACY_DEFAULT_SNAPSHOTS: readonly LegacyDefaultSnapshot[] = [
+  {
+    order: [
+      "messages",
+      "library",
+      "pulse",
+      "wiki",
+      "dashboard",
+      "connectors",
+      "briefing",
+      "studio",
+      "action-center",
+    ],
+    utilityIds: ["action-center"],
+    hiddenIds: ["briefing", "studio"],
+  },
+  {
+    order: [
+      "messages",
+      "library",
+      "pulse",
+      "wiki",
+      "dashboard",
+      "briefing",
+      "studio",
+      "connectors",
+      "action-center",
+    ],
+    utilityIds: ["action-center"],
+    hiddenIds: ["briefing", "studio"],
+  },
+  {
+    order: [
+      "messages",
+      "action-center",
+      "library",
+      "pulse",
+      "wiki",
+      "dashboard",
+      "routines",
+      "connectors",
+      "briefing",
+      "studio",
+    ],
+    utilityIds: [],
+    hiddenIds: [
+      "pulse",
+      "wiki",
+      "dashboard",
+      "routines",
+      "connectors",
+      "briefing",
+      "studio",
+    ],
+  },
 ];
 
 function isLegacyDefaultSnapshot(
@@ -221,12 +259,11 @@ function isLegacyDefaultSnapshot(
   utilityIds: readonly PrimaryNavItemId[],
   hiddenIds: readonly PrimaryNavItemId[],
 ): boolean {
-  return (
-    LEGACY_DEFAULT_ORDERS.some((legacyOrder) =>
-      sameIdList(order, legacyOrder),
-    ) &&
-    sameIdList(utilityIds, LEGACY_DEFAULT_UTILITY_IDS) &&
-    sameIdList(hiddenIds, LEGACY_DEFAULT_HIDDEN_IDS)
+  return LEGACY_DEFAULT_SNAPSHOTS.some(
+    (snapshot) =>
+      sameIdList(order, snapshot.order) &&
+      sameIdList(utilityIds, snapshot.utilityIds) &&
+      sameIdList(hiddenIds, snapshot.hiddenIds),
   );
 }
 

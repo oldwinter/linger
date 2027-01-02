@@ -178,19 +178,20 @@ type ManagerConfig struct {
 }
 
 type activeChildJob struct {
-	reapMu       sync.Mutex
-	cmd          *exec.Cmd
-	waitEntered  bool
-	released     bool
-	targetKey    string
-	req          ManagerActionRequest
-	jobID        string
-	kind         string
-	host         string
-	isNetwork    bool
-	airgapKilled atomic.Bool
-	ctxCancelled atomic.Bool
-	done         chan struct{}
+	reapMu        sync.Mutex
+	cmd           *exec.Cmd
+	waitEntered   bool
+	released      bool
+	targetKey     string
+	req           ManagerActionRequest
+	jobID         string
+	kind          string
+	host          string
+	isNetwork     bool
+	airgapKilled  atomic.Bool
+	ctxCancelled  atomic.Bool
+	lastDoneBytes atomic.Int64
+	done          chan struct{}
 }
 
 // Manager executes non-LLM multimodal engine and model management commands via
@@ -956,7 +957,7 @@ func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
 	if ensureNoSymlinkPath(trustedRoot, candidate) != nil {
 		return
 	}
-	_ = os.RemoveAll(candidate)
+	_ = removeAllWithPlatformRetry(candidate)
 }
 
 func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest) error {

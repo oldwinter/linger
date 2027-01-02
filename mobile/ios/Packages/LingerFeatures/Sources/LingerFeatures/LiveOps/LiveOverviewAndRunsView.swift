@@ -117,13 +117,13 @@ public struct LiveOverviewView: View {
                             ActivityHeading(
                                 TownL10n.string("ios_live_group_needs_confirmation", language: language),
                                 count: snapshot.needsConfirmationCount,
-                                dotColor: colors.warn
+                                dotColor: colors.needsYouInk,
+                                attention: true
                             )
                             ForEach(snapshot.pendingDecisions) { pending in
                                 let anchor = "dec_\(pending.card.decisionId)"
                                 overviewDecisionRow(pending: pending, anchorId: anchor)
                                     .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                             ForEach(snapshot.waitingTasks) { task in
                                 let anchor = "task_\(task.taskId)"
@@ -140,14 +140,12 @@ public struct LiveOverviewView: View {
                                     onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                                 )
                                 .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                             if store.layoutPolicy.showTerminals {
                                 ForEach(snapshot.blockedTerminals) { term in
                                     let anchor = "term_\(term.id)"
                                     overviewTerminalRow(term: term)
                                         .id(anchor)
-                                    TownHairline(startInset: 62)
                                 }
                             }
                         }
@@ -179,7 +177,6 @@ public struct LiveOverviewView: View {
                                         : nil
                                 )
                                 .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                             ForEach(snapshot.workingTasks) { task in
                                 let anchor = "task_\(task.taskId)"
@@ -196,7 +193,6 @@ public struct LiveOverviewView: View {
                                     onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                                 )
                                 .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                         }
 
@@ -227,7 +223,6 @@ public struct LiveOverviewView: View {
                                         : nil
                                 )
                                 .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                         }
 
@@ -258,7 +253,6 @@ public struct LiveOverviewView: View {
                                         : nil
                                 )
                                 .id(anchor)
-                                TownHairline(startInset: 62)
                             }
                         }
                     }
@@ -488,61 +482,85 @@ public struct LiveOverviewView: View {
         let title = decisionCardDisplayTitle(decoded: decoded, language: language)
         let requester = decisionRequesterName(decoded: decoded, botName: store.hub.requester(for: pending)?.name)
         let source = MessageSource(roomId: pending.roomId, messageId: pending.messageId)
+        let subtitle = [requester, pending.roomName].filter { !$0.isEmpty }.joined(separator: " · ")
+        let compactTime = pending.createdAt.isEmpty
+            ? ""
+            : TownTimestampFormatter.formatCompact(pending.createdAt, justNowLabel: TownL10n.string("common_just_now", language: language))
 
-        return HStack(alignment: .center, spacing: 11) {
-            TownAgentAvatarView(
-                spec: store.avatarSpec(forActorId: pending.card.requester?.id ?? pending.roomId, fallbackSeed: requester),
-                size: 36
-            )
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(TownTypography.rowTitle.weight(.semibold))
-                    .foregroundStyle(colors.ink)
-                    .lineLimit(2)
-                HStack(spacing: 5) {
-                    Text("\(requester) · \(pending.roomName)")
-                        .font(TownTypography.meta)
-                        .foregroundStyle(colors.inkMuted)
-                        .lineLimit(1)
-                    if !pending.createdAt.isEmpty {
-                        Text("·")
-                            .font(TownTypography.meta)
-                            .foregroundStyle(colors.inkSubtle)
-                        Text(TownTimestampFormatter.formatCompact(pending.createdAt, justNowLabel: TownL10n.string("common_just_now", language: language)))
-                            .font(TownTypography.badge)
-                            .monospacedDigit()
-                            .foregroundStyle(colors.inkSubtle)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if source.hasExplicitSourceAnchor {
-                LiveTextActionButton(
-                    label: TownL10n.string("ios_live_view_source", language: language),
-                    tint: colors.info
-                ) {
-                    Task { await store.openSourceFromLive(source, scrollAnchorId: anchorId) }
-                }
-            } else {
-                LiveTextActionButton(
-                    label: TownL10n.string("ios_live_linked_decision_open", language: language)
-                ) {
-                    store.selectLiveSubTab(.needsYou)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .contentShape(Rectangle())
-        .onTapGesture {
+        return Button {
             if source.hasExplicitSourceAnchor {
                 Task { await store.openSourceFromLive(source, scrollAnchorId: anchorId) }
             } else {
                 store.selectLiveSubTab(.needsYou)
             }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                TownAgentAvatarView(
+                    spec: store.avatarSpec(forActorId: pending.card.requester?.id ?? pending.roomId, fallbackSeed: requester),
+                    size: TownSpacing.rowIconWell
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(title)
+                            .font(TownTypography.rowTitle.weight(.semibold))
+                            .foregroundStyle(colors.ink)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        if !compactTime.isEmpty {
+                            Text(compactTime)
+                                .font(TownTypography.badge)
+                                .monospacedDigit()
+                                .foregroundStyle(colors.inkMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkMuted)
+                            .lineLimit(1)
+                    }
+                    HStack(alignment: .center, spacing: 8) {
+                        TownNeedsYouStatusPill(
+                            label: TownL10n.string("decisions_status_pending", language: language)
+                        )
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            Text(
+                                TownL10n.string(
+                                    source.hasExplicitSourceAnchor ? "ios_live_view_source" : "ios_live_linked_decision_open",
+                                    language: language
+                                )
+                            )
+                            .font(TownTypography.badge.weight(.semibold))
+                            .foregroundStyle(colors.inkSecondary)
+                            TownIcon(.townChevronRight, size: 12, tint: colors.inkMuted)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 64)
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                    .fill(colors.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                            .stroke(colors.borderHairline, lineWidth: colors.isDark ? 0.75 : 0.5)
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
         }
+        .buttonStyle(TownRowPressButtonStyle())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
     }
 
     private func overviewTerminalRow(term: BlockedTerminalDTO) -> some View {
@@ -551,37 +569,50 @@ public struct LiveOverviewView: View {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
 
-        return HStack(spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                    .fill(colors.codePlateBg)
-                    .frame(width: 36, height: 36)
-                TownIcon(.townTerminal, size: 17, tint: colors.codePlateInk)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(heading)
-                    .font(TownTypography.rowTitle.weight(.semibold))
-                    .foregroundStyle(colors.ink)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(TownTypography.meta)
-                    .foregroundStyle(colors.inkMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            TownBadge(
-                label: TownL10n.string("live_terminal_waiting", language: language),
-                dotColor: colors.dangerDot
-            )
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .contentShape(Rectangle())
-        .onTapGesture {
+        return Button {
             store.selectLiveSubTab(.needsYou)
+        } label: {
+            HStack(spacing: 12) {
+                TownRowIconWell(background: colors.needsYouBg, border: colors.needsYouBorder) {
+                    TownIcon(.townTerminal, size: 18, tint: colors.needsYouInk)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(heading)
+                        .font(TownTypography.rowTitle.weight(.semibold))
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkMuted)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                TownNeedsYouStatusPill(
+                    label: TownL10n.string("live_terminal_waiting", language: language),
+                    isDanger: isDestructiveTerminalBlockKind(term.blockKind)
+                )
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 64)
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                    .fill(colors.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                            .stroke(colors.borderHairline, lineWidth: colors.isDark ? 0.75 : 0.5)
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
         }
+        .buttonStyle(TownRowPressButtonStyle())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
     }
 
     private func timeWindowLabel(_ win: LiveTimeWindowFilter) -> String {
@@ -617,6 +648,7 @@ struct LiveNeedsYouDecisionLease {
 public struct LiveNeedsYouView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Bindable public var store: LingerAppStore
     @State private var snoozedExpanded: Bool = false
@@ -649,7 +681,8 @@ public struct LiveNeedsYouView: View {
                         ActivityHeading(
                             TownL10n.string("ops_live_section_approvals", language: language),
                             count: pending.count,
-                            dotColor: colors.warn
+                            dotColor: colors.needsYouInk,
+                            attention: true
                         )
 
                         ForEach(pending) { item in
@@ -663,6 +696,9 @@ public struct LiveNeedsYouView: View {
                             )
                             let source = MessageSource(roomId: item.roomId, messageId: item.messageId)
                             let decisionLease = LiveNeedsYouDecisionLease(roomId: item.roomId, card: item.card, workspace: workspace)
+                            let compactTime = item.createdAt.isEmpty
+                                ? ""
+                                : TownTimestampFormatter.formatCompact(item.createdAt, justNowLabel: TownL10n.string("common_just_now", language: language))
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     TownAgentAvatarView(
@@ -670,13 +706,22 @@ public struct LiveNeedsYouView: View {
                                             forActorId: item.card.requester?.id ?? item.roomId,
                                             fallbackSeed: preview.requester
                                         ),
-                                        size: 24
+                                        size: 28
                                     )
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     Text("\(preview.requester) · \(preview.room)")
                                         .font(TownTypography.meta.weight(.medium))
                                         .foregroundStyle(colors.inkSecondary)
                                         .lineLimit(1)
                                     Spacer(minLength: 4)
+                                    if !compactTime.isEmpty {
+                                        Text(compactTime)
+                                            .font(TownTypography.badge)
+                                            .monospacedDigit()
+                                            .foregroundStyle(colors.inkMuted)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
                                     if source.hasExplicitSourceAnchor {
                                         Button {
                                             Task {
@@ -686,12 +731,18 @@ public struct LiveNeedsYouView: View {
                                             HStack(spacing: 3) {
                                                 Text(TownL10n.string("ios_live_view_source", language: language))
                                                     .font(TownTypography.badge.weight(.medium))
-                                                    .foregroundStyle(colors.info)
-                                                TownIcon(.townChevronRight, size: 11, tint: colors.info)
+                                                    .foregroundStyle(colors.inkSecondary)
+                                                TownIcon(.townChevronRight, size: 11, tint: colors.inkMuted)
                                             }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(Capsule().fill(colors.muted))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                Capsule()
+                                                    .fill(colors.muted)
+                                                    .overlay(Capsule().stroke(colors.borderHairline, lineWidth: 0.5))
+                                            )
+                                            .frame(minHeight: TownSpacing.touchTarget)
+                                            .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -773,8 +824,12 @@ public struct LiveNeedsYouView: View {
                         VStack(alignment: .leading, spacing: 0) {
                             TownHairline()
                             Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
+                                if reduceMotion {
                                     snoozedExpanded.toggle()
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        snoozedExpanded.toggle()
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 8) {
@@ -980,7 +1035,7 @@ public struct LiveRunsListView: View {
                             dotColor: colors.infoDot
                         )
 
-                        ForEach(Array(runs.enumerated()), id: \.element.id) { idx, run in
+                        ForEach(runs) { run in
                             LiveRunRowView(
                                 run: run,
                                 roomName: store.roomDisplayName(forRoomId: run.roomId),
@@ -998,11 +1053,7 @@ public struct LiveRunsListView: View {
                                     ? { Task { await store.openRunSourceFromLive(run, scrollAnchorId: "run_\(run.runId)") } }
                                     : nil
                             )
-                            if idx < runs.count - 1 {
-                                TownHairline(startInset: 62)
-                            }
                         }
-                        TownHairline()
                     }
 
                     if !tasks.isEmpty {
@@ -1012,7 +1063,7 @@ public struct LiveRunsListView: View {
                             dotColor: colors.successDot
                         )
 
-                        ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
+                        ForEach(tasks) { task in
                             LiveTaskRowView(
                                 task: task,
                                 roomName: store.roomDisplayName(forRoomId: task.originRoomId),
@@ -1025,9 +1076,6 @@ public struct LiveRunsListView: View {
                                 },
                                 onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                             )
-                            if idx < tasks.count - 1 {
-                                TownHairline(startInset: 62)
-                            }
                         }
                     }
 
@@ -1055,109 +1103,152 @@ public struct LiveRunRowView: View {
 
     public var body: some View {
         let recovery = RunPresentationFold.recoverySummary(meta: run)
+        let presentation = LiveQueuePresentation.resolveRun(
+            status: run.status,
+            isActive: run.isActive,
+            canManualResume: recovery.canManualResume
+        )
         let recoveryBadge = liveRecoveryBadgeLabel(recovery, language: language)
             ?? liveRecoveryPromptBadgeLabel(recovery, language: language)
         let elapsed = RunElapsed.label(for: run.createdAt, language: language)
-        let statusDot: Color = {
-            if run.isActive { return colors.infoDot }
-            if run.status.lowercased() == RunStatusConstants.completed {
-                return colors.successDot
-            }
-            return recovery.canManualResume ? colors.warn : colors.dangerDot
-        }()
+        let isUserStopped = !run.isActive
+            && !recovery.canManualResume
+            && (run.failure?.code.lowercased() == "user_stopped" || run.stopReason == "user_stopped" || run.resumeAvailable == false)
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 10) {
-                TownAgentAvatarView(spec: avatarSpec, size: 36)
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onWatch) {
+                HStack(alignment: .top, spacing: 12) {
+                    TownAgentAvatarView(spec: avatarSpec, size: TownSpacing.rowIconWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(run.agent.displayName.isEmpty ? "Scout" : run.agent.displayName)
-                            .font(TownTypography.rowTitle.weight(.semibold))
-                            .foregroundStyle(colors.ink)
-                            .lineLimit(1)
-                        TownBadge(
-                            label: liveRunStatusLabel(run.status, language: language),
-                            dotColor: statusDot
-                        )
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(run.agent.displayName.isEmpty ? "Scout" : run.agent.displayName)
+                                .font(TownTypography.rowTitle.weight(.semibold))
+                                .foregroundStyle(colors.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let elapsed, !elapsed.isEmpty {
+                                Text(elapsed)
+                                    .font(TownTypography.badge)
+                                    .monospacedDigit()
+                                    .foregroundStyle(colors.inkMuted)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        if !roomName.isEmpty {
+                            Text(roomName)
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkMuted)
+                                .lineLimit(1)
+                        }
+
+                        if let title = run.visibilityTitle, !title.isEmpty {
+                            Text(title)
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
                     }
-
-                    Text([roomName, elapsed].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(TownTypography.meta)
-                        .monospacedDigit()
-                        .foregroundStyle(colors.inkMuted)
-                        .lineLimit(1)
-
-                    if let title = run.visibilityTitle, !title.isEmpty {
-                        Text(title)
-                            .font(TownTypography.meta)
-                            .foregroundStyle(colors.inkSecondary)
-                            .lineLimit(2)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TownRowPressButtonStyle())
 
-                if run.isActive {
+            TownHairline(startInset: 66, color: colors.dividerInset)
+
+            HStack(alignment: .center, spacing: 6) {
+                switch presentation.state {
+                case .waiting:
+                    TownNeedsYouStatusPill(label: liveRunStatusLabel(run.status, language: language))
+                case .active:
+                    TownBadge(
+                        label: liveRunStatusLabel(run.status, language: language),
+                        dotColor: colors.infoDot,
+                        borderColor: colors.borderHairline
+                    )
+                case .completed:
+                    TownBadge(
+                        label: liveRunStatusLabel(run.status, language: language),
+                        dotColor: colors.successDot,
+                        borderColor: colors.borderHairline
+                    )
+                case .blocked:
+                    TownBadge(
+                        label: liveRunStatusLabel(run.status, language: language),
+                        dotColor: recovery.canManualResume ? colors.warn : colors.dangerDot,
+                        background: recovery.canManualResume ? colors.needsYouBg : colors.dangerSoft,
+                        foreground: recovery.canManualResume ? colors.needsYouInk : colors.danger,
+                        borderColor: recovery.canManualResume ? colors.needsYouBorder : colors.danger.opacity(0.28)
+                    )
+                }
+
+                if let recoveryBadge {
+                    TownBadge(
+                        label: recoveryBadge,
+                        dotColor: recovery.badgeKind == .autoResumed ? colors.infoDot : colors.inkMuted,
+                        borderColor: colors.borderHairline
+                    )
+                } else if isUserStopped {
+                    TownBadge(
+                        label: TownL10n.string("ios_live_run_stopped_by_user", language: language),
+                        dotColor: colors.inkMuted,
+                        borderColor: colors.borderHairline
+                    )
+                }
+
+                Spacer(minLength: 4)
+
+                switch presentation.primaryAction {
+                case .stop:
                     LiveTextActionButton(
                         label: TownL10n.string("runwatch_live_stop", language: language),
                         danger: true,
                         action: onStop
                     )
-                } else if recovery.canManualResume {
+                case .resume:
                     LiveTextActionButton(
                         label: busy
                             ? TownL10n.string("runwatch_recovery_resuming", language: language)
                             : TownL10n.string(recovery.isCapExhausted ? "runwatch_recovery_resume_anyway" : "runwatch_recovery_resume", language: language),
-                        tint: colors.info,
                         action: onResume
                     )
-                } else {
-                    LiveTextActionButton(
-                        label: TownL10n.string("runwatch_live_watch", language: language),
-                        action: onWatch
-                    )
-                }
-            }
-
-            let isUserStopped = !run.isActive
-                && !recovery.canManualResume
-                && (run.failure?.code.lowercased() == "user_stopped" || run.stopReason == "user_stopped" || run.resumeAvailable == false)
-            if recoveryBadge != nil || isUserStopped || onViewSource != nil {
-                HStack(spacing: 8) {
-                    if let recoveryBadge {
-                        TownBadge(
-                            label: recoveryBadge,
-                            dotColor: recovery.badgeKind == .autoResumed ? colors.infoDot : colors.warn
-                        )
-                    } else if isUserStopped {
-                        TownBadge(
-                            label: TownL10n.string("ios_live_run_stopped_by_user", language: language),
-                            dotColor: colors.inkSubtle
-                        )
-                    }
-                    Spacer(minLength: 4)
+                case .watch, .openSource:
                     if let onViewSource {
-                        Button(action: onViewSource) {
-                            HStack(spacing: 3) {
-                                Text(TownL10n.string("ios_live_view_source", language: language))
-                                    .font(TownTypography.badge.weight(.medium))
-                                    .foregroundStyle(colors.info)
-                                TownIcon(.townChevronRight, size: 11, tint: colors.info)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(colors.muted))
-                        }
-                        .buttonStyle(.plain)
+                        LiveTextActionButton(
+                            label: TownL10n.string("ios_live_view_source", language: language),
+                            action: onViewSource
+                        )
+                    } else {
+                        LiveTextActionButton(
+                            label: TownL10n.string("runwatch_live_watch", language: language),
+                            action: onWatch
+                        )
                     }
                 }
-                .padding(.leading, 46)
             }
+            .padding(.leading, 66)
+            .padding(.trailing, 8)
+            .padding(.vertical, 2)
         }
+        .background(
+            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                .fill(colors.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                        .stroke(colors.borderHairline, lineWidth: colors.isDark ? 0.75 : 0.5)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onWatch)
+        .padding(.vertical, 5)
     }
 }
 
@@ -1174,84 +1265,113 @@ public struct LiveTaskRowView: View {
     public var body: some View {
         let hasAnchor = task.directMessageSource != nil
         let agent = task.assigneeName.isEmpty ? "Scout" : task.assigneeName
+        let subtitle = [agent, roomName].filter { !$0.isEmpty }.joined(separator: " · ")
+        let elapsed = RunElapsed.label(for: task.startedAt, language: language)
+        let presentation = LiveQueuePresentation.resolveTask(
+            isWaitingForApproval: task.isWaitingForApproval,
+            hasSourceAnchor: hasAnchor,
+            canStop: true
+        )
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 10) {
-                TownAgentAvatarView(spec: avatarSpec, size: 36)
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onOpenOrSource) {
+                HStack(alignment: .top, spacing: 12) {
+                    TownAgentAvatarView(spec: avatarSpec, size: TownSpacing.rowIconWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(task.title.isEmpty ? task.taskId : task.title)
-                        .font(TownTypography.rowTitle.weight(.semibold))
-                        .foregroundStyle(colors.ink)
-                        .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(task.title.isEmpty ? task.taskId : task.title)
+                                .font(TownTypography.rowTitle.weight(.semibold))
+                                .foregroundStyle(colors.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 4)
+                            if let elapsed, !elapsed.isEmpty {
+                                Text(elapsed)
+                                    .font(TownTypography.badge)
+                                    .monospacedDigit()
+                                    .foregroundStyle(colors.inkMuted)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
 
-                    Text([agent, roomName].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(TownTypography.meta)
-                        .foregroundStyle(colors.inkMuted)
-                        .lineLimit(1)
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkMuted)
+                                .lineLimit(1)
+                        }
+
+                        if !task.latestSummary.isEmpty {
+                            Text(task.latestSummary)
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TownRowPressButtonStyle())
 
-                if task.isWaitingForApproval {
-                    TownBadge(
-                        label: TownL10n.string("runwatch_live_task_waiting", language: language),
-                        dotColor: colors.warn
+            TownHairline(startInset: 66, color: colors.dividerInset)
+
+            HStack(alignment: .center, spacing: 8) {
+                if presentation.state == .waiting {
+                    TownNeedsYouStatusPill(
+                        label: TownL10n.string("runwatch_live_task_waiting", language: language)
                     )
                 } else {
                     TownBadge(
                         label: TownL10n.string("runwatch_live_task_running", language: language),
-                        dotColor: colors.successDot
+                        dotColor: colors.successDot,
+                        borderColor: colors.borderHairline
                     )
                 }
 
-                LiveTextActionButton(
-                    label: TownL10n.string("runwatch_live_stop", language: language),
-                    danger: true,
-                    action: onStop
-                )
-            }
+                Spacer(minLength: 4)
 
-            if !task.latestSummary.isEmpty {
-                Text(task.latestSummary)
-                    .font(TownTypography.meta)
-                    .foregroundStyle(colors.inkSecondary)
-                    .lineLimit(2)
-                    .padding(.leading, 46)
-            }
-
-            HStack {
-                Spacer()
-                if hasAnchor {
-                    Button(action: onOpenOrSource) {
-                        HStack(spacing: 3) {
-                            Text(TownL10n.string("ios_live_view_source", language: language))
-                                .font(TownTypography.badge.weight(.medium))
-                                .foregroundStyle(colors.info)
-                            TownIcon(.townChevronRight, size: 11, tint: colors.info)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(colors.muted))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(action: onOpenOrSource) {
-                        Text(TownL10n.string("local_health_card_view_details", language: language))
-                            .font(TownTypography.badge.weight(.medium))
-                            .foregroundStyle(colors.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(colors.muted))
-                    }
-                    .buttonStyle(.plain)
+                switch presentation.primaryAction {
+                case .openSource:
+                    LiveTextActionButton(
+                        label: TownL10n.string("ios_live_view_source", language: language),
+                        action: onOpenOrSource
+                    )
+                case .stop:
+                    LiveTextActionButton(
+                        label: TownL10n.string("runwatch_live_stop", language: language),
+                        danger: true,
+                        action: onStop
+                    )
+                case .resume, .watch:
+                    LiveTextActionButton(
+                        label: TownL10n.string("local_health_card_view_details", language: language),
+                        action: onOpenOrSource
+                    )
                 }
             }
-            .padding(.leading, 46)
+            .padding(.leading, 66)
+            .padding(.trailing, 8)
+            .padding(.vertical, 2)
         }
+        .background(
+            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                .fill(colors.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                        .stroke(colors.borderHairline, lineWidth: colors.isDark ? 0.75 : 0.5)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onOpenOrSource)
+        .padding(.vertical, 5)
     }
 }
 
@@ -1382,48 +1502,53 @@ public struct SnoozePresetSheet: View {
     public let onPick: (SnoozePreset) -> Void
     public let onDismiss: () -> Void
 
+    @State private var pickTick: Int = 0
+
     public init(onPick: @escaping (SnoozePreset) -> Void, onDismiss: @escaping () -> Void) {
         self.onPick = onPick
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(TownL10n.string("runwatch_snooze_title", language: language))
-                .font(TownTypography.subScreenTitle)
-                .foregroundStyle(colors.ink)
-            Text(TownL10n.string("runwatch_snooze_subtitle", language: language))
-                .font(TownTypography.meta)
-                .foregroundStyle(colors.inkMuted)
+        VStack(spacing: 0) {
+            TownSheetHeader(
+                title: TownL10n.string("runwatch_snooze_title", language: language),
+                subtitle: TownL10n.string("runwatch_snooze_subtitle", language: language)
+            )
 
-            TownHairline()
-
-            TownSheetActionRow(
-                icon: .townPause,
-                label: TownL10n.string("runwatch_snooze_1h", language: language),
-                showChevron: false
-            ) {
-                onPick(.oneHour)
+            VStack(alignment: .leading, spacing: 4) {
+                TownSheetActionRow(
+                    icon: .townPause,
+                    label: TownL10n.string("runwatch_snooze_1h", language: language),
+                    showChevron: false
+                ) {
+                    pickTick &+= 1
+                    onPick(.oneHour)
+                }
+                TownSheetActionRow(
+                    icon: .townPause,
+                    label: TownL10n.string("runwatch_snooze_later", language: language),
+                    showChevron: false
+                ) {
+                    pickTick &+= 1
+                    onPick(.laterToday)
+                }
+                TownSheetActionRow(
+                    icon: .townPause,
+                    label: TownL10n.string("runwatch_snooze_tomorrow", language: language),
+                    showChevron: false
+                ) {
+                    pickTick &+= 1
+                    onPick(.tomorrow)
+                }
             }
-            TownSheetActionRow(
-                icon: .townPause,
-                label: TownL10n.string("runwatch_snooze_later", language: language),
-                showChevron: false
-            ) {
-                onPick(.laterToday)
-            }
-            TownSheetActionRow(
-                icon: .townPause,
-                label: TownL10n.string("runwatch_snooze_tomorrow", language: language),
-                showChevron: false
-            ) {
-                onPick(.tomorrow)
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             Spacer(minLength: 8)
         }
-        .padding(20)
-        .background(colors.surface)
+        .background(colors.surface.ignoresSafeArea())
         .presentationDetents([.height(310)])
         .presentationDragIndicator(.visible)
+        .sensoryFeedback(.selection, trigger: pickTick)
     }
 }

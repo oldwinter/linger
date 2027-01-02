@@ -454,50 +454,29 @@
   margin-left: auto;
 }
 
-/* The "Agent card": the Another Me card is soft paper that tilts toward
-   the pointer under a glow of the Agent's own colour. The open card fills
-   with that colour and its avatar grows to the card's full height. */
+/* The "Agent card": the Another Me card sits physically still with a calm
+   micro surface hover transition. The open card fills with the Agent's colour
+   and its avatar grows to the card's full height. */
 .another-me-card {
-  --am-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --am-ease: var(--app-out-quint, cubic-bezier(0.22, 1, 0.36, 1));
   position: relative;
   overflow: hidden;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 12px;
   background-color: var(--app-surface);
-  box-shadow: var(--town-shadow-outline);
-  transform: perspective(700px) rotateX(var(--am-tilt-x, 0deg))
-    rotateY(var(--am-tilt-y, 0deg));
   transition:
-    background-color 0.45s var(--am-ease),
-    border-color 0.45s var(--am-ease),
-    box-shadow 0.45s var(--am-ease),
-    transform 0.25s cubic-bezier(0.2, 0.65, 0.2, 1);
+    background-color var(--app-duration-micro, 120ms) var(--am-ease),
+    border-color var(--app-duration-micro, 120ms) var(--am-ease);
 }
 
-.another-me-card::before {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: radial-gradient(
-    150px circle at var(--am-glow-x, -200px) var(--am-glow-y, -200px),
-    color-mix(in srgb, var(--am-brand) 7.5%, transparent) 0%,
-    color-mix(in srgb, var(--am-brand) 2.5%, transparent) 45%,
-    transparent 70%
-  );
-  content: "";
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.35s ease;
-}
-
-.another-me-card:hover::before {
-  opacity: 1;
+.another-me-card:hover:not([data-active="true"]) {
+  border-color: var(--app-border-strong);
+  background-color: var(--app-hover);
 }
 
 .another-me-card[data-active="true"] {
   border-color: transparent;
   background-color: var(--am-brand);
-  box-shadow: none;
 }
 
 :root[data-theme="dark"] .another-me-card[data-active="true"] {
@@ -511,20 +490,16 @@
   );
 }
 
-.another-me-card[data-active="true"]::before {
-  opacity: 0;
-}
-
 .app-secondary-navigation .another-me-card-link {
   position: relative;
-  min-height: 68px;
+  min-height: 64px;
   align-items: center;
   gap: 10px;
   padding: 10px 8px;
   border-radius: inherit;
   transition:
-    padding 0.45s var(--am-ease),
-    gap 0.45s var(--am-ease);
+    padding var(--app-duration-surface, 180ms) var(--am-ease),
+    gap var(--app-duration-surface, 180ms) var(--am-ease);
 }
 
 .another-me-card-link:focus-visible {
@@ -535,29 +510,29 @@
 .app-secondary-navigation
   .another-me-card[data-active="true"]
   .another-me-card-link {
-  gap: 14px;
+  gap: 12px;
   padding: 0 12px 0 0;
 }
 
 .another-me-card-avatar [role="img"] {
   transition:
-    width 0.45s var(--am-ease),
-    height 0.45s var(--am-ease),
-    border-radius 0.45s var(--am-ease);
+    width var(--app-duration-surface, 180ms) var(--am-ease),
+    height var(--app-duration-surface, 180ms) var(--am-ease),
+    border-radius var(--app-duration-surface, 180ms) var(--am-ease);
 }
 
 .another-me-card[data-active="true"] .another-me-card-avatar [role="img"],
 .another-me-card[data-active="true"]
   .another-me-card-avatar
   .agent-avatar-tile {
-  width: 68px;
-  height: 68px;
+  width: 64px;
+  height: 64px;
   border-radius: 0;
 }
 
 .another-me-card-title,
 .another-me-card-sub {
-  transition: color 0.45s var(--am-ease);
+  transition: color var(--app-duration-micro, 120ms) var(--am-ease);
 }
 
 .another-me-card[data-active="true"] .another-me-card-title {
@@ -565,19 +540,13 @@
 }
 
 .another-me-card[data-active="true"] .another-me-card-sub,
-.another-me-card[data-active="true"] .another-me-card-shadow-line,
 .another-me-card[data-active="true"] .row-reveal-hide .text-app-muted {
   color: var(--am-text);
   opacity: var(--am-sub-opacity);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .another-me-card {
-    transform: none;
-  }
-
   .another-me-card,
-  .another-me-card::before,
   .app-secondary-navigation .another-me-card-link,
   .another-me-card-avatar [role="img"],
   .another-me-card-title,
@@ -3953,6 +3922,11 @@ button.question-choice:focus-visible {
   .another-me-intro-text {
     animation: none;
   }
+}
+
+:root[data-power-saving="on"] .another-me-intro-avatar,
+:root[data-power-saving="on"] .another-me-intro-text {
+  animation: none;
 }
 
 .room-composer-dock {

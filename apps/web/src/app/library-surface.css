@@ -684,7 +684,34 @@
 }
 
 .app-dialog.global-search {
-  width: min(560px, calc(100vw - 32px));
+  width: min(680px, calc(100vw - 32px));
+}
+
+.global-search-split {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: min(560px, calc(100dvh - 140px));
+  overflow: hidden;
+}
+
+.global-search-peek {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  .global-search-split[data-peek="true"] {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+
+  .global-search-split[data-peek="true"] .global-search-peek {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-left: 1px solid var(--app-border);
+    background: var(--app-surface-soft);
+  }
 }
 
 /* The Work Item peek is a right-hand drawer over the board; the native
@@ -794,13 +821,10 @@
 
 :root[data-theme="dark"] .global-search kbd,
 :root[data-theme="dark"] .global-search-escape {
-  border-radius: 5px;
+  border-radius: 6px;
   background: hsl(var(--town-secondary));
   color: hsl(var(--town-secondary-foreground));
   font-family: var(--font-mono);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 5%),
-    0 1px 2px rgb(0 0 0 / 25%);
 }
 
 @media (pointer: fine) {

@@ -575,3 +575,103 @@ it("ignores malformed and non-BCP-47 language pushes before resetting revealed s
     zhCN.gatewayConsole.statusRunning,
   );
 });
+
+it.each(["zh-CN", "en"] as const)(
+  "rejects sparse, partial, and prototype-key language catalogs without wiping secrets or locking recovery (%s)",
+  async (initialLanguage) => {
+    const otherLanguage = initialLanguage === "zh-CN" ? "en" : "zh-CN";
+    let resolveDocsSecret!: (value: unknown) => void;
+    const getSecret = vi
+      .fn<() => Promise<unknown>>()
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { apiKey: "sk-lx-preserved-main-key" },
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<unknown>((resolve) => {
+            resolveDocsSecret = resolve;
+          }),
+      );
+
+    const { switchTo, pushRawLanguage } = await mountGateway(undefined, {
+      getSecret,
+    });
+    if (initialLanguage === "zh-CN") {
+      switchTo("zh-CN");
+    } else {
+      document.documentElement.lang = "en";
+    }
+
+    // Reveal main gateway API key and start in-flight Docs modal key reveal.
+    document.querySelector<HTMLButtonElement>("#btn-toggle-advanced")!.click();
+    document.querySelector<HTMLButtonElement>("#btn-reveal-key")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector("#api-key-display")?.textContent).toBe(
+      "sk-lx-preserved-main-key",
+    );
+
+    document.querySelector<HTMLButtonElement>("#btn-open-docs")!.click();
+    document.querySelector<HTMLButtonElement>("#btn-docs-reveal-key")!.click();
+
+    const validOther = resolvePageMessages(
+      gatewayMessages,
+      otherLanguage,
+    ).messages;
+    const partialMissingOne = { ...validOther } as Record<string, unknown>;
+    delete partialMissingOne.statusRunning;
+    const protoOnly = JSON.parse(
+      `{"__proto__":["${otherLanguage}","x"],"constructor":["${otherLanguage}","x"]}`,
+    ) as Record<string, unknown>;
+    const fullWithProto = JSON.parse(
+      JSON.stringify(validOther).replace(
+        /^\{/u,
+        `{"__proto__":["${otherLanguage}","x"],`,
+      ),
+    ) as Record<string, unknown>;
+
+    for (const badMessages of [
+      { bogusKey: [otherLanguage, "x"] },
+      protoOnly,
+      fullWithProto,
+      partialMissingOne,
+    ]) {
+      expect(() =>
+        pushRawLanguage({ language: otherLanguage, messages: badMessages }),
+      ).not.toThrow();
+    }
+
+    // Language, localized copy, revealed key, and epochs remain completely intact.
+    expect(document.documentElement.lang).toBe(initialLanguage);
+    expect(document.querySelector("#gw-status-label")?.textContent).toBe(
+      initialLanguage === "zh-CN"
+        ? zhCN.gatewayConsole.statusRunning
+        : "Running",
+    );
+    expect(document.querySelector("#api-key-display")?.textContent).toBe(
+      "sk-lx-preserved-main-key",
+    );
+
+    resolveDocsSecret({
+      ok: true,
+      data: { apiKey: "sk-lx-preserved-docs-key" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector("#docs-code")?.textContent).toContain(
+      "sk-lx-preserved-docs-key",
+    );
+
+    // Subsequent valid full catalog for the target language switches cleanly (no lockout).
+    pushRawLanguage({ language: otherLanguage, messages: validOther });
+    expect(document.documentElement.lang).toBe(otherLanguage);
+    expect(document.querySelector("#gw-status-label")?.textContent).toBe(
+      otherLanguage === "zh-CN" ? zhCN.gatewayConsole.statusRunning : "Running",
+    );
+    expect(document.querySelector("#api-key-display")?.textContent).not.toBe(
+      "sk-lx-preserved-main-key",
+    );
+    expect(document.querySelector("#docs-code")?.textContent).not.toContain(
+      "sk-lx-preserved-docs-key",
+    );
+  },
+);

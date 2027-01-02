@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import {
   CheckmarkCircle02Icon,
   CpuIcon,
@@ -14,6 +15,7 @@ import {
   getMagiSyncMetrics,
   isMagiReadingCard,
   MAGI_MAX_PROPOSITIONS,
+  normalizeVerdictCardForRoom,
   type JuryVerdictCard,
   type JuryVerdictLabel,
   type JuryVoteLight,
@@ -106,32 +108,38 @@ export function JuryVerdictCardView({
   className,
 }: JuryVerdictCardViewProps) {
   const t = useT();
-  const jurors = Array.isArray(card.jurors) ? card.jurors : [];
-  const consensus = Array.isArray(card.consensus) ? card.consensus : [];
-  const divergences = Array.isArray(card.divergences) ? card.divergences : [];
-  const nextSteps = Array.isArray(card.recommended_next_steps)
-    ? card.recommended_next_steps
-    : [];
-  const tallies = card.tallies;
+  const safeCard = normalizeVerdictCardForRoom(card);
+  const detailsCollapsed =
+    isRecord(card) && card.details_collapsed_by_default === false
+      ? false
+      : safeCard.details_collapsed_by_default;
+  const roundsCompleted =
+    isRecord(card) &&
+    typeof card.rounds_completed === "number" &&
+    Number.isFinite(card.rounds_completed) &&
+    card.rounds_completed >= 0
+      ? Math.round(card.rounds_completed)
+      : safeCard.rounds_completed;
+  const jurors = safeCard.jurors;
+  const consensus = safeCard.consensus;
+  const divergences = safeCard.divergences;
+  const nextSteps = safeCard.recommended_next_steps;
+  const tallies = safeCard.tallies;
   const jurorNameById = new Map(
     jurors.map((juror) => [juror.persona_id, juror.name] as const),
   );
-  const isMagi = isMagiReadingCard(card);
-  const magiSync = isMagi ? getMagiSyncMetrics(card) : null;
+  const isMagi = isMagiReadingCard(safeCard);
+  const magiSync = isMagi ? getMagiSyncMetrics(safeCard) : null;
   const magiPropositions = isMagi
     ? nextSteps.slice(0, MAGI_MAX_PROPOSITIONS)
     : [];
   const showDetailsNextSteps = nextSteps.length > 0 && !isMagi;
   const hasDetails =
     consensus.length > 0 || divergences.length > 0 || showDetailsNextSteps;
-  const rawKvDelta = card.memory_guard?.estimated_kv_delta_mib;
-  const kvDelta =
-    typeof rawKvDelta === "number" && Number.isFinite(rawKvDelta)
-      ? Math.round(rawKvDelta)
-      : 0;
-  const redactedCount = card.airlock_redacted_count ?? 0;
-  const resolvedVerdictMsg = verdictMessage(card.verdict_label);
-  const resolvedModeMsg = modeLabelMessage(card.jury_mode);
+  const kvDelta = Math.round(safeCard.memory_guard.estimated_kv_delta_mib);
+  const redactedCount = safeCard.airlock_redacted_count ?? 0;
+  const resolvedVerdictMsg = verdictMessage(safeCard.verdict_label);
+  const resolvedModeMsg = modeLabelMessage(safeCard.jury_mode);
 
   const magiSyncText = (() => {
     if (!magiSync) return null;
@@ -180,11 +188,13 @@ export function JuryVerdictCardView({
       data-magi-reading-verdict={isMagi ? "true" : undefined}
     >
       <header className="flex flex-wrap items-center gap-2">
-        <StatusPill tone={verdictTone(card.verdict_label)}>
+        <StatusPill tone={verdictTone(safeCard.verdict_label)}>
           <Icon className="mr-1 inline-block" icon={JudgeIcon} size={12} />
           {resolvedVerdictMsg
             ? t(resolvedVerdictMsg)
-            : String(card.verdict_label ?? "")}
+            : typeof safeCard.verdict_label === "string"
+              ? safeCard.verdict_label
+              : ""}
         </StatusPill>
         {isMagi && magiSyncText ? (
           <span
@@ -196,7 +206,11 @@ export function JuryVerdictCardView({
         ) : null}
         <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-app-muted">
           <Icon icon={CpuIcon} size={11} />
-          {resolvedModeMsg ? t(resolvedModeMsg) : String(card.jury_mode ?? "")}
+          {resolvedModeMsg
+            ? t(resolvedModeMsg)
+            : typeof safeCard.jury_mode === "string"
+              ? safeCard.jury_mode
+              : ""}
         </span>
         {redactedCount > 0 ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
@@ -208,10 +222,10 @@ export function JuryVerdictCardView({
 
       <div className="flex flex-col gap-1">
         <h3 className="text-sm font-semibold leading-snug text-app-ink [overflow-wrap:anywhere]">
-          {card.topic}
+          {safeCard.topic}
         </h3>
         <p className="text-xs leading-relaxed text-app-muted [overflow-wrap:anywhere]">
-          {card.summary}
+          {safeCard.summary}
         </p>
       </div>
 
@@ -311,7 +325,9 @@ export function JuryVerdictCardView({
                     <span className="font-medium text-app-ink">
                       {resolvedStanceMsg
                         ? t(resolvedStanceMsg)
-                        : String(juror.stance ?? "")}
+                        : typeof juror.stance === "string"
+                          ? juror.stance
+                          : ""}
                     </span>
                     <span>{latencyMs}ms</span>
                   </span>
@@ -347,9 +363,7 @@ export function JuryVerdictCardView({
         <details
           className="group rounded-xl border border-border/80 bg-muted/20 px-3 py-2 text-xs"
           data-jury-verdict-details="true"
-          open={
-            !isMagi && !card.details_collapsed_by_default ? true : undefined
-          }
+          open={!isMagi && !detailsCollapsed ? true : undefined}
         >
           <summary className="cursor-pointer select-none font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             {t(m.verdictDetailsToggle)}
@@ -435,20 +449,20 @@ export function JuryVerdictCardView({
       >
         <span>
           {t(m.verdictMetaSummary, {
-            rounds: card.rounds_completed ?? 0,
-            tokens: card.total_tokens ?? 0,
+            rounds: roundsCompleted,
+            tokens: safeCard.total_tokens,
           })}
         </span>
         {kvDelta > 0 ? (
           <span>{t(m.verdictKvDelta, { mib: kvDelta })}</span>
         ) : null}
-        {card.memory_guard?.shared_prefix_cache_enabled ? (
+        {safeCard.memory_guard.shared_prefix_cache_enabled ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)">
             <Icon icon={CheckmarkCircle02Icon} size={11} />
             {t(m.juryGuardPrefixCacheOn)}
           </span>
         ) : null}
-        {card.budget_exhausted ? (
+        {safeCard.budget_exhausted ? (
           <span className="rounded bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
             {t(m.verdictBudgetTruncated)}
           </span>

@@ -91,7 +91,11 @@ func (a *App) createPhonePairingCode(c *gin.Context) {
 }
 
 func (a *App) listPairedPhones(c *gin.Context) {
-	phones, err := a.pairedPhones.List(c.Request.Context(), currentPrincipal(c).Session.AccountID)
+	accountID := currentPrincipal(c).Session.AccountID
+	if a.deviceInactivity != nil {
+		_, _ = a.deviceInactivity.SweepInactiveForAccount(c.Request.Context(), accountID)
+	}
+	phones, err := a.pairedPhones.List(c.Request.Context(), accountID)
 	if err != nil {
 		a.internalError(c, "list paired phones", err)
 		return
@@ -120,7 +124,9 @@ func (a *App) listPairedPhones(c *gin.Context) {
 
 func (a *App) removePairedPhone(c *gin.Context) {
 	phoneID := c.Param("phoneId")
-	err := a.pairedPhones.Remove(c.Request.Context(), currentPrincipal(c).Session.AccountID, phoneID)
+	accountID := currentPrincipal(c).Session.AccountID
+	deviceName := a.deviceInactivity.LookupDeviceName(c.Request.Context(), accountID, phoneID)
+	err := a.pairedPhones.Remove(c.Request.Context(), accountID, phoneID)
 	if errors.Is(err, pairedphone.ErrNotFound) {
 		a.writeError(c, http.StatusNotFound, "PHONE_NOT_FOUND", "No paired phone has this ID")
 		return
@@ -131,14 +137,21 @@ func (a *App) removePairedPhone(c *gin.Context) {
 	}
 	if a.mobileGateway != nil {
 		a.mobileGateway.Disconnect(phoneID)
+		a.mobileGateway.RecordDeviceAudit(mobilegateway.DeviceAuditEntry{
+			DeviceID:   phoneID,
+			DeviceName: deviceName,
+			EventType:  mobilegateway.DeviceAuditEventRevokedManual,
+			Outcome:    mobilegateway.DeviceAuditOutcomeOK,
+		})
 	}
-	a.notifyAccountSessionsRevoked(currentPrincipal(c).Session.AccountID)
+	a.notifyAccountSessionsRevoked(accountID)
 	c.Status(http.StatusNoContent)
 }
 
 func (a *App) approvePairedPhone(c *gin.Context) {
 	phoneID := c.Param("phoneId")
-	digest, err := a.pairedPhones.Approve(c.Request.Context(), currentPrincipal(c).Session.AccountID, phoneID)
+	accountID := currentPrincipal(c).Session.AccountID
+	digest, err := a.pairedPhones.Approve(c.Request.Context(), accountID, phoneID)
 	if errors.Is(err, pairedphone.ErrNotFound) {
 		a.writeError(c, http.StatusNotFound, "PHONE_NOT_PENDING", "No phone with this ID is waiting for approval")
 		return
@@ -149,6 +162,13 @@ func (a *App) approvePairedPhone(c *gin.Context) {
 	}
 	if a.mobileGateway != nil {
 		a.mobileGateway.Approve(phoneID, digest)
+		deviceName := a.deviceInactivity.LookupDeviceName(c.Request.Context(), accountID, phoneID)
+		a.mobileGateway.RecordDeviceAudit(mobilegateway.DeviceAuditEntry{
+			DeviceID:   phoneID,
+			DeviceName: deviceName,
+			EventType:  mobilegateway.DeviceAuditEventPaired,
+			Outcome:    mobilegateway.DeviceAuditOutcomeOK,
+		})
 	}
 	c.Status(http.StatusNoContent)
 }

@@ -297,6 +297,7 @@ public struct HubRequestPreview {
 
 struct RequestRow: View {
     @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
     let store: LingerAppStore
     let hub: BotHub
     let item: PendingDecisionDTO
@@ -306,7 +307,7 @@ struct RequestRow: View {
         let bot = hub.requester(for: item)
         let preview = HubRequestPreview(item: item, bot: bot, language: store.languagePreference)
         Button { store.showSource(item, bot: bot) } label: {
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 if let bot {
                     HubAvatar(store: store, bot: bot, size: 34, status: true, requested: true)
                         .frame(width: TownSpacing.rowIconWell, height: TownSpacing.rowIconWell)
@@ -315,15 +316,34 @@ struct RequestRow: View {
                         TownIcon(.townAlert, size: 18, tint: colors.needsYouInk)
                     }
                 }
-                HubLines(
-                    title: preview.requester,
-                    summary: preview.title,
-                    date: item.createdAt,
-                    source: large ? preview.room : nil,
-                    unread: true,
-                    titleLines: 1,
-                    summaryLines: 2
-                )
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(preview.requester)
+                            .font(TownTypography.rowTitle.weight(.semibold))
+                            .foregroundStyle(colors.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        HubTime(value: item.createdAt)
+                    }
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(preview.title)
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkSecondary)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        TownNeedsYouStatusPill(
+                            label: TownL10n.string("decisions_status_pending", language: language)
+                        )
+                    }
+                    if large, !preview.room.isEmpty {
+                        Text(preview.room)
+                            .font(TownTypography.badge)
+                            .foregroundStyle(colors.inkMuted)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: TownSpacing.touchTarget, alignment: .leading)
+                .padding(.vertical, 8)
             }
             .padding(.horizontal, 16)
             .contentShape(Rectangle())

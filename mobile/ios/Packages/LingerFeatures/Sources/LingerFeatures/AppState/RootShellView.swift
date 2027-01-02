@@ -744,9 +744,8 @@ public struct RootShellView: View {
         store.setInterfaceMode(.simple)
         store.selectTab(.rooms)
         try? await Task.sleep(for: .milliseconds(1400))
-        store.previewExpertMode()
-        try? await Task.sleep(for: .milliseconds(1400))
         store.setInterfaceMode(.expert)
+        try? await Task.sleep(for: .milliseconds(1400))
         await store.setTheme(.light)
         try? await Task.sleep(for: .milliseconds(1400))
         await store.setTheme(.dark)
@@ -806,39 +805,88 @@ public struct RootShellView: View {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if !hideBottomBar {
-                Divider()
-                HStack(spacing: 0) {
+                TownHairline(color: colors.borderHairline)
+                HStack(spacing: 2) {
                     let hub = store.hub
                     ForEach(HomeTab.allCases) { tab in
-                        let count = badgeCount(tab, hub)
+                        let presentation = TownBottomTabPresentation.resolve(
+                            isBotsTab: tab == .bots,
+                            isActivityTab: tab == .activity,
+                            waitingBots: hub.waitingBots.count,
+                            unreadCount: hub.unread
+                        )
                         let selected = tab == primaryTab
                         Button { store.selectHome(tab) } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: tab.symbol)
-                                    .symbolVariant(selected && tab != .more ? .fill : .none)
-                                    .font(.system(size: 21, weight: .medium)).frame(height: 24)
-                                    .overlay(alignment: .topTrailing) {
-                                        if count > 0 {
-                                            HubCount(count: count).fixedSize().offset(x: 12, y: -5).accessibilityHidden(true)
+                            VStack(spacing: 3) {
+                                ZStack {
+                                    Capsule()
+                                        .fill(selected ? colors.muted : Color.clear)
+                                        .overlay(
+                                            Capsule().stroke(
+                                                selected ? colors.borderHairline : Color.clear,
+                                                lineWidth: selected ? 0.5 : 0
+                                            )
+                                        )
+                                        .frame(width: 50, height: 28)
+                                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+
+                                    Image(systemName: tab.symbol)
+                                        .symbolVariant(selected && tab != .more ? .fill : .none)
+                                        .font(.system(size: 19, weight: selected ? .semibold : .medium))
+                                        .frame(height: 22)
+                                        .overlay(alignment: .topTrailing) {
+                                            if presentation.tone != .none {
+                                                let isAttention = presentation.tone == .attention
+                                                Text(presentation.displayCount)
+                                                    .font(TownTypography.badge.weight(.semibold))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(isAttention ? colors.needsYouInk : colors.onPrimary)
+                                                    .padding(.horizontal, 5)
+                                                    .frame(minWidth: 18, minHeight: 16)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(isAttention ? colors.canvasFlush : colors.ink)
+                                                            .overlay(
+                                                                Capsule().fill(isAttention ? colors.needsYouBg : Color.clear)
+                                                            )
+                                                            .overlay(
+                                                                Capsule().stroke(
+                                                                    isAttention ? colors.needsYouBorder : Color.clear,
+                                                                    lineWidth: isAttention ? 0.5 : 0
+                                                                )
+                                                            )
+                                                    )
+                                                    .fixedSize()
+                                                    .offset(x: 14, y: -5)
+                                                    .accessibilityHidden(true)
+                                            }
                                         }
-                                    }
+                                }
                                 Text(TownL10n.string(tab.titleKey, language: store.languagePreference))
-                                    .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                                    .font(TownTypography.navLabel.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.78)
                             }
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .frame(maxWidth: .infinity, minHeight: 49)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .padding(.vertical, 3)
                             .contentShape(Rectangle())
                         }
-                        .foregroundStyle(selected ? colors.ink : colors.hubHint)
-                        .buttonStyle(.plain)
+                        .foregroundStyle(selected ? colors.ink : colors.inkMuted)
+                        .buttonStyle(TownRowPressButtonStyle())
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityLabel(TownL10n.string(tab.titleKey, language: store.languagePreference))
-                        .accessibilityValue(count > 0 ? count.formatted() : "")
+                        .accessibilityValue(presentation.count > 0 ? presentation.count.formatted() : "")
                         .accessibilityIdentifier("home." + tab.rawValue)
                     }
-                }.padding(.top, 5)
+                }
+                .padding(.horizontal, 6)
+                .padding(.top, 3)
+                .background(colors.canvasFlush)
+                .sensoryFeedback(.selection, trigger: primaryTab)
             }
-        }.background(colors.hubCanvas.ignoresSafeArea())
+        }.background(colors.canvasFlush.ignoresSafeArea())
     }
 
     private var regularSplitShell: some View {

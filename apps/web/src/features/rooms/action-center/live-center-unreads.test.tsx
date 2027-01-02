@@ -571,6 +571,23 @@ describe("live center unreads model state machine", () => {
 });
 
 describe("LiveCenterPanel Unreads tab UI integration", () => {
+  async function openUnreadsViewAndExpectBadge(expected: string | RegExp) {
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    const option = await screen.findByTestId("live-center-filter-view-unreads");
+    await waitFor(() => expect(option).toHaveTextContent(expected));
+    fireEvent.click(option);
+  }
+
+  async function expectUnreadsFilterBadge(expected: string | RegExp) {
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    const option = await screen.findByTestId("live-center-filter-view-unreads");
+    try {
+      await waitFor(() => expect(option).toHaveTextContent(expected));
+    } finally {
+      fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    }
+  }
+
   it("pins approvals above FYI, retains clicked FYI read item in place, clears optimistic watermark so future unreads reappear, and lets same-room live unreads beat retention", async () => {
     const runtime = createTestTeamHubRuntime();
     const markReadCalls: Array<{ roomId: string; throughRoomSeq: number }> = [];
@@ -638,10 +655,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
 
     const { rerender } = render(renderPanel([fyiRoomB, fyiRoomA]));
 
-    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads3"));
-
-    fireEvent.click(unreadsTab);
+    await openUnreadsViewAndExpectBadge("Unreads3");
 
     const list = await screen.findByTestId("live-center-unreads-list");
     const rowsBefore = within(list).getAllByRole("listitem");
@@ -656,7 +670,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_a"),
     );
 
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
+    await expectUnreadsFilterBadge("Unreads2");
     await waitFor(() =>
       expect(markReadCalls).toEqual([
         { roomId: "room_fyi_a", throughRoomSeq: 5 },
@@ -704,7 +718,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     };
     rerender(renderPanel([fyiRoomB, fyiRoomANewUnread]));
 
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads3"));
+    await expectUnreadsFilterBadge("Unreads3");
     const liveRowA = screen.getByTestId(
       "live-center-unread-item-fyi_room:room_fyi_a",
     );
@@ -721,7 +735,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
         { roomId: "room_fyi_a", throughRoomSeq: 6 },
       ]),
     );
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
+    await expectUnreadsFilterBadge("Unreads2");
 
     // Click actionable approval item: previously retained FYI item leaves,
     // AND approval badge stays locked at 2!
@@ -729,7 +743,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       screen.getByTestId("live-center-unread-select-decision:dec_ui_1"),
     );
 
-    expect(unreadsTab).toHaveTextContent("Unreads2");
+    await expectUnreadsFilterBadge("Unreads2");
     expect(
       screen.queryByTestId("live-center-unread-item-fyi_room:room_fyi_a"),
     ).toBeNull();
@@ -741,17 +755,16 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     fireEvent.click(
       screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_b"),
     );
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    await expectUnreadsFilterBadge("Unreads1");
     expect(
       screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
     ).toHaveAttribute("data-retained-read", "true");
 
     fireEvent.click(screen.getByTestId("live-center-tab-needs-you"));
-    fireEvent.click(unreadsTab);
+    await openUnreadsViewAndExpectBadge("Unreads1");
     expect(
       screen.queryByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
     ).toBeNull();
-    expect(unreadsTab).toHaveTextContent("Unreads1");
   });
 
   it("clears retainedReadNotification on mark-read PUT failure, restores unread state and badge count, and retries on second click", async () => {
@@ -819,10 +832,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       </MemoryRouter>,
     );
 
-    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
-
-    fireEvent.click(unreadsTab);
+    await openUnreadsViewAndExpectBadge("Unreads2");
     await screen.findByTestId("live-center-unreads-list");
 
     // 1. Click FYI unread item A -> PUT fails -> retainedReadNotification MUST be cleared,
@@ -836,7 +846,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
         { roomId: "room_fyi_a", throughRoomSeq: 5 },
       ]),
     );
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
+    await expectUnreadsFilterBadge("Unreads2");
     const restoredRowA = screen.getByTestId(
       "live-center-unread-item-fyi_room:room_fyi_a",
     );
@@ -854,7 +864,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
         { roomId: "room_fyi_a", throughRoomSeq: 5 },
       ]),
     );
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    await expectUnreadsFilterBadge("Unreads1");
     expect(
       screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_a"),
     ).toHaveAttribute("data-retained-read", "true");
@@ -921,8 +931,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       </MemoryRouter>,
     );
 
-    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
-    fireEvent.click(unreadsTab);
+    await openUnreadsViewAndExpectBadge("Unreads2");
     await screen.findByTestId("live-center-unreads-list");
 
     // Click room A (PUT hangs), then immediately click room B (PUT succeeds and retains room B).
@@ -934,7 +943,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     fireEvent.click(
       screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_b"),
     );
-    await waitFor(() => expect(unreadsTab).toHaveTextContent(/^Unreads$/u));
+    await expectUnreadsFilterBadge(/^Unreads$/u);
     expect(
       screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
     ).toHaveAttribute("data-retained-read", "true");
@@ -942,7 +951,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     // Room A's PUT now fails late: room A restores as unread (Unreads1) while room B stays retained!
     rejectRoomA(new Error("late network error"));
 
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    await expectUnreadsFilterBadge("Unreads1");
     expect(
       screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_a"),
     ).not.toHaveAttribute("data-retained-read", "true");
@@ -1038,9 +1047,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
 
     const { rerender } = render(renderForTenant(tenantA, [roomA]));
 
-    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
-    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
-    fireEvent.click(unreadsTab);
+    await openUnreadsViewAndExpectBadge("Unreads1");
 
     // Click Alpha room -> retained read and selected in Tenant A.
     fireEvent.click(
@@ -1064,7 +1071,7 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     ).toBeNull();
     expect(screen.queryByText("Alpha Secret Room")).toBeNull();
     expect(screen.queryByText("Confidential Alpha payload")).toBeNull();
-    expect(unreadsTab).toHaveTextContent("Unreads1");
+    await expectUnreadsFilterBadge("Unreads1");
     const betaRow = await screen.findByTestId(
       "live-center-unread-item-fyi_room:room_beta",
     );

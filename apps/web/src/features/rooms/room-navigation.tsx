@@ -462,7 +462,9 @@ export function RoomNavigation({
                   ? "studio"
                   : connectorsVisible
                     ? "connectors"
-                    : null;
+                    : settingsVisible
+                      ? "settings"
+                      : null;
 
   const activeSidebarModule =
     activeRouteItemId === "messages" ||
@@ -749,6 +751,8 @@ export function RoomNavigation({
           return `/t/${tenant.id}/studio`;
         case "connectors":
           return `/t/${tenant.id}/apps`;
+        case "settings":
+          return `/t/${tenant.id}/settings/general`;
         case "action-center":
           return null;
       }
@@ -1330,7 +1334,7 @@ export function RoomNavigation({
     >
       <Icon className="shrink-0 opacity-80" icon={Search01Icon} size={13} />
       <span>{t(navigationMessages.search)}</span>
-      <kbd className="app-web-topbar-search-kbd hidden rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-app-muted sm:inline-flex">
+      <kbd className="app-web-topbar-search-kbd hidden rounded-md border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] leading-none tabular-nums text-app-muted sm:inline-flex">
         {topBarSearchShortcut}
       </kbd>
     </button>
@@ -1924,7 +1928,7 @@ function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {
     <span aria-hidden="true" className="relative size-4 shrink-0">
       <Icon className="absolute inset-0" icon={SidebarLeftIcon} size={16} />
       <span
-        className={`absolute bottom-[2px] left-[2px] top-[2px] w-1 origin-left rounded-l-[1px] bg-current transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute bottom-[2px] left-[2px] top-[2px] w-1 origin-left rounded-l-xs bg-current transition-[opacity,transform] duration-150 ease-out ${
           open ? "scale-x-100 opacity-100" : "scale-x-0 opacity-0"
         }`}
         data-testid="sidebar-left-visibility-fill"
