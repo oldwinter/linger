@@ -11,8 +11,6 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
-import { nodeToHandoffSource } from "../ops-canvas-handoff-model";
-import { truncateCodePoints } from "../ops-canvas-model";
 import { extractOpsCanvasError } from "../ops-canvas-queries";
 import type {
   OpsCanvasActionError,
@@ -26,13 +24,34 @@ import type {
 } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import {
+  buildBindableCanvasOptions,
+  createEmptyStepBindings,
+  filterImportStepBindings,
+  getStepBinding,
+  hasOpenNestedOverlayPopup,
+  isValidStepBindingSource,
+  isValidWorkflowExportResponse,
+  isValidWorkflowImportResponse,
+  isValidWorkflowValidateResponse,
+  serializeBindingValue,
+  setStepBindingEntry,
+  type BindableCanvasOption,
+} from "./ops-canvas-workflow-drawer-guards";
+import {
   OPS_CANVAS_WORKFLOW_MAX_BYTES,
   canApplyWorkflowDiff,
-  formatBindingSourceKind,
   formatWorkflowByteSize,
   generateWorkflowImportOperationId,
   utf8ByteLength,
 } from "./ops-canvas-workflow-model";
+
+export {
+  createEmptyStepBindings,
+  getStepBinding,
+  isValidStepBindingSource,
+  serializeBindingValue,
+  type BindableCanvasOption,
+};
 import {
   diffOpsCanvasWorkflow,
   exportOpsCanvasWorkflow,
@@ -51,12 +70,6 @@ export interface OpsCanvasWorkflowDrawerProps {
 }
 
 export type WorkflowDrawerTab = "export" | "import";
-
-export interface BindableCanvasOption {
-  readonly key: string;
-  readonly label: string;
-  readonly source: OpsCanvasHandoffSource;
-}
 
 export interface WorkflowImportState {
   readonly yamlDraft: string;
@@ -125,56 +138,25 @@ export type WorkflowImportAction =
     }
   | { readonly type: "import_error"; readonly error: OpsCanvasActionError };
 
-export function createEmptyStepBindings(): Record<
-  string,
-  OpsCanvasHandoffSource
-> {
-  return Object.create(null) as Record<string, OpsCanvasHandoffSource>;
-}
-
-export function isValidStepBindingSource(
-  value: unknown,
-): value is OpsCanvasHandoffSource {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const candidate = value as { kind?: unknown; id?: unknown };
-  return (
-    typeof candidate.kind === "string" &&
-    candidate.kind.trim().length > 0 &&
-    typeof candidate.id === "string" &&
-    candidate.id.trim().length > 0
-  );
-}
-
-export function getStepBinding(
-  stepBindings:
-    | Readonly<Record<string, OpsCanvasHandoffSource>>
-    | null
-    | undefined,
-  stepId: string,
-): OpsCanvasHandoffSource | undefined {
-  if (!stepBindings || typeof stepBindings !== "object") return undefined;
-  if (!Object.hasOwn(stepBindings, stepId)) return undefined;
-  const candidate = stepBindings[stepId];
-  return isValidStepBindingSource(candidate) ? candidate : undefined;
-}
-
-function cloneStepBindings(
-  bindings: Readonly<Record<string, OpsCanvasHandoffSource>>,
-): Record<string, OpsCanvasHandoffSource> {
-  const next = createEmptyStepBindings();
-  for (const key of Object.keys(bindings)) {
-    const value = getStepBinding(bindings, key);
-    if (!value) continue;
-    Object.defineProperty(next, key, {
-      configurable: true,
-      enumerable: true,
-      value,
-      writable: true,
-    });
-  }
-  return next;
+function resetImportCheckState(
+  state: WorkflowImportState,
+  seq: number,
+  overrides: Partial<WorkflowImportState> = {},
+): WorkflowImportState {
+  return {
+    ...state,
+    checkSeq: seq,
+    checkedYaml: null,
+    checking: false,
+    diffResult: null,
+    dryRunResult: null,
+    elevatedConfirmed: false,
+    importError: null,
+    localValidationError: null,
+    stepBindings: createEmptyStepBindings(),
+    validateResult: null,
+    ...overrides,
+  };
 }
 
 export const INITIAL_IMPORT_STATE: WorkflowImportState = {
@@ -194,95 +176,42 @@ export const INITIAL_IMPORT_STATE: WorkflowImportState = {
 
 export const UNBOUND_VALUE = "__default__";
 
-export function serializeBindingValue(source: OpsCanvasHandoffSource): string {
-  return `${source.kind}:${source.id}`;
-}
-
 export function workflowImportReducer(
   state: WorkflowImportState,
   action: WorkflowImportAction,
 ): WorkflowImportState {
   switch (action.type) {
     case "set_yaml":
-      if (action.seq < state.checkSeq) {
-        return state;
-      }
-      return {
-        ...state,
-        checkSeq: action.seq,
-        checkedYaml: null,
-        checking: false,
-        diffResult: null,
-        dryRunResult: null,
-        elevatedConfirmed: false,
-        importError: null,
-        localValidationError: action.localError ?? null,
-        stepBindings: createEmptyStepBindings(),
-        validateResult: null,
-        yamlDraft: action.yaml,
-      };
+      return action.seq < state.checkSeq
+        ? state
+        : resetImportCheckState(state, action.seq, {
+            localValidationError: action.localError ?? null,
+            yamlDraft: action.yaml,
+          });
     case "set_local_error":
-      if (action.seq < state.checkSeq) {
-        return state;
-      }
-      return {
-        ...state,
-        checkSeq: action.seq,
-        checkedYaml: null,
-        checking: false,
-        diffResult: null,
-        dryRunResult: null,
-        elevatedConfirmed: false,
-        importError: null,
-        localValidationError: action.error,
-        stepBindings: createEmptyStepBindings(),
-        validateResult: null,
-      };
+      return action.seq < state.checkSeq
+        ? state
+        : resetImportCheckState(state, action.seq, {
+            localValidationError: action.error,
+          });
     case "cancel_check":
-      if (action.seq < state.checkSeq) {
-        return state;
-      }
-      return {
-        ...state,
-        checkSeq: action.seq,
-        checkedYaml: null,
-        checking: false,
-        diffResult: null,
-        dryRunResult: null,
-        elevatedConfirmed: false,
-        importError: null,
-        localValidationError: null,
-        stepBindings: createEmptyStepBindings(),
-        validateResult: null,
-      };
+      return action.seq < state.checkSeq
+        ? state
+        : resetImportCheckState(state, action.seq);
     case "file_pick_error":
-      if (action.seq !== state.checkSeq) {
-        return state;
-      }
-      return {
-        ...state,
-        checking: false,
-        elevatedConfirmed: false,
-        importError: action.error,
-        stepBindings: createEmptyStepBindings(),
-      };
+      return action.seq !== state.checkSeq
+        ? state
+        : {
+            ...state,
+            checking: false,
+            elevatedConfirmed: false,
+            importError: action.error,
+            stepBindings: createEmptyStepBindings(),
+          };
     case "check_start":
-      if (action.seq < state.checkSeq) {
-        return state;
-      }
-      return {
-        ...state,
-        checkSeq: action.seq,
-        checkedYaml: null,
-        checking: true,
-        diffResult: null,
-        dryRunResult: null,
-        elevatedConfirmed: false,
-        importError: null,
-        localValidationError: null,
-        stepBindings: createEmptyStepBindings(),
-        validateResult: null,
-      };
+      return action.seq < state.checkSeq
+        ? state
+        : resetImportCheckState(state, action.seq, { checking: true });
     case "check_validated":
       if (action.seq !== state.checkSeq || action.yaml !== state.yamlDraft) {
         return state;
@@ -313,10 +242,9 @@ export function workflowImportReducer(
         stepBindings: createEmptyStepBindings(),
       };
     case "check_done":
-      if (action.seq !== state.checkSeq) {
-        return state;
-      }
-      return { ...state, checking: false };
+      return action.seq !== state.checkSeq
+        ? state
+        : { ...state, checking: false };
     case "set_elevated_confirmed":
       return { ...state, elevatedConfirmed: action.confirmed };
     case "set_replace_existing":
@@ -327,26 +255,18 @@ export function workflowImportReducer(
         importError: null,
         replaceExisting: action.replaceExisting,
       };
-    case "set_binding": {
-      const next = cloneStepBindings(state.stepBindings);
-      if (action.source && isValidStepBindingSource(action.source)) {
-        Object.defineProperty(next, action.stepId, {
-          configurable: true,
-          enumerable: true,
-          value: action.source,
-          writable: true,
-        });
-      } else {
-        delete next[action.stepId];
-      }
+    case "set_binding":
       return {
         ...state,
         dryRunResult: null,
         elevatedConfirmed: false,
         importError: null,
-        stepBindings: next,
+        stepBindings: setStepBindingEntry(
+          state.stepBindings,
+          action.stepId,
+          action.source,
+        ),
       };
-    }
     case "import_start":
       return { ...state, importError: null, localValidationError: null };
     case "import_dry_run":
@@ -432,16 +352,8 @@ export function useWorkflowDrawerController({
     if (
       event.key !== "Escape" ||
       event.defaultPrevented ||
-      isImeComposition(event)
-    ) {
-      return;
-    }
-    // Let open nested Select listboxes, menus, or popovers consume Escape first.
-    if (
-      typeof document !== "undefined" &&
-      document.querySelector(
-        '[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], [aria-expanded="true"][aria-haspopup="listbox"], [aria-expanded="true"][aria-haspopup="menu"]',
-      )
+      isImeComposition(event) ||
+      hasOpenNestedOverlayPopup()
     ) {
       return;
     }
@@ -474,26 +386,10 @@ export function useWorkflowDrawerController({
     dispatchImport({ seq, type: "set_yaml", yaml: nextYaml });
   };
 
-  const bindableOptions = useMemo<BindableCanvasOption[]>(() => {
-    const out: BindableCanvasOption[] = [];
-    const seen = new Set<string>();
-    for (const node of nodes) {
-      const source = nodeToHandoffSource(node);
-      if (!source) continue;
-      const key = serializeBindingValue(source);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const title = truncateCodePoints(
-        projectedById.get(node.id)?.title ?? node.title ?? source.id,
-        28,
-      );
-      const label = simple
-        ? title
-        : `${title} · ${formatBindingSourceKind(source.kind, t)}`;
-      out.push({ key, label, source });
-    }
-    return out;
-  }, [nodes, projectedById, simple, t]);
+  const bindableOptions = useMemo<BindableCanvasOption[]>(
+    () => buildBindableCanvasOptions(nodes, projectedById, simple, t),
+    [nodes, projectedById, simple, t],
+  );
 
   const bindableOptionSet = useMemo(
     () => new Set(bindableOptions.map((item) => item.key)),
@@ -514,12 +410,7 @@ export function useWorkflowDrawerController({
             mountedRef.current &&
             activeTenantRef.current === requestedTenant
           ) {
-            if (
-              !res ||
-              typeof res !== "object" ||
-              typeof res.yaml !== "string" ||
-              !res.yaml.trim()
-            ) {
+            if (!isValidWorkflowExportResponse(res)) {
               setExportData(null);
               setExportError({ code: "OPS_CANVAS_UNAVAILABLE" });
               return;
@@ -665,11 +556,7 @@ export function useWorkflowDrawerController({
           { yaml },
         );
         if (!isStillCurrent()) return;
-        if (
-          !valRes ||
-          typeof valRes !== "object" ||
-          typeof valRes.valid !== "boolean"
-        ) {
+        if (!isValidWorkflowValidateResponse(valRes)) {
           dispatchImport({
             error: { code: "OPS_CANVAS_UNAVAILABLE" },
             seq,
@@ -742,35 +629,12 @@ export function useWorkflowDrawerController({
     importInFlightRef.current = true;
     const requestedTenant = tenantId;
     dispatchImport({ type: "import_start" });
-    // Defense-in-depth: only transmit own-property bindings for steps in the
-    // currently validated template that actually require binding.
-    const rawSteps = Array.isArray(importState.validateResult?.template?.steps)
-      ? importState.validateResult.template.steps
-      : [];
-    const unboundStepIds = new Set<string>();
-    for (const step of rawSteps) {
-      if (!step || typeof step !== "object" || Array.isArray(step)) continue;
-      if (typeof step.id !== "string" || !step.id) continue;
-      const hint =
-        typeof step.assigneeHint === "string" ? step.assigneeHint.trim() : "";
-      if (!hint || !bindableOptionSet.has(hint)) {
-        unboundStepIds.add(step.id);
-      }
-    }
-    const filteredBindings = createEmptyStepBindings();
-    let hasBindings = false;
-    for (const stepId of Object.keys(importState.stepBindings)) {
-      if (!unboundStepIds.has(stepId)) continue;
-      const binding = getStepBinding(importState.stepBindings, stepId);
-      if (!binding) continue;
-      Object.defineProperty(filteredBindings, stepId, {
-        configurable: true,
-        enumerable: true,
-        value: binding,
-        writable: true,
-      });
-      hasBindings = true;
-    }
+    const { hasBindings, stepBindings: filteredBindings } =
+      filterImportStepBindings(
+        importState.validateResult?.template?.steps,
+        bindableOptionSet,
+        importState.stepBindings,
+      );
     const opId = dryRun
       ? generateWorkflowImportOperationId()
       : (operationIdRef.current ??
@@ -804,15 +668,7 @@ export function useWorkflowDrawerController({
             activeTenantRef.current !== requestedTenant
           )
             return;
-          const validCounts =
-            Boolean(res && typeof res === "object") &&
-            typeof res.createdWireCount === "number" &&
-            Number.isFinite(res.createdWireCount) &&
-            typeof res.updatedWireCount === "number" &&
-            Number.isFinite(res.updatedWireCount) &&
-            typeof res.removedWireCount === "number" &&
-            Number.isFinite(res.removedWireCount);
-          if (!validCounts) {
+          if (!isValidWorkflowImportResponse(res)) {
             dispatchImport({
               error: { code: "OPS_CANVAS_UNAVAILABLE" },
               type: "import_error",
