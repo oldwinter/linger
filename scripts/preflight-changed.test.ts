@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   LOCK_OWNER_FILE,
+  WEB_ESLINT_MAX_OLD_SPACE_SIZE_MB,
   acquirePreflightLock,
   buildExecutionSteps,
   chunkArgsByLength,
@@ -18,11 +19,18 @@ import {
   findColocatedTests,
   formatTargetsReport,
   parseCliArgs,
+  reclaimStaleLockDir,
   releasePreflightLock,
   resolveBaseRef,
   resolveDefaultLockDir,
   resolveLocalMaxWorkers,
+  resolveRatchetsCommand,
+  runRatchetsMode,
 } from "./preflight-changed.mjs";
+import {
+  parseBoundedWorkerOverride,
+  resolveVitestMaxWorkers,
+} from "./vitest-max-workers.mjs";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -130,7 +138,16 @@ describe("resolveLocalMaxWorkers", () => {
       }),
     ).toEqual({ workers: 1, source: "cli", isCi: false });
 
-    for (const invalid of ["", "0", "-2", "1.5", "abc", "NaN"]) {
+    for (const invalid of [
+      "",
+      "0",
+      "-2",
+      "1.5",
+      "abc",
+      "NaN",
+      "Infinity",
+      "99999999999999999999999999",
+    ]) {
       expect(
         resolveLocalMaxWorkers({
           env: { LINGER_LOCAL_MAX_WORKERS: invalid },
@@ -140,6 +157,44 @@ describe("resolveLocalMaxWorkers", () => {
         `invalid value: ${invalid}`,
       ).toEqual({ workers: 2, source: "default", isCi: false });
     }
+  });
+
+  it("clamps oversized LINGER_LOCAL_MAX_WORKERS and CLI overrides to availableParallelism (N6)", () => {
+    expect(
+      resolveLocalMaxWorkers({
+        env: { LINGER_LOCAL_MAX_WORKERS: "999999" },
+        ciDefault: 4,
+        cpuCount: 6,
+      }),
+    ).toEqual({ workers: 6, source: "env", isCi: false });
+
+    expect(
+      resolveLocalMaxWorkers({
+        env: {},
+        cliMaxWorkers: 999999,
+        ciDefault: 4,
+        cpuCount: 4,
+      }),
+    ).toEqual({ workers: 4, source: "cli", isCi: false });
+
+    expect(parseBoundedWorkerOverride("999999", 8)).toBe(8);
+    expect(parseBoundedWorkerOverride("Infinity", 8)).toBeNull();
+    expect(
+      parseBoundedWorkerOverride("99999999999999999999999999999", 8),
+    ).toBeNull();
+
+    expect(
+      resolveVitestMaxWorkers(4, {
+        env: { CI: "", LINGER_LOCAL_MAX_WORKERS: "999999" },
+        cpuCount: 5,
+      }),
+    ).toBe(5);
+    expect(
+      resolveVitestMaxWorkers(4, {
+        env: { CI: "true", LINGER_LOCAL_MAX_WORKERS: "999999" },
+        cpuCount: 1,
+      }),
+    ).toBe(4);
   });
 });
 
@@ -162,9 +217,11 @@ describe("vitest.config.ts local worker caps and CI parity", () => {
   ];
 
   it.each(configs)(
-    "$relPath keeps CI maxWorkers unchanged and respects LINGER_LOCAL_MAX_WORKERS locally",
+    "$relPath keeps CI maxWorkers unchanged and respects/clamps LINGER_LOCAL_MAX_WORKERS locally",
     async ({ relPath, expectedCi }) => {
       const url = pathToFileURL(path.join(REPO_ROOT, relPath)).href;
+      const source = fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+      expect(source).toContain("scripts/vitest-max-workers.mjs");
 
       vi.stubEnv("CI", "true");
       vi.stubEnv("LINGER_LOCAL_MAX_WORKERS", "1");
@@ -179,6 +236,17 @@ describe("vitest.config.ts local worker caps and CI parity", () => {
         default: { test?: { maxWorkers?: number } };
       };
       expect(localOneMod.default.test?.maxWorkers).toBe(1);
+
+      vi.stubEnv("CI", "");
+      vi.stubEnv("LINGER_LOCAL_MAX_WORKERS", "999999");
+      const localClampedMod = (await import(
+        `${url}?preflightTest=localClamped`
+      )) as {
+        default: { test?: { maxWorkers?: number } };
+      };
+      expect(localClampedMod.default.test?.maxWorkers).toBe(
+        Math.max(1, os.availableParallelism()),
+      );
 
       vi.stubEnv("CI", "");
       vi.stubEnv("LINGER_LOCAL_MAX_WORKERS", "");
@@ -445,14 +513,15 @@ describe("PR-4 ratchet compatibility and plan gates", () => {
       "node scripts/preflight-changed.mjs --targets",
     );
     expect(pkg.scripts["ratchets:check"]).toBe(
-      "node scripts/ratchets/run-ratchets.mjs --check",
+      "node scripts/preflight-changed.mjs --ratchets-only",
     );
     expect(pkg.scripts["ratchets:prune"]).toBe(
-      "node scripts/ratchets/run-ratchets.mjs --prune",
+      "node scripts/preflight-changed.mjs --ratchets-prune",
     );
 
     const makefile = fs.readFileSync(path.join(REPO_ROOT, "Makefile"), "utf8");
     expect(makefile).toMatch(/^FAST_CHECKS\s*:=\s*.*\bcheck-ratchets\b/m);
+    expect(makefile).toContain("$(wildcard scripts/ratchets/*.test.ts)");
     expect(makefile).toContain("check-ratchets:");
     expect(makefile).toContain("scripts/ratchets/run-ratchets.mjs");
     expect(makefile).toContain("node scripts/file-size-ratchet.mjs --check");
@@ -468,6 +537,148 @@ describe("PR-4 ratchet compatibility and plan gates", () => {
     expect(envInventory.tooling?.["local-preflight"]?.names).toContain(
       "LINGER_LOCAL_MAX_WORKERS",
     );
+  });
+
+  it("routes ratchets:check and ratchets:prune through unified runner when present and file-size-ratchet fallback otherwise (B3)", () => {
+    const rootWithoutPr4 = makeTempDir("preflight-ratchets-nopr4-");
+    writeText(
+      path.join(rootWithoutPr4, "scripts/file-size-ratchet.mjs"),
+      "// stub\n",
+    );
+
+    const fallbackCheck = resolveRatchetsCommand({
+      mode: "check",
+      rootDir: rootWithoutPr4,
+      baseRef: "oldwinter/main",
+    });
+    expect(fallbackCheck).toMatchObject({
+      engine: "file-size-fallback",
+      args: ["scripts/file-size-ratchet.mjs", "--check"],
+    });
+
+    const fallbackPrune = resolveRatchetsCommand({
+      mode: "prune",
+      rootDir: rootWithoutPr4,
+      baseRef: "oldwinter/main",
+    });
+    expect(fallbackPrune).toMatchObject({
+      engine: "file-size-fallback",
+      args: ["scripts/file-size-ratchet.mjs", "--update"],
+    });
+
+    const stderrLines: string[] = [];
+    const fallbackRun = runRatchetsMode({
+      mode: "check",
+      rootDir: rootWithoutPr4,
+      base: "oldwinter/main",
+      logStderr: (msg: string) => stderrLines.push(msg),
+      runStep: (step: { args: string[] }) => {
+        expect(step.args).toEqual(["scripts/file-size-ratchet.mjs", "--check"]);
+        return { ok: true, exitCode: 0, durationMs: 3 };
+      },
+    });
+    expect(fallbackRun.ok).toBe(true);
+    expect(fallbackRun.engine).toBe("file-size-fallback");
+    expect(stderrLines.join("")).toContain("falling back");
+
+    const rootWithPr4 = makeTempDir("preflight-ratchets-pr4-");
+    writeText(
+      path.join(rootWithPr4, "scripts/ratchets/run-ratchets.mjs"),
+      "// stub\n",
+    );
+    expect(
+      resolveRatchetsCommand({
+        mode: "check",
+        rootDir: rootWithPr4,
+        baseRef: "oldwinter/main",
+      }),
+    ).toMatchObject({
+      engine: "unified",
+      args: [
+        "scripts/ratchets/run-ratchets.mjs",
+        "--check",
+        "--base",
+        "oldwinter/main",
+      ],
+    });
+    expect(
+      resolveRatchetsCommand({
+        mode: "prune",
+        rootDir: rootWithPr4,
+        baseRef: "oldwinter/main",
+      }),
+    ).toMatchObject({
+      engine: "unified",
+      args: [
+        "scripts/ratchets/run-ratchets.mjs",
+        "--prune",
+        "--base",
+        "oldwinter/main",
+      ],
+    });
+  });
+
+  it("isolates contracts/ into its own bucket so contracts/vitest.config.ts never hijacks root scripts/ tests (B1)", () => {
+    const root = makeTempDir("preflight-contracts-split-");
+    writeText(path.join(root, "vitest.config.ts"), "export default {};\n");
+    writeText(
+      path.join(root, "contracts/vitest.config.ts"),
+      "export default {};\n",
+    );
+    writeText(
+      path.join(root, "contracts/tests/wire.contract.test.ts"),
+      "export {};\n",
+    );
+    writeText(
+      path.join(root, "scripts/preflight-changed.mjs"),
+      "export const ok = true;\n",
+    );
+    writeText(
+      path.join(root, "scripts/preflight-changed.test.ts"),
+      "export {};\n",
+    );
+
+    const plan = computePreflightPlan({
+      rootDir: root,
+      changedFiles: [
+        "contracts/vitest.config.ts",
+        "contracts/tests/wire.contract.test.ts",
+        "scripts/preflight-changed.mjs",
+        "scripts/preflight-changed.test.ts",
+      ],
+      baseRef: "oldwinter/main",
+      mergeBase: "1234567890abcdef",
+      workspace: {},
+      workers: { workers: 2, source: "default", isCi: false },
+    });
+
+    expect(plan.jsTargets.map((t) => t.directory)).toEqual([".", "contracts"]);
+
+    const rootBucket = plan.jsTargets.find((t) => t.directory === ".")!;
+    expect(rootBucket.vitestConfig).toBe("vitest.config.ts");
+    expect(rootBucket.vitestDir).toBe("scripts");
+    expect(rootBucket.directTestFiles).toEqual([
+      "scripts/preflight-changed.test.ts",
+    ]);
+
+    const contractsBucket = plan.jsTargets.find(
+      (t) => t.directory === "contracts",
+    )!;
+    expect(contractsBucket.vitestConfig).toBe("contracts/vitest.config.ts");
+    expect(contractsBucket.vitestCwd).toBe(".");
+    expect(contractsBucket.vitestDir).toBeNull();
+    expect(contractsBucket.directTestFiles).toEqual([
+      "contracts/tests/wire.contract.test.ts",
+    ]);
+
+    const steps = buildExecutionSteps(plan, { rootDir: root, baseEnv: {} });
+    const rootVitest = steps.find((s) => s.id === "vitest:.:1")!;
+    const contractsVitest = steps.find((s) => s.id === "vitest:contracts:1")!;
+    expect(rootVitest.args).toContain("vitest.config.ts");
+    expect(rootVitest.args).toContain("--dir");
+    expect(rootVitest.args).toContain("scripts");
+    expect(contractsVitest.args).toContain("contracts/vitest.config.ts");
+    expect(contractsVitest.args).not.toContain("--dir");
   });
 });
 
@@ -587,6 +798,83 @@ describe("cross-worktree preflight queue lock", () => {
     afterOrphan.release();
   });
 
+  it("prevents TOCTOU live-lock hijacking during stale reclaim and null-owner release (B2)", async () => {
+    const dir = makeTempDir("preflight-lock-toctou-");
+    const lockDir = path.join(dir, "linger-preflight.lock");
+
+    // Repro 1: Process C observed stale token T_dead, paused, and Process B
+    // acquired a fresh live lock with T_live before C entered reclaimStaleLockDir.
+    const liveB = await acquirePreflightLock({
+      lockDir,
+      rootDir: dir,
+      isAlive: () => true,
+    });
+    const staleReclaimResult = reclaimStaleLockDir(lockDir, "T_dead");
+    expect(staleReclaimResult).toBe(false);
+    expect(fs.existsSync(path.join(lockDir, LOCK_OWNER_FILE))).toBe(true);
+    const ownerAfter = JSON.parse(
+      fs.readFileSync(path.join(lockDir, LOCK_OWNER_FILE), "utf8"),
+    ) as { token: string };
+    expect(ownerAfter.token).toBe(liveB.token);
+    expect(liveB.release()).toBe(true);
+    expect(fs.existsSync(lockDir)).toBe(false);
+
+    // Repro 2: Process B just called mkdirSync(lockDir) and has not finished
+    // writing owner.json yet (current === null). Neither a stale reclaimer nor
+    // an expired handle's releasePreflightLock may delete B's new lockDir.
+    fs.mkdirSync(lockDir);
+    const nowMs = Date.now();
+    expect(
+      reclaimStaleLockDir(lockDir, "T_dead", {
+        nowMs,
+        missingOwnerGraceMs: 5_000,
+      }),
+    ).toBe(false);
+    expect(
+      reclaimStaleLockDir(lockDir, null, {
+        nowMs,
+        missingOwnerGraceMs: 5_000,
+      }),
+    ).toBe(false);
+    expect(
+      releasePreflightLock({
+        lockDir,
+        token: "T_dead",
+        released: false,
+      }),
+    ).toBe(false);
+    expect(fs.existsSync(lockDir)).toBe(true);
+    fs.rmSync(lockDir, { recursive: true, force: true });
+
+    // Repro 3: Active .reclaim mutex blocks concurrent reclaimers, while a
+    // stale .reclaim mutex past reclaimLockStaleMs is recovered cleanly.
+    fs.mkdirSync(lockDir);
+    writeText(
+      path.join(lockDir, LOCK_OWNER_FILE),
+      JSON.stringify({ token: "T_stale_target", pid: 1, host: os.hostname() }),
+    );
+    const reclaimMutex = `${lockDir}.reclaim`;
+    fs.mkdirSync(reclaimMutex);
+    expect(
+      reclaimStaleLockDir(lockDir, "T_stale_target", {
+        nowMs: Date.now(),
+        reclaimLockStaleMs: 10_000,
+      }),
+    ).toBe(false);
+    expect(fs.existsSync(lockDir)).toBe(true);
+
+    const oldMutexTime = new Date(Date.now() - 30_000);
+    fs.utimesSync(reclaimMutex, oldMutexTime, oldMutexTime);
+    expect(
+      reclaimStaleLockDir(lockDir, "T_stale_target", {
+        nowMs: Date.now(),
+        reclaimLockStaleMs: 1_000,
+      }),
+    ).toBe(true);
+    expect(fs.existsSync(lockDir)).toBe(false);
+    expect(fs.existsSync(reclaimMutex)).toBe(false);
+  });
+
   it("times out cleanly when an active lock holder does not release", async () => {
     const dir = makeTempDir("preflight-lock-timeout-");
     const lockDir = path.join(dir, "linger-preflight.lock");
@@ -691,6 +979,23 @@ describe("execution orchestration and CLI preview", () => {
       "go:apps/teamhub:1",
     ]);
 
+    const lintWebStep = steps.find((s) => s.id === "lint:apps/web:1")!;
+    expect(lintWebStep.env.NODE_OPTIONS).toContain(
+      `--max-old-space-size=${WEB_ESLINT_MAX_OLD_SPACE_SIZE_MB}`,
+    );
+
+    // Preserves caller-supplied --max-old-space-size without duplicating (N7).
+    const stepsWithCallerHeap = buildExecutionSteps(plan, {
+      rootDir: root,
+      baseEnv: { NODE_OPTIONS: "--trace-warnings --max-old-space-size=8192" },
+    });
+    const lintWebCallerHeap = stepsWithCallerHeap.find(
+      (s) => s.id === "lint:apps/web:1",
+    )!;
+    expect(lintWebCallerHeap.env.NODE_OPTIONS).toBe(
+      "--trace-warnings --max-old-space-size=8192",
+    );
+
     const vitestStep = steps.find((s) => s.id === "vitest:apps/web:1")!;
     expect(vitestStep.args).toContain("related");
     expect(vitestStep.args).toContain("--maxWorkers=2");
@@ -698,6 +1003,7 @@ describe("execution orchestration and CLI preview", () => {
     expect(vitestStep.env.NODE_OPTIONS).toContain(
       "--no-experimental-webstorage",
     );
+    expect(vitestStep.env.NODE_OPTIONS).not.toContain("--max-old-space-size");
 
     const goStep = steps.find((s) => s.id === "go:apps/teamhub:1")!;
     expect(goStep.command).toBe("go");
@@ -837,9 +1143,23 @@ describe("execution orchestration and CLI preview", () => {
       json: true,
       maxWorkers: 2,
     });
+    expect(parseCliArgs(["--ratchets-only"])).toMatchObject({
+      ratchetsOnly: true,
+      ratchetsPrune: false,
+    });
+    expect(parseCliArgs(["--ratchets-prune"])).toMatchObject({
+      ratchetsOnly: false,
+      ratchetsPrune: true,
+    });
+    expect(() => parseCliArgs(["--ratchets-only", "--ratchets-prune"])).toThrow(
+      /at most one/,
+    );
     expect(() => parseCliArgs(["--max-workers", "0"])).toThrow(
       /positive integer/,
     );
+    expect(() =>
+      parseCliArgs(["--max-workers", "9999999999999999999999999"]),
+    ).toThrow(/MAX_SAFE_INTEGER/);
     expect(() => parseCliArgs(["--bogus-flag"])).toThrow(/Unknown argument/);
   });
 });

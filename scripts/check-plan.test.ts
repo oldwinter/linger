@@ -246,6 +246,7 @@ describe("CI outputs", () => {
     expect(local(["apps/relay/internal/push/push.go"])).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-relay",
     ]);
   });
@@ -260,7 +261,12 @@ describe("CI outputs", () => {
     expect(outputs.web).toBe("false");
     expect(
       local(["services/companion-cloud/internal/compliance/isolation_test.go"]),
-    ).toEqual(["check-repository", "check-docs", "check-companion-cloud"]);
+    ).toEqual([
+      "check-repository",
+      "check-docs",
+      "check-ratchets",
+      "check-companion-cloud",
+    ]);
   });
 
   it("scopes Node Services changes to check (node-services)", () => {
@@ -320,10 +326,11 @@ describe("CI outputs", () => {
 });
 
 describe("local plan", () => {
-  it("runs only TeamHub for a TeamHub change", () => {
+  it("runs TeamHub and ratchets for a TeamHub change", () => {
     expect(local(["apps/teamhub/internal/app/app.go"])).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-teamhub",
     ]);
   });
@@ -332,6 +339,7 @@ describe("local plan", () => {
     expect(local(["packages/service-kit/src/index.ts"])).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-packages",
       "check-voice-runtime",
       "check-teamhub-cli",
@@ -351,6 +359,7 @@ describe("local plan", () => {
     ).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-scripts-fast",
       "check-windows-console-spawns",
       "check-node-services",
@@ -362,6 +371,7 @@ describe("local plan", () => {
     expect(local(["packages/local-installation/src/index.ts"])).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-packages",
       "check-installer",
       "check-desktop",
@@ -433,6 +443,7 @@ describe("local plan", () => {
     ).toEqual([
       "check-repository",
       "check-docs",
+      "check-ratchets",
       "check-packages",
       "check-installer",
       "check-desktop",
@@ -494,14 +505,23 @@ describe("local plan", () => {
     expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
   });
 
-  it("runs check-scripts-fast for linger-perf-audit script changes", () => {
-    const file = ".agents/skills/linger-perf-audit/scripts/perf-scan.mjs";
-    expect(local([file])).toEqual([
-      "check-repository",
-      "check-docs",
-      "check-scripts-fast",
-    ]);
-    expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
+  it("runs check-ratchets and check-scripts-fast for linger-perf-audit and ratchet script changes", () => {
+    for (const file of [
+      ".agents/skills/linger-perf-audit/scripts/perf-scan.mjs",
+      "scripts/ratchets/run-ratchets.mjs",
+      "scripts/file-size-ratchet.mjs",
+      "scripts/file-size-ratchet-baseline.json",
+    ]) {
+      expect(local([file]), file).toEqual([
+        "check-repository",
+        "check-docs",
+        "check-ratchets",
+        "check-scripts-fast",
+      ]);
+      expect(Object.values(ci([file])), file).toEqual(
+        CI_KEYS.map(() => "false"),
+      );
+    }
   });
 });
 
@@ -626,7 +646,7 @@ describe("failures select every check", () => {
       "abc",
     ]);
     expect(formatPlan(plan, "make")).toBe(
-      "check-repository check-docs check-teamhub",
+      "check-repository check-docs check-ratchets check-teamhub",
     );
   });
 });

@@ -36,6 +36,7 @@ COMPUTER_TEST_RUNNER := bash "$(CURDIR)/apps/computer/run-test.sh"
 # Reviewed readers/private mkdtemp fixtures, no shared ports or process state.
 SCRIPT_ISOLATED_PROCESS_TESTS := \
 	$(wildcard scripts/ci/*.test.ts) \
+	$(wildcard scripts/ratchets/*.test.ts) \
 	scripts/local-runner-smoke-entrypoints.test.ts \
 	scripts/managed-tools-install.test.ts \
 	scripts/managed-tools-runtime.test.ts \

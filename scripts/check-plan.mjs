@@ -95,6 +95,18 @@ export const TARGETS = [
   { target: "check-repository", lane: "fast", always: true },
   { target: "check-docs", lane: "fast", always: true },
   {
+    target: "check-ratchets",
+    lane: "fast",
+    paths: [
+      "apps/",
+      "packages/",
+      "services/",
+      "scripts/file-size-ratchet",
+      "scripts/ratchets/",
+      ".agents/skills/linger-perf-audit/scripts/",
+    ],
+  },
+  {
     target: "check-contracts",
     lane: "fast",
     ci: "contracts",

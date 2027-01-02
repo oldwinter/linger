@@ -12,6 +12,13 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { formatPlan, planChecks, readWorkspace } from "./check-plan.mjs";
+import {
+  DEFAULT_LOCAL_MAX_WORKERS,
+  isCiEnvironment,
+  resolveLocalMaxWorkers,
+} from "./vitest-max-workers.mjs";
+
+export { DEFAULT_LOCAL_MAX_WORKERS, isCiEnvironment, resolveLocalMaxWorkers };
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = path.dirname(SCRIPT_PATH);
@@ -22,7 +29,6 @@ export const DEFAULT_BASE_CANDIDATES = Object.freeze([
   "origin/main",
   "main",
 ]);
-export const DEFAULT_LOCAL_MAX_WORKERS = 2;
 export const DEFAULT_MAX_CLI_CHARS_WIN32 = 6_000;
 export const DEFAULT_MAX_CLI_CHARS_POSIX = 24_000;
 export const DEFAULT_MAX_CHUNK_ITEMS = 64;
@@ -30,6 +36,8 @@ export const DEFAULT_LOCK_STALE_MS = 15 * 60 * 1000;
 export const DEFAULT_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_LOCK_POLL_MS = 250;
 export const DEFAULT_MISSING_OWNER_GRACE_MS = 5_000;
+export const DEFAULT_RECLAIM_LOCK_STALE_MS = 10_000;
+export const WEB_ESLINT_MAX_OLD_SPACE_SIZE_MB = 6144;
 export const LOCK_DIR_NAME = "linger-preflight.lock";
 export const LOCK_OWNER_FILE = "owner.json";
 
@@ -65,64 +73,6 @@ export function normalizeRepoPath(filePath) {
     .replaceAll("\\", "/")
     .replace(/^\.\//, "")
     .replace(/^\/+/, "");
-}
-
-export function isCiEnvironment(env = process.env) {
-  const raw = String(env.CI ?? "").trim();
-  return raw !== "" && !/^(?:0|false)$/i.test(raw);
-}
-
-/**
- * Resolves the effective Vitest/Go worker cap.
- * In CI, preserves `ciDefault` untouched so CI runner allocations never drift.
- * Locally, honors `--max-workers`, then `LINGER_LOCAL_MAX_WORKERS`, then a
- * conservative `Math.min(localDefault, availableParallelism())` default.
- */
-export function resolveLocalMaxWorkers({
-  env = process.env,
-  cliMaxWorkers = undefined,
-  ciDefault = undefined,
-  localDefault = DEFAULT_LOCAL_MAX_WORKERS,
-  cpuCount = os.availableParallelism(),
-} = {}) {
-  if (isCiEnvironment(env)) {
-    return {
-      workers: ciDefault,
-      source: "ci",
-      isCi: true,
-    };
-  }
-
-  if (cliMaxWorkers !== undefined && cliMaxWorkers !== null) {
-    const rawCli = String(cliMaxWorkers).trim();
-    if (/^[1-9]\d*$/.test(rawCli)) {
-      return {
-        workers: Number.parseInt(rawCli, 10),
-        source: "cli",
-        isCi: false,
-      };
-    }
-  }
-
-  const rawEnv = String(env.LINGER_LOCAL_MAX_WORKERS ?? "").trim();
-  if (/^[1-9]\d*$/.test(rawEnv)) {
-    return {
-      workers: Number.parseInt(rawEnv, 10),
-      source: "env",
-      isCi: false,
-    };
-  }
-
-  const safeCpu = Number.isSafeInteger(cpuCount) && cpuCount > 0 ? cpuCount : 1;
-  const safeLocalDefault =
-    Number.isSafeInteger(localDefault) && localDefault > 0
-      ? localDefault
-      : DEFAULT_LOCAL_MAX_WORKERS;
-  return {
-    workers: Math.max(1, Math.min(safeLocalDefault, safeCpu)),
-    source: "default",
-    isCi: false,
-  };
 }
 
 /**
@@ -468,17 +418,21 @@ export function computeGoTargets(
 }
 
 function resolveVitestScopeForBucket(bucketDir, files, rootDir, exists) {
-  if (bucketDir === ".") {
-    if (files.some((f) => f.startsWith("contracts/"))) {
-      const contractsCfg = "contracts/vitest.config.ts";
-      if (exists(path.join(rootDir, contractsCfg))) {
-        return {
-          vitestConfig: contractsCfg,
-          vitestCwd: ".",
-          vitestDir: null,
-        };
-      }
+  if (bucketDir === "contracts") {
+    const contractsCfg = "contracts/vitest.config.ts";
+    if (exists(path.join(rootDir, contractsCfg))) {
+      // contracts/vitest.config.ts declares root-relative include globs
+      // (`contracts/tests/**/*.contract.test.ts`), so vitestCwd stays ".".
+      return {
+        vitestConfig: contractsCfg,
+        vitestCwd: ".",
+        vitestDir: null,
+      };
     }
+    return { vitestConfig: null, vitestCwd: ".", vitestDir: null };
+  }
+
+  if (bucketDir === ".") {
     const rootCfg = "vitest.config.ts";
     if (!exists(path.join(rootDir, rootCfg))) {
       return { vitestConfig: null, vitestCwd: ".", vitestDir: null };
@@ -669,11 +623,13 @@ export function computePreflightPlan({
       addToBucket(owner.directory, owner.name, owner.directory, rel);
       continue;
     }
+    if (rel.startsWith("contracts/")) {
+      addToBucket("contracts", "<contracts>", "contracts", rel);
+      continue;
+    }
     if (
       rel.startsWith("scripts/") ||
       rel.startsWith("e2e/") ||
-      rel.startsWith("contracts/tests/") ||
-      rel === "contracts/vitest.config.ts" ||
       rel === "vitest.config.ts"
     ) {
       addToBucket(".", "<root>", ".", rel);
@@ -1027,42 +983,166 @@ function inspectLockStaleness(
   return { stale: false, reason: "initializing", owner: null };
 }
 
-function reclaimStaleLockDir(lockDir, expectedToken = null) {
-  const quarantine = `${lockDir}.stale.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+const SYNC_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncBrief(ms) {
   try {
-    fs.renameSync(lockDir, quarantine);
-    fs.rmSync(quarantine, { recursive: true, force: true });
-    return true;
-  } catch (error) {
-    if (error?.code === "ENOENT") return true;
-    // Windows fallback when rename fails transiently due to scanner handle:
-    // only remove if token still matches or owner is absent.
-    if (expectedToken !== null) {
-      const current = readLockOwner(lockDir);
-      if (current && current.token !== expectedToken) return false;
-    }
+    Atomics.wait(SYNC_WAIT_BUFFER, 0, 0, ms);
+  } catch {
+    // Fallback if Atomics.wait is unavailable.
+  }
+}
+
+function withReclaimMutex(
+  lockDir,
+  {
+    nowMs = Date.now(),
+    reclaimLockStaleMs = DEFAULT_RECLAIM_LOCK_STALE_MS,
+    maxAttempts = 1,
+    retryDelayMs = 5,
+  } = {},
+  fn,
+) {
+  const reclaimLockDir = `${lockDir}.reclaim`;
+  let acquired = false;
+
+  for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt += 1) {
     try {
-      fs.rmSync(lockDir, { recursive: true, force: true });
-      return true;
+      fs.mkdirSync(reclaimLockDir);
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST") return { acquired: false, result: false };
+      let clearedStale = false;
+      try {
+        const stat = fs.statSync(reclaimLockDir);
+        if (nowMs - stat.mtimeMs > reclaimLockStaleMs) {
+          const staleQuarantine = `${reclaimLockDir}.stale.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+          try {
+            fs.renameSync(reclaimLockDir, staleQuarantine);
+            fs.rmSync(staleQuarantine, { recursive: true, force: true });
+            clearedStale = true;
+          } catch {
+            // Another process won the stale reclaim-mutex cleanup.
+          }
+        }
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") {
+          clearedStale = true;
+        }
+      }
+      if (clearedStale) {
+        try {
+          fs.mkdirSync(reclaimLockDir);
+          acquired = true;
+          break;
+        } catch {
+          // Contended again; fall through to retry or exit.
+        }
+      }
+      if (attempt + 1 < maxAttempts) {
+        sleepSyncBrief(retryDelayMs);
+      }
+    }
+  }
+
+  if (!acquired) return { acquired: false, result: false };
+  try {
+    return { acquired: true, result: fn() };
+  } finally {
+    try {
+      fs.rmSync(reclaimLockDir, { recursive: true, force: true });
     } catch {
-      return false;
+      // Ignore cleanup failure; stale threshold recovers abandoned dirs.
     }
   }
 }
 
-export function releasePreflightLock(handle) {
+export function reclaimStaleLockDir(
+  lockDir,
+  expectedToken = null,
+  {
+    nowMs = Date.now(),
+    missingOwnerGraceMs = DEFAULT_MISSING_OWNER_GRACE_MS,
+    reclaimLockStaleMs = DEFAULT_RECLAIM_LOCK_STALE_MS,
+  } = {},
+) {
+  const verifyStillReclaimable = () => {
+    const current = readLockOwner(lockDir);
+    if (expectedToken !== null) {
+      return Boolean(current && current.token === expectedToken);
+    }
+    if (current !== null) {
+      return false;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(lockDir);
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+    return nowMs - stat.mtimeMs > missingOwnerGraceMs;
+  };
+
+  const guarded = withReclaimMutex(
+    lockDir,
+    { nowMs, reclaimLockStaleMs, maxAttempts: 1 },
+    () => {
+      if (!verifyStillReclaimable()) {
+        return false;
+      }
+      const quarantine = `${lockDir}.stale.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      try {
+        fs.renameSync(lockDir, quarantine);
+        fs.rmSync(quarantine, { recursive: true, force: true });
+        return true;
+      } catch (error) {
+        if (error?.code === "ENOENT") return true;
+        // Windows fallback when rename fails transiently due to scanner handle:
+        // re-verify strict token/orphan invariant inside reclaim mutex before rmSync.
+        if (!verifyStillReclaimable()) {
+          return false;
+        }
+        try {
+          fs.rmSync(lockDir, { recursive: true, force: true });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    },
+  );
+  return Boolean(guarded.acquired && guarded.result);
+}
+
+export function releasePreflightLock(
+  handle,
+  {
+    nowMs = Date.now(),
+    reclaimLockStaleMs = DEFAULT_RECLAIM_LOCK_STALE_MS,
+  } = {},
+) {
   if (!handle || handle.released) return false;
   handle.released = true;
-  const current = readLockOwner(handle.lockDir);
-  if (current && current.token && current.token !== handle.token) {
-    return false;
-  }
-  try {
-    fs.rmSync(handle.lockDir, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  }
+  if (!handle.token) return false;
+
+  const guarded = withReclaimMutex(
+    handle.lockDir,
+    { nowMs, reclaimLockStaleMs, maxAttempts: 10, retryDelayMs: 5 },
+    () => {
+      const current = readLockOwner(handle.lockDir);
+      if (!current || current.token !== handle.token) {
+        return false;
+      }
+      try {
+        fs.rmSync(handle.lockDir, { recursive: true, force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  );
+  return Boolean(guarded.acquired && guarded.result);
 }
 
 /**
@@ -1159,6 +1239,10 @@ export async function acquirePreflightLock({
       const reclaimed = reclaimStaleLockDir(
         targetDir,
         inspection.owner?.token ?? null,
+        {
+          nowMs: attemptNow,
+          missingOwnerGraceMs,
+        },
       );
       if (reclaimed) {
         reclaimedStale = true;
@@ -1267,6 +1351,103 @@ function appendNodeOption(existing, flag) {
   return `${current} ${flag}`;
 }
 
+function appendMaxOldSpaceSizeIfUnset(existing, megabytes) {
+  const current = String(existing ?? "").trim();
+  if (/(?:^|\s)--max-old-space-size(?:=|\s|$)/.test(current)) {
+    return current;
+  }
+  return appendNodeOption(current, `--max-old-space-size=${megabytes}`);
+}
+
+export function resolveRatchetsCommand({
+  mode = "check",
+  rootDir = DEFAULT_REPO_ROOT,
+  baseRef = undefined,
+  json = false,
+  exists = fs.existsSync,
+} = {}) {
+  const unifiedPath = "scripts/ratchets/run-ratchets.mjs";
+  const fallbackPath = "scripts/file-size-ratchet.mjs";
+  const unifiedExists = exists(path.join(rootDir, unifiedPath));
+
+  if (unifiedExists) {
+    const args = [unifiedPath, mode === "prune" ? "--prune" : "--check"];
+    if (baseRef) args.push("--base", baseRef);
+    if (json) args.push("--json");
+    return {
+      mode,
+      engine: "unified",
+      command: process.execPath,
+      args,
+      scriptPath: unifiedPath,
+    };
+  }
+
+  const args = [fallbackPath, mode === "prune" ? "--update" : "--check"];
+  if (json) args.push("--json");
+  return {
+    mode,
+    engine: "file-size-fallback",
+    command: process.execPath,
+    args,
+    scriptPath: fallbackPath,
+  };
+}
+
+export function runRatchetsMode({
+  mode = "check",
+  rootDir = DEFAULT_REPO_ROOT,
+  base = undefined,
+  json = false,
+  exists = fs.existsSync,
+  git = undefined,
+  runStep = defaultRunStep,
+  logStderr = (msg) => process.stderr.write(msg),
+  baseEnv = process.env,
+} = {}) {
+  let baseRef = base;
+  if (!baseRef) {
+    try {
+      baseRef = resolveBaseRef(rootDir, {
+        git: git ?? createGitRunner(rootDir),
+      }).baseRef;
+    } catch {
+      baseRef = undefined;
+    }
+  }
+
+  const resolved = resolveRatchetsCommand({
+    mode,
+    rootDir,
+    baseRef,
+    json,
+    exists,
+  });
+
+  if (resolved.engine === "file-size-fallback" && !json) {
+    const fallbackFlag = mode === "prune" ? "--update" : "--check";
+    logStderr(
+      `[ratchets] scripts/ratchets/run-ratchets.mjs not found; falling back to scripts/file-size-ratchet.mjs ${fallbackFlag}\n`,
+    );
+  }
+
+  const outcome = runStep({
+    command: resolved.command,
+    args: resolved.args,
+    cwd: rootDir,
+    env: baseEnv,
+    shell: false,
+    quiet: false,
+  });
+
+  return {
+    ...resolved,
+    ok: Boolean(outcome.ok),
+    exitCode: outcome.exitCode ?? (outcome.ok ? 0 : 1),
+    durationMs: outcome.durationMs ?? 0,
+  };
+}
+
 export function buildExecutionSteps(
   plan,
   {
@@ -1332,6 +1513,17 @@ export function buildExecutionSteps(
   ]);
   for (const target of plan.jsTargets) {
     if (!skipLint && target.lintChunks.length > 0) {
+      const lintEnv =
+        target.directory === "apps/web"
+          ? {
+              ...workerEnv,
+              NODE_OPTIONS: appendMaxOldSpaceSizeIfUnset(
+                workerEnv.NODE_OPTIONS,
+                WEB_ESLINT_MAX_OLD_SPACE_SIZE_MB,
+              ),
+            }
+          : workerEnv;
+
       target.lintChunks.forEach((chunk, index) => {
         const suffix =
           target.lintChunks.length > 1
@@ -1345,7 +1537,7 @@ export function buildExecutionSteps(
             command: process.execPath,
             args: [eslintScript, "--max-warnings=0", ...chunk],
             shell: false,
-            env: workerEnv,
+            env: lintEnv,
           });
         } else {
           const inv = buildPnpmInvocation([
@@ -1361,7 +1553,7 @@ export function buildExecutionSteps(
             command: inv.command,
             args: inv.args,
             shell: inv.shell,
-            env: workerEnv,
+            env: lintEnv,
           });
         }
       });
@@ -1618,6 +1810,8 @@ export function parseCliArgs(argv) {
     rootDir: undefined,
     targets: false,
     dryRun: false,
+    ratchetsOnly: false,
+    ratchetsPrune: false,
     json: false,
     maxWorkers: undefined,
     noLock: false,
@@ -1644,18 +1838,25 @@ export function parseCliArgs(argv) {
       return argv[i];
     };
     const readPositiveInt = (flagName, raw) => {
-      if (!/^[1-9]\d*$/.test(raw.trim())) {
+      const trimmed = raw.trim();
+      if (!/^[1-9]\d*$/.test(trimmed)) {
         throw new Error(
           `${flagName} must be a positive integer (got "${raw}")`,
         );
       }
-      return Number.parseInt(raw.trim(), 10);
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new Error(`${flagName} exceeds MAX_SAFE_INTEGER (got "${raw}")`);
+      }
+      return parsed;
     };
 
     if (arg === "--base") options.base = readValue();
     else if (arg === "--root") options.rootDir = readValue();
     else if (arg === "--targets") options.targets = true;
     else if (arg === "--dry-run") options.dryRun = true;
+    else if (arg === "--ratchets-only") options.ratchetsOnly = true;
+    else if (arg === "--ratchets-prune") options.ratchetsPrune = true;
     else if (arg === "--json") options.json = true;
     else if (arg === "--max-workers") {
       options.maxWorkers = readPositiveInt(arg, readValue());
@@ -1675,6 +1876,10 @@ export function parseCliArgs(argv) {
     else throw new Error(`Unknown argument: ${arg}`);
   }
 
+  if (options.ratchetsOnly && options.ratchetsPrune) {
+    throw new Error("Pass at most one of --ratchets-only or --ratchets-prune");
+  }
+
   return options;
 }
 
@@ -1685,6 +1890,8 @@ const USAGE = [
   "  --base <ref>             Base git ref (default: auto oldwinter/main -> origin/main -> main)",
   "  --root <dir>             Repository root directory (default: checkout containing this script)",
   "  --targets, --dry-run     Zero-build preview of affected workspaces, tests, Go packages, and gates",
+  "  --ratchets-only          Run code-health ratchets (run-ratchets.mjs --check or file-size-ratchet fallback)",
+  "  --ratchets-prune         Prune code-health ratchets downward (run-ratchets.mjs --prune or file-size-ratchet --update fallback)",
   "  --json                   Emit structured JSON output",
   "  --max-workers <n>        Override local worker cap (ignored when CI is set)",
   "  --no-lock                Skip cross-worktree local preflight queue lock",
@@ -1718,6 +1925,19 @@ async function main() {
   }
 
   const rootDir = path.resolve(options.rootDir ?? DEFAULT_REPO_ROOT);
+
+  if (options.ratchetsOnly || options.ratchetsPrune) {
+    const res = runRatchetsMode({
+      mode: options.ratchetsPrune ? "prune" : "check",
+      rootDir,
+      base: options.base,
+      json: options.json,
+    });
+    if (!res.ok) {
+      process.exit(res.exitCode || 1);
+    }
+    return;
+  }
   const workers = resolveLocalMaxWorkers({
     env: process.env,
     cliMaxWorkers: options.maxWorkers,
