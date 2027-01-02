@@ -89,20 +89,6 @@ export function resolveEngineeringSiblingTabs(
       },
     ];
   }
-  if (sectionSegment === "my-rules" || sectionSegment === "privacy-router") {
-    return [
-      {
-        active: sectionSegment === "my-rules",
-        label: ia.siblingTabOverview,
-        to: "my-rules",
-      },
-      {
-        active: sectionSegment === "privacy-router",
-        label: settingsMessages.privacyRouter,
-        to: "privacy-router",
-      },
-    ];
-  }
   if (
     options.desktopShell &&
     (sectionSegment === "shortcuts" || sectionSegment === "point-chat")

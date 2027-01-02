@@ -316,6 +316,9 @@ describe("Package E (Slice E1) - Craft, IA, #2165 & Extensions Hub guardrails", 
       name: "Settings sections",
     });
     expect(within(nav).getAllByRole("link").length).toBeLessThanOrEqual(14);
+    expect(
+      within(nav).getByRole("link", { name: "Privacy Airlock" }),
+    ).toBeVisible();
     const siblingNav = screen.getByTestId("settings-sibling-tabs");
     expect(siblingNav.tagName).toBe("NAV");
     expect(siblingNav).not.toHaveAttribute("role", "tablist");

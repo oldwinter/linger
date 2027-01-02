@@ -93,6 +93,7 @@ const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/channels",
   "/t/tenant-northstar/settings/companion",
   "/t/tenant-northstar/settings/my-rules",
+  "/t/tenant-northstar/settings/privacy-router",
   "/t/tenant-northstar/settings/shortcuts",
   "/t/tenant-northstar/settings/system",
   "/t/tenant-northstar/settings/about",
@@ -918,7 +919,7 @@ describe("Browser preferences", () => {
       within(systemGroup)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["My Rules", "Shortcuts", "System", "About"]);
+    ).toEqual(["My Rules", "Privacy Airlock", "Shortcuts", "System", "About"]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();
@@ -1108,12 +1109,9 @@ describe("Account API keys", () => {
       name: "Settings sections",
     });
     expect(within(nav).getByRole("link", { name: "My Rules" })).toBeVisible();
-    const box = screen.getByRole("searchbox", { name: "Find settings" });
-    fireEvent.change(box, { target: { value: "Privacy Airlock" } });
     expect(
       within(nav).getByRole("link", { name: "Privacy Airlock" }),
     ).toBeVisible();
-    fireEvent.change(box, { target: { value: "" } });
     expect(
       within(nav).queryByRole("button", { name: /Local AI Lab/i }),
     ).toBeNull();

@@ -391,9 +391,6 @@ export function SettingsLayout() {
   const isChannelsSectionActive = isEverydaySettings
     ? sectionSegment === "channels" || sectionSegment === "phones"
     : sectionSegment === "channels" || sectionSegment === "trust-network";
-  const isRulesSectionActive =
-    !isEverydaySettings &&
-    (sectionSegment === "my-rules" || sectionSegment === "privacy-router");
   const isShortcutsSectionActive =
     !isEverydaySettings &&
     (sectionSegment === "shortcuts" || sectionSegment === "point-chat");
@@ -438,7 +435,6 @@ export function SettingsLayout() {
         (item.to === "extensions" && isExtensionsSectionActive) ||
         (item.to === "computers" && isComputersSectionActive) ||
         (item.to === "channels" && isChannelsSectionActive) ||
-        (item.to === "my-rules" && isRulesSectionActive) ||
         (item.to === "shortcuts" && isShortcutsSectionActive) ||
         (item.to === "system" && isSystemSectionActive) ||
         (item.to === "about" && isAboutSectionActive)

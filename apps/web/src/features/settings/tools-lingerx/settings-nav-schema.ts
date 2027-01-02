@@ -305,7 +305,6 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
-        foldedInto: "my-rules",
         icon: Shield01Icon,
         label: settingsMessages.privacyRouter,
         to: "privacy-router",
