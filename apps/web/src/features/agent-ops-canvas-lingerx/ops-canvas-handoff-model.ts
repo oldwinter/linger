@@ -15,6 +15,14 @@ import type {
   OpsCanvasNodeGeometry,
   OpsCanvasNodeKind,
 } from "./ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import {
+  clampSendBackLimit,
+  isActionableReviewOrApprovalRun,
+  isAwaitingReviewRun,
+  isEscalatedHandoffRun,
+  safeSendBackHistory,
+} from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 export type OpsCanvasTranslator = (
   message: Message,
@@ -34,6 +42,8 @@ export type WireDropPairClassification =
   | "unsupported";
 
 export type HandoffWireVisualState =
+  | "escalated"
+  | "awaiting_review"
   | "awaiting_approval"
   | "blocked"
   | "failed"
@@ -136,11 +146,46 @@ const VALID_HANDOFF_TARGET_KINDS = new Set<OpsCanvasHandoffTarget["kind"]>([
   "agent",
 ]);
 
+function normalizeHandoffRunReceipt(
+  raw: unknown,
+): OpsCanvasHandoffRunReceipt | null {
+  if (!raw || typeof raw !== "object") return null;
+  const run = raw as Partial<OpsCanvasHandoffRunReceipt>;
+  if (typeof run.operationId !== "string" || !run.operationId.trim()) {
+    return null;
+  }
+  const sendBackHistory = safeSendBackHistory(run.sendBackHistory);
+  return {
+    ...run,
+    circuitBreakerTripped: Boolean(run.circuitBreakerTripped),
+    hopCount:
+      typeof run.hopCount === "number" && Number.isFinite(run.hopCount)
+        ? Math.max(0, Math.round(run.hopCount))
+        : 0,
+    operationId: run.operationId.trim(),
+    ...(typeof run.sendBackCount === "number" &&
+    Number.isFinite(run.sendBackCount)
+      ? {
+          sendBackCount: Math.max(
+            0,
+            Math.min(5, Math.round(run.sendBackCount)),
+          ),
+        }
+      : {}),
+    sendBackHistory: sendBackHistory.length > 0 ? sendBackHistory : undefined,
+    ...(typeof run.sendBackLimit === "number"
+      ? { sendBackLimit: clampSendBackLimit(run.sendBackLimit) }
+      : {}),
+    status: run.status ?? "queued",
+    updatedAt: typeof run.updatedAt === "string" ? run.updatedAt : "",
+  };
+}
+
 /**
- * Validates and normalizes a single Track B2 handoff wire entry at the snapshot/query
- * boundary. Drops wires missing valid non-empty string `wireId`, `source.id`, or
- * `target.id` (or unknown endpoint kinds) and coerces nullable `handoffPromptTemplate`
- * to `""` so neither desktop nor mobile views ever crash on malformed payloads.
+ * Validates and normalizes a single Track B2 / Phase 3 handoff wire entry at the
+ * snapshot/query boundary. Drops wires missing valid non-empty string `wireId`,
+ * `source.id`, or `target.id` (or unknown endpoint kinds), normalizes `youReview`
+ * and `sendBackLimit`, and sanitizes `sendBackHistory` against Go `null` slices.
  */
 export function normalizeHandoffWire(
   raw: unknown,
@@ -182,22 +227,24 @@ export function normalizeHandoffWire(
   ) {
     return null;
   }
-  const pendingRuns = Array.isArray(item.pendingRuns)
-    ? item.pendingRuns.filter((run): run is OpsCanvasHandoffRunReceipt =>
-        Boolean(
-          run && typeof run === "object" && typeof run.operationId === "string",
-        ),
-      )
-    : [];
-  const lastRunReceipt =
-    item.lastRunReceipt && typeof item.lastRunReceipt === "object"
-      ? item.lastRunReceipt
-      : null;
+  const pendingRuns: OpsCanvasHandoffRunReceipt[] = [];
+  if (Array.isArray(item.pendingRuns)) {
+    for (const candidate of item.pendingRuns) {
+      const normalizedRun = normalizeHandoffRunReceipt(candidate);
+      if (normalizedRun) {
+        pendingRuns.push(normalizedRun);
+      }
+    }
+  }
+  const lastRunReceipt = normalizeHandoffRunReceipt(item.lastRunReceipt);
 
   return {
     ...item,
     createdAt: typeof item.createdAt === "string" ? item.createdAt : "",
     enabled: item.enabled !== false,
+    ...(typeof item.handIn === "string" && item.handIn.trim()
+      ? { handIn: item.handIn.trim() }
+      : {}),
     handoffPromptTemplate:
       typeof item.handoffPromptTemplate === "string"
         ? item.handoffPromptTemplate
@@ -210,20 +257,32 @@ export function normalizeHandoffWire(
     ),
     pendingRuns,
     requireOwnerApproval: Boolean(item.requireOwnerApproval),
+    sendBackLimit: clampSendBackLimit(item.sendBackLimit),
     source: {
       id: source.id.trim(),
       kind: source.kind as OpsCanvasHandoffSource["kind"],
     },
+    ...(typeof item.sourceStepId === "string" && item.sourceStepId.trim()
+      ? { sourceStepId: item.sourceStepId.trim() }
+      : {}),
     target: {
       id: target.id.trim(),
       kind: target.kind as OpsCanvasHandoffTarget["kind"],
     },
+    ...(typeof item.targetStepId === "string" && item.targetStepId.trim()
+      ? { targetStepId: item.targetStepId.trim() }
+      : {}),
     trigger:
       item.trigger === "on_complete" || item.trigger === "on_approval"
         ? item.trigger
         : "on_complete",
     updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : "",
     wireId: item.wireId.trim(),
+    ...(typeof item.workflowTemplateId === "string" &&
+    item.workflowTemplateId.trim()
+      ? { workflowTemplateId: item.workflowTemplateId.trim() }
+      : {}),
+    youReview: Boolean(item.youReview),
   };
 }
 
@@ -532,9 +591,17 @@ export function deriveHandoffWireVisualState(
   wire: OpsCanvasHandoffWire,
 ): HandoffWireVisualState {
   if (!wire.enabled) return "paused";
+  const pendingRuns = safeWirePendingRuns(wire);
   if (
-    safeWirePendingRuns(wire).some((run) => run.status === "awaiting_approval")
+    pendingRuns.some((run) => isEscalatedHandoffRun(run)) ||
+    isEscalatedHandoffRun(wire.lastRunReceipt)
   ) {
+    return "escalated";
+  }
+  if (pendingRuns.some((run) => isAwaitingReviewRun(run))) {
+    return "awaiting_review";
+  }
+  if (pendingRuns.some((run) => run.status === "awaiting_approval")) {
     return "awaiting_approval";
   }
   const receiptStatus = wire.lastRunReceipt?.status;
@@ -553,7 +620,7 @@ export function deriveHandoffWireVisualState(
   return "active";
 }
 
-/** Finds a pending `awaiting_approval` handoff run by its `approvalRequestId` (`hwapr_...`). */
+/** Finds an actionable pending handoff run (`awaiting_approval | awaiting_review | needs_you_escalated`) by `approvalRequestId` (`hwapr_...` or `hwrev_...`). */
 export function findPendingHandoffByApprovalId(
   wires: readonly OpsCanvasHandoffWire[],
   approvalId: string | null | undefined,
@@ -563,7 +630,7 @@ export function findPendingHandoffByApprovalId(
   for (const wire of wires) {
     for (const run of safeWirePendingRuns(wire)) {
       if (
-        run.status === "awaiting_approval" &&
+        isActionableReviewOrApprovalRun(run) &&
         run.approvalRequestId === trimmed
       ) {
         return { run, wire };
@@ -574,8 +641,9 @@ export function findPendingHandoffByApprovalId(
 }
 
 /**
- * Finds the first pending `awaiting_approval` handoff run associated with a canvas node,
- * matching either an `approval:hwapr_...` node directly, `node.blockedBy`, or target endpoint.
+ * Finds the first actionable pending handoff run (`awaiting_approval | awaiting_review | needs_you_escalated`)
+ * associated with a canvas node, matching an `approval:hwapr_...` / `approval:hwrev_...` node,
+ * `node.blockedBy`, or target endpoint.
  */
 export function findPendingHandoffForNode(
   wires: readonly OpsCanvasHandoffWire[],
@@ -612,7 +680,7 @@ export function findPendingHandoffForNode(
       ) {
         const pending = safeWirePendingRuns(wire).find(
           (run) =>
-            run.status === "awaiting_approval" &&
+            isActionableReviewOrApprovalRun(run) &&
             Boolean(run.approvalRequestId),
         );
         if (pending) {
@@ -731,6 +799,12 @@ export function formatOpsCanvasError(
       return t(m.errZoneLimitExceeded);
     case "OPS_CANVAS_WIKI_REF_NOT_FOUND":
       return t(m.errWikiRefNotFound);
+    case "OPS_CANVAS_SEND_BACK_LIMIT_REACHED":
+      return t(p3.errSendBackLimitReached);
+    case "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_REVIEW":
+      return t(p3.errRunNotAwaitingReview);
+    case "OPS_CANVAS_WORKFLOW_INVALID":
+      return t(p3.errWorkflowInvalid);
     case "IDEMPOTENCY_KEY_REUSED":
       return t(m.errIdempotencyKeyReused);
     case "OPS_CANVAS_DUPLICATE_QUEUE_RULE":
@@ -835,10 +909,22 @@ export function formatHandoffReasonCode(
       return t(m.handoffReasonDispatcherUnavailable);
     case "dispatch_failed":
       return t(m.handoffReasonDispatchFailed);
+    case "you_review_required":
+      return t(p3.reasonYouReviewRequired);
+    case "sent_back_for_revision":
+      return t(p3.reasonSentBackForRevision);
+    case "send_back_limit_reached":
+      return t(p3.reasonSendBackLimitReached);
+    case "circuit_breaker_tripped":
+      return t(p3.reasonCircuitBreakerTripped);
     default:
       switch (status) {
         case "awaiting_approval":
           return t(m.handoffReasonFallbackAwaitingApproval);
+        case "awaiting_review":
+          return t(p3.reasonYouReviewRequired);
+        case "needs_you_escalated":
+          return t(p3.reasonSendBackLimitReached);
         case "queued":
           return t(m.handoffReasonFallbackQueued);
         case "dispatched":
