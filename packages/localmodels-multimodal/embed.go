@@ -51,6 +51,34 @@ func isTransientWindowsFSErrorForOS(goos string, err error) bool {
 	return false
 }
 
+func extractedDirMatchesDigest(targetRoot, digestPath, digest string) bool {
+	if filepath.Clean(digestPath) != filepath.Join(filepath.Clean(targetRoot), digestFilename) {
+		return false
+	}
+	rootInfo, err := os.Lstat(targetRoot)
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return false
+	}
+	digestInfo, err := os.Lstat(digestPath)
+	if err != nil || digestInfo.Mode()&os.ModeSymlink != 0 || !digestInfo.Mode().IsRegular() {
+		return false
+	}
+	pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
+	pkgInfo, err := os.Lstat(pkgDir)
+	if err != nil || pkgInfo.Mode()&os.ModeSymlink != 0 || !pkgInfo.IsDir() {
+		return false
+	}
+	mainInfo, err := os.Lstat(filepath.Join(pkgDir, "__main__.py"))
+	if err != nil || mainInfo.Mode()&os.ModeSymlink != 0 || !mainInfo.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(digestPath)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == digest
+}
+
 func activateExtractedDir(
 	staging string,
 	targetRoot string,
@@ -63,8 +91,7 @@ func activateExtractedDir(
 	sleepFn func(time.Duration),
 ) error {
 	digestMatches := func() bool {
-		existing, readErr := os.ReadFile(digestPath)
-		return readErr == nil && strings.TrimSpace(string(existing)) == digest
+		return extractedDirMatchesDigest(targetRoot, digestPath, digest)
 	}
 
 	for attempt := 0; ; attempt++ {
@@ -157,11 +184,8 @@ func EnsureExtracted(stateDir string) (string, error) {
 		return "", err
 	}
 	digestPath := filepath.Join(targetRoot, digestFilename)
-	if existing, readErr := os.ReadFile(digestPath); readErr == nil && strings.TrimSpace(string(existing)) == digest {
-		pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
-		if info, statErr := os.Stat(filepath.Join(pkgDir, "__main__.py")); statErr == nil && !info.IsDir() {
-			return targetRoot, nil
-		}
+	if extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+		return targetRoot, nil
 	}
 
 	if err := os.MkdirAll(cleanState, 0o700); err != nil {

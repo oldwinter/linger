@@ -1,6 +1,7 @@
 package localmodelsmultimodal
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -154,8 +155,12 @@ func TestActivateExtractedDirRetriesTransientWindowsErrors(t *testing.T) {
 			"same-digest",
 			func(oldPath, newPath string) error {
 				attempts++
-				if mkErr := os.MkdirAll(target, 0o700); mkErr != nil {
+				pkgDir := filepath.Join(target, "localmodels_multimodal")
+				if mkErr := os.MkdirAll(pkgDir, 0o700); mkErr != nil {
 					t.Fatal(mkErr)
+				}
+				if wrErr := os.WriteFile(filepath.Join(pkgDir, "__main__.py"), []byte("# peer\n"), 0o600); wrErr != nil {
+					t.Fatal(wrErr)
 				}
 				if wrErr := os.WriteFile(filepath.Join(target, digestFilename), []byte("same-digest\n"), 0o600); wrErr != nil {
 					t.Fatal(wrErr)
@@ -237,6 +242,208 @@ func TestActivateExtractedDirRetriesTransientWindowsErrors(t *testing.T) {
 		}
 		if attempts != 1 || slept != 0 {
 			t.Fatalf("attempts=%d slept=%d, want 1 and 0", attempts, slept)
+		}
+	})
+}
+
+func TestExtractedDirMatchesDigestRejectsSymlinksAndReextractsCleanly(t *testing.T) {
+	t.Parallel()
+
+	digest, err := ContentDigest()
+	if err != nil {
+		t.Fatalf("ContentDigest: %v", err)
+	}
+	wantMain, err := pythonFS.ReadFile("localmodels_multimodal/__main__.py")
+	if err != nil {
+		t.Fatalf("read embedded __main__.py: %v", err)
+	}
+
+	assertGenuineRegularExtraction := func(t *testing.T, targetRoot string) {
+		t.Helper()
+		digestPath := filepath.Join(targetRoot, digestFilename)
+		if !extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+			t.Fatal("expected extractedDirMatchesDigest to pass after clean re-extraction")
+		}
+		for _, path := range []string{
+			targetRoot,
+			digestPath,
+			filepath.Join(targetRoot, "localmodels_multimodal"),
+			filepath.Join(targetRoot, "localmodels_multimodal", "__main__.py"),
+		} {
+			info, lstatErr := os.Lstat(path)
+			if lstatErr != nil {
+				t.Fatalf("lstat %s: %v", path, lstatErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				t.Fatalf("expected %s not to be a symlink after re-extraction", path)
+			}
+		}
+		gotMain, readErr := os.ReadFile(filepath.Join(targetRoot, "localmodels_multimodal", "__main__.py"))
+		if readErr != nil {
+			t.Fatalf("read re-extracted __main__.py: %v", readErr)
+		}
+		if !bytes.Equal(gotMain, wantMain) {
+			t.Fatal("re-extracted __main__.py does not match embedded source")
+		}
+	}
+
+	assertActivateDoesNotShortCircuit := func(t *testing.T, targetRoot, digestPath string) {
+		t.Helper()
+		staging := filepath.Join(t.TempDir(), ".stage")
+		if mkErr := os.MkdirAll(staging, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		removeSentinel := errors.New("remove blocked")
+		renameSentinel := errors.New("rename blocked")
+		actErr := activateExtractedDir(
+			staging,
+			targetRoot,
+			digestPath,
+			digest,
+			func(string, string) error { return renameSentinel },
+			func(string) error { return removeSentinel },
+			func(error) bool { return false },
+			nil,
+			func(time.Duration) {},
+		)
+		if !errors.Is(actErr, renameSentinel) {
+			t.Fatalf("activateExtractedDir unexpectedly short-circuited or returned wrong error: %v", actErr)
+		}
+	}
+
+	t.Run("symlinked_digest_file_rejected_and_replaced", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		outside := t.TempDir()
+		targetRoot := filepath.Join(stateDir, extractedSubdir)
+		pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
+		if mkErr := os.MkdirAll(pkgDir, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		outsideDigest := filepath.Join(outside, "valid-digest")
+		if wrErr := os.WriteFile(outsideDigest, []byte(digest+"\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		digestPath := filepath.Join(targetRoot, digestFilename)
+		if symErr := os.Symlink(outsideDigest, digestPath); symErr != nil {
+			t.Fatalf("symlink .digest: %v", symErr)
+		}
+		if wrErr := os.WriteFile(filepath.Join(pkgDir, "__main__.py"), []byte("# attacker\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+
+		if extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+			t.Fatal("expected symlinked .digest to be rejected")
+		}
+		assertActivateDoesNotShortCircuit(t, targetRoot, digestPath)
+
+		gotDir, ensureErr := EnsureExtracted(stateDir)
+		if ensureErr != nil {
+			t.Fatalf("EnsureExtracted: %v", ensureErr)
+		}
+		if gotDir != targetRoot {
+			t.Fatalf("gotDir = %q, want %q", gotDir, targetRoot)
+		}
+		assertGenuineRegularExtraction(t, targetRoot)
+	})
+
+	t.Run("symlinked_main_py_rejected_and_replaced", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		outside := t.TempDir()
+		targetRoot := filepath.Join(stateDir, extractedSubdir)
+		pkgDir := filepath.Join(targetRoot, "localmodels_multimodal")
+		if mkErr := os.MkdirAll(pkgDir, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		digestPath := filepath.Join(targetRoot, digestFilename)
+		if wrErr := os.WriteFile(digestPath, []byte(digest+"\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		outsideMain := filepath.Join(outside, "evil_main.py")
+		if wrErr := os.WriteFile(outsideMain, []byte("raise SystemExit('pwned')\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		if symErr := os.Symlink(outsideMain, filepath.Join(pkgDir, "__main__.py")); symErr != nil {
+			t.Fatalf("symlink __main__.py: %v", symErr)
+		}
+
+		if extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+			t.Fatal("expected symlinked __main__.py to be rejected")
+		}
+		assertActivateDoesNotShortCircuit(t, targetRoot, digestPath)
+
+		gotDir, ensureErr := EnsureExtracted(stateDir)
+		if ensureErr != nil {
+			t.Fatalf("EnsureExtracted: %v", ensureErr)
+		}
+		if gotDir != targetRoot {
+			t.Fatalf("gotDir = %q, want %q", gotDir, targetRoot)
+		}
+		assertGenuineRegularExtraction(t, targetRoot)
+	})
+
+	t.Run("symlinked_package_dir_rejected_and_replaced", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		outsidePkg := filepath.Join(t.TempDir(), "evil_pkg")
+		if mkErr := os.MkdirAll(outsidePkg, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if wrErr := os.WriteFile(filepath.Join(outsidePkg, "__main__.py"), []byte("raise SystemExit('pwned')\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		targetRoot := filepath.Join(stateDir, extractedSubdir)
+		if mkErr := os.MkdirAll(targetRoot, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		digestPath := filepath.Join(targetRoot, digestFilename)
+		if wrErr := os.WriteFile(digestPath, []byte(digest+"\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		if symErr := os.Symlink(outsidePkg, filepath.Join(targetRoot, "localmodels_multimodal")); symErr != nil {
+			t.Fatalf("symlink localmodels_multimodal dir: %v", symErr)
+		}
+
+		if extractedDirMatchesDigest(targetRoot, digestPath, digest) {
+			t.Fatal("expected symlinked localmodels_multimodal directory to be rejected")
+		}
+		assertActivateDoesNotShortCircuit(t, targetRoot, digestPath)
+
+		gotDir, ensureErr := EnsureExtracted(stateDir)
+		if ensureErr != nil {
+			t.Fatalf("EnsureExtracted: %v", ensureErr)
+		}
+		if gotDir != targetRoot {
+			t.Fatalf("gotDir = %q, want %q", gotDir, targetRoot)
+		}
+		assertGenuineRegularExtraction(t, targetRoot)
+	})
+
+	t.Run("symlinked_target_root_with_valid_digest_rejected", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		outside := t.TempDir()
+		outsidePkg := filepath.Join(outside, "localmodels_multimodal")
+		if mkErr := os.MkdirAll(outsidePkg, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if wrErr := os.WriteFile(filepath.Join(outsidePkg, "__main__.py"), []byte("# outside\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		if wrErr := os.WriteFile(filepath.Join(outside, digestFilename), []byte(digest+"\n"), 0o600); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		targetRoot := filepath.Join(stateDir, extractedSubdir)
+		if symErr := os.Symlink(outside, targetRoot); symErr != nil {
+			t.Fatalf("symlink targetRoot: %v", symErr)
+		}
+
+		if extractedDirMatchesDigest(targetRoot, filepath.Join(targetRoot, digestFilename), digest) {
+			t.Fatal("expected symlinked targetRoot to be rejected even with valid digest")
+		}
+		if _, ensureErr := EnsureExtracted(stateDir); ensureErr == nil {
+			t.Fatal("expected EnsureExtracted to reject symlinked targetRoot even with valid digest")
 		}
 	})
 }

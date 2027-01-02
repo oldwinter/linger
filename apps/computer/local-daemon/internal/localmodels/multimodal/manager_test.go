@@ -1165,22 +1165,6 @@ func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T
 	}
 }
 
-// liveFileSize opens path read-only, queries File.Stat (GetFileInformationByHandle
-// on Windows NTFS so open files being written report their live EndOfFile rather
-// than stale parent-directory enumeration metadata), and closes immediately.
-func liveFileSize(path string) (int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	info, statErr := f.Stat()
-	_ = f.Close()
-	if statErr != nil {
-		return 0, statErr
-	}
-	return info.Size(), nil
-}
-
 func findActivePartFile(root string) (string, int64) {
 	var foundPath string
 	var foundSize int64
