@@ -24,6 +24,7 @@ import {
   normalizeRepoPath,
   parseCliArgs,
   parseJsonStrict,
+  pruneFileSizeBaseline,
   runCli,
   updateFileSizeBaseline,
   validateBaseline,
@@ -229,7 +230,7 @@ describe("file-size-ratchet pure helpers", () => {
 
     const canonicalBaseline = validateBaseline({
       version: 1,
-      newFileMaxLines: 1000,
+      newFileMaxLines: 500,
       legacyGrowthMargin: 50,
       files: {
         "apps/web/src/legacy.tsx": 1100,
@@ -297,12 +298,13 @@ describe("file-size-ratchet pure helpers", () => {
     expect(hasGeneratedHeader(afterLine10)).toBe(false);
   });
 
-  it("strictly validates baseline schema v1 parameters, raw POSIX keys, duplicate JSON keys, sort order, and > 1000 integer counts", () => {
+  it("strictly validates baseline schema v1 parameters, raw POSIX keys, duplicate JSON keys, sort order, and > 500 integer counts", () => {
+    expect(NEW_FILE_MAX_LINES).toBe(500);
     expect(() => validateBaseline(null)).toThrow(/JSON object/);
     expect(() =>
       validateBaseline({
         version: 2,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: {},
       }),
@@ -310,7 +312,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 5000,
         files: {},
       }),
@@ -318,7 +320,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 2000,
+        newFileMaxLines: 1000,
         legacyGrowthMargin: 50,
         files: {},
       }),
@@ -326,7 +328,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/../etc/passwd": 1200 },
       }),
@@ -334,7 +336,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/./a.ts": 1200 },
       }),
@@ -342,7 +344,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "/apps/a.ts": 1200 },
       }),
@@ -350,7 +352,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "C:/apps/a.ts": 1200 },
       }),
@@ -358,7 +360,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps\\a.ts": 1200 },
       }),
@@ -366,7 +368,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "scripts/a.ts": 1200 },
       }),
@@ -374,7 +376,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { constructor: 1200 },
       }),
@@ -382,7 +384,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/b.ts": 1200, "apps/a.ts": 1100 },
       }),
@@ -390,19 +392,19 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
-        files: { "apps/a.ts": 1000 },
+        files: { "apps/a.ts": 500 },
       }),
-    ).toThrow(/integer > 1000/);
+    ).toThrow(/integer > 500/);
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
-        files: { "apps/a.ts": 900 },
+        files: { "apps/a.ts": 450 },
       }),
-    ).toThrow(/integer > 1000/);
+    ).toThrow(/integer > 500/);
 
     // Duplicate JSON keys (top-level, inside files, CRLF, and Unicode escapes) must be rejected.
     expect(() =>
@@ -419,7 +421,7 @@ describe("file-size-ratchet pure helpers", () => {
     const dupFilesBaseline = path.join(dir, "dup-files.json");
     fs.writeFileSync(
       dupFilesBaseline,
-      '{\r\n  "version": 1,\r\n  "newFileMaxLines": 1000,\r\n  "legacyGrowthMargin": 50,\r\n  "files": {\r\n    "apps/a.ts": 1100,\r\n    "apps/a.ts": 2000\r\n  }\r\n}\r\n',
+      '{\r\n  "version": 1,\r\n  "newFileMaxLines": 500,\r\n  "legacyGrowthMargin": 50,\r\n  "files": {\r\n    "apps/a.ts": 1100,\r\n    "apps/a.ts": 2000\r\n  }\r\n}\r\n',
       "utf8",
     );
     expect(() => loadBaseline(dupFilesBaseline)).toThrow(
@@ -432,7 +434,7 @@ describe("file-size-ratchet pure helpers", () => {
     const dupTopBaseline = path.join(dir, "dup-top.json");
     fs.writeFileSync(
       dupTopBaseline,
-      '{\n  "version": 1,\n  "newFileMaxLines": 1000,\n  "legacyGrowthMargin": 50,\n  "legacyGrowthMargin": 50,\n  "files": {}\n}\n',
+      '{\n  "version": 1,\n  "newFileMaxLines": 500,\n  "legacyGrowthMargin": 50,\n  "legacyGrowthMargin": 50,\n  "files": {}\n}\n',
       "utf8",
     );
     expect(() => loadBaseline(dupTopBaseline)).toThrow(
@@ -668,15 +670,15 @@ describe("file-size-ratchet fixture enforcement", () => {
     );
   });
 
-  it("passes new production files <= 1000 lines and fails 1001-line new files (including ones with DO NOT EDIT string literal)", () => {
+  it("passes new production files <= 500 lines and fails 501-line new files (including ones with DO NOT EDIT string literal)", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {});
-    writeRepoFile(dir, "apps/web/src/ok.ts", makeLines(1000));
+    writeRepoFile(dir, "apps/web/src/ok.ts", makeLines(500));
     writeRepoFile(
       dir,
       "packages/service-kit/src/ok.go",
-      makeLines(999, "\r\n"),
+      makeLines(499, "\r\n"),
     );
 
     const passRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
@@ -684,11 +686,11 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(passRes.scannedCount).toBe(2);
     expect(passRes.violations).toEqual([]);
 
-    // String literal containing "DO NOT EDIT" in line 1 must NOT exempt a 1001-line production file.
+    // String literal containing "DO NOT EDIT" in line 1 must NOT exempt a 501-line production file.
     writeRepoFile(
       dir,
       "apps/web/src/too-big.tsx",
-      `export const notice = "DO NOT EDIT";\n${makeLines(1000)}`,
+      `export const notice = "DO NOT EDIT";\n${makeLines(500)}`,
     );
     const failRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(failRes.ok).toBe(false);
@@ -696,14 +698,14 @@ describe("file-size-ratchet fixture enforcement", () => {
       {
         path: "apps/web/src/too-big.tsx",
         kind: "new_file_exceeds_limit",
-        lines: 1001,
+        lines: 501,
         baselineLines: null,
-        maxLines: 1000,
+        maxLines: 500,
         overage: 1,
       },
     ]);
     const report = formatCheckReport(failRes);
-    expect(report).toContain("apps/web/src/too-big.tsx: 1001 lines");
+    expect(report).toContain("apps/web/src/too-big.tsx: 501 lines");
     expect(report).toContain("(+1)");
     expect(report).toContain("pure sub-modules");
   });
@@ -742,14 +744,14 @@ describe("file-size-ratchet fixture enforcement", () => {
     ]);
   });
 
-  it("passes cleanly when legacy monoliths are deleted or shrunk <= 1000 lines in a populated repo", () => {
+  it("passes cleanly when legacy monoliths are deleted or shrunk <= 500 lines in a populated repo", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {
       "apps/web/src/deleted-monolith.ts": 2200,
       "apps/web/src/shrunk-monolith.ts": 1600,
     });
-    writeRepoFile(dir, "apps/web/src/shrunk-monolith.ts", makeLines(850));
+    writeRepoFile(dir, "apps/web/src/shrunk-monolith.ts", makeLines(450));
 
     const res = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(res.ok).toBe(true);
@@ -761,7 +763,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       {
         path: "apps/web/src/shrunk-monolith.ts",
         baselineLines: 1600,
-        lines: 850,
+        lines: 450,
       },
     ]);
   });
@@ -846,16 +848,16 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(isTargetSourcePath("apps/web/src/gittest/runtime.ts")).toBe(true);
     expect(isTargetSourcePath("apps/web/src/testgorace/runtime.ts")).toBe(true);
 
-    writeRepoFile(dir, "apps/web/src/testserver/runtime.ts", makeLines(1001));
+    writeRepoFile(dir, "apps/web/src/testserver/runtime.ts", makeLines(501));
     const counterRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(counterRes.ok).toBe(false);
     expect(counterRes.violations).toEqual([
       {
         path: "apps/web/src/testserver/runtime.ts",
         kind: "new_file_exceeds_limit",
-        lines: 1001,
+        lines: 501,
         baselineLines: null,
-        maxLines: 1000,
+        maxLines: 500,
         overage: 1,
       },
     ]);
@@ -962,7 +964,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       checkFileSizeRatchet({ rootDir: dir, baselinePath, scanMode: "git" }).ok,
     ).toBe(true);
 
-    writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(1005));
+    writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(505));
 
     // Poison subprocess env with mixed-case Git_Index_File, GIT_TEMPLATE_DIR, GIT_DIR, and global excludesFile hiding *.ts.
     const globalIgnore = path.join(poisonDir, "global-ignore");
@@ -1007,9 +1009,9 @@ describe("file-size-ratchet fixture enforcement", () => {
       "packages/z.go": 1400,
     });
 
-    // Shrink a.ts, bring b.ts <= 1000, keep z.go unchanged, delete deleted.ts -> monotonic update succeeds.
+    // Shrink a.ts, bring b.ts <= 500, keep z.go unchanged, delete deleted.ts -> monotonic update succeeds.
     writeRepoFile(dir, "apps/a.ts", makeLines(1200));
-    writeRepoFile(dir, "apps/b.ts", makeLines(950));
+    writeRepoFile(dir, "apps/b.ts", makeLines(450));
     writeRepoFile(dir, "packages/z.go", makeLines(1400));
 
     const down = updateFileSizeBaseline({ rootDir: dir, baselinePath });
@@ -1119,6 +1121,74 @@ describe("file-size-ratchet fixture enforcement", () => {
     }
   });
 
+  it("enforces strictly downward-only --prune alias (never adds or relaxes entries and forbids --allow-increase)", () => {
+    expect(() => parseCliArgs(["--prune", "--allow-increase"])).toThrow(
+      /--allow-increase cannot be used with --prune/,
+    );
+    expect(() => parseCliArgs(["--check", "--prune"])).toThrow(
+      /Cannot combine --check and --prune/,
+    );
+    expect(() => parseCliArgs(["--update", "--prune"])).toThrow(
+      /Cannot combine --update and --prune/,
+    );
+
+    const dir = makeTempDir("file-size-ratchet-prune-");
+    const baselinePath = path.join(dir, "baseline.json");
+    writeBaseline(baselinePath, {
+      "apps/a.ts": 900,
+      "apps/b.ts": 700,
+      "apps/deleted.ts": 650,
+      "apps/in-margin.ts": 800,
+    });
+
+    // Shrink a.ts, bring b.ts <= 500, delete deleted.ts, grow in-margin.ts within +50 margin.
+    writeRepoFile(dir, "apps/a.ts", makeLines(750));
+    writeRepoFile(dir, "apps/b.ts", makeLines(480));
+    writeRepoFile(dir, "apps/in-margin.ts", makeLines(820));
+
+    const pruned = pruneFileSizeBaseline({ rootDir: dir, baselinePath });
+    expect(pruned.ok).toBe(true);
+    expect(pruned.written).toBe(true);
+    expect(pruned.lowered).toEqual([
+      { path: "apps/a.ts", previousLines: 900, currentLines: 750 },
+    ]);
+    expect(pruned.removed.map((r) => r.path).sort(compareCodepoint)).toEqual([
+      "apps/b.ts",
+      "apps/deleted.ts",
+    ]);
+    expect(pruned.added).toEqual([]);
+    expect(pruned.increased).toEqual([]);
+    // in-margin.ts stays frozen at 800 (never raised to 820).
+    expect(loadBaseline(baselinePath).files).toEqual({
+      "apps/a.ts": 750,
+      "apps/in-margin.ts": 800,
+    });
+
+    // Adding a new >500 file or exceeding +50 margin must refuse --prune and leave disk untouched.
+    writeRepoFile(dir, "apps/new-over.ts", makeLines(520));
+    writeRepoFile(dir, "apps/in-margin.ts", makeLines(851));
+    const cliRefused = captureIo();
+    expect(
+      runCli(
+        ["--prune", "--root", dir, "--baseline", baselinePath],
+        cliRefused.io,
+      ),
+    ).toBe(1);
+    expect(cliRefused.stderr).toContain("REFUSED --prune");
+    expect(loadBaseline(baselinePath).files).toEqual({
+      "apps/a.ts": 750,
+      "apps/in-margin.ts": 800,
+    });
+
+    expect(() =>
+      pruneFileSizeBaseline({
+        rootDir: dir,
+        baselinePath,
+        allowIncrease: true,
+      }),
+    ).toThrow(/--allow-increase cannot be used with --prune/);
+  });
+
   it("validates CLI flags strictly (rejecting conflicting modes and missing or flag-like values)", () => {
     expect(() => parseCliArgs(["--check", "--update"])).toThrow(
       /Cannot combine --check and --update/,
@@ -1170,7 +1240,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       scannedCount: 1,
     });
 
-    writeRepoFile(dir, "apps/web/src/over.ts", makeLines(1002));
+    writeRepoFile(dir, "apps/web/src/over.ts", makeLines(502));
     const failRun = captureIo();
     expect(
       runCli(["--root", dir, "--baseline", baselinePath], failRun.io),
@@ -1187,6 +1257,7 @@ describe("live repository G1 file-size ratchet self-check", () => {
     });
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
+    expect(result.newFileMaxLines).toBe(500);
     expect(result.scannedCount).toBeGreaterThan(1000);
     expect(result.baselineCount).toBeGreaterThan(0);
 

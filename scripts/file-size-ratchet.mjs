@@ -1,7 +1,7 @@
 // G1 Architecture File-Size Ratchet Guard.
 // Caps new production source files (.go, .ts, .tsx under apps/ and packages/)
-// at 1000 LOC, freezes legacy > 1000 LOC monoliths with a +50 LOC margin,
-// and enforces monotonic downward baseline updates.
+// at 500 LOC, freezes legacy > 500 LOC monoliths with a +50 LOC margin,
+// and enforces monotonic downward baseline updates (--update / --prune).
 
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -11,7 +11,7 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const BASELINE_VERSION = 1;
-export const NEW_FILE_MAX_LINES = 1000;
+export const NEW_FILE_MAX_LINES = 500;
 export const LEGACY_GROWTH_MARGIN = 50;
 export const SCAN_ROOTS = Object.freeze(["apps", "packages"]);
 export const SOURCE_EXTENSIONS = new Set([".go", ".ts", ".tsx"]);
@@ -47,7 +47,7 @@ const GIT_BASE_ARGS = [
   "core.excludesFile=",
 ];
 const CLI_USAGE =
-  "Usage: node scripts/file-size-ratchet.mjs [--check | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
+  "Usage: node scripts/file-size-ratchet.mjs [--check | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export const compareCodepoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -673,7 +673,7 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
 export function checkFileSizeRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const base = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
-  const scan = scanProductionFiles(rootDir, opts);
+  const scan = opts.scan ?? scanProductionFiles(rootDir, opts);
   assertCompleteScanForBaseline(scan, base, rootDir);
   return {
     ...evaluateFileSizeRatchet(scan.files, base),
@@ -743,7 +743,11 @@ export function writeBaselineAtomically(
 export function updateFileSizeBaseline(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const baselinePath = opts.baselinePath ?? DEFAULT_BASELINE_PATH;
+  const prune = Boolean(opts.prune);
   const allowIncrease = Boolean(opts.allowIncrease);
+  if (prune && allowIncrease) {
+    throw new Error("--allow-increase cannot be used with --prune");
+  }
   assertWritableBaselineTarget(baselinePath);
   const existing = fs.existsSync(baselinePath)
     ? loadBaseline(baselinePath)
@@ -753,7 +757,7 @@ export function updateFileSizeBaseline(opts = {}) {
         legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
         files: Object.create(null),
       };
-  const scan = scanProductionFiles(rootDir, opts);
+  const scan = opts.scan ?? scanProductionFiles(rootDir, opts);
   assertCompleteScanForBaseline(scan, existing, rootDir);
   const prevMap = new Map(Object.entries(existing.files));
   const nextFiles = Object.create(null);
@@ -765,12 +769,27 @@ export function updateFileSizeBaseline(opts = {}) {
     const item = { path: p, previousLines, currentLines };
     if (previousLines === null) {
       if (!allowIncrease) blockedIncreases.push({ ...item, kind: "new_file" });
-      added.push(item);
-    } else if (currentLines > previousLines) {
-      if (!allowIncrease)
-        blockedIncreases.push({ ...item, kind: "existing_increased" });
-      increased.push(item);
-    } else if (currentLines < previousLines) lowered.push(item);
+      if (!prune) {
+        added.push(item);
+        nextFiles[p] = currentLines;
+      }
+      continue;
+    }
+    if (currentLines > previousLines) {
+      if (prune) {
+        if (currentLines > previousLines + LEGACY_GROWTH_MARGIN) {
+          blockedIncreases.push({ ...item, kind: "existing_increased" });
+        }
+        nextFiles[p] = previousLines;
+      } else {
+        if (!allowIncrease)
+          blockedIncreases.push({ ...item, kind: "existing_increased" });
+        increased.push(item);
+        nextFiles[p] = currentLines;
+      }
+      continue;
+    }
+    if (currentLines < previousLines) lowered.push(item);
     nextFiles[p] = currentLines;
   }
   const removed = [...prevMap.entries()]
@@ -802,6 +821,13 @@ export function updateFileSizeBaseline(opts = {}) {
   };
 }
 
+export function pruneFileSizeBaseline(opts = {}) {
+  if (opts.allowIncrease) {
+    throw new Error("--allow-increase cannot be used with --prune");
+  }
+  return updateFileSizeBaseline({ ...opts, allowIncrease: false, prune: true });
+}
+
 export function formatCheckReport(r) {
   if (r.ok)
     return `file-size-ratchet: PASS (${r.scannedCount} production files scanned, ${r.baselineCount} frozen monoliths in baseline, 0 violations)\n`;
@@ -813,13 +839,19 @@ export function formatCheckReport(r) {
   return `file-size-ratchet: FAIL (${r.violations.length} violation(s) across ${r.scannedCount} scanned production files)\n${rows.join("\n")}\n`;
 }
 
-export function formatUpdateReport(r) {
-  if (r.ok)
-    return `file-size-ratchet: UPDATED baseline (${r.baselineCount} frozen monoliths across ${r.scannedCount} production files; lowered=${r.lowered.length}, removed=${r.removed.length}, added=${r.added.length}, increased=${r.increased.length})\n`;
+export function formatUpdateReport(r, mode = "update") {
+  const isPrune = mode === "prune";
+  if (r.ok) {
+    const label = isPrune ? "PRUNED" : "UPDATED";
+    return `file-size-ratchet: ${label} baseline (${r.baselineCount} frozen monoliths across ${r.scannedCount} production files; lowered=${r.lowered.length}, removed=${r.removed.length}, added=${r.added.length}, increased=${r.increased.length})\n`;
+  }
   const rows = r.blockedIncreases.map(
     (x) =>
       `  - ${x.path}: ${x.previousLines === null ? `new monolith ${x.currentLines} lines` : `${x.previousLines} -> ${x.currentLines} lines`}`,
   );
+  if (isPrune) {
+    return `file-size-ratchet: REFUSED --prune (${r.blockedIncreases.length} baseline violation(s) blocked; --prune only tightens or removes entries and never adds or relaxes limits)\n${rows.join("\n")}\n`;
+  }
   return `file-size-ratchet: REFUSED --update (${r.blockedIncreases.length} baseline increase(s) blocked; pass --allow-increase to permit intentionally)\n${rows.join("\n")}\n`;
 }
 
@@ -842,10 +874,17 @@ export function parseCliArgs(argv) {
       i += 1;
       return value;
     };
-    if (arg === "--check" || arg === "--update") {
+    if (arg === "--check" || arg === "--update" || arg === "--prune") {
       const mode = arg.slice(2);
-      if (seenMode !== null && seenMode !== mode)
-        throw new Error("Cannot combine --check and --update");
+      if (seenMode !== null && seenMode !== mode) {
+        if (
+          (seenMode === "check" && mode === "update") ||
+          (seenMode === "update" && mode === "check")
+        ) {
+          throw new Error("Cannot combine --check and --update");
+        }
+        throw new Error(`Cannot combine --${seenMode} and --${mode}`);
+      }
       seenMode = mode;
       opts.mode = mode;
     } else if (arg === "--allow-increase") opts.allowIncrease = true;
@@ -855,8 +894,13 @@ export function parseCliArgs(argv) {
     else if (arg === "--baseline") opts.baselinePath = path.resolve(next());
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  if (opts.allowIncrease && opts.mode !== "update")
-    throw new Error("--allow-increase requires --update");
+  if (opts.allowIncrease && opts.mode !== "update") {
+    throw new Error(
+      opts.mode === "prune"
+        ? "--allow-increase cannot be used with --prune"
+        : "--allow-increase requires --update",
+    );
+  }
   return opts;
 }
 
@@ -869,14 +913,17 @@ export function runCli(
     const opts = parseCliArgs(argv);
     if (opts.help) return (io.stdout.write(CLI_USAGE), 0);
     stage = "run";
+    const isPrune = opts.mode === "prune";
     const isUpdate = opts.mode === "update";
-    const result = isUpdate
-      ? updateFileSizeBaseline(opts)
-      : checkFileSizeRatchet(opts);
+    const result = isPrune
+      ? pruneFileSizeBaseline(opts)
+      : isUpdate
+        ? updateFileSizeBaseline(opts)
+        : checkFileSizeRatchet(opts);
     const out = opts.json
       ? `${JSON.stringify(result, null, 2)}\n`
-      : isUpdate
-        ? formatUpdateReport(result)
+      : isPrune || isUpdate
+        ? formatUpdateReport(result, opts.mode)
         : formatCheckReport(result);
     (opts.json || result.ok ? io.stdout : io.stderr).write(out);
     return result.ok ? 0 : 1;

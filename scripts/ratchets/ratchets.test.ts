@@ -1,0 +1,839 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
+
+import {
+  BASELINE_VERSION as FILE_SIZE_VERSION,
+  LEGACY_GROWTH_MARGIN,
+  NEW_FILE_MAX_LINES,
+  buildIsolatedGitEnv,
+  compareCodepoint,
+  formatBaselineJson as formatFileSizeBaseline,
+} from "../file-size-ratchet.mjs";
+import {
+  DEFAULT_BASELINE_PATH as CODE_HEALTH_BASELINE_PATH,
+  METRIC_NAMES,
+  analyzeCodeHealthSource,
+  checkCodeHealthRatchet,
+  formatBaselineJson as formatCodeHealthBaseline,
+  loadBaseline as loadCodeHealthBaseline,
+  pruneCodeHealthBaseline,
+} from "./code-health-ratchet.mjs";
+import {
+  MAX_NEW_FUNCTION_LINES,
+  analyzeProductionDiffFile,
+  analyzeTestDiffFile,
+  checkDiffGuards,
+  hasRatchetOk,
+  parseUnifiedDiffAddedLines,
+} from "./diff-guards.mjs";
+import {
+  DEFAULT_REPO_ROOT,
+  parseCliArgs as parseRunnerCliArgs,
+  runRatchets,
+} from "./run-ratchets.mjs";
+import {
+  DEFAULT_BASELINE_PATH as SYNC_IO_BASELINE_PATH,
+  checkSyncIoRatchet,
+  countSyncIoInSource,
+  formatBaselineJson as formatSyncIoBaseline,
+  loadBaseline as loadSyncIoBaseline,
+  pruneSyncIoBaseline,
+  stripGoSource,
+  stripJsSource,
+} from "./sync-io-ratchet.mjs";
+import {
+  DEFAULT_BASELINE_PATH as VAGUE_NAMES_BASELINE_PATH,
+  EXEMPT_PRODUCT_PREFIXES,
+  checkVagueNamesRatchet,
+  formatBaselineJson as formatVagueNamesBaseline,
+  isVagueFilename,
+  loadBaseline as loadVagueNamesBaseline,
+  pruneVagueNamesBaseline,
+} from "./vague-names-ratchet.mjs";
+
+const RUN_RATCHETS_CLI = path.join(
+  DEFAULT_REPO_ROOT,
+  "scripts/ratchets/run-ratchets.mjs",
+);
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix = "ratchets-test-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFile(rootDir: string, relPath: string, content: string): void {
+  const abs = path.join(rootDir, relPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, "utf8");
+}
+
+function runIsolatedGit(repoDir: string, args: string[]): string {
+  const effectiveArgs =
+    args[0] === "init" ? ["init", "--template=", ...args.slice(1)] : args;
+  return execFileSync(
+    "git",
+    [
+      "-c",
+      "core.excludesFile=",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      ...effectiveArgs,
+    ],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: buildIsolatedGitEnv(process.env),
+    },
+  );
+}
+
+function makeFunctionBody(lineCount: number, stmt = "  total += 1;"): string {
+  return Array.from({ length: lineCount }, () => stmt).join("\n");
+}
+
+describe("source strippers (JS/TS and Go)", () => {
+  it("blanks comments, strings, template static text, and regex literals while keeping template expressions and JSX closing tags", () => {
+    const src = [
+      "const re = /[\"']/g;",
+      "const shim = \"execFileSync('ls')\";",
+      "// readFileSync('commented')",
+      "const tpl = `prefix ${readFileSync(path)} suffix`;",
+      "const jsx = <div>{useMyStore()}</div>;",
+    ].join("\n");
+    const { code, comments } = stripJsSource(src);
+    expect(code.split("\n").length).toBe(src.split("\n").length);
+    expect(code).not.toContain("execFileSync");
+    expect(code).not.toContain("commented");
+    expect(code).toContain("readFileSync(path)");
+    expect(code).toContain("useMyStore()");
+    expect(comments).toContain("readFileSync('commented')");
+    expect(comments).not.toContain("useMyStore");
+  });
+
+  it("separates Go comments from Go code and ignores raw/interpreted strings", () => {
+    const src = [
+      "package demo",
+      'var s = "//nolint:errcheck"',
+      "var raw = `time.Sleep(1)`",
+      "func run() { //nolint:errcheck",
+      "  time.Sleep(time.Second)",
+      "}",
+    ].join("\n");
+    const { code, comments } = stripGoSource(src);
+    expect(comments).toContain("//nolint:errcheck");
+    expect(comments.match(/nolint/g)).toHaveLength(1);
+    expect(code).toContain("time.Sleep(time.Second)");
+    expect(code.match(/time\.Sleep/g)).toHaveLength(1);
+  });
+});
+
+describe("sync-io-ratchet", () => {
+  it("enforces frozen sync IO caps, strictly blocks new execFileSync/spawnSync in desktop main & node-services, and supports --prune", () => {
+    const dir = makeTempDir("sync-io-");
+    const baselinePath = path.join(dir, "sync-io-baseline.json");
+
+    writeFile(
+      dir,
+      "apps/desktop/src/main/legacy.ts",
+      [
+        'import { readFileSync, existsSync } from "node:fs";',
+        "export function load(p: string) {",
+        "  if (!existsSync(p)) return '';",
+        "  return readFileSync(p, 'utf8');",
+        "}",
+      ].join("\n"),
+    );
+    writeFile(
+      dir,
+      "apps/desktop/src/main/shim-string.ts",
+      "export const snippet = \"const r = spawnSync('cmd'); readFileSync(x);\";\n",
+    );
+    writeFile(
+      dir,
+      "apps/desktop/src/main/legacy.test.ts",
+      'import { execFileSync } from "node:child_process";\nexecFileSync("git", ["--version"]);\n',
+    );
+    fs.writeFileSync(
+      baselinePath,
+      formatSyncIoBaseline({
+        version: 1,
+        files: { "apps/desktop/src/main/legacy.ts": 2 },
+        strictProcessSyncFiles: {},
+      }),
+      "utf8",
+    );
+
+    const pass = checkSyncIoRatchet({ rootDir: dir, baselinePath });
+    expect(pass.ok).toBe(true);
+    expect(pass.totalCalls).toBe(2);
+
+    // Replacing a readFileSync with execFileSync keeps total count at 2, yet MUST fail strict process-sync guard!
+    writeFile(
+      dir,
+      "apps/desktop/src/main/legacy.ts",
+      [
+        'import { execFileSync } from "node:child_process";',
+        'import { existsSync } from "node:fs";',
+        "export function load(p: string) {",
+        "  if (!existsSync(p)) return '';",
+        '  return execFileSync("cat", [p], { encoding: "utf8" });',
+        "}",
+      ].join("\n"),
+    );
+    const procFail = checkSyncIoRatchet({ rootDir: dir, baselinePath });
+    expect(procFail.ok).toBe(false);
+    expect(procFail.violations).toEqual([
+      expect.objectContaining({
+        path: "apps/desktop/src/main/legacy.ts",
+        kind: "forbidden_process_sync_io",
+        current: 1,
+        allowed: 0,
+      }),
+    ]);
+
+    // Adding spawnSync in apps/node-services/src/ also fails immediately.
+    writeFile(
+      dir,
+      "apps/node-services/src/worker.ts",
+      'import { spawnSync } from "node:child_process";\nexport const run = () => spawnSync("ls");\n',
+    );
+    const nsFail = checkSyncIoRatchet({ rootDir: dir, baselinePath });
+    expect(nsFail.ok).toBe(false);
+    expect(
+      nsFail.violations.some(
+        (v) =>
+          v.path === "apps/node-services/src/worker.ts" &&
+          v.kind === "forbidden_process_sync_io",
+      ),
+    ).toBe(true);
+
+    // Remove the node-services violation and reduce legacy.ts to 1 sync call -> --prune tightens baseline cleanly.
+    fs.rmSync(path.join(dir, "apps/node-services/src/worker.ts"));
+    writeFile(
+      dir,
+      "apps/desktop/src/main/legacy.ts",
+      'import { existsSync } from "node:fs";\nexport const ok = (p: string) => existsSync(p);\n',
+    );
+    const pruned = pruneSyncIoBaseline({ rootDir: dir, baselinePath });
+    expect(pruned.ok).toBe(true);
+    expect(pruned.written).toBe(true);
+    expect(loadSyncIoBaseline(baselinePath).files).toEqual({
+      "apps/desktop/src/main/legacy.ts": 1,
+    });
+
+    // Dynamic import() at line start must not hide execFileSync calls.
+    const dynCounts = countSyncIoInSource(
+      'import("x").then(() => {\n  execFileSync("ls");\n});\n',
+      "apps/node-services/src/dyn.ts",
+    );
+    expect(dynCounts.processSync).toBe(1);
+
+    expect(() =>
+      pruneSyncIoBaseline({ rootDir: dir, baselinePath, allowIncrease: true }),
+    ).toThrow(/--allow-increase cannot be used with --prune/);
+  });
+});
+
+describe("vague-names-ratchet", () => {
+  it("blocks new catch-all filenames, exempts apps/web/src/features/helpers/, and prunes deleted legacy entries", () => {
+    expect(isVagueFilename("apps/web/src/lib/date-utils.ts")).toBe(true);
+    expect(isVagueFilename("apps/teamhub/internal/app/misc.go")).toBe(true);
+    expect(isVagueFilename("apps/node-services/src/common.ts")).toBe(true);
+    expect(isVagueFilename("apps/desktop/src/main/net-helpers.ts")).toBe(true);
+    expect(
+      isVagueFilename("apps/web/src/features/helpers/helpers-page.tsx"),
+    ).toBe(false);
+    expect(
+      isVagueFilename(
+        "apps/web/src/features/local-vaults/helper-local-vaults-section.tsx",
+      ),
+    ).toBe(false);
+    expect(isVagueFilename("apps/web/src/lib/date-utils.test.ts")).toBe(false);
+
+    const dir = makeTempDir("vague-names-");
+    const baselinePath = path.join(dir, "vague-names-baseline.json");
+    writeFile(dir, "apps/web/src/lib/legacy-utils.ts", "export const a = 1;\n");
+    writeFile(
+      dir,
+      "apps/web/src/features/helpers/helpers-registry.ts",
+      "export const h = 1;\n",
+    );
+    fs.writeFileSync(
+      baselinePath,
+      formatVagueNamesBaseline({
+        version: 1,
+        exemptPrefixes: [...EXEMPT_PRODUCT_PREFIXES],
+        files: ["apps/web/src/lib/legacy-utils.ts"],
+      }),
+      "utf8",
+    );
+
+    const pass = checkVagueNamesRatchet({ rootDir: dir, baselinePath });
+    expect(pass.ok).toBe(true);
+    expect(pass.exemptedProductCount).toBe(1);
+
+    // Adding a new vague production file fails check and is refused by --prune.
+    writeFile(
+      dir,
+      "apps/node-services/src/room-helpers.ts",
+      "export const b = 2;\n",
+    );
+    const fail = checkVagueNamesRatchet({ rootDir: dir, baselinePath });
+    expect(fail.ok).toBe(false);
+    expect(fail.violations).toEqual([
+      {
+        path: "apps/node-services/src/room-helpers.ts",
+        kind: "new_vague_filename",
+      },
+    ]);
+    const refusedPrune = pruneVagueNamesBaseline({
+      rootDir: dir,
+      baselinePath,
+    });
+    expect(refusedPrune.ok).toBe(false);
+    expect(loadVagueNamesBaseline(baselinePath).files).toEqual([
+      "apps/web/src/lib/legacy-utils.ts",
+    ]);
+
+    // Removing both the violation and the legacy file lets --prune clean the baseline.
+    fs.rmSync(path.join(dir, "apps/node-services/src/room-helpers.ts"));
+    fs.rmSync(path.join(dir, "apps/web/src/lib/legacy-utils.ts"));
+    writeFile(dir, "apps/web/src/lib/date-format.ts", "export const ok = 1;\n");
+    const pruned = pruneVagueNamesBaseline({ rootDir: dir, baselinePath });
+    expect(pruned.ok).toBe(true);
+    expect(pruned.removed).toEqual(["apps/web/src/lib/legacy-utils.ts"]);
+    expect(loadVagueNamesBaseline(baselinePath).files).toEqual([]);
+  });
+});
+
+describe("code-health-ratchet", () => {
+  it("detects all 6 escape-hatch and render-risk metrics accurately without string/comment false positives", () => {
+    const tsCounts = analyzeCodeHealthSource(
+      [
+        "// eslint-disable-next-line no-console",
+        "// @ts-expect-error synthetic test",
+        "export function useSampleStore() { return 1; }",
+        "export function Panel(x: any, opt?: any): any {",
+        "  const state = useSampleStore();",
+        "  const narrowed = useSampleStore((s) => s.id);",
+        "  const val = x as any;",
+        '  const safeComment = "eslint-disable @ts-ignore dangerouslySetInnerHTML";',
+        "  return <div dangerouslySetInnerHTML={{ __html: String(val + opt + state + narrowed + safeComment) }} />;",
+        "}",
+      ].join("\n"),
+      "apps/web/src/panel.tsx",
+    );
+    expect(tsCounts).toEqual({
+      dangerouslySetInnerHTML: 1,
+      eslintDisable: 1,
+      goNolint: 0,
+      tsAny: 4,
+      tsIgnore: 1,
+      zeroArgStore: 1,
+    });
+
+    const goCounts = analyzeCodeHealthSource(
+      [
+        "package demo",
+        'const text = "//nolint:errcheck"',
+        "func a() { //nolint:errcheck",
+        "  // nolint:revive",
+        "}",
+      ].join("\n"),
+      "apps/teamhub/internal/demo/a.go",
+    );
+    expect(goCounts.goNolint).toBe(2);
+    expect(goCounts.tsAny).toBe(0);
+  });
+
+  it("blocks regressions per metric and tightens baselines monotonically via --prune", () => {
+    const dir = makeTempDir("code-health-");
+    const baselinePath = path.join(dir, "code-health-baseline.json");
+    writeFile(
+      dir,
+      "apps/web/src/view.tsx",
+      "// eslint-disable-next-line no-console\nexport const x = 1;\n",
+    );
+    fs.writeFileSync(
+      baselinePath,
+      formatCodeHealthBaseline({
+        version: 1,
+        metrics: {
+          dangerouslySetInnerHTML: {},
+          eslintDisable: { "apps/web/src/view.tsx": 1 },
+          goNolint: {},
+          tsAny: {},
+          tsIgnore: {},
+          zeroArgStore: {},
+        },
+      }),
+      "utf8",
+    );
+
+    expect(checkCodeHealthRatchet({ rootDir: dir, baselinePath }).ok).toBe(
+      true,
+    );
+
+    writeFile(
+      dir,
+      "apps/web/src/view.tsx",
+      "// eslint-disable-next-line no-console\nexport const x = (1 as any);\n",
+    );
+    const fail = checkCodeHealthRatchet({ rootDir: dir, baselinePath });
+    expect(fail.ok).toBe(false);
+    expect(fail.violations).toEqual([
+      {
+        metric: "tsAny",
+        path: "apps/web/src/view.tsx",
+        current: 1,
+        allowed: 0,
+        overage: 1,
+      },
+    ]);
+
+    // Clean up both escape hatches -> --prune removes view.tsx from baseline.
+    writeFile(dir, "apps/web/src/view.tsx", "export const x = 1;\n");
+    const pruned = pruneCodeHealthBaseline({ rootDir: dir, baselinePath });
+    expect(pruned.ok).toBe(true);
+    expect(loadCodeHealthBaseline(baselinePath).metrics.eslintDisable).toEqual(
+      {},
+    );
+  });
+});
+
+describe("diff-guards", () => {
+  it("blocks newly added oversized functions (> 120 LOC) in TS and Go while ignoring small edits in legacy functions and honoring // ratchet-ok", () => {
+    const bigTs = [
+      "export function giantHandler(n: number) {",
+      "  let total = n;",
+      makeFunctionBody(MAX_NEW_FUNCTION_LINES + 5),
+      "  return total;",
+      "}",
+    ].join("\n");
+    const allTsLines = new Set(
+      Array.from({ length: bigTs.split("\n").length }, (_, i) => i + 1),
+    );
+    const tsViolations = analyzeProductionDiffFile(
+      "apps/web/src/giant.ts",
+      bigTs,
+      allTsLines,
+    );
+    expect(tsViolations).toHaveLength(1);
+    expect(tsViolations[0]).toMatchObject({
+      rule: "diff-oversized-function",
+      name: "giantHandler",
+      line: 1,
+    });
+
+    // Small 1-line edit inside an existing legacy oversized function MUST NOT trigger.
+    const legacyEditViolations = analyzeProductionDiffFile(
+      "apps/web/src/giant.ts",
+      bigTs,
+      new Set([50]),
+    );
+    expect(legacyEditViolations).toEqual([]);
+
+    // Documented `// ratchet-ok: <reason>` above signature exempts the function.
+    const exemptedTs = `// ratchet-ok: generated state dispatch table\n${bigTs}`;
+    const allExemptLines = new Set(
+      Array.from({ length: exemptedTs.split("\n").length }, (_, i) => i + 1),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/giant.ts",
+        exemptedTs,
+        allExemptLines,
+      ),
+    ).toEqual([]);
+
+    // Bare or placeholder `// ratchet-ok: todo` MUST NOT exempt.
+    expect(hasRatchetOk(["// ratchet-ok: todo", "foo()"], 2)).toBe(false);
+    expect(hasRatchetOk(["// ratchet-ok:", "foo()"], 2)).toBe(false);
+    expect(
+      hasRatchetOk(["// ratchet-ok: polling OS pipe flush", "foo()"], 2),
+    ).toBe(true);
+
+    // Go oversized new function is also caught.
+    const bigGo = [
+      "package demo",
+      "func MassiveHandler(n int) int {",
+      "  total := n",
+      makeFunctionBody(MAX_NEW_FUNCTION_LINES + 3, "  total++"),
+      "  return total",
+      "}",
+    ].join("\n");
+    const allGoLines = new Set(
+      Array.from({ length: bigGo.split("\n").length }, (_, i) => i + 1),
+    );
+    const goViolations = analyzeProductionDiffFile(
+      "apps/teamhub/internal/demo/handler.go",
+      bigGo,
+      allGoLines,
+    );
+    expect(goViolations).toHaveLength(1);
+    expect(goViolations[0]).toMatchObject({
+      rule: "diff-oversized-function",
+      name: "MassiveHandler",
+    });
+  });
+
+  it("blocks anti-slop test additions (real sleep, Go time.Sleep, >= 5 vi.mock, wall-clock assertions) while allowing fake timers and // ratchet-ok", () => {
+    const sloppyTsTest = [
+      'import { expect, it, vi } from "vitest";',
+      'vi.mock("./a");',
+      'vi.mock("./b");',
+      'vi.mock("./c");',
+      'vi.mock("./d");',
+      'vi.mock("./e");',
+      'it("sloppy", async () => {',
+      "  await new Promise((r) => setTimeout(r, 100));",
+      "  await page.waitForTimeout(250);",
+      "  const elapsedMs = performance.now() - start;",
+      "  expect(elapsedMs).toBeLessThan(3000);",
+      "  expect(items.length).toBeLessThan(3000);",
+      "});",
+    ].join("\n");
+    const allLines = new Set(
+      Array.from({ length: sloppyTsTest.split("\n").length }, (_, i) => i + 1),
+    );
+    const tsFindings = analyzeTestDiffFile(
+      "apps/web/src/sloppy.test.ts",
+      sloppyTsTest,
+      allLines,
+    );
+    const rules = tsFindings.map((f) => f.rule);
+    expect(rules).toContain("test-excessive-vi-mock");
+    expect(rules).toContain("test-real-sleep");
+    expect(rules).toContain("test-wall-clock-assertion");
+    // items.length.toBeLessThan(3000) on line 12 must NOT be flagged.
+    expect(tsFindings.some((f) => f.line === 12)).toBe(false);
+
+    // Editing an unrelated line in a legacy file with 5 vi.mock() calls does NOT trigger vi.mock guard.
+    const unrelatedEdit = analyzeTestDiffFile(
+      "apps/web/src/sloppy.test.ts",
+      sloppyTsTest,
+      new Set([12]),
+    );
+    expect(unrelatedEdit).toEqual([]);
+
+    // Fake timers permit setTimeout(), while // ratchet-ok: <reason> exempts explicit lines.
+    const cleanTsTest = [
+      "// ratchet-ok: integration harness isolates 5 platform adapters",
+      'vi.mock("./a"); vi.mock("./b"); vi.mock("./c"); vi.mock("./d"); vi.mock("./e");',
+      "vi.useFakeTimers();",
+      "setTimeout(() => {}, 50);",
+      "expect(elapsedMs).toBeLessThan(3000); // ratchet-ok: budget test with controlled stub",
+    ].join("\n");
+    expect(
+      analyzeTestDiffFile(
+        "apps/web/src/clean.test.ts",
+        cleanTsTest,
+        new Set([1, 2, 3, 4, 5]),
+      ),
+    ).toEqual([]);
+
+    // Go test guard: blocks time.Sleep and wall-clock < 500 * time.Millisecond, ignores timeout assignment.
+    const goTest = [
+      "package demo",
+      "func TestTiming(t *testing.T) {",
+      "  timeout := 500 * time.Millisecond",
+      "  time.Sleep(10 * time.Millisecond)",
+      "  if elapsed < 500 * time.Millisecond { t.Fatal(timeout) }",
+      "  time.Sleep(5 * time.Millisecond) // ratchet-ok: real kernel pipe drain",
+      "}",
+    ].join("\n");
+    const goFindings = analyzeTestDiffFile(
+      "apps/teamhub/internal/demo/timing_test.go",
+      goTest,
+      new Set([3, 4, 5, 6]),
+    );
+    expect(goFindings.map((f) => [f.rule, f.line])).toEqual([
+      ["test-go-time-sleep", 4],
+      ["test-wall-clock-assertion", 5],
+    ]);
+
+    // Unified diff parser extracts exact added line ranges.
+    const parsedDiff = parseUnifiedDiffAddedLines(
+      [
+        "diff --git a/apps/web/src/a.test.ts b/apps/web/src/a.test.ts",
+        "+++ b/apps/web/src/a.test.ts",
+        "@@ -10,0 +11,3 @@",
+        "+line11",
+        "+line12",
+        "+line13",
+        "@@ -20,1 +23 @@",
+        "+line23",
+      ].join("\n"),
+    );
+    expect([...(parsedDiff.get("apps/web/src/a.test.ts") ?? [])]).toEqual([
+      11, 12, 13, 23,
+    ]);
+  });
+
+  it("runs against a real temporary git repo diff via checkDiffGuards", () => {
+    const repo = makeTempDir("diff-guards-git-");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    writeFile(repo, "apps/web/src/ok.ts", "export const v = 1;\n");
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: base"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    writeFile(
+      repo,
+      "apps/web/src/bad.test.ts",
+      'import { it } from "vitest";\nit("sleeps", async () => { await new Promise((r) => setTimeout(r, 25)); });\n',
+    );
+    const res = checkDiffGuards({ rootDir: repo, base: baseSha });
+    expect(res.ok).toBe(false);
+    expect(res.violations).toEqual([
+      expect.objectContaining({
+        rule: "test-real-sleep",
+        path: "apps/web/src/bad.test.ts",
+      }),
+    ]);
+  });
+});
+
+describe("unified run-ratchets.mjs orchestrator & live repository checks", () => {
+  it("orchestrates check, summary markdown, and monotonic --prune on a synthetic git repository", () => {
+    expect(() => parseRunnerCliArgs(["--check", "--prune"])).toThrow(
+      /Cannot combine/,
+    );
+    expect(() => parseRunnerCliArgs(["--head", "HEAD"])).toThrow(
+      /--head requires --base/,
+    );
+
+    const repo = makeTempDir("run-ratchets-synth-");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+
+    writeFile(repo, "apps/web/src/mod.ts", "export const a = 1;\n");
+    writeFile(
+      repo,
+      "packages/service-kit/src/kit.ts",
+      "export const kit = 1;\n",
+    );
+    writeFile(
+      repo,
+      "scripts/file-size-ratchet-baseline.json",
+      formatFileSizeBaseline({
+        version: FILE_SIZE_VERSION,
+        newFileMaxLines: NEW_FILE_MAX_LINES,
+        legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
+        files: { "apps/web/src/shrunk.ts": 800 },
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/sync-io-baseline.json",
+      formatSyncIoBaseline({
+        version: 1,
+        files: { "apps/web/src/mod.ts": 2 },
+        strictProcessSyncFiles: {},
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/vague-names-baseline.json",
+      formatVagueNamesBaseline({
+        version: 1,
+        exemptPrefixes: [...EXEMPT_PRODUCT_PREFIXES],
+        files: ["apps/web/src/old-utils.ts"],
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/code-health-baseline.json",
+      formatCodeHealthBaseline({
+        version: 1,
+        metrics: {
+          dangerouslySetInnerHTML: {},
+          eslintDisable: { "apps/web/src/mod.ts": 1 },
+          goNolint: {},
+          tsAny: {},
+          tsIgnore: {},
+          zeroArgStore: {},
+        },
+      }),
+    );
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: initial"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    const summaryPath = path.join(repo, "summary.md");
+    const cliCheck = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        baseSha,
+        "--root",
+        repo,
+        "--summary-file",
+        summaryPath,
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(cliCheck.status, cliCheck.stderr).toBe(0);
+    const parsed = JSON.parse(cliCheck.stdout) as {
+      ok: boolean;
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.checks.map((c) => c.id)).toEqual([
+      "file-size-ratchet",
+      "sync-io-ratchet",
+      "vague-names-ratchet",
+      "code-health-ratchet",
+      "diff-guards",
+      "perf-scan",
+    ]);
+    expect(fs.readFileSync(summaryPath, "utf8")).toContain(
+      "## Code Ratchets (PASS)",
+    );
+
+    // Run --prune to tighten all 4 stale baselines at once.
+    const pruneReport = runRatchets({ mode: "prune", rootDir: repo });
+    expect(pruneReport.ok).toBe(true);
+    expect(
+      loadSyncIoBaseline(
+        path.join(repo, "scripts/ratchets/sync-io-baseline.json"),
+      ).files,
+    ).toEqual({});
+    expect(
+      loadVagueNamesBaseline(
+        path.join(repo, "scripts/ratchets/vague-names-baseline.json"),
+      ).files,
+    ).toEqual([]);
+    expect(
+      loadCodeHealthBaseline(
+        path.join(repo, "scripts/ratchets/code-health-baseline.json"),
+      ).metrics.eslintDisable,
+    ).toEqual({});
+  });
+
+  it("passes live repository baselines and Windows/cross-platform CLI entrypoint with zero violations", () => {
+    // Verify committed JSON baselines are canonical, LF-only, and strictly sorted.
+    for (const [baselinePath, loader, formatter] of [
+      [SYNC_IO_BASELINE_PATH, loadSyncIoBaseline, formatSyncIoBaseline],
+      [
+        VAGUE_NAMES_BASELINE_PATH,
+        loadVagueNamesBaseline,
+        formatVagueNamesBaseline,
+      ],
+      [
+        CODE_HEALTH_BASELINE_PATH,
+        loadCodeHealthBaseline,
+        formatCodeHealthBaseline,
+      ],
+    ] as const) {
+      const raw = fs
+        .readFileSync(baselinePath, "utf8")
+        .replaceAll("\r\n", "\n");
+      const parsed = loader(baselinePath);
+      const canonical = formatter(parsed as never);
+      expect(canonical).not.toContain("\r");
+      expect(raw).toBe(canonical);
+    }
+
+    const vagueBaseline = loadVagueNamesBaseline(VAGUE_NAMES_BASELINE_PATH);
+    expect(vagueBaseline.exemptPrefixes).toContain(
+      "apps/web/src/features/helpers/",
+    );
+    expect(vagueBaseline.files).toEqual(
+      [...vagueBaseline.files].sort(compareCodepoint),
+    );
+
+    const healthBaseline = loadCodeHealthBaseline(CODE_HEALTH_BASELINE_PATH);
+    expect(Object.keys(healthBaseline.metrics)).toEqual([...METRIC_NAMES]);
+
+    // Real CLI spawn against the live repository.
+    const cli = spawnSync(
+      process.execPath,
+      [RUN_RATCHETS_CLI, "--check", "--base", "oldwinter/main", "--json"],
+      {
+        cwd: DEFAULT_REPO_ROOT,
+        encoding: "utf8",
+      },
+    );
+    expect(cli.status, cli.stderr).toBe(0);
+    const parsed = JSON.parse(cli.stdout) as {
+      ok: boolean;
+      failedChecks: string[];
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.failedChecks).toEqual([]);
+    expect(parsed.checks.map((c) => c.id)).toEqual([
+      "file-size-ratchet",
+      "sync-io-ratchet",
+      "vague-names-ratchet",
+      "code-health-ratchet",
+      "diff-guards",
+      "perf-scan",
+    ]);
+  });
+
+  it("configures .github/workflows/code-ratchets.yml on ubuntu-slim with draft guard, concurrency, and minimal permissions", () => {
+    const wfPath = path.join(
+      DEFAULT_REPO_ROOT,
+      ".github/workflows/code-ratchets.yml",
+    );
+    const raw = fs.readFileSync(wfPath, "utf8");
+    expect(raw).not.toMatch(/CI_[A-Z_]*RUNNER/);
+
+    interface CodeRatchetsWorkflow {
+      permissions?: Record<string, string>;
+      concurrency?: { group?: string; "cancel-in-progress"?: boolean };
+      on?: { pull_request?: { types?: string[] } };
+      jobs?: Record<
+        string,
+        {
+          if?: string;
+          "runs-on"?: string;
+          steps?: Array<{ run?: string; env?: Record<string, string> }>;
+        }
+      >;
+    }
+
+    const wf = parseYaml(raw) as CodeRatchetsWorkflow;
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(wf.concurrency?.group).toBe(
+      "code-ratchets-${{ github.event.pull_request.number }}",
+    );
+    expect(wf.concurrency?.["cancel-in-progress"]).toBe(true);
+    expect(wf.on?.pull_request?.types).toEqual([
+      "opened",
+      "synchronize",
+      "reopened",
+      "ready_for_review",
+      "converted_to_draft",
+    ]);
+    const job = wf.jobs?.["code-ratchets"];
+    expect(job?.["runs-on"]).toBe("ubuntu-slim");
+    expect(job?.if).toBe("github.event.pull_request.draft != true");
+    const runStep = job?.steps?.find((s) =>
+      String(s.run ?? "").includes("scripts/ratchets/run-ratchets.mjs"),
+    );
+    expect(runStep).toBeDefined();
+    expect(runStep?.env?.BASE_REF).toBe("${{ github.base_ref }}");
+    expect(runStep?.run).toContain('"$GITHUB_STEP_SUMMARY"');
+  });
+});
