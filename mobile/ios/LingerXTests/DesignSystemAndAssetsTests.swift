@@ -261,25 +261,63 @@ final class DesignSystemAndAssetsTests: XCTestCase {
             for armed in [false, true] {
                 XCTAssertEqual(
                     DecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: submitting, isArmedTwoStep: armed),
-                    .resolvedReadOnly
+                    .resolved
                 )
                 XCTAssertEqual(
                     DecisionActionState.resolve(isPending: true, isRenderable: false, isSubmitting: submitting, isArmedTwoStep: armed),
-                    .resolvedReadOnly
+                    .resolved
                 )
             }
+            XCTAssertEqual(
+                SingleStepDecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: submitting),
+                .resolved
+            )
+            XCTAssertEqual(
+                SingleStepDecisionActionState.resolve(isPending: true, isRenderable: false, isSubmitting: submitting),
+                .resolved
+            )
         }
+
+        // Full two-step success lifecycle: .ready -> arm -> .armedConfirmation -> submit (armed preserved)
+        // -> .submittingArmedConfirmation -> settle resolved -> .resolved.
+        let ready = DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: false)
+        XCTAssertEqual(ready, .ready)
+
+        let armed = DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: true)
+        XCTAssertEqual(armed, .armedConfirmation)
+
+        let submittingArmed = DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: true, isArmedTwoStep: true)
+        XCTAssertEqual(submittingArmed, .submittingArmedConfirmation)
+        XCTAssertNotEqual(submittingArmed, .ready)
+        XCTAssertNotEqual(submittingArmed, .submitting)
+
+        let settledSuccess = DecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: false, isArmedTwoStep: false)
+        XCTAssertEqual(settledSuccess, .resolved)
+
+        // Full two-step error lifecycle: .submittingArmedConfirmation -> settle error -> .ready.
+        let settledError = DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: false)
+        XCTAssertEqual(settledError, .ready)
+
+        // Unarmed single-step Deny lifecycle on CliActionConfirmation: .ready -> .submitting -> .resolved / .ready.
+        let submittingUnarmed = DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: true, isArmedTwoStep: false)
+        XCTAssertEqual(submittingUnarmed, .submitting)
         XCTAssertEqual(
-            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: true, isArmedTwoStep: true),
+            DecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: false, isArmedTwoStep: false),
+            .resolved
+        )
+
+        // Single-step ApproveDenyActionBar resolver: .ready / .submitting / .resolved.
+        XCTAssertEqual(
+            SingleStepDecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false),
+            .ready
+        )
+        XCTAssertEqual(
+            SingleStepDecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: true),
             .submitting
         )
         XCTAssertEqual(
-            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: true),
-            .armedConfirmation
-        )
-        XCTAssertEqual(
-            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: false),
-            .pendingActions
+            SingleStepDecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: false),
+            .resolved
         )
 
         XCTAssertEqual(ApprovalSheetActionState.resolve(destructive: false, loading: false), .confirmPrimary)

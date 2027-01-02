@@ -51,11 +51,28 @@ internal fun resolveBottomTabPresentation(
     }
 }
 
-enum class DecisionActionState {
-    PENDING_ACTIONS,
+enum class SingleStepDecisionActionState {
+    READY,
     SUBMITTING,
+    RESOLVED,
+}
+
+internal fun resolveSingleStepDecisionActionState(
+    isPending: Boolean,
+    isRenderable: Boolean,
+    isSubmitting: Boolean,
+): SingleStepDecisionActionState = when {
+    !isPending || !isRenderable -> SingleStepDecisionActionState.RESOLVED
+    isSubmitting -> SingleStepDecisionActionState.SUBMITTING
+    else -> SingleStepDecisionActionState.READY
+}
+
+enum class DecisionActionState {
+    READY,
     ARMED_CONFIRMATION,
-    RESOLVED_READ_ONLY,
+    SUBMITTING_ARMED_CONFIRMATION,
+    SUBMITTING,
+    RESOLVED,
 }
 
 internal fun resolveDecisionActionState(
@@ -64,10 +81,11 @@ internal fun resolveDecisionActionState(
     isSubmitting: Boolean,
     isArmedTwoStep: Boolean,
 ): DecisionActionState = when {
-    !isPending || !isRenderable -> DecisionActionState.RESOLVED_READ_ONLY
+    !isPending || !isRenderable -> DecisionActionState.RESOLVED
+    isSubmitting && isArmedTwoStep -> DecisionActionState.SUBMITTING_ARMED_CONFIRMATION
     isSubmitting -> DecisionActionState.SUBMITTING
     isArmedTwoStep -> DecisionActionState.ARMED_CONFIRMATION
-    else -> DecisionActionState.PENDING_ACTIONS
+    else -> DecisionActionState.READY
 }
 
 enum class ApprovalSheetActionState {

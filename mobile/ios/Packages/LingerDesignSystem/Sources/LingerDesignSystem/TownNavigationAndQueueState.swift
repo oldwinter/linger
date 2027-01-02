@@ -49,11 +49,27 @@ public struct TownBottomTabPresentation: Equatable, Sendable {
     }
 }
 
-public enum DecisionActionState: Equatable, Sendable {
-    case pendingActions
+public enum SingleStepDecisionActionState: Equatable, Sendable {
+    case ready
     case submitting
+    case resolved
+
+    public static func resolve(
+        isPending: Bool,
+        isRenderable: Bool,
+        isSubmitting: Bool
+    ) -> SingleStepDecisionActionState {
+        if !isPending || !isRenderable { return .resolved }
+        return isSubmitting ? .submitting : .ready
+    }
+}
+
+public enum DecisionActionState: Equatable, Sendable {
+    case ready
     case armedConfirmation
-    case resolvedReadOnly
+    case submittingArmedConfirmation
+    case submitting
+    case resolved
 
     public static func resolve(
         isPending: Bool,
@@ -61,10 +77,11 @@ public enum DecisionActionState: Equatable, Sendable {
         isSubmitting: Bool,
         isArmedTwoStep: Bool
     ) -> DecisionActionState {
-        if !isPending || !isRenderable { return .resolvedReadOnly }
+        if !isPending || !isRenderable { return .resolved }
+        if isSubmitting && isArmedTwoStep { return .submittingArmedConfirmation }
         if isSubmitting { return .submitting }
         if isArmedTwoStep { return .armedConfirmation }
-        return .pendingActions
+        return .ready
     }
 }
 

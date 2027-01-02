@@ -211,6 +211,11 @@ public struct DecisionCardView: View {
                 now = Date()
             }
         }
+        .onChange(of: card.decisionId) { _, _ in
+            busyAction = nil
+            armedTwoStep = nil
+            inlineError = nil
+        }
         .onChange(of: isPending) { _, stillPending in
             if !stillPending { armedTwoStep = nil }
         }
@@ -407,6 +412,7 @@ public struct DecisionCardView: View {
                     armedTwoStep = ArmedTwoStepAction(actionKey: actionKey, submission: submission, title: displayTitle)
                 },
                 onCancelTwoStep: {
+                    guard busyAction == nil else { return }
                     armedTwoStep = nil
                 },
                 onConfirmTwoStep: {
@@ -451,13 +457,18 @@ public struct DecisionCardView: View {
             armedTwoStep = nil
             return
         }
-        armedTwoStep = nil
         inlineError = nil
         busyAction = actionKey
+        let submittingDecisionId = card.decisionId
         Task {
+            defer {
+                if card.decisionId == submittingDecisionId {
+                    busyAction = nil
+                    armedTwoStep = nil
+                }
+            }
             let result = await onSubmit(sanitized)
-            busyAction = nil
-            if !result.ok, let err = result.error, !err.isEmpty {
+            if card.decisionId == submittingDecisionId, !result.ok, let err = result.error, !err.isEmpty {
                 inlineError = err
             }
         }
@@ -1902,46 +1913,54 @@ private struct CliActionConfirmationBody: View {
                         isSubmitting: busy,
                         isArmedTwoStep: armedTitle != nil
                     )
-                    let isSubmitting = cliActionState == .submitting
 
-                    if cliActionState == .armedConfirmation, let armedTitle {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(TownL10n.format("decisions_cli_arm_confirm_note", language: language, armedTitle))
-                                .font(TownTypography.meta.weight(.semibold))
-                                .foregroundStyle(colors.ink)
-                                .fixedSize(horizontal: false, vertical: true)
+                    switch cliActionState {
+                    case .resolved:
+                        EmptyView()
+                    case .armedConfirmation, .submittingArmedConfirmation:
+                        if let armedTitle {
+                            let isSubmittingArmed = cliActionState == .submittingArmedConfirmation
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(TownL10n.format("decisions_cli_arm_confirm_note", language: language, armedTitle))
+                                    .font(TownTypography.meta.weight(.semibold))
+                                    .foregroundStyle(colors.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
 
-                            TownAdaptiveActionBar(forceStack: forceStackButtons) {
-                                TownSecondaryButton(
-                                    label: TownL10n.string("decisions_cancel", language: language),
-                                    enabled: !isSubmitting,
-                                    action: onCancelTwoStep
-                                )
-                            } primary: {
-                                TownSolidDestructiveButton(
-                                    label: TownL10n.string("decisions_cli_arm_confirm_btn", language: language),
-                                    loading: isSubmitting && busyAction == DecisionVerb.approve,
-                                    enabled: !isSubmitting,
-                                    action: onConfirmTwoStep
-                                )
+                                TownAdaptiveActionBar(forceStack: forceStackButtons) {
+                                    TownSecondaryButton(
+                                        label: TownL10n.string("decisions_cancel", language: language),
+                                        enabled: !isSubmittingArmed,
+                                        action: onCancelTwoStep
+                                    )
+                                } primary: {
+                                    TownSolidDestructiveButton(
+                                        label: TownL10n.string("decisions_cli_arm_confirm_btn", language: language),
+                                        loading: isSubmittingArmed,
+                                        enabled: !isSubmittingArmed,
+                                        action: onConfirmTwoStep
+                                    )
+                                }
                             }
+                            .padding(11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(colors.dangerSoft)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(colors.danger.opacity(0.42), lineWidth: 1)
+                                    )
+                            )
                         }
-                        .padding(11)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(colors.dangerSoft)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(colors.danger.opacity(0.42), lineWidth: 1)
-                                )
-                        )
-                    } else if cliActionState != .resolvedReadOnly {
+                    case .ready, .submitting:
+                        let isSubmittingBase = cliActionState == .submitting
                         let approveSub = DecisionSubmission(decision: DecisionVerb.approve, expectedVersion: card.version)
                         TownAdaptiveActionBar(forceStack: forceStackButtons) {
                             TownSecondaryButton(
-                                label: busyAction == DecisionVerb.deny ? TownL10n.string("decisions_denying", language: language) : denyLabel,
-                                loading: isSubmitting && busyAction == DecisionVerb.deny,
-                                enabled: !isSubmitting
+                                label: isSubmittingBase && busyAction == DecisionVerb.deny
+                                    ? TownL10n.string("decisions_denying", language: language)
+                                    : denyLabel,
+                                loading: isSubmittingBase && busyAction == DecisionVerb.deny,
+                                enabled: !isSubmittingBase
                             ) {
                                 onDispatch(
                                     DecisionVerb.deny,
@@ -1951,17 +1970,21 @@ private struct CliActionConfirmationBody: View {
                         } primary: {
                             if payload.requiresTwoStep {
                                 TownDestructiveButton(
-                                    label: busyAction == DecisionVerb.approve ? TownL10n.string("decisions_approving", language: language) : approveLabel,
-                                    loading: isSubmitting && busyAction == DecisionVerb.approve,
-                                    enabled: !isSubmitting
+                                    label: isSubmittingBase && busyAction == DecisionVerb.approve
+                                        ? TownL10n.string("decisions_approving", language: language)
+                                        : approveLabel,
+                                    loading: isSubmittingBase && busyAction == DecisionVerb.approve,
+                                    enabled: !isSubmittingBase
                                 ) {
                                     onArmTwoStep(DecisionVerb.approve, approveSub)
                                 }
                             } else {
                                 TownPrimaryButton(
-                                    label: busyAction == DecisionVerb.approve ? TownL10n.string("decisions_approving", language: language) : approveLabel,
-                                    loading: isSubmitting && busyAction == DecisionVerb.approve,
-                                    enabled: !isSubmitting
+                                    label: isSubmittingBase && busyAction == DecisionVerb.approve
+                                        ? TownL10n.string("decisions_approving", language: language)
+                                        : approveLabel,
+                                    loading: isSubmittingBase && busyAction == DecisionVerb.approve,
+                                    enabled: !isSubmittingBase
                                 ) {
                                     onDispatch(DecisionVerb.approve, approveSub)
                                 }
@@ -2101,9 +2124,6 @@ public struct ApproveDenyActionBar: View {
     public let denyingLabel: String?
     public let requireDenyReason: Bool
     public let forceStackButtons: Bool
-    public let armedTwoStepTitle: String?
-    public let onCancelTwoStep: (() -> Void)?
-    public let onConfirmTwoStep: (() -> Void)?
     public let onDispatch: (String, DecisionSubmission) -> Void
 
     @State private var denyExpanded = false
@@ -2121,9 +2141,6 @@ public struct ApproveDenyActionBar: View {
         denyingLabel: String? = nil,
         requireDenyReason: Bool,
         forceStackButtons: Bool = false,
-        armedTwoStepTitle: String? = nil,
-        onCancelTwoStep: (() -> Void)? = nil,
-        onConfirmTwoStep: (() -> Void)? = nil,
         onDispatch: @escaping (String, DecisionSubmission) -> Void
     ) {
         self.card = card
@@ -2136,53 +2153,16 @@ public struct ApproveDenyActionBar: View {
         self.denyingLabel = denyingLabel
         self.requireDenyReason = requireDenyReason
         self.forceStackButtons = forceStackButtons
-        self.armedTwoStepTitle = armedTwoStepTitle
-        self.onCancelTwoStep = onCancelTwoStep
-        self.onConfirmTwoStep = onConfirmTwoStep
         self.onDispatch = onDispatch
     }
 
     public var body: some View {
-        let actionState = DecisionActionState.resolve(
+        let actionState = SingleStepDecisionActionState.resolve(
             isPending: pending,
             isRenderable: true,
-            isSubmitting: busy,
-            isArmedTwoStep: armedTwoStepTitle != nil && onConfirmTwoStep != nil
+            isSubmitting: busy
         )
-        if actionState == .armedConfirmation, let armedTitle = armedTwoStepTitle, let onConfirmTwoStep {
-            let isSubmitting = actionState == .submitting
-            VStack(alignment: .leading, spacing: 8) {
-                Text(TownL10n.format("decisions_cli_arm_confirm_note", language: language, armedTitle))
-                    .font(TownTypography.meta.weight(.semibold))
-                    .foregroundStyle(colors.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                TownAdaptiveActionBar(forceStack: forceStackButtons) {
-                    if let onCancelTwoStep {
-                        TownSecondaryButton(
-                            label: TownL10n.string("decisions_cancel", language: language),
-                            enabled: !isSubmitting,
-                            action: onCancelTwoStep
-                        )
-                    }
-                } primary: {
-                    TownSolidDestructiveButton(
-                        label: TownL10n.string("decisions_cli_arm_confirm_btn", language: language),
-                        loading: isSubmitting,
-                        enabled: !isSubmitting,
-                        action: onConfirmTwoStep
-                    )
-                }
-            }
-            .padding(11)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colors.dangerSoft)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(colors.danger.opacity(0.42), lineWidth: 1)
-                    )
-            )
-        } else if actionState != .resolvedReadOnly {
+        if actionState != .resolved {
             let isSubmitting = actionState == .submitting
             VStack(alignment: .leading, spacing: 8) {
                 if denyExpanded {

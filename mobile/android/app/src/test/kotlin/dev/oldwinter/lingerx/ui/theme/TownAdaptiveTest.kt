@@ -16,6 +16,7 @@ import dev.oldwinter.lingerx.ui.components.ComposerPrimaryActionMode
 import dev.oldwinter.lingerx.ui.components.DecisionActionState
 import dev.oldwinter.lingerx.ui.components.LiveQueuePrimaryAction
 import dev.oldwinter.lingerx.ui.components.LiveQueueVisualState
+import dev.oldwinter.lingerx.ui.components.SingleStepDecisionActionState
 import dev.oldwinter.lingerx.ui.components.bottomTabLabel
 import dev.oldwinter.lingerx.ui.components.formatCompactBadgeCount
 import dev.oldwinter.lingerx.ui.components.resolveApprovalSheetActionState
@@ -24,6 +25,7 @@ import dev.oldwinter.lingerx.ui.components.resolveComposerPrimaryAction
 import dev.oldwinter.lingerx.ui.components.resolveDecisionActionState
 import dev.oldwinter.lingerx.ui.components.resolveLiveRunQueuePresentation
 import dev.oldwinter.lingerx.ui.components.resolveLiveTaskQueuePresentation
+import dev.oldwinter.lingerx.ui.components.resolveSingleStepDecisionActionState
 import dev.oldwinter.lingerx.ui.components.solidDestructiveButtonColors
 import dev.oldwinter.lingerx.ui.screens.resolveLiveRunActionLabelRes
 import org.junit.Assert.assertEquals
@@ -477,31 +479,67 @@ class TownAdaptiveTest {
 
     @Test
     fun slice2DecisionAndApprovalSheetStates_areMutuallyExclusive() {
-        // Non-pending or non-renderable cards always resolve to READ_ONLY regardless of transient flags.
+        // Non-pending or non-renderable cards always resolve to RESOLVED regardless of transient flags.
         for (submitting in listOf(false, true)) {
             for (armed in listOf(false, true)) {
                 assertEquals(
-                    DecisionActionState.RESOLVED_READ_ONLY,
+                    DecisionActionState.RESOLVED,
                     resolveDecisionActionState(isPending = false, isRenderable = true, isSubmitting = submitting, isArmedTwoStep = armed),
                 )
                 assertEquals(
-                    DecisionActionState.RESOLVED_READ_ONLY,
+                    DecisionActionState.RESOLVED,
                     resolveDecisionActionState(isPending = true, isRenderable = false, isSubmitting = submitting, isArmedTwoStep = armed),
                 )
             }
+            assertEquals(
+                SingleStepDecisionActionState.RESOLVED,
+                resolveSingleStepDecisionActionState(isPending = false, isRenderable = true, isSubmitting = submitting),
+            )
+            assertEquals(
+                SingleStepDecisionActionState.RESOLVED,
+                resolveSingleStepDecisionActionState(isPending = true, isRenderable = false, isSubmitting = submitting),
+            )
         }
-        // Pending & renderable: SUBMITTING > ARMED_CONFIRMATION > PENDING_ACTIONS.
+
+        // Full two-step success lifecycle: READY -> arm -> ARMED_CONFIRMATION -> submit (armed preserved)
+        // -> SUBMITTING_ARMED_CONFIRMATION -> settle resolved -> RESOLVED.
+        val ready = resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = false)
+        assertEquals(DecisionActionState.READY, ready)
+
+        val armed = resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = true)
+        assertEquals(DecisionActionState.ARMED_CONFIRMATION, armed)
+
+        val submittingArmed = resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = true, isArmedTwoStep = true)
+        assertEquals(DecisionActionState.SUBMITTING_ARMED_CONFIRMATION, submittingArmed)
+        assertTrue(submittingArmed != DecisionActionState.READY && submittingArmed != DecisionActionState.SUBMITTING)
+
+        val settledSuccess = resolveDecisionActionState(isPending = false, isRenderable = true, isSubmitting = false, isArmedTwoStep = false)
+        assertEquals(DecisionActionState.RESOLVED, settledSuccess)
+
+        // Full two-step error lifecycle: SUBMITTING_ARMED_CONFIRMATION -> settle error -> READY.
+        val settledError = resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = false)
+        assertEquals(DecisionActionState.READY, settledError)
+
+        // Unarmed single-step Deny lifecycle on CliActionConfirmation: READY -> SUBMITTING -> RESOLVED / READY.
+        val submittingUnarmed = resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = true, isArmedTwoStep = false)
+        assertEquals(DecisionActionState.SUBMITTING, submittingUnarmed)
         assertEquals(
-            DecisionActionState.SUBMITTING,
-            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = true, isArmedTwoStep = true),
+            DecisionActionState.RESOLVED,
+            resolveDecisionActionState(isPending = false, isRenderable = true, isSubmitting = false, isArmedTwoStep = false),
+        )
+
+        // Single-step ApproveDenyActionBar resolver: READY / SUBMITTING / RESOLVED.
+        assertEquals(
+            SingleStepDecisionActionState.READY,
+            resolveSingleStepDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false),
         )
         assertEquals(
-            DecisionActionState.ARMED_CONFIRMATION,
-            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = true),
+            SingleStepDecisionActionState.SUBMITTING,
+            resolveSingleStepDecisionActionState(isPending = true, isRenderable = true, isSubmitting = true),
         )
         assertEquals(
-            DecisionActionState.PENDING_ACTIONS,
-            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = false),
+            SingleStepDecisionActionState.RESOLVED,
+            resolveSingleStepDecisionActionState(isPending = false, isRenderable = true, isSubmitting = false),
         )
 
         // Approval confirmation sheet action states.
