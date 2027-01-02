@@ -322,7 +322,7 @@ func ensureRegistrationMetaContexts(
 	ctx context.Context,
 	queries *store.Queries,
 	agentManagementID string,
-) ([]EnsureContextResult, error) {
+) ([]ensuredMetaContext, error) {
 	agentManagementID = strings.TrimSpace(agentManagementID)
 	if queries == nil || agentManagementID == "" {
 		return nil, ErrInvalid
@@ -371,10 +371,10 @@ func (s *Service) ReconcileMetaContexts(
 			return ReconcileMetaContextsResult{}, err
 		}
 		result.ExaminedCount += len(ensured)
-		for _, context := range ensured {
-			if context.Created {
+		for _, ensuredContext := range ensured {
+			if ensuredContext.Created {
 				result.CreatedCount++
-				result.CreatedContextKeys = append(result.CreatedContextKeys, context.Context.ContextKey)
+				result.CreatedContextKeys = append(result.CreatedContextKeys, ensuredContext.ContextKey)
 			} else {
 				result.ExistingCount++
 			}

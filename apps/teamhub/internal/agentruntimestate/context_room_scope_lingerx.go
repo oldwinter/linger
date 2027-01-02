@@ -2,10 +2,33 @@ package agentruntimestate
 
 import (
 	"context"
+	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
+
+type ensuredMetaContext struct {
+	Created    bool
+	ContextKey string
+}
+
+type perRoomMetaContextCandidate struct {
+	TenantID                  string
+	AgentActorID              string
+	AgentManagementID         pgtype.Text
+	RoomID                    string
+	MembershipEpochID         string
+	ExistingContextKey        pgtype.Text
+	ExistingTenantID          pgtype.Text
+	ExistingAgentActorID      pgtype.Text
+	ExistingAgentManagementID pgtype.Text
+	ExistingContextKind       pgtype.Text
+	ExistingTaskID            pgtype.Text
+	ExistingRoomID            pgtype.Text
+	ExistingMembershipEpochID pgtype.Text
+}
 
 // EnsurePerRoomMetaContexts applies the default per-Room topology to every
 // current Room membership. Existing Contexts are rebound only for a new
@@ -29,44 +52,91 @@ func EnsurePerRoomMetaContextsForRooms(
 	if len(roomIDs) == 0 {
 		return nil
 	}
-	scope := make(map[string]struct{}, len(roomIDs))
+	scopedRoomIDs := make([]string, 0, len(roomIDs))
 	for _, roomID := range roomIDs {
 		if trimmed := strings.TrimSpace(roomID); trimmed != "" {
-			scope[trimmed] = struct{}{}
+			scopedRoomIDs = append(scopedRoomIDs, trimmed)
 		}
 	}
-	if len(scope) == 0 {
+	if len(scopedRoomIDs) == 0 {
 		return nil
 	}
-	_, err := ensurePerRoomMetaContexts(ctx, queries, agentActorID, scope)
+	slices.Sort(scopedRoomIDs)
+	scopedRoomIDs = slices.Compact(scopedRoomIDs)
+	_, err := ensurePerRoomMetaContexts(ctx, queries, agentActorID, scopedRoomIDs)
 	return err
+}
+
+func listPerRoomMetaContextCandidates(
+	ctx context.Context,
+	queries *store.Queries,
+	agentActorID string,
+	scopedRoomIDs []string,
+) ([]perRoomMetaContextCandidate, error) {
+	if scopedRoomIDs == nil {
+		rows, err := queries.ListAgentPerRoomMetaContextCandidates(ctx, agentActorID)
+		if err != nil {
+			return nil, err
+		}
+		candidates := make([]perRoomMetaContextCandidate, len(rows))
+		for i, row := range rows {
+			candidates[i] = perRoomMetaContextCandidate(row)
+		}
+		return candidates, nil
+	}
+	rows, err := queries.ListAgentPerRoomMetaContextCandidatesForRooms(ctx, store.ListAgentPerRoomMetaContextCandidatesForRoomsParams{
+		AgentActorID: agentActorID,
+		RoomIds:      scopedRoomIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]perRoomMetaContextCandidate, 0, len(rows))
+	for _, row := range rows {
+		if _, ok := slices.BinarySearch(scopedRoomIDs, row.RoomID); !ok {
+			continue
+		}
+		candidates = append(candidates, perRoomMetaContextCandidate(row))
+	}
+	return candidates, nil
+}
+
+func candidateExistingContextMatchesInvariants(candidate perRoomMetaContextCandidate) bool {
+	return candidate.ExistingTenantID.Valid &&
+		candidate.ExistingTenantID.String == candidate.TenantID &&
+		candidate.ExistingAgentActorID.Valid &&
+		candidate.ExistingAgentActorID.String == candidate.AgentActorID &&
+		candidate.ExistingAgentManagementID.Valid &&
+		candidate.ExistingAgentManagementID.String == candidate.AgentManagementID.String &&
+		candidate.ExistingContextKind.Valid &&
+		candidate.ExistingContextKind.String == "meta" &&
+		!candidate.ExistingTaskID.Valid &&
+		candidate.ExistingRoomID.Valid &&
+		candidate.ExistingRoomID.String == candidate.RoomID &&
+		candidate.ExistingMembershipEpochID.Valid &&
+		candidate.ExistingMembershipEpochID.String == candidate.MembershipEpochID
 }
 
 func ensurePerRoomMetaContexts(
 	ctx context.Context,
 	queries *store.Queries,
 	agentActorID string,
-	roomScope map[string]struct{},
-) ([]EnsureContextResult, error) {
+	scopedRoomIDs []string,
+) ([]ensuredMetaContext, error) {
 	if queries == nil || strings.TrimSpace(agentActorID) == "" {
 		return nil, ErrInvalid
 	}
-	if roomScope == nil {
+	if scopedRoomIDs == nil {
 		if err := retireWorkRoomPerRoomMetaContexts(ctx, queries, agentActorID); err != nil {
 			return nil, err
 		}
 	}
-	candidates, err := queries.ListAgentPerRoomMetaContextCandidates(ctx, agentActorID)
+	candidates, err := listPerRoomMetaContextCandidates(ctx, queries, agentActorID, scopedRoomIDs)
 	if err != nil {
 		return nil, err
 	}
-	results := make([]EnsureContextResult, 0, len(candidates))
+	results := make([]ensuredMetaContext, 0, len(candidates))
 	for _, candidate := range candidates {
-		if roomScope != nil {
-			if _, ok := roomScope[candidate.RoomID]; !ok {
-				continue
-			}
-		}
 		if !candidate.AgentManagementID.Valid {
 			return nil, ErrConflict
 		}
@@ -76,39 +146,43 @@ func ensurePerRoomMetaContexts(
 		if err != nil {
 			return nil, err
 		}
-		row, err := queries.GetAgentExecutionContext(ctx, contextKey)
-		if err != nil && !isNoRows(err) {
+		// Existing Contexts already bound to the canonical key and current
+		// membership epoch require zero per-room follow-up queries. Even a
+		// no-op INSERT/UPSERT contends with Runtime writes under MVCC.
+		if candidate.ExistingContextKey.Valid &&
+			candidate.ExistingContextKey.String == contextKey &&
+			candidate.ExistingMembershipEpochID.Valid &&
+			candidate.ExistingMembershipEpochID.String == candidate.MembershipEpochID {
+			if !candidateExistingContextMatchesInvariants(candidate) {
+				return nil, ErrConflict
+			}
+			results = append(results, ensuredMetaContext{Created: false, ContextKey: contextKey})
+			continue
+		}
+		inserted, err := queries.InsertAgentExecutionContext(ctx, store.InsertAgentExecutionContextParams{
+			ContextKey: contextKey, ContextKind: "meta", TaskID: optionalText(""),
+			TargetResidency: "suspended", AgentManagementID: candidate.AgentManagementID.String,
+			RoomID: optionalText(candidate.RoomID),
+		})
+		if err != nil {
 			return nil, err
 		}
-		inserted := int64(0)
-		// Existing Contexts with the current membership epoch need only a read.
-		// Even a no-op INSERT/UPSERT contends with Runtime writes under MVCC.
-		if isNoRows(err) || !row.MembershipEpochID.Valid || row.MembershipEpochID.String != candidate.MembershipEpochID {
-			inserted, err = queries.InsertAgentExecutionContext(ctx, store.InsertAgentExecutionContextParams{
-				ContextKey: contextKey, ContextKind: "meta", TaskID: optionalText(""),
-				TargetResidency: "suspended", AgentManagementID: candidate.AgentManagementID.String,
-				RoomID: optionalText(candidate.RoomID),
+		if inserted == 0 {
+			_, err = queries.UpsertAgentPerRoomMetaContext(ctx, store.UpsertAgentPerRoomMetaContextParams{
+				ContextKey: contextKey, TenantID: candidate.TenantID,
+				AgentActorID: candidate.AgentActorID, AgentManagementID: candidate.AgentManagementID.String,
+				RoomID: candidate.RoomID, MembershipEpochID: candidate.MembershipEpochID,
 			})
 			if err != nil {
 				return nil, err
 			}
-			if inserted == 0 {
-				_, err = queries.UpsertAgentPerRoomMetaContext(ctx, store.UpsertAgentPerRoomMetaContextParams{
-					ContextKey: contextKey, TenantID: candidate.TenantID,
-					AgentActorID: candidate.AgentActorID, AgentManagementID: candidate.AgentManagementID.String,
-					RoomID: candidate.RoomID, MembershipEpochID: candidate.MembershipEpochID,
-				})
-				if err != nil {
-					return nil, err
-				}
-			}
-			row, err = queries.GetAgentExecutionContext(ctx, contextKey)
-			if isNoRows(err) {
-				return nil, ErrNotFound
-			}
-			if err != nil {
-				return nil, err
-			}
+		}
+		row, err := queries.GetAgentExecutionContext(ctx, contextKey)
+		if isNoRows(err) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
 		}
 		if row.TenantID != candidate.TenantID || row.AgentActorID != candidate.AgentActorID ||
 			row.AgentManagementID != candidate.AgentManagementID.String || row.ContextKind != "meta" ||
@@ -116,11 +190,7 @@ func ensurePerRoomMetaContexts(
 			!row.MembershipEpochID.Valid || row.MembershipEpochID.String != candidate.MembershipEpochID {
 			return nil, ErrConflict
 		}
-		converted, err := contextFromRow(ctx, queries, row)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, EnsureContextResult{Created: inserted == 1, Context: converted})
+		results = append(results, ensuredMetaContext{Created: inserted == 1, ContextKey: contextKey})
 	}
 	return results, nil
 }

@@ -3246,11 +3246,24 @@ func (q *Queries) ListAgentLocalRunUsagesByContextKeys(ctx context.Context, cont
 const listAgentPerRoomMetaContextCandidates = `-- name: ListAgentPerRoomMetaContextCandidates :many
 SELECT registration.tenant_id,registration.actor_id AS agent_actor_id,
        registration.agent_management_id,membership.room_id,
-       membership.membership_epoch_id
+       membership.membership_epoch_id,
+       context.context_key AS existing_context_key,
+       context.tenant_id AS existing_tenant_id,
+       context.agent_actor_id AS existing_agent_actor_id,
+       context.agent_management_id AS existing_agent_management_id,
+       context.context_kind AS existing_context_kind,
+       context.task_id AS existing_task_id,
+       context.room_id AS existing_room_id,
+       context.membership_epoch_id AS existing_membership_epoch_id
 FROM agent_registrations registration
 JOIN active_room_members membership
   ON membership.actor_id=registration.actor_id
  AND membership.tenant_id=registration.tenant_id
+LEFT JOIN agent_execution_contexts context
+  ON context.agent_actor_id=registration.actor_id
+ AND context.room_id=membership.room_id
+ AND context.context_kind='meta'
+ AND context.room_id IS NOT NULL
 WHERE registration.actor_id=$1::text
   AND registration.agent_management_id IS NOT NULL
   AND registration.status='active'
@@ -3283,11 +3296,19 @@ ORDER BY membership.room_id
 `
 
 type ListAgentPerRoomMetaContextCandidatesRow struct {
-	TenantID          string      `json:"tenant_id"`
-	AgentActorID      string      `json:"agent_actor_id"`
-	AgentManagementID pgtype.Text `json:"agent_management_id"`
-	RoomID            string      `json:"room_id"`
-	MembershipEpochID string      `json:"membership_epoch_id"`
+	TenantID                  string      `json:"tenant_id"`
+	AgentActorID              string      `json:"agent_actor_id"`
+	AgentManagementID         pgtype.Text `json:"agent_management_id"`
+	RoomID                    string      `json:"room_id"`
+	MembershipEpochID         string      `json:"membership_epoch_id"`
+	ExistingContextKey        pgtype.Text `json:"existing_context_key"`
+	ExistingTenantID          pgtype.Text `json:"existing_tenant_id"`
+	ExistingAgentActorID      pgtype.Text `json:"existing_agent_actor_id"`
+	ExistingAgentManagementID pgtype.Text `json:"existing_agent_management_id"`
+	ExistingContextKind       pgtype.Text `json:"existing_context_kind"`
+	ExistingTaskID            pgtype.Text `json:"existing_task_id"`
+	ExistingRoomID            pgtype.Text `json:"existing_room_id"`
+	ExistingMembershipEpochID pgtype.Text `json:"existing_membership_epoch_id"`
 }
 
 func (q *Queries) ListAgentPerRoomMetaContextCandidates(ctx context.Context, agentActorID string) ([]ListAgentPerRoomMetaContextCandidatesRow, error) {
@@ -3305,6 +3326,122 @@ func (q *Queries) ListAgentPerRoomMetaContextCandidates(ctx context.Context, age
 			&i.AgentManagementID,
 			&i.RoomID,
 			&i.MembershipEpochID,
+			&i.ExistingContextKey,
+			&i.ExistingTenantID,
+			&i.ExistingAgentActorID,
+			&i.ExistingAgentManagementID,
+			&i.ExistingContextKind,
+			&i.ExistingTaskID,
+			&i.ExistingRoomID,
+			&i.ExistingMembershipEpochID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentPerRoomMetaContextCandidatesForRooms = `-- name: ListAgentPerRoomMetaContextCandidatesForRooms :many
+SELECT registration.tenant_id,registration.actor_id AS agent_actor_id,
+       registration.agent_management_id,membership.room_id,
+       membership.membership_epoch_id,
+       context.context_key AS existing_context_key,
+       context.tenant_id AS existing_tenant_id,
+       context.agent_actor_id AS existing_agent_actor_id,
+       context.agent_management_id AS existing_agent_management_id,
+       context.context_kind AS existing_context_kind,
+       context.task_id AS existing_task_id,
+       context.room_id AS existing_room_id,
+       context.membership_epoch_id AS existing_membership_epoch_id
+FROM agent_registrations registration
+JOIN active_room_members membership
+  ON membership.actor_id=registration.actor_id
+ AND membership.tenant_id=registration.tenant_id
+LEFT JOIN agent_execution_contexts context
+  ON context.agent_actor_id=registration.actor_id
+ AND context.room_id=membership.room_id
+ AND context.context_kind='meta'
+ AND context.room_id IS NOT NULL
+WHERE registration.actor_id=$1::text
+  AND membership.room_id=ANY($2::text[])
+  AND registration.agent_management_id IS NOT NULL
+  AND registration.status='active'
+  AND room_actor_participating(membership.room_id, membership.actor_id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.room_members owner_member
+      JOIN public.room_member_states owner_state
+        ON owner_state.room_id = owner_member.room_id
+       AND owner_state.actor_id = owner_member.actor_id
+       AND owner_state.participation_epoch_id = owner_member.membership_epoch_id
+       AND owner_state.left_at IS NOT NULL
+      WHERE registration.agent_type = 'anotherme'
+        AND owner_member.room_id = membership.room_id
+        AND owner_member.tenant_id = membership.tenant_id
+        AND owner_member.actor_id = registration.represented_human_actor_id
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM work_item_room_links work_link
+      JOIN work_items task
+        ON task.id=work_link.work_item_id
+       AND task.tenant_id=work_link.tenant_id
+       AND task.kind='task'
+      WHERE work_link.room_id=membership.room_id
+        AND work_link.tenant_id=membership.tenant_id
+        AND work_link.link_type='work'
+  )
+ORDER BY membership.room_id
+`
+
+type ListAgentPerRoomMetaContextCandidatesForRoomsParams struct {
+	AgentActorID string   `json:"agent_actor_id"`
+	RoomIds      []string `json:"room_ids"`
+}
+
+type ListAgentPerRoomMetaContextCandidatesForRoomsRow struct {
+	TenantID                  string      `json:"tenant_id"`
+	AgentActorID              string      `json:"agent_actor_id"`
+	AgentManagementID         pgtype.Text `json:"agent_management_id"`
+	RoomID                    string      `json:"room_id"`
+	MembershipEpochID         string      `json:"membership_epoch_id"`
+	ExistingContextKey        pgtype.Text `json:"existing_context_key"`
+	ExistingTenantID          pgtype.Text `json:"existing_tenant_id"`
+	ExistingAgentActorID      pgtype.Text `json:"existing_agent_actor_id"`
+	ExistingAgentManagementID pgtype.Text `json:"existing_agent_management_id"`
+	ExistingContextKind       pgtype.Text `json:"existing_context_kind"`
+	ExistingTaskID            pgtype.Text `json:"existing_task_id"`
+	ExistingRoomID            pgtype.Text `json:"existing_room_id"`
+	ExistingMembershipEpochID pgtype.Text `json:"existing_membership_epoch_id"`
+}
+
+func (q *Queries) ListAgentPerRoomMetaContextCandidatesForRooms(ctx context.Context, arg ListAgentPerRoomMetaContextCandidatesForRoomsParams) ([]ListAgentPerRoomMetaContextCandidatesForRoomsRow, error) {
+	rows, err := q.db.Query(ctx, listAgentPerRoomMetaContextCandidatesForRooms, arg.AgentActorID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentPerRoomMetaContextCandidatesForRoomsRow{}
+	for rows.Next() {
+		var i ListAgentPerRoomMetaContextCandidatesForRoomsRow
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.AgentActorID,
+			&i.AgentManagementID,
+			&i.RoomID,
+			&i.MembershipEpochID,
+			&i.ExistingContextKey,
+			&i.ExistingTenantID,
+			&i.ExistingAgentActorID,
+			&i.ExistingAgentManagementID,
+			&i.ExistingContextKind,
+			&i.ExistingTaskID,
+			&i.ExistingRoomID,
+			&i.ExistingMembershipEpochID,
 		); err != nil {
 			return nil, err
 		}
