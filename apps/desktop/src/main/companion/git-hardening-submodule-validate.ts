@@ -7,21 +7,18 @@ import {
   isWindowsDeviceNamespacePath,
   normalizePlatformPath,
 } from "../local-models-storage.js";
-import {
-  parseAndValidateRepoLocalConfigText,
-  parseAndValidateSubmoduleConfigText,
-} from "./git-hardening-config-lexer.js";
+import { parseAndValidateSubmoduleConfigText } from "./git-hardening-config-lexer.js";
 import {
   CONTROL_CHAR_RE,
   MAX_INTERNAL_POINTER_BYTES,
   checkContainedOptionalDirectory,
-  checkContainedOptionalRegularFile,
   dedupeDirs,
   failInternal,
   isMalformedInternalLiteral,
   isNotFoundErr,
   isStrictDescendant,
   isUnsafeFileStat,
+  matchConfinedPointerPath,
   pathApiFor,
   sameCanon,
   type GitInternalsCheckResult,
@@ -29,7 +26,6 @@ import {
 } from "./git-hardening-config-parse.js";
 import {
   MAX_DYNAMIC_GIT_DRIVERS,
-  STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
 import {
@@ -374,84 +370,57 @@ export async function validateSubmoduleConfigTree(
   return { ok: true };
 }
 
-export async function validateSiblingWorktreeConfigFile(
-  adminReal: string,
-  commonDirReal: string,
-  wtOwnerRoot: string | undefined,
+export async function resolveLexicallyConfinedPointerDir(
+  baseReal: string,
+  rawTarget: string | undefined,
+  allowedRoots: readonly string[],
   platform: NodeJS.Platform,
-  validateCoreWorktree: (
-    rawWorktree: string,
-    originDir: string,
-  ) => Promise<GitInternalsCheckResult>,
-): Promise<GitInternalsCheckResult> {
-  const reject = (): GitInternalsFailure =>
-    failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-  const wtCfgCheck = await checkContainedOptionalRegularFile(
-    adminReal,
-    ["config.worktree"],
-    "git worktree config.worktree",
+  allowCrossRoot: boolean,
+): Promise<
+  { readonly dirReal: string; readonly stat: BigIntStats } | undefined
+> {
+  const normRoots = dedupeDirs(allowedRoots, platform);
+  const matched = matchConfinedPointerPath(
+    baseReal,
+    rawTarget,
+    normRoots,
     platform,
-    UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+    allowCrossRoot,
   );
-  if (!wtCfgCheck.ok) return wtCfgCheck;
-  if (!wtCfgCheck.present) return { ok: true };
-
+  if (!matched) return undefined;
   const api = pathApiFor(platform);
-  const wtCfgQueue: { readonly fileReal: string; readonly depth: number }[] = [
-    { fileReal: wtCfgCheck.fileReal, depth: 0 },
-  ];
-  const wtAllowedRoots = dedupeDirs(
-    [adminReal, commonDirReal, wtOwnerRoot],
+  let cur = matched.startDir;
+  let stat: BigIntStats | undefined;
+  for (const seg of matched.segs) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      cur = normalizePlatformPath(api.dirname(cur), platform);
+      stat = undefined;
+      continue;
+    }
+    cur = api.join(cur, seg);
+    stat = await fsp.lstat(cur, { bigint: true }).catch(() => undefined);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
+  }
+  stat ??= await fsp.lstat(cur, { bigint: true }).catch(() => undefined);
+  if (
+    !stat ||
+    stat.isSymbolicLink() ||
+    !stat.isDirectory() ||
+    stat.dev < 0n ||
+    BigInt.asUintN(64, stat.ino) === 0n
+  ) {
+    return undefined;
+  }
+  const dirReal = normalizePlatformPath(
+    await fsp.realpath(cur).catch(() => ""),
     platform,
   );
-  let wtProcessed = 0;
-  while (wtCfgQueue.length > 0) {
-    const item = wtCfgQueue.shift()!;
-    if (++wtProcessed > MAX_INCLUDE_FILES) return reject();
-    const rr = await readConfinedRegularFileAsync(
-      item.fileReal,
-      MAX_CONFIG_FILE_BYTES,
-    );
-    if (
-      !rr.ok ||
-      rr.sizeBytes > MAX_CONFIG_FILE_BYTES ||
-      rr.bytes.includes(0)
-    ) {
-      return reject();
-    }
-    let wtConfigText: string;
-    try {
-      wtConfigText = STRICT_UTF8_DECODER.decode(rr.bytes);
-    } catch {
-      return reject();
-    }
-    // Sibling config.worktree is unread by Git on main/other worktrees, and direct
-    // sibling inspection enforces includeIf fail-closed via validateRootConfigQueue.
-    // Permit includeIf only at depth 0 while keeping extensions/include/worktree strict.
-    const parsedWt = parseAndValidateRepoLocalConfigText(wtConfigText, {
-      allowIncludeIf: item.depth === 0,
-    });
-    if (!parsedWt.ok) return reject();
-    for (const rawWt of parsedWt.coreWorktreeValues) {
-      const wtChecked = await validateCoreWorktree(
-        rawWt,
-        normalizePlatformPath(api.dirname(item.fileReal), platform),
-      );
-      if (!wtChecked.ok) return wtChecked;
-    }
-    for (const rawInc of parsedWt.includePaths) {
-      if (item.depth >= MAX_INCLUDE_DEPTH) return reject();
-      const incRes = await validateConfinedIncludeTarget(
-        item.fileReal,
-        rawInc,
-        wtAllowedRoots,
-        platform,
-      );
-      if (!incRes.ok) return incRes;
-      wtCfgQueue.push({ fileReal: incRes.targetReal, depth: item.depth + 1 });
-    }
-  }
-  return { ok: true };
+  return dirReal &&
+    sameCanon(dirReal, cur, platform) &&
+    normRoots.some((r) => isPathWithinRoot(r, dirReal, platform))
+    ? { dirReal, stat }
+    : undefined;
 }
 
 export async function validateStandaloneNestedDotGit(
@@ -460,40 +429,72 @@ export async function validateStandaloneNestedDotGit(
   childPath: string,
   lst: BigIntStats,
   platform: NodeJS.Platform,
-  readPtr: (p: string, max: number) => Promise<string | undefined>,
+  readGitDirPtr: (p: string, max: number) => Promise<string | undefined>,
+  readPathPtr: (p: string, max: number) => Promise<string | undefined>,
 ): Promise<boolean> {
   const api = pathApiFor(platform);
-  const statOf = (p: string) =>
-    fsp.lstat(p, { bigint: true }).catch(() => null);
-  const realOf = (p: string) =>
+  const max = MAX_INTERNAL_POINTER_BYTES;
+  const statOpt = (p: string) =>
+    fsp.lstat(p, { bigint: true }).then(
+      (s) => ({ ok: true, s }),
+      (e) => ({ ok: isNotFoundErr(e), s: null }),
+    );
+  const real = (p: string) =>
     fsp.realpath(p).then(
       (r) => normalizePlatformPath(r, platform),
       () => "",
     );
   if (lst.isDirectory()) {
-    const c = await fsp.lstat(api.join(childPath, "commondir")).then(
-      () => true,
-      (e) => !isNotFoundErr(e),
-    );
-    const h = c ? null : await statOf(api.join(childPath, "HEAD"));
-    return !c && (!h || (!h.isSymbolicLink() && !isUnsafeFileStat(h)));
+    const c = await statOpt(api.join(childPath, "commondir"));
+    if (!c.ok || c.s) return false;
+    const h = await statOpt(api.join(childPath, "HEAD"));
+    return h.ok && (!h.s || (!h.s.isSymbolicLink() && !isUnsafeFileStat(h.s)));
   }
-  const raw = await readPtr(childPath, MAX_INTERNAL_POINTER_BYTES);
-  if (!raw || raw.startsWith("~") || isMalformedInternalLiteral(raw, platform))
+  const canonRoot = (await real(normRoot)) || normRoot;
+  const parentReal = await real(parentDir);
+  if (!parentReal || !isPathWithinRoot(canonRoot, parentReal, platform)) {
     return false;
-  const cand = api.resolve(parentDir, raw);
-  const tLst = await statOf(cand);
-  const tReal =
-    tLst && !tLst.isSymbolicLink() && tLst.isDirectory()
-      ? await realOf(cand)
-      : "";
-  const rootDotGit = api.join(normRoot, ".git");
-  if (!tReal || sameCanon(rootDotGit, tReal, platform)) return false;
-  if (!isStrictDescendant(normRoot, tReal, platform)) {
-    const rPtr = await readPtr(rootDotGit, MAX_INTERNAL_POINTER_BYTES);
-    const rGd = rPtr ? await realOf(api.resolve(normRoot, rPtr)) : "";
-    if (!rGd || !isStrictDescendant(rGd, tReal, platform)) return false;
   }
-  const head = await statOf(api.join(tReal, "HEAD"));
-  return Boolean(head && !head.isSymbolicLink() && !isUnsafeFileStat(head));
+  const rootDotGit = api.join(canonRoot, ".git");
+  const roots = [canonRoot];
+  const rSt = (await statOpt(rootDotGit)).s;
+  const dirPtr = async (base: string, ptr?: string) => {
+    if (
+      !ptr ||
+      ptr.startsWith("~") ||
+      isMalformedInternalLiteral(ptr, platform)
+    )
+      return "";
+    const cand = api.resolve(base, ptr);
+    const st = (await statOpt(cand)).s;
+    return st && !st.isSymbolicLink() && st.isDirectory() ? real(cand) : "";
+  };
+  if (rSt && !rSt.isSymbolicLink() && rSt.isFile() && !isUnsafeFileStat(rSt)) {
+    const rGd = await dirPtr(canonRoot, await readGitDirPtr(rootDotGit, max));
+    if (rGd) {
+      roots.push(rGd);
+      const rC = await dirPtr(
+        rGd,
+        await readPathPtr(api.join(rGd, "commondir"), max),
+      );
+      if (rC) roots.push(rC);
+    }
+  }
+  const resolveDir = (b: string, raw: string | undefined, cross: boolean) =>
+    resolveLexicallyConfinedPointerDir(b, raw, roots, platform, cross);
+  const res = await resolveDir(
+    parentReal,
+    await readGitDirPtr(childPath, max),
+    true,
+  );
+  if (!res || sameCanon(rootDotGit, res.dirReal, platform)) return false;
+  if (roots.some((r) => sameCanon(r, res.dirReal, platform))) return false;
+  const h = (await statOpt(api.join(res.dirReal, "HEAD"))).s;
+  if (!h || h.isSymbolicLink() || isUnsafeFileStat(h)) return false;
+  const c = await statOpt(api.join(res.dirReal, "commondir"));
+  if (!c.ok || !c.s) return c.ok;
+  if (c.s.isSymbolicLink() || isUnsafeFileStat(c.s)) return false;
+  const cRaw = await readPathPtr(api.join(res.dirReal, "commondir"), max);
+  const cRes = await resolveDir(res.dirReal, cRaw, false);
+  return Boolean(cRes && !sameCanon(cRes.dirReal, res.dirReal, platform));
 }

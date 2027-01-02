@@ -1,9 +1,9 @@
-import { constants as fsConstants, type BigIntStats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isPathWithinRoot,
   isWindowsDeviceNamespacePath,
@@ -19,7 +19,6 @@ import {
   validateRepoLocalExtensionsFromConfigText,
 } from "./git-hardening-config-lexer.js";
 import {
-  CONFIG_AFFECTING_ENV_KEYS,
   STRICT_UTF8_DECODER,
   decodeProbeEntries,
   isAbsWorktreeAnchored,
@@ -46,8 +45,8 @@ export {
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 export const MAX_INTERNAL_POINTER_BYTES = 4096;
 const MAX_ALTERNATES_FILE_BYTES = 64 * 1024;
-const MAX_MODULE_INFO_PACKS_BYTES = 256 * 1024;
-const MAX_MODULE_INFO_PACKS_LINES = 4096;
+const MAX_CONFINED_POINTER_SEGMENTS = 128;
+const WIN_DRIVE_OR_LEADING_SEP_RE = /^(?:[A-Za-z]:|[\\/])/u;
 const MODULE_INFO_PACK_LINE_RE =
   /^P pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.pack$/u;
 
@@ -134,57 +133,6 @@ export function dedupeDirs(
     }
   }
   return out;
-}
-
-export async function statKind(
-  p: string,
-  kind: "dir" | "file",
-): Promise<boolean> {
-  try {
-    const st = await fsp.stat(p);
-    return kind === "dir" ? st.isDirectory() : st.isFile();
-  } catch {
-    return false;
-  }
-}
-
-export function resolveVerifiedLinkedMainRoot(
-  commonDirReal: string,
-  isVerifiedLinkedWorktree: boolean | undefined,
-  platform: NodeJS.Platform,
-): string | undefined {
-  if (!isVerifiedLinkedWorktree) return undefined;
-  const pathApi = pathApiFor(platform);
-  const normCommon = normalizePlatformPath(commonDirReal, platform);
-  const base = pathApi.basename(normCommon);
-  if (
-    (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !== ".git"
-  ) {
-    return undefined;
-  }
-  const parent = normalizePlatformPath(pathApi.dirname(normCommon), platform);
-  return parent && !sameCanon(parent, normCommon, platform)
-    ? parent
-    : undefined;
-}
-
-export function probeSessionCacheKey(
-  cwd: string,
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-): string {
-  const pathApi = pathApiFor(platform);
-  const normalizedCwd = pathApi.resolve(cwd);
-  const envParts: string[] = [];
-  for (const [key, value] of Object.entries(env)) {
-    const upper = key.toUpperCase();
-    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
-      envParts.push(`${key}=${value ?? ""}`);
-    }
-  }
-  envParts.sort();
-  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
 }
 
 export async function isContainedRealDirectory(
@@ -419,75 +367,119 @@ export async function readOptionalAlternatesText(
   }
 }
 
-export async function isFormatValidatedHardlinkedModuleInfoFile(
-  filePath: string,
-  preStat: BigIntStats,
-  kind: "packs" | "commit-graph",
-): Promise<boolean> {
-  const flags =
-    fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
-    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-  let fh: FileHandle;
-  try {
-    fh = await fsp.open(filePath, flags);
-  } catch {
-    return false;
+/** Pure-lexical pointer confinement BEFORE any FS syscall (0 outside I/O). */
+export function matchConfinedPointerPath(
+  baseReal: string,
+  rawTarget: string | undefined,
+  normRoots: readonly string[],
+  platform: NodeJS.Platform,
+  allowCrossRoot: boolean,
+): { readonly startDir: string; readonly segs: readonly string[] } | undefined {
+  if (!rawTarget || rawTarget.startsWith("~") || !normRoots.length) {
+    return undefined;
   }
-  try {
-    const st = await fh.stat({ bigint: true });
-    if (
-      !st.isFile() ||
-      st.isFIFO() ||
-      st.isSocket() ||
-      st.isBlockDevice() ||
-      st.isCharacterDevice() ||
-      st.nlink < 1n ||
-      st.dev !== preStat.dev ||
-      BigInt.asUintN(64, st.ino) !== BigInt.asUintN(64, preStat.ino)
-    ) {
-      return false;
+  if (isMalformedInternalLiteral(rawTarget, platform)) return undefined;
+  const win = platform === "win32";
+  if (isAbsolutePlatformPath(rawTarget, platform)) {
+    const sep = win ? "\\" : "/";
+    const bs = win ? rawTarget.replace(/\//gu, "\\") : rawTarget;
+    const clean =
+      win && bs.startsWith("\\\\")
+        ? `\\\\${bs.slice(2).replace(/\\+/gu, "\\").replace(/\\+$/u, "")}`
+        : bs.replace(win ? /\\+/gu : /\/+/gu, sep).replace(/[\\/]+$/u, "");
+    const ci = isCaseInsensitivePlatform(platform);
+    const rawFold = ci ? clean.toLowerCase() : clean;
+    for (const root of [...normRoots].sort((a, b) => a.length - b.length)) {
+      const aliases =
+        platform === "darwin" && /^\/private\/(?:var|tmp|etc)\//u.test(root)
+          ? [root, root.slice(8)]
+          : [root];
+      for (const alias of aliases) {
+        const base = alias.replace(/[\\/]+$/u, "");
+        const af = ci ? base.toLowerCase() : base;
+        if (!af) continue;
+        if (rawFold === af) return { startDir: root, segs: [] };
+        if (!rawFold.startsWith(`${af}${sep}`)) continue;
+        const tail = clean.slice(base.length + 1).split(sep);
+        const segs = tail.filter(Boolean);
+        if (segs.length > MAX_CONFINED_POINTER_SEGMENTS) return undefined;
+        let d = 0;
+        if (segs.every((s) => s === "." || (d += s === ".." ? -1 : 1) >= 0)) {
+          return { startDir: root, segs };
+        }
+      }
     }
-    if (kind === "commit-graph") {
-      if (st.size < 8n) return false;
-      const hdr = Buffer.alloc(8);
-      const { bytesRead } = await fh.read(hdr, 0, 8, 0);
-      return (
-        bytesRead === 8 &&
-        hdr[0] === 0x43 &&
-        hdr[1] === 0x47 &&
-        hdr[2] === 0x50 &&
-        hdr[3] === 0x48 &&
-        hdr[4] === 1 &&
-        (hdr[5] === 1 || hdr[5] === 2) &&
-        hdr[6]! >= 1
-      );
+    return undefined;
+  }
+  if (win && WIN_DRIVE_OR_LEADING_SEP_RE.test(rawTarget)) return undefined;
+  const rawSlash = win ? rawTarget.replace(/\\/gu, "/") : rawTarget;
+  const segs = rawSlash.split("/").filter(Boolean);
+  if (!segs.length || segs.length > MAX_CONFINED_POINTER_SEGMENTS) {
+    return undefined;
+  }
+  const api = pathApiFor(platform);
+  const normBase = normalizePlatformPath(baseReal, platform);
+  const inAny = (rs: readonly string[], p: string) =>
+    rs.some((r) => isPathWithinRoot(r, p, platform));
+  const sRoots = normRoots.filter((r) =>
+    isPathWithinRoot(r, normBase, platform),
+  );
+  if (!sRoots.length) return undefined;
+  const tRoots = allowCrossRoot
+    ? normRoots.filter((r) => !inAny(sRoots, r))
+    : [];
+  const ancT = (p: string) =>
+    tRoots.some((r) => isStrictDescendant(p, r, platform));
+  let cur = normBase;
+  let ph: "s" | "u" | "l" | "d" | "t" = "s";
+  for (const seg of segs) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      const next = normalizePlatformPath(api.dirname(cur), platform);
+      if (sameCanon(next, cur, platform)) return undefined;
+      cur = next;
+      const stayed =
+        (ph === "s" && inAny(sRoots, cur)) ||
+        (ph === "t" && inAny(tRoots, cur));
+      if (stayed) continue;
+      if ((ph !== "s" && ph !== "u") || !tRoots.length) return undefined;
+      ph = inAny(tRoots, cur) ? "t" : ancT(cur) ? "l" : "u";
+      continue;
     }
-    if (st.size > BigInt(MAX_MODULE_INFO_PACKS_BYTES)) return false;
-    const cap = Math.min(Number(st.size) + 1, MAX_MODULE_INFO_PACKS_BYTES + 1);
-    const buf = Buffer.alloc(cap);
-    let total = 0;
-    while (total < buf.byteLength) {
-      const { bytesRead } = await fh.read(
-        buf,
-        total,
-        buf.byteLength - total,
-        total,
-      );
-      if (bytesRead <= 0) break;
-      total += bytesRead;
+    cur = normalizePlatformPath(api.join(cur, seg), platform);
+    if (ph === "s" || ph === "t") {
+      if (!inAny(ph === "s" ? sRoots : tRoots, cur)) return undefined;
+    } else if (ph === "u") {
+      return undefined;
+    } else {
+      ph = inAny(tRoots, cur) ? "t" : ancT(cur) ? "d" : "u";
+      if (ph === "u") return undefined;
     }
-    if (total > MAX_MODULE_INFO_PACKS_BYTES) return false;
-    const content = buf.subarray(0, total);
-    if (content.includes(0) || content.includes(13)) return false;
-    const lines = STRICT_UTF8_DECODER.decode(content).split("\n");
+  }
+  return ph === "s" || ph === "t" ? { startDir: normBase, segs } : undefined;
+}
+
+export function isValidHardlinkedModuleInfoBytes(
+  raw: Buffer,
+  kind: "packs" | "commit-graph",
+): boolean {
+  if (kind === "commit-graph") {
     return (
-      lines.length <= MAX_MODULE_INFO_PACKS_LINES &&
-      lines.every((l) => l.length === 0 || MODULE_INFO_PACK_LINE_RE.test(l))
+      raw.byteLength >= 8 &&
+      raw.subarray(0, 4).equals(Buffer.from("CGPH")) &&
+      raw[4] === 1 &&
+      (raw[5] === 1 || raw[5] === 2) &&
+      raw[6]! >= 1
+    );
+  }
+  if (raw.includes(0) || raw.includes(13)) return false;
+  try {
+    const ls = STRICT_UTF8_DECODER.decode(raw).split("\n");
+    return (
+      ls.length <= 4096 &&
+      ls.every((l) => !l || MODULE_INFO_PACK_LINE_RE.test(l))
     );
   } catch {
     return false;
-  } finally {
-    await fh.close().catch(() => undefined);
   }
 }

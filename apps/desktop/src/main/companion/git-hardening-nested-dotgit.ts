@@ -2,7 +2,6 @@ import type { BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 
 import {
-  isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isPathWithinRoot,
   normalizePlatformPath,
@@ -11,7 +10,6 @@ import {
   MAX_INTERNAL_POINTER_BYTES,
   checkContainedOptionalRegularFile,
   dedupeDirs,
-  isMalformedInternalLiteral,
   isStrictDescendant,
   pathApiFor,
   sameCanon,
@@ -31,13 +29,13 @@ import {
   type NestedDotGitEntry,
   type WorkspaceControlScanOptions,
 } from "./git-hardening-metadata.js";
-import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
-import { isAbsWorktreeAnchored } from "./git-hardening-policy.js";
 import {
+  resolveLexicallyConfinedPointerDir,
   validateSingleSubmoduleConfigQueue,
   validateSubmoduleConfigTree,
   type SubmoduleWorktreeValidator,
 } from "./git-hardening-submodule-validate.js";
+import { CONFIG_AFFECTING_ENV_KEYS } from "./git-hardening-policy.js";
 
 export interface ValidateWorkspaceNestedDotGitOptions {
   readonly repoRootReal: string;
@@ -82,50 +80,52 @@ async function hasDirectDotGitChild(dirReal: string): Promise<boolean> {
   }
 }
 
-async function resolveConfinedPointerDir(
-  baseReal: string,
-  rawTarget: string | undefined,
-  state: NestedDotGitState,
-): Promise<
-  { readonly dirReal: string; readonly stat: BigIntStats } | undefined
-> {
+export async function statKind(
+  p: string,
+  kind: "dir" | "file",
+): Promise<boolean> {
+  try {
+    const st = await fsp.stat(p);
+    return kind === "dir" ? st.isDirectory() : st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveVerifiedLinkedMainRoot(
+  commonDirReal: string,
+  isVerifiedLinkedWorktree: boolean | undefined,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (!isVerifiedLinkedWorktree) return undefined;
+  const api = pathApiFor(platform);
+  const norm = normalizePlatformPath(commonDirReal, platform);
+  const base = api.basename(norm);
   if (
-    !rawTarget ||
-    rawTarget.startsWith("~") ||
-    isMalformedInternalLiteral(rawTarget, state.platform)
+    (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !== ".git"
   ) {
     return undefined;
   }
-  if (
-    isAbsolutePlatformPath(rawTarget, state.platform) &&
-    !isAbsWorktreeAnchored(
-      rawTarget,
-      state.allowedBoundaryRoots,
-      state.platform,
-    )
-  ) {
-    return undefined;
+  const parent = normalizePlatformPath(api.dirname(norm), platform);
+  return parent && !sameCanon(parent, norm, platform) ? parent : undefined;
+}
+
+export function probeSessionCacheKey(
+  cwd: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): string {
+  const normalizedCwd = pathApiFor(platform).resolve(cwd);
+  const envParts: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
+      envParts.push(`${key}=${value ?? ""}`);
+    }
   }
-  const res = await resolvePointerPathNoLexicalCollapseAsync(
-    baseReal,
-    rawTarget,
-    state.platform,
-  );
-  if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
-    return undefined;
-  }
-  const stat = await fsp
-    .lstat(res.resolvedReal, { bigint: true })
-    .catch(() => undefined);
-  if (
-    !stat ||
-    stat.isSymbolicLink() ||
-    !stat.isDirectory() ||
-    !inodeKeyOf(stat)
-  ) {
-    return undefined;
-  }
-  return { dirReal: res.resolvedReal, stat };
+  envParts.sort();
+  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
 }
 
 async function resolveNestedCommondir(
@@ -162,10 +162,12 @@ async function resolveNestedCommondir(
     commonFilePath,
     MAX_INTERNAL_POINTER_BYTES,
   );
-  const resolved = await resolveConfinedPointerDir(
+  const resolved = await resolveLexicallyConfinedPointerDir(
     targetReal,
     rawCommon,
-    state,
+    state.allowedBoundaryRoots,
+    state.platform,
+    false,
   );
   if (!resolved || sameCanon(resolved.dirReal, targetReal, state.platform)) {
     return { ok: false };
@@ -346,10 +348,12 @@ async function validateNestedDotGitFileEntry(
     entry.dotGitPath,
     MAX_INTERNAL_POINTER_BYTES,
   );
-  const resolved = await resolveConfinedPointerDir(
+  const resolved = await resolveLexicallyConfinedPointerDir(
     parentDirReal,
     rawTarget,
-    state,
+    state.allowedBoundaryRoots,
+    state.platform,
+    true,
   );
   if (!resolved) return false;
 
@@ -457,11 +461,14 @@ async function validateNestedDotGitDirEntry(
 export async function validateWorkspaceNestedDotGit(
   options: ValidateWorkspaceNestedDotGitOptions,
 ): Promise<GitInternalsCheckResult> {
-  const normRoot = normalizePlatformPath(
-    options.repoRootReal,
-    options.platform,
+  const canonRoot = await fsp
+    .realpath(options.repoRootReal)
+    .catch(() => options.repoRootReal);
+  const normRoot = normalizePlatformPath(canonRoot, options.platform);
+  const resolvedGitDirs = await Promise.all(
+    options.gitDirs.map((gd) => fsp.realpath(gd).catch(() => gd)),
   );
-  const gitDirs = dedupeDirs(options.gitDirs, options.platform);
+  const gitDirs = dedupeDirs(resolvedGitDirs, options.platform);
   const state: NestedDotGitState = {
     repoRootReal: normRoot,
     gitDirs,

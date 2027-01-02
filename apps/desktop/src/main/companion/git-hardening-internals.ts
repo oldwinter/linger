@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 
 import {
@@ -13,9 +13,10 @@ import {
   dedupeDirs,
   failInternal,
   isContainedRealDirectory,
-  isFormatValidatedHardlinkedModuleInfoFile,
   isMalformedInternalLiteral,
   isStrictDescendant,
+  isValidHardlinkedModuleInfoBytes,
+  matchConfinedPointerPath,
   parseAndValidateSubmoduleConfigText,
   pathApiFor,
   readOptionalAlternatesText,
@@ -57,7 +58,6 @@ export {
   dedupeDirs,
   failInternal,
   isContainedRealDirectory,
-  isFormatValidatedHardlinkedModuleInfoFile,
   isMalformedInternalLiteral,
   isStrictDescendant,
   pathApiFor,
@@ -76,6 +76,7 @@ const MAX_REFTABLE_SCAN_ENTRIES = 4096;
 const MAX_STATE_SUBTREE_SCAN_DEPTH = 2;
 const MAX_STATE_SUBTREE_SCAN_ENTRIES = 1024;
 const MAX_HOOKS_SCAN_DEPTH = 4;
+const MAX_MODULE_INFO_PACKS_BYTES = 256 * 1024;
 const IMMUTABLE_MODULE_OBJECT_REL_RE =
   /^(?:[^/]+\/)+objects\/(?:[0-9a-f]{2}\/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack\/pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.(?:pack|idx|rev|bitmap|mtimes))$/u;
 const FORMAT_VALIDATED_MODULE_INFO_REL_RE =
@@ -506,7 +507,11 @@ async function validateModuleCommondirPointer(
     childPath,
     MAX_INTERNAL_POINTER_BYTES,
   );
-  if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
+  if (
+    raw === undefined ||
+    isMalformedInternalLiteral(raw, platform) ||
+    !matchConfinedPointerPath(curDir, raw, [modulesDirReal], platform, false)
+  ) {
     return failInternal(
       "Refusing to run Git: submodule commondir pointer is invalid.",
     );
@@ -672,6 +677,51 @@ async function validateModuleMetadataFile(
   return { ok: true };
 }
 
+async function isFormatValidatedHardlinkedModuleInfoFile(
+  filePath: string,
+  preStat: BigIntStats,
+  kind: "packs" | "commit-graph",
+): Promise<boolean> {
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+  const fh = await fsp.open(filePath, flags).catch(() => null);
+  if (!fh) return false;
+  try {
+    const st = await fh.stat({ bigint: true });
+    if (
+      !st.isFile() ||
+      st.nlink < 1n ||
+      st.dev !== preStat.dev ||
+      BigInt.asUintN(64, st.ino) !== BigInt.asUintN(64, preStat.ino)
+    ) {
+      return false;
+    }
+    if (kind === "commit-graph") {
+      if (st.size < 8n) return false;
+      const h = Buffer.alloc(8);
+      const { bytesRead } = await fh.read(h, 0, 8, 0);
+      return bytesRead === 8 && isValidHardlinkedModuleInfoBytes(h, kind);
+    }
+    if (st.size > BigInt(MAX_MODULE_INFO_PACKS_BYTES)) return false;
+    const cap = Math.min(Number(st.size) + 1, MAX_MODULE_INFO_PACKS_BYTES + 1);
+    const buf = Buffer.alloc(cap);
+    let n = 0;
+    for (let r = 1; n < cap && r > 0; n += r) {
+      r = (await fh.read(buf, n, cap - n, n)).bytesRead;
+    }
+    return (
+      n <= MAX_MODULE_INFO_PACKS_BYTES &&
+      isValidHardlinkedModuleInfoBytes(buf.subarray(0, n), kind)
+    );
+  } catch {
+    return false;
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
 async function validateModulesSubtree(
   baseReal: string,
   modulesDirReal: string,
@@ -747,29 +797,26 @@ async function validateModulesSubtree(
         stack.push({ dir: childReal, rel, depth: cur.depth + 1 });
         continue;
       }
-      const isRegularDiskFile =
+      const isRegDisk =
         lst.isFile() &&
-        !lst.isFIFO() &&
-        !lst.isSocket() &&
-        !lst.isBlockDevice() &&
-        !lst.isCharacterDevice() &&
         lst.nlink >= 1n &&
         lst.dev >= 0n &&
         BigInt.asUintN(64, lst.ino) !== 0n;
-      const isImmutableObj =
-        isRegularDiskFile && IMMUTABLE_MODULE_OBJECT_REL_RE.test(rel);
-      if (isUnsafeRegularFileStat(lst) && !isImmutableObj) {
-        const infoMatch = isRegularDiskFile
+      if (
+        isUnsafeRegularFileStat(lst) &&
+        !(isRegDisk && IMMUTABLE_MODULE_OBJECT_REL_RE.test(rel))
+      ) {
+        const m = isRegDisk
           ? FORMAT_VALIDATED_MODULE_INFO_REL_RE.exec(rel)
           : null;
-        const formatValid = infoMatch
-          ? await isFormatValidatedHardlinkedModuleInfoFile(
-              childPath,
-              lst,
-              infoMatch[1] as "packs" | "commit-graph",
-            )
-          : false;
-        if (!formatValid) {
+        const okInfo =
+          m !== null &&
+          (await isFormatValidatedHardlinkedModuleInfoFile(
+            childPath,
+            lst,
+            m[1] as "packs" | "commit-graph",
+          ));
+        if (!okInfo) {
           return failInternal(
             "Refusing to run Git: git modules contains a hardlinked or non-regular file.",
           );

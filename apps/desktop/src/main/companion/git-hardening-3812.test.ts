@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
-import {
+import fs, {
   chmodSync,
   cpSync,
   existsSync,
@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { HerdrCoreUxV3Service } from "../herdr-core/ux-v3.js";
@@ -38,6 +38,7 @@ import {
   runHardenedGitWithStderr,
   validateRepoDotGitBoundary,
 } from "./git-hardening.js";
+import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
 import {
   MAX_WORKSPACE_NESTED_DOT_GIT,
   NESTED_DOT_GIT_REJECTED_MESSAGE,
@@ -1215,5 +1216,420 @@ describe("Issue #3812: P1 Untracked Nested .git/.GIT Confinement, P2-Obs-1 Modul
       "p3_direct_wt_includeif",
       { expectUniformNestedReason: false },
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // Group 7 (R2): Zero outside FS calls (lstat/stat/realpath/open) for:
+  //   - P1-1: Relative `..` leave-and-reenter detours (`gitdir:` & `commondir`)
+  //           on normal repos and linked worktrees.
+  //   - P1-2: Standalone `validateRepoLocalConfigFiles`,
+  //           `validateWorkspaceGitControlFiles`, and `createCheckpoint` on
+  //           absolute outside `gitdir:` targets.
+  // -------------------------------------------------------------------------
+  it("blocks relative leave-and-reenter detours and standalone absolute outside gitdir targets with zero outside FS syscalls (#3812 R2)", async () => {
+    const baseDir = makeTempDir();
+    const outsideExistingRepo = initRepo(baseDir, "r2-outside-existing-repo");
+    const outsideExistingPlain = path.join(
+      baseDir,
+      "r2-outside-existing-plain",
+    );
+    mkdirSync(outsideExistingPlain, { recursive: true });
+    const outsideMissing = path.join(baseDir, "r2-outside-missing-never");
+    const outsideNeedles = [
+      "r2-outside-existing-repo",
+      "r2-outside-existing-plain",
+      "r2-outside-missing-never",
+      "r2-outside-wt-sibling",
+    ];
+
+    async function captureFsPaths<T>(fn: () => Promise<T>): Promise<{
+      readonly result: T;
+      readonly lstatPaths: string[];
+      readonly allPaths: string[];
+    }> {
+      const lstatPaths: string[] = [];
+      const allPaths: string[] = [];
+      const origLstat = fs.promises.lstat.bind(fs.promises);
+      const origStat = fs.promises.stat.bind(fs.promises);
+      const origRealpath = fs.promises.realpath.bind(fs.promises);
+      const origOpen = fs.promises.open.bind(fs.promises);
+      const rec = (p: unknown, target: string[]) => {
+        const s = typeof p === "string" ? p : String(p);
+        target.push(s);
+        allPaths.push(s);
+      };
+      const spies = [
+        vi.spyOn(fs.promises, "lstat").mockImplementation(async (p, opts) => {
+          rec(p, lstatPaths);
+          return origLstat(p, opts as never);
+        }),
+        vi.spyOn(fs.promises, "stat").mockImplementation(async (p, opts) => {
+          rec(p, []);
+          return origStat(p, opts as never);
+        }),
+        vi
+          .spyOn(fs.promises, "realpath")
+          .mockImplementation(async (p, opts) => {
+            rec(p, []);
+            return origRealpath(p, opts as never);
+          }),
+        vi
+          .spyOn(fs.promises, "open")
+          .mockImplementation(async (p, flags, mode) => {
+            rec(p, []);
+            return origOpen(p, flags, mode);
+          }),
+      ];
+      try {
+        const result = await fn();
+        return { result, lstatPaths, allPaths };
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    }
+
+    function assertZeroOutsideTouches(
+      label: string,
+      lstatPaths: readonly string[],
+      allPaths: readonly string[],
+    ): void {
+      // Positive control: prove spies genuinely recorded in-repo lstat calls.
+      expect(
+        lstatPaths.length,
+        `${label}: spy must observe in-repo lstat calls`,
+      ).toBeGreaterThan(0);
+      const outsideHits = allPaths.filter((p) =>
+        outsideNeedles.some((needle) => p.includes(needle)),
+      );
+      expect(outsideHits, `${label}: zero outside FS calls allowed`).toEqual(
+        [],
+      );
+    }
+
+    // Prepare normal repo with a valid confined bare gitdir inside repo.
+    const repoName = "r2-normal-repo";
+    const repo = initRepo(baseDir, repoName);
+    const confinedGd = path.join(repo, "confined-gd");
+    runSetupGit(repo, ["init", "--bare", confinedGd]);
+    const subDir = path.join(repo, "sub");
+    mkdirSync(subDir, { recursive: true });
+    const symToOutside = path.join(subDir, "sym-to-outside");
+    symlinkSync(outsideExistingPlain, symToOutside);
+
+    const parentBase = path.basename(baseDir);
+    const dotGitFile = path.join(subDir, ".git");
+    const uxState = path.join(baseDir, "r2-ux-state");
+    mkdirSync(uxState, { recursive: true });
+    const uxSvc = new HerdrCoreUxV3Service({
+      stateDir: uxState,
+      homeDir: uxState,
+    });
+
+    const p1Vectors: readonly {
+      readonly label: string;
+      readonly target: string;
+    }[] = [
+      // P1-1: Relative `..` leave-and-reenter detours (existing vs missing outside dir)
+      {
+        label: "rel_leave_reenter_existing_2up",
+        target: `../../r2-outside-existing-plain/../${repoName}/confined-gd`,
+      },
+      {
+        label: "rel_leave_reenter_missing_2up",
+        target: `../../r2-outside-missing-never/../${repoName}/confined-gd`,
+      },
+      {
+        label: "rel_leave_reenter_existing_3up",
+        target: `../../../${parentBase}/r2-outside-existing-plain/../${repoName}/confined-gd`,
+      },
+      {
+        label: "rel_leave_reenter_self_repo",
+        target: `../../${repoName}/confined-gd`,
+      },
+      {
+        label: "rel_escape_existing_plain",
+        target: "../../r2-outside-existing-plain",
+      },
+      {
+        label: "rel_escape_missing",
+        target: "../../r2-outside-missing-never",
+      },
+      {
+        label: "rel_in_repo_symlink_to_outside",
+        target: "./sym-to-outside/gd",
+      },
+      // P1-2: Absolute outside targets (existing repo, existing plain, missing, and abs leave-and-reenter)
+      {
+        label: "abs_outside_existing_repo",
+        target: path.join(outsideExistingRepo, ".git"),
+      },
+      {
+        label: "abs_outside_existing_plain",
+        target: outsideExistingPlain,
+      },
+      {
+        label: "abs_outside_missing",
+        target: outsideMissing,
+      },
+      {
+        label: "abs_leave_reenter_existing",
+        target: `${repo}/sub/../../r2-outside-existing-plain/../${repoName}/confined-gd`,
+      },
+    ];
+
+    for (const vec of p1Vectors) {
+      writeFileSync(dotGitFile, `gitdir: ${vec.target}\n`, "utf8");
+
+      // 1. validateRepoDotGitBoundary
+      const bCap = await captureFsPaths(() =>
+        validateRepoDotGitBoundary(repo, process.platform),
+      );
+      expect(bCap.result, `${vec.label}: boundary`).toEqual({
+        ok: false,
+        reason: NESTED_DOT_GIT_REJECTED_MESSAGE,
+      });
+      assertZeroOutsideTouches(
+        `${vec.label}: boundary`,
+        bCap.lstatPaths,
+        bCap.allPaths,
+      );
+
+      // 2. Standalone validateRepoLocalConfigFiles
+      const cfgCap = await captureFsPaths(() =>
+        validateRepoLocalConfigFiles({
+          repoRootReal: repo,
+          gitDirReal: path.join(repo, ".git"),
+          commonDirReal: path.join(repo, ".git"),
+          platform: process.platform,
+        }),
+      );
+      expect(
+        cfgCap.result,
+        `${vec.label}: validateRepoLocalConfigFiles`,
+      ).toEqual({
+        ok: false,
+        reason: NESTED_DOT_GIT_REJECTED_MESSAGE,
+      });
+      assertZeroOutsideTouches(
+        `${vec.label}: validateRepoLocalConfigFiles`,
+        cfgCap.lstatPaths,
+        cfgCap.allPaths,
+      );
+
+      // 3. Standalone validateWorkspaceGitControlFiles (used by ux-v3 prefilter)
+      const wsCap = await captureFsPaths(() =>
+        validateWorkspaceGitControlFiles(repo, process.platform),
+      );
+      expect(
+        wsCap.result,
+        `${vec.label}: validateWorkspaceGitControlFiles`,
+      ).toEqual({
+        ok: false,
+        reason: NESTED_DOT_GIT_REJECTED_MESSAGE,
+      });
+      assertZeroOutsideTouches(
+        `${vec.label}: validateWorkspaceGitControlFiles`,
+        wsCap.lstatPaths,
+        wsCap.allPaths,
+      );
+
+      // 4. ux-v3 guards + live HerdrCoreUxV3Service.createCheckpoint
+      const uxCap = await captureFsPaths(async () => {
+        const errs: string[] = [];
+        for (const fn of [
+          () => assertSafeUxV3GitControlFiles(repo),
+          () => resolveSafeUxV3GitDirs(repo),
+          () =>
+            uxSvc.createCheckpoint(
+              repo,
+              "addr_3812_r2",
+              `msg_${vec.label}`,
+              "cp",
+            ),
+        ]) {
+          try {
+            await fn();
+            errs.push("UNEXPECTED_SUCCESS");
+          } catch (error) {
+            errs.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        return errs;
+      });
+      for (const msg of uxCap.result) {
+        expect(msg, `${vec.label}: ux-v3 error`).toBe(
+          NESTED_DOT_GIT_REJECTED_MESSAGE,
+        );
+      }
+      assertZeroOutsideTouches(
+        `${vec.label}: ux-v3 + createCheckpoint`,
+        uxCap.lstatPaths,
+        uxCap.allPaths,
+      );
+
+      // 5. Real runHardenedGit fails closed with 0 git execve spawns
+      await assertBlockedNestedFastZeroSpawns(baseDir, repo, `r2_${vec.label}`);
+    }
+
+    // --- P1-1 commondir leave-and-reenter detour (existing vs missing) ---
+    writeFileSync(dotGitFile, "gitdir: ../confined-gd\n", "utf8");
+    const commondirFile = path.join(confinedGd, "commondir");
+    for (const [label, target] of [
+      [
+        "commondir_leave_reenter_existing",
+        `../../r2-outside-existing-plain/../${repoName}/.git`,
+      ],
+      [
+        "commondir_leave_reenter_missing",
+        `../../r2-outside-missing-never/../${repoName}/.git`,
+      ],
+      ["commondir_abs_outside", path.join(outsideExistingRepo, ".git")],
+    ] as const) {
+      writeFileSync(commondirFile, `${target}\n`, "utf8");
+      for (const [pathLabel, fn] of [
+        ["boundary", () => validateRepoDotGitBoundary(repo, process.platform)],
+        [
+          "validateRepoLocalConfigFiles",
+          () =>
+            validateRepoLocalConfigFiles({
+              repoRootReal: repo,
+              gitDirReal: path.join(repo, ".git"),
+              commonDirReal: path.join(repo, ".git"),
+              platform: process.platform,
+            }),
+        ],
+        [
+          "validateWorkspaceGitControlFiles",
+          () => validateWorkspaceGitControlFiles(repo, process.platform),
+        ],
+      ] as const) {
+        const cap = await captureFsPaths(fn);
+        expect(cap.result, `${label}: ${pathLabel}`).toEqual({
+          ok: false,
+          reason: NESTED_DOT_GIT_REJECTED_MESSAGE,
+        });
+        assertZeroOutsideTouches(
+          `${label}: ${pathLabel}`,
+          cap.lstatPaths,
+          cap.allPaths,
+        );
+      }
+    }
+    rmSync(commondirFile, { force: true });
+    // Restore benign confined gitdir and verify it STILL passes!
+    expect((await validateRepoDotGitBoundary(repo, process.platform)).ok).toBe(
+      true,
+    );
+    expect(
+      (
+        await validateRepoLocalConfigFiles({
+          repoRootReal: repo,
+          gitDirReal: path.join(repo, ".git"),
+          commonDirReal: path.join(repo, ".git"),
+          platform: process.platform,
+        })
+      ).ok,
+    ).toBe(true);
+
+    // --- P1-1 Linked worktree: legitimate cross-root submodule PASSES, detours FAIL with 0 outside FS calls ---
+    const subUpstream = initRepo(baseDir, "r2-sub-upstream");
+    const wtMainName = "r2-wt-main";
+    const wtMain = initRepo(baseDir, wtMainName);
+    runSetupGit(wtMain, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      pathToFileURL(subUpstream).href,
+      "vendor/sub",
+    ]);
+    runSetupGit(wtMain, ["commit", "-m", "feat: add submodule"]);
+    const wtLinkedName = "r2-wt-linked";
+    const wtLinkedRaw = path.join(baseDir, wtLinkedName);
+    runSetupGit(wtMain, ["worktree", "add", "-b", "feat/r2-wt", wtLinkedRaw]);
+    const wtLinked = realpathSync.native(wtLinkedRaw);
+    runSetupGit(wtLinked, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+      "--recursive",
+    ]);
+    const wtAdminName = readdirSync(path.join(wtMain, ".git", "worktrees"))[0]!;
+    const wtAdminDir = path.join(wtMain, ".git", "worktrees", wtAdminName);
+
+    // Real Git's cross-root submodule pointer inside linked worktree MUST pass!
+    expect(
+      (await validateRepoDotGitBoundary(wtLinked, process.platform)).ok,
+    ).toBe(true);
+    expect(
+      (await validateWorkspaceGitControlFiles(wtLinked, process.platform)).ok,
+    ).toBe(true);
+    expect(
+      (
+        await validateRepoLocalConfigFiles({
+          repoRootReal: wtLinked,
+          gitDirReal: wtAdminDir,
+          commonDirReal: path.join(wtMain, ".git"),
+          isVerifiedLinkedWorktree: true,
+          platform: process.platform,
+        })
+      ).ok,
+    ).toBe(true);
+    await expect(
+      assertSafeUxV3GitControlFiles(wtLinked),
+    ).resolves.toBeUndefined();
+
+    // Now add detour attacks inside the linked worktree -> ALL fail with 0 outside FS calls!
+    const wtConfinedGd = path.join(wtLinked, "wt-confined-gd");
+    runSetupGit(wtLinked, ["init", "--bare", wtConfinedGd]);
+    const wtMainSibling = path.join(wtMain, "r2-outside-wt-sibling");
+    mkdirSync(wtMainSibling, { recursive: true });
+    const wtEvilSub = path.join(wtLinked, "evil-sub");
+    mkdirSync(wtEvilSub, { recursive: true });
+    const wtEvilDotGit = path.join(wtEvilSub, ".git");
+    const wtDetours = [
+      `../../r2-outside-existing-plain/../${wtLinkedName}/wt-confined-gd`,
+      `../../r2-outside-missing-never/../${wtLinkedName}/wt-confined-gd`,
+      `../../r2-outside-existing-plain/../${wtMainName}/.git/worktrees/${wtAdminName}/modules/vendor/sub`,
+      `../../${wtMainName}/r2-outside-wt-sibling/../.git/worktrees/${wtAdminName}/modules/vendor/sub`,
+      `../../../${parentBase}/${wtMainName}/.git/worktrees/${wtAdminName}/modules/vendor/sub`,
+    ];
+    for (const detour of wtDetours) {
+      writeFileSync(wtEvilDotGit, `gitdir: ${detour}\n`, "utf8");
+      for (const [pathLabel, fn] of [
+        [
+          "boundary",
+          () => validateRepoDotGitBoundary(wtLinked, process.platform),
+        ],
+        [
+          "validateRepoLocalConfigFiles",
+          () =>
+            validateRepoLocalConfigFiles({
+              repoRootReal: wtLinked,
+              gitDirReal: wtAdminDir,
+              commonDirReal: path.join(wtMain, ".git"),
+              isVerifiedLinkedWorktree: true,
+              platform: process.platform,
+            }),
+        ],
+        [
+          "validateWorkspaceGitControlFiles",
+          () => validateWorkspaceGitControlFiles(wtLinked, process.platform),
+        ],
+      ] as const) {
+        const cap = await captureFsPaths(fn);
+        expect(cap.result, `wt detour ${detour} (${pathLabel})`).toEqual({
+          ok: false,
+          reason: NESTED_DOT_GIT_REJECTED_MESSAGE,
+        });
+        assertZeroOutsideTouches(
+          `wt detour ${detour} (${pathLabel})`,
+          cap.lstatPaths,
+          cap.allPaths,
+        );
+      }
+    }
   });
 });

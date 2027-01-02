@@ -551,6 +551,7 @@ async function inspectNestedDotGitEntry(
         lst,
         platform,
         readStrictGitDirPointerAsync,
+        readStrictPathPointerAsync,
       );
   return { ok, isDir: lst.isDirectory() };
 }
@@ -619,29 +620,27 @@ export async function validateWorkspaceGitControlFiles(
       const lowerName = entry.name.toLowerCase();
       const childPath = api.join(current.dir, entry.name);
       if (lowerName === ".git") {
-        if (current.depth === 0 && entry.name === ".git") continue;
         if (current.depth === 0) {
+          if (entry.name === ".git") continue;
           const [a, b] = await Promise.all([
             fsp
               .lstat(api.join(normRoot, ".git"), { bigint: true })
               .catch(() => null),
             fsp.lstat(childPath, { bigint: true }).catch(() => null),
           ]);
-          const aIno = a ? BigInt.asUintN(64, a.ino) : 0n;
           if (
             a &&
             b &&
             a.dev >= 0n &&
             a.dev === b.dev &&
-            aIno !== 0n &&
-            aIno === BigInt.asUintN(64, b.ino)
+            BigInt.asUintN(64, a.ino) !== 0n &&
+            BigInt.asUintN(64, a.ino) === BigInt.asUintN(64, b.ino)
           ) {
             continue;
           }
         }
-        if (++nestedCount > maxNested) {
+        if (++nestedCount > maxNested)
           return failScan(NESTED_DOT_GIT_REJECTED_MESSAGE);
-        }
         const checked = await inspectNestedDotGitEntry(
           normRoot,
           current.dir,

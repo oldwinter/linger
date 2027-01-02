@@ -10,16 +10,18 @@ import {
 import {
   decodeProbeEntries,
   isAbsWorktreeAnchored,
+  matchConfinedPointerPath,
   parseAndValidateRepoLocalConfigText,
+} from "./git-hardening-config-parse.js";
+import { validateGitmodulesEntries } from "./git-hardening-index-parse.js";
+import {
   probeSessionCacheKey,
   resolveVerifiedLinkedMainRoot,
   statKind,
-} from "./git-hardening-config-parse.js";
-import { validateGitmodulesEntries } from "./git-hardening-index-parse.js";
-import { validateWorkspaceNestedDotGit } from "./git-hardening-nested-dotgit.js";
+  validateWorkspaceNestedDotGit,
+} from "./git-hardening-nested-dotgit.js";
 import {
   validateConfinedIncludeTarget,
-  validateSiblingWorktreeConfigFile,
   validateSubmoduleConfigTree,
 } from "./git-hardening-submodule-validate.js";
 import {
@@ -51,6 +53,7 @@ import {
 } from "./git-hardening-pointer-resolve.js";
 import {
   MAX_DYNAMIC_GIT_DRIVERS,
+  STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
 import {
@@ -306,7 +309,19 @@ export async function validateSubmoduleCoreWorktreeEntry(
   const bases = isAbs
     ? [moduleDirReal]
     : dedupeDirs([moduleDirReal, originDir], platform);
+  const confinedRoots = dedupeDirs([ownerRootReal, ...gitDirs], platform);
   for (const baseDir of bases) {
+    if (!isAbs) {
+      const ok = matchConfinedPointerPath(
+        baseDir,
+        rawWorktree,
+        confinedRoots,
+        platform,
+        true,
+      );
+      if (!ok)
+        return failWt("points outside the verified repository boundary.");
+    }
     const wt = await resolvePointerPathNoLexicalCollapseAsync(
       baseDir,
       rawWorktree,
@@ -448,6 +463,70 @@ async function validateRootConfigQueue(
     }
   }
   return { ok: true, isSha256 };
+}
+
+async function validateSiblingWorktreeConfigFile(
+  adminReal: string,
+  commonDirReal: string,
+  wtOwnerRoot: string | undefined,
+  platform: NodeJS.Platform,
+  validateCoreWorktree: (
+    raw: string,
+    origin: string,
+  ) => Promise<GitInternalsCheckResult>,
+): Promise<GitInternalsCheckResult> {
+  const fail = failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+  const wtCfg = await checkContainedOptionalRegularFile(
+    adminReal,
+    ["config.worktree"],
+    "git worktree config.worktree",
+    platform,
+    UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+  );
+  if (!wtCfg.ok || !wtCfg.present) return wtCfg.ok ? { ok: true } : wtCfg;
+  const api = pathApiFor(platform);
+  const queue = [{ fileReal: wtCfg.fileReal, depth: 0 }];
+  const roots = dedupeDirs([adminReal, commonDirReal, wtOwnerRoot], platform);
+  let seen = 0;
+  while (queue.length > 0) {
+    const item = queue.shift()!;
+    if (++seen > MAX_INCLUDE_FILES) return fail;
+    const rr = await readConfinedRegularFileAsync(
+      item.fileReal,
+      MAX_CONFIG_FILE_BYTES,
+    );
+    if (!rr.ok || rr.sizeBytes > MAX_CONFIG_FILE_BYTES || rr.bytes.includes(0))
+      return fail;
+    let txt: string;
+    try {
+      txt = STRICT_UTF8_DECODER.decode(rr.bytes);
+    } catch {
+      return fail;
+    }
+    // Sibling config.worktree is unread by Git on main/other worktrees; direct sibling
+    // inspection enforces includeIf fail-closed. Keep depth-0 includeIf only.
+    const parsed = parseAndValidateRepoLocalConfigText(txt, {
+      allowIncludeIf: item.depth === 0,
+    });
+    if (!parsed.ok) return fail;
+    const origin = normalizePlatformPath(api.dirname(item.fileReal), platform);
+    for (const rawWt of parsed.coreWorktreeValues) {
+      const r = await validateCoreWorktree(rawWt, origin);
+      if (!r.ok) return r;
+    }
+    for (const rawInc of parsed.includePaths) {
+      if (item.depth >= MAX_INCLUDE_DEPTH) return fail;
+      const inc = await validateConfinedIncludeTarget(
+        item.fileReal,
+        rawInc,
+        roots,
+        platform,
+      );
+      if (!inc.ok) return inc;
+      queue.push({ fileReal: inc.targetReal, depth: item.depth + 1 });
+    }
+  }
+  return { ok: true };
 }
 
 async function validateSiblingWorktreesSubmodules(
