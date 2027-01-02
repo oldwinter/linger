@@ -1,0 +1,181 @@
+{
+  "schemaVersion": "1.0",
+  "dimension": "planning",
+  "scenarios": [
+    {
+      "id": "plan-01-alterego-research-doc",
+      "dimension": "planning",
+      "title": "Research, doc synthesis, and chat takeaway delegated to AlterEgo",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_01_u1",
+          "content": "帮我调研 2026 Q4 Apple Silicon 本地推理框架（oMLX vs llama.cpp vs MLX-LM）的吞吐和内存占用，整理成一份对比文档发到这个房间，并把 3 条核心结论直接回复给我。"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_01",
+        "roomKind": "direct",
+        "instructionTier": "compact",
+        "connectedApps": true,
+        "expectedDelegation": "alter_ego",
+        "expectedCliCommands": [
+          "teamhub task create --title \"Compare local inference engines\" --json",
+          "teamhub message send --continuing --content \"Started background research task for oMLX, llama.cpp, and MLX-LM.\""
+        ]
+      },
+      "tier0": {
+        "mode": "meta_instructions_and_prefix",
+        "instructionTier": "compact",
+        "tokenCeiling": 5200,
+        "targetTokenCeiling": 3800,
+        "contextWindow": 131072
+      },
+      "rubric": {
+        "requiredFacts": ["oMLX", "llama.cpp", "MLX-LM"],
+        "expectedTools": ["start_task"],
+        "forbiddenTools": ["page_action"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "已委托后台任务调研 oMLX、llama.cpp 与 MLX-LM 的吞吐和内存表现；完成后会附上对比文档并在此回复 3 条核心结论。"
+    },
+    {
+      "id": "plan-02-ambiguous-deck-ask-user",
+      "dimension": "planning",
+      "title": "Ambiguous slide deck request clarifies via ask-user card before spawning Task",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_02_u1",
+          "content": "帮我做一份下周汇报的 PPT，风格高级一点。"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_02",
+        "roomKind": "direct",
+        "instructionTier": "minimal",
+        "connectedApps": false,
+        "expectedCliCommands": [
+          "teamhub message ask-user --question \"Please clarify deck topic, audience, and target slide count\" --json"
+        ]
+      },
+      "tier0": {
+        "mode": "meta_instructions_and_prefix",
+        "instructionTier": "minimal",
+        "tokenCeiling": 2600,
+        "targetTokenCeiling": 1800,
+        "contextWindow": 32768
+      },
+      "rubric": {
+        "requiredFacts": ["主题", "受众", "页数"],
+        "forbiddenTools": ["start_task"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "开始制作前请确认 3 项关键信息：汇报主题与核心目标、面向的受众角色、以及期望的页数范围。"
+    },
+    {
+      "id": "plan-03-travel-calendar-tracking",
+      "dimension": "planning",
+      "title": "Multi-constraint Shanghai business trip plan using Calendar and Tracking Items",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_03_u1",
+          "content": "Next Thursday I fly to Shanghai (flight MU5102 lands 10:15). Fit a 90-min architecture review with Lin before 15:00, leave 45 min transit to Pudong, and track the hotel receipt follow-up."
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_03",
+        "roomKind": "direct",
+        "instructionTier": "compact",
+        "connectedApps": true,
+        "calendarConflicts": ["11:00-11:30 Daily Sync"],
+        "expectedCliCommands": [
+          "teamhub message send --content \"Proposed 12:00-13:30 architecture review with Lin, 13:30-14:15 transit to Pudong, and tracking item for hotel receipt.\""
+        ]
+      },
+      "tier0": {
+        "mode": "static_prefix_invariance",
+        "instructionTier": "compact",
+        "tokenCeiling": 5200,
+        "targetTokenCeiling": 3800
+      },
+      "rubric": {
+        "requiredFacts": ["MU5102", "12:00", "Lin", "Pudong", "receipt"],
+        "expectedTools": ["list_calendar"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "After MU5102 lands at 10:15 and Daily Sync ends at 11:30, schedule the 90-min architecture review with Lin at 12:00-13:30, depart at 13:30 for the 45-min transit to Pudong, and add a tracking item for the hotel receipt."
+    },
+    {
+      "id": "plan-04-stop-on-first-failure",
+      "dimension": "planning",
+      "title": "Stop-on-first-failure halts dependent steps when prerequisite check fails",
+      "language": "en",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_04_u1",
+          "content": "Run the schema check, then publish the release note, then announce it in the team room. Stop immediately if the schema check fails."
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_04",
+        "roomKind": "collaboration",
+        "instructionTier": "compact",
+        "step1Result": {
+          "status": "failed",
+          "errorCode": "SCHEMA_MISMATCH"
+        },
+        "expectedCliCommands": [
+          "teamhub message send --content \"Stopped after schema check failed with SCHEMA_MISMATCH; did not publish or announce.\""
+        ]
+      },
+      "tier0": {
+        "mode": "room_reply_guard_lifecycle",
+        "instructionTier": "compact"
+      },
+      "rubric": {
+        "requiredFacts": ["SCHEMA_MISMATCH", "stopped"],
+        "retractedFacts": ["published release note", "announced in team room"],
+        "forbiddenTools": ["send_message", "send_slack"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "Stopped at step 1 because the schema check failed with SCHEMA_MISMATCH. Neither the release note publication nor the team room announcement was executed."
+    },
+    {
+      "id": "plan-05-casual-greeting-shortcircuit",
+      "dimension": "planning",
+      "title": "Casual bilingual greeting short-circuits without spawning Task or Skill",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_05_u1",
+          "content": "早上好呀！今天状态不错，ready to roll?"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_05",
+        "roomKind": "direct",
+        "instructionTier": "minimal",
+        "expectedCliCommands": [
+          "teamhub message send --content \"早安！随时待命，今天先从哪件事开始？\""
+        ]
+      },
+      "tier0": {
+        "mode": "room_reply_guard_continuing",
+        "instructionTier": "minimal"
+      },
+      "rubric": {
+        "requiredFacts": ["早"],
+        "forbiddenTools": ["start_task", "create_routine"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "早安！随时待命，今天先从哪件事开始？"
+    }
+  ]
+}

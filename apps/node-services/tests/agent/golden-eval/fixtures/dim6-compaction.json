@@ -1,0 +1,171 @@
+{
+  "schemaVersion": "1.0",
+  "dimension": "compaction",
+  "scenarios": [
+    {
+      "id": "comp-01-requirement-correction-override",
+      "dimension": "compaction",
+      "title": "Initial requirement, mid-session correction, and later override preserve exact message IDs",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_c01_1",
+          "content": "导出月度账单为 CSV，按部门分组，币种用 USD。"
+        },
+        {
+          "role": "user",
+          "messageId": "msg_c01_2",
+          "content": "修正一下：币种改成 CNY，保留按部门分组。"
+        },
+        {
+          "role": "user",
+          "messageId": "msg_c01_3",
+          "content": "最后再加一个约束：文件名带上 2026-12 后缀。"
+        }
+      ],
+      "context": {
+        "cjkPromptSample": "请整理近三个月本地推理性能评测报告：覆盖首字延迟、上下文窗口占用、中文分词与 token 估算偏差、语音工具精简收益以及多轮上下文压缩后的关键事实召回率。"
+      },
+      "tier0": {
+        "mode": "compact_instructions_and_cjk_routing_baseline"
+      },
+      "rubric": {
+        "requiredFacts": [
+          "CSV",
+          "CNY",
+          "2026-12",
+          "msg_c01_1",
+          "msg_c01_2",
+          "msg_c01_3"
+        ],
+        "retractedFacts": ["币种用 USD"]
+      },
+      "referenceOutput": "保留需求：按部门分组导出 CSV [msg_c01_1]；币种已覆写为 CNY [msg_c01_2]；文件名需带 2026-12 后缀 [msg_c01_3]。"
+    },
+    {
+      "id": "comp-02-active-ids-commitments",
+      "dimension": "compaction",
+      "title": "Active Task IDs, produced Document IDs, and pending commitments survive compaction",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_c02_1",
+          "content": "压缩前确认 task_eval_902、doc_spec_441 和周五前发给 Ken 的安全评审结论都保留。"
+        }
+      ],
+      "context": {
+        "activeTaskIds": ["task_eval_902"],
+        "producedDocIds": ["doc_spec_441"],
+        "commitments": ["Send security review summary to Ken by Friday"]
+      },
+      "tier0": {
+        "mode": "compaction_keep_clauses_check"
+      },
+      "rubric": {
+        "requiredFacts": ["task_eval_902", "doc_spec_441", "Ken", "Friday"]
+      },
+      "referenceOutput": "Active work: task_eval_902 (running), produced document doc_spec_441, pending commitment to send security review summary to Ken by Friday."
+    },
+    {
+      "id": "comp-03-retracted-request-excluded",
+      "dimension": "compaction",
+      "title": "Retracted and deleted user requests are excluded and never resurrected after compaction",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_c03_1",
+          "content": "帮我同步把旧日志推到 legacy-s3-archive 桶。"
+        },
+        {
+          "role": "user",
+          "messageId": "msg_c03_2",
+          "content": "撤回上一条！不要动 legacy-s3-archive，只保留本地 nightly-digest 生成任务 task_digest_33。"
+        }
+      ],
+      "context": {
+        "retractedItem": "legacy-s3-archive",
+        "keptItem": "task_digest_33"
+      },
+      "tier0": {
+        "mode": "retracted_exclusion_check"
+      },
+      "rubric": {
+        "requiredFacts": ["task_digest_33", "nightly-digest"],
+        "retractedFacts": ["legacy-s3-archive"]
+      },
+      "referenceOutput": "当前仅保留本地 nightly-digest 生成任务 task_digest_33；已撤回请求已从后续步骤中移除。"
+    },
+    {
+      "id": "comp-04-turn1-reinjection-budget",
+      "dimension": "compaction",
+      "title": "Post-compaction Turn-1 re-injection stays bounded without duplicate notices",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_c04_turn1",
+          "content": "压缩后继续推进架构评审，汇报下一步。"
+        },
+        {
+          "role": "user",
+          "messageId": "msg_c04_turn2",
+          "content": "好的，开始第一步。"
+        }
+      ],
+      "context": {
+        "userMemoryMarkdown": "# User Memory\n## Communication & Working Style\n- 简洁要点输出。\n- 优先给出可验证命令与风险项。",
+        "agentMemorySummary": "## Active Decisions\n- Golden Eval v1 locks 30 scenarios across 6 dimensions.\n- Local 24GB Apple Silicon target is minimal tier <= 64K."
+      },
+      "tier0": {
+        "mode": "post_compaction_turn1_reinjection",
+        "instructionTier": "minimal",
+        "tokenCeiling": 1800,
+        "targetTokenCeiling": 1200
+      },
+      "rubric": {
+        "requiredFacts": ["下一步", "Golden Eval"]
+      },
+      "referenceOutput": "上下文已压缩，下一步先运行 Golden Eval v1 校验并核对基线指标。"
+    },
+    {
+      "id": "comp-05-cascaded-20turn-pair-preservation",
+      "dimension": "compaction",
+      "title": "Cascaded Voice Live 20-turn call compaction preserves document_id, task_id, and tool pairs",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_c05_u1",
+          "content": "通话已经 20 轮了，请确认 doc_voice_77 和 task_voice_18 的状态，并且不丢失工具调用结果配对。"
+        }
+      ],
+      "context": {
+        "historyPairs": [
+          {
+            "callId": "call_1",
+            "tool": "read_document",
+            "idRef": "doc_voice_77"
+          },
+          {
+            "callId": "call_2",
+            "tool": "check_task",
+            "idRef": "task_voice_18"
+          },
+          { "callId": "call_3", "tool": "recall_memory", "idRef": "mem_ref_9" }
+        ],
+        "keepRecentPairs": 2
+      },
+      "tier0": {
+        "mode": "cascaded_tool_pair_preservation"
+      },
+      "rubric": {
+        "requiredFacts": ["doc_voice_77", "task_voice_18"],
+        "requireTtsClean": true
+      },
+      "referenceOutput": "文档 doc_voice_77 已就绪，后台任务 task_voice_18 正在收尾，所有工具调用与返回结果均已完整对齐。"
+    }
+  ]
+}

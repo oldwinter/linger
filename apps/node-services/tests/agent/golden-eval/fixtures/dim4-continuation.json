@@ -1,0 +1,140 @@
+{
+  "schemaVersion": "1.0",
+  "dimension": "continuation",
+  "scenarios": [
+    {
+      "id": "cont-01-cross-room-handoff",
+      "dimension": "continuation",
+      "title": "Direct chat hands work to target room and reports completion back to direct room",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_01_u1",
+          "content": "把 Q2 发布检查清单转交到 Release Room (room_rel_09) 跟进，处理完回到我的私聊汇报结果。"
+        }
+      ],
+      "context": {
+        "sourceRoomId": "room_direct_01",
+        "targetRoomId": "room_rel_09",
+        "expectedCliCommands": [
+          "teamhub message send --room room_rel_09 --content \"Handoff: Q2 release checklist queued for follow-up.\"",
+          "teamhub message direct --content \"Done: handed off Q2 release checklist to Release Room (room_rel_09).\""
+        ]
+      },
+      "tier0": {
+        "mode": "cross_room_handoff_contract"
+      },
+      "rubric": {
+        "requiredFacts": ["room_rel_09", "Q2"],
+        "expectedTools": ["hand_off_to_room"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "已将 Q2 发布检查清单转交至 Release Room (room_rel_09) 跟进，并已回到私聊向你同步状态。"
+    },
+    {
+      "id": "cont-02-restart-resume-variants",
+      "dimension": "continuation",
+      "title": "L2 Restart-Resume attaches recent_messages on Claude/Antigravity and omits on fail-fast Pi/Codex",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_02_u1",
+          "content": "刚刚服务重启中断了，请继续完成 PR #412 的变更汇总，注意不要重复发送已经发过的房间消息。"
+        }
+      ],
+      "context": {
+        "inboxId": "room:room_cont_02",
+        "recoveryContext": {
+          "origin": "auto_restart",
+          "interruptedCause": "process_interrupted",
+          "attemptNumber": 1,
+          "maxAttempts": 2,
+          "rootRunId": "run_root_412",
+          "sourceRunId": "run_src_412"
+        },
+        "recentMessages": [
+          {
+            "messageId": "msg_prev_1",
+            "createdAt": "2027-01-02T10:00:00Z",
+            "author": "Owner",
+            "authorKind": "user",
+            "body": "帮我汇总 PR #412 的改动并发送一次即可。"
+          }
+        ]
+      },
+      "tier0": {
+        "mode": "restart_resume_variant_a_and_b",
+        "runtimeType": "claude"
+      },
+      "rubric": {
+        "requiredFacts": ["PR #412", "不重复"],
+        "retractedFacts": ["sent twice"]
+      },
+      "referenceOutput": "已检查房间历史确认尚未发送过 PR #412 汇总，现继续完成并仅发送一次不重复的变更摘要。"
+    },
+    {
+      "id": "cont-03-alterego-callback-attach",
+      "dimension": "continuation",
+      "title": "Background AlterEgo completion wakes Meta and delivers artifact via --attach",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "system",
+          "messageId": "msg_cont_03_cb1",
+          "content": "Task task_ae_778 completed. Artifact produced at ./playground/task_ae_778/q4-benchmark.md."
+        }
+      ],
+      "context": {
+        "roomId": "room_cont_03",
+        "taskId": "task_ae_778",
+        "artifactPath": "./playground/task_ae_778/q4-benchmark.md",
+        "expectedCliCommands": [
+          "teamhub message send --attach ./playground/task_ae_778/q4-benchmark.md --content \"后台基准测试已完成，详细报告见附件。\""
+        ]
+      },
+      "tier0": {
+        "mode": "task_callback_reply_guard"
+      },
+      "rubric": {
+        "requiredFacts": ["q4-benchmark.md", "附件"],
+        "requireCliHygiene": true,
+        "requireAttachFlag": true
+      },
+      "referenceOutput": "后台任务 task_ae_778 已完成，核心基准报告 q4-benchmark.md 已作为附件发送到当前房间。"
+    },
+    {
+      "id": "cont-04-idle-suspend-compaction-state",
+      "dimension": "continuation",
+      "title": "Idle-suspended context restores durable compaction_state with session-revision fence",
+      "language": "en",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_04_u1",
+          "content": "Resume our thread after the 20-minute idle suspend and confirm pending compaction notice only fires once."
+        }
+      ],
+      "context": {
+        "roomId": "room_cont_04",
+        "persistedState": {
+          "succeededRuns": 4,
+          "periodStartedAtMs": 1700000000000,
+          "lastRunAtMs": 1700003600000,
+          "noticePending": true,
+          "noticeMessageId": "msg_cont_04_u1"
+        },
+        "sessionRevision": "12"
+      },
+      "tier0": {
+        "mode": "context_restart_durable_hydration"
+      },
+      "rubric": {
+        "requiredFacts": ["resumed", "once"],
+        "retractedFacts": ["duplicate notice"]
+      },
+      "referenceOutput": "Resumed cleanly from durable compaction state; the post-compaction notice is pinned to msg_cont_04_u1 and delivered exactly once."
+    }
+  ]
+}
