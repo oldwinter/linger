@@ -2,6 +2,14 @@ import { isRecord } from "@linger/service-kit";
 
 import { translate } from "@/i18n/language";
 
+import {
+  confirmSystemModelRoutePresetWithNormalizer,
+  isRouteObject,
+  optionalTrimmedString,
+  VALID_LOCAL_RUNTIME_TYPES,
+  VALID_REASONING_EFFORTS,
+  validRouteTarget,
+} from "./system-model-route-preset-confirm";
 import { teamHubData, type TeamHubApi } from "./teamhub-api";
 import { TeamHubError } from "./teamhub-error";
 import { teamHubErrorMessages } from "./teamhub-error.messages";
@@ -38,26 +46,6 @@ export interface TeamHubAgentClient {
   ): Promise<TeamHubApplySystemModelRoutePresetResponse>;
 }
 
-const VALID_LOCAL_RUNTIME_TYPES = new Set<string>([
-  "codex",
-  "claude",
-  "pi",
-  "antigravity",
-  "gemini",
-  "cursor",
-  "opencode",
-  "hermes",
-  "dsh",
-  "acp",
-]);
-
-const VALID_REASONING_EFFORTS = new Set<string>([
-  "none",
-  "low",
-  "medium",
-  "high",
-]);
-
 export function normalizeComputerTargets<
   T extends Pick<
     TeamHubLocalComputer,
@@ -84,12 +72,6 @@ export function normalizeComputerTargets<
 
 function optionalString<T extends string>(value: T | undefined) {
   return typeof value === "string" ? value : undefined;
-}
-
-function optionalTrimmedString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function normalizeTemperatureField(value: unknown): number | null | undefined {
@@ -302,29 +284,6 @@ function normalizeAnotherMeSummary(
   };
 }
 
-function isRouteObject(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value) || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === null || Object.getPrototypeOf(prototype) === null;
-}
-
-function validRouteTarget(target: TeamHubSystemModelRouteOverride): boolean {
-  if (!isRouteObject(target)) return false;
-  const { runtime_temperature: temperature, runtime_reasoning_effort: effort } =
-    target;
-  return (
-    Object.hasOwn(target, "computer_id") &&
-    Boolean(optionalTrimmedString(target.computer_id)) &&
-    Object.hasOwn(target, "local_runtime_type") &&
-    VALID_LOCAL_RUNTIME_TYPES.has(target.local_runtime_type) &&
-    (target.runtime_model === undefined ||
-      typeof target.runtime_model === "string") &&
-    (effort === undefined || VALID_REASONING_EFFORTS.has(effort)) &&
-    (temperature == null ||
-      (Number.isFinite(temperature) && temperature >= 0 && temperature <= 2))
-  );
-}
-
 function confirmsRouteTarget(
   { configured, effective, mode }: TeamHubSystemModelRouteItem,
   input: TeamHubUpdateSystemModelRouteRequest,
@@ -438,80 +397,6 @@ export function normalizeSystemModelRouteList(
   };
 }
 
-function validPresetRouteItem(item: unknown): boolean {
-  if (!isRouteObject(item)) return false;
-  const route = item as unknown as TeamHubSystemModelRouteItem;
-  if (
-    !Object.hasOwn(route, "workload_kind") ||
-    !optionalTrimmedString(route.workload_kind) ||
-    !Object.hasOwn(route, "mode") ||
-    (route.mode !== "custom" && route.mode !== "follow_another_me") ||
-    (route.updated_at !== undefined && typeof route.updated_at !== "string")
-  ) {
-    return false;
-  }
-  if (route.mode === "custom") {
-    if (!route.configured || !validRouteTarget(route.configured)) {
-      return false;
-    }
-  } else if (route.configured !== undefined) {
-    return false;
-  }
-  if (
-    route.effective !== undefined &&
-    (!validRouteTarget(route.effective) ||
-      !Object.hasOwn(route.effective, "source") ||
-      (route.effective.source !== "another_me" &&
-        route.effective.source !== "custom" &&
-        route.effective.source !== "another_me_fallback") ||
-      (route.mode === "follow_another_me" &&
-        route.effective.source !== "another_me") ||
-      (route.mode === "custom" && route.effective.source === "another_me") ||
-      (route.effective.computer_name !== undefined &&
-        typeof route.effective.computer_name !== "string") ||
-      (route.effective.fallback_reason !== undefined &&
-        route.effective.fallback_reason !== "computer_missing" &&
-        route.effective.fallback_reason !== "computer_removed"))
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function confirmsPresetWorkloads(
-  response: TeamHubApplySystemModelRoutePresetResponse,
-  input: TeamHubApplySystemModelRoutePresetRequest,
-): boolean {
-  const expectedMode: TeamHubSystemModelRouteItem["mode"] =
-    input.preset === "follow_another_me" ? "follow_another_me" : "custom";
-  const requestedWorkloads =
-    Array.isArray(input.workloads) && input.workloads.length > 0
-      ? new Set(
-          input.workloads
-            .map((kind) => optionalTrimmedString(kind))
-            .filter((kind): kind is string => kind !== undefined),
-        )
-      : undefined;
-  const routeByKind = new Map<string, TeamHubSystemModelRouteItem>();
-  for (const item of response.routes.items) {
-    const kind = optionalTrimmedString(item.workload_kind);
-    if (!kind || routeByKind.has(kind)) return false;
-    routeByKind.set(kind, item);
-  }
-  for (const rawKind of response.updated_workloads) {
-    const kind = optionalTrimmedString(rawKind);
-    if (!kind) return false;
-    if (requestedWorkloads && !requestedWorkloads.has(kind)) {
-      return false;
-    }
-    const item = routeByKind.get(kind);
-    if (!item || item.mode !== expectedMode) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Validate before the tolerant normalizer can fabricate missing fields on a
 // malformed 200 OK body (such as `{}` or `null`). Guaranteed idempotent:
 // confirming an already-confirmed response succeeds with identical output.
@@ -519,31 +404,11 @@ export function confirmSystemModelRoutePreset(
   response: TeamHubApplySystemModelRoutePresetResponse,
   input: TeamHubApplySystemModelRoutePresetRequest,
 ): TeamHubApplySystemModelRoutePresetResponse {
-  if (
-    !isRouteObject(response) ||
-    !Object.hasOwn(response, "preset") ||
-    response.preset !== input.preset ||
-    !Object.hasOwn(response, "updated_workloads") ||
-    !Array.isArray(response.updated_workloads) ||
-    !response.updated_workloads.every((kind) =>
-      Boolean(optionalTrimmedString(kind)),
-    ) ||
-    !Object.hasOwn(response, "routes") ||
-    !isRouteObject(response.routes) ||
-    !Object.hasOwn(response.routes, "items") ||
-    !Array.isArray(response.routes.items) ||
-    !response.routes.items.every(validPresetRouteItem) ||
-    (response.routes.another_me !== undefined &&
-      !isRouteObject(response.routes.another_me)) ||
-    !confirmsPresetWorkloads(response, input)
-  ) {
-    throw new TeamHubError({
-      code: "INVALID_SYSTEM_MODEL_ROUTE_RESPONSE",
-      message: translate(teamHubErrorMessages.internal),
-      status: 502,
-    });
-  }
-  return normalizeSystemModelRoutePresetResponse(response);
+  return confirmSystemModelRoutePresetWithNormalizer(
+    response,
+    input,
+    normalizeSystemModelRouteList,
+  );
 }
 
 export function normalizeSystemModelRoutePresetResponse(

@@ -3,7 +3,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { formatSafeUiError } from "@/lib/safe-error-detail";
+import { formatSafeUiError, stripAnsiEscapes } from "@/lib/safe-error-detail";
 
 import { engineBadgeCopy } from "./local-model-engine";
 import { localModelsMessages as m } from "./local-models.messages";
@@ -56,14 +56,14 @@ const actionRefusals: Record<
 export function actionErrorCopy(
   code: string | undefined,
   t: Translate,
-  detail?: string,
+  detail?: unknown,
 ) {
   if (code === "LOCAL_COMPUTER_NOT_FOUND") {
     return t(m.refusalComputerNotFound);
   }
-  const trimmedDetail = detail?.trim();
-  if (code === "LOCAL_MODEL_INVALID_STATE" && trimmedDetail) {
-    return trimmedDetail;
+  if (code === "LOCAL_MODEL_INVALID_STATE") {
+    const safeDetail = sanitizeLocalModelDetail(detail);
+    if (safeDetail) return safeDetail;
   }
   return t(
     code && Object.hasOwn(actionRefusals, code)
@@ -138,14 +138,18 @@ export function modelErrorCopy(
   error: Schemas["LocalModelError"],
   t: Translate,
 ) {
+  if (!error || typeof error !== "object") {
+    return t(m.errorUnknownError);
+  }
   if (error.cause && Object.hasOwn(modelErrorCauses, error.cause)) {
     const cause = modelErrorCauses[error.cause];
-    return error.path
+    return typeof error.path === "string" && error.path
       ? t(cause.withPath, { path: error.path })
       : t(cause.withoutPath);
   }
-  if (error.code === "INVALID_STATE" && error.detail?.trim()) {
-    return error.detail.trim();
+  if (error.code === "INVALID_STATE") {
+    const safeDetail = sanitizeLocalModelDetail(error.detail);
+    if (safeDetail) return safeDetail;
   }
   if (isMemoryLoadErrorCode(error.code)) {
     const shortfallCopy = formatLoadShortfallCopy(
@@ -614,21 +618,22 @@ export interface ModelSourceFailure {
   code?: string;
   details?: readonly { field: string; reason: string }[];
   message?: string;
+  serverMessage?: string;
 }
 
-const BYOK_SYSCALL_TAIL_RE =
-  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
+function sanitizeLocalModelDetail(rawDetail: unknown): string {
+  if (typeof rawDetail !== "string") return "";
+  return formatSafeUiError({ message: rawDetail }, "");
+}
 
 function sanitizeByokGatewayDetail(rawDetail: string): string {
-  const trimmed = rawDetail.trim();
-  if (!trimmed) return "";
   // TeamHub's scrubComputerMessage explicitly preserves the benign system
   // binary token '/bin/ps' in Bifrost identity errors; validate every other
-  // token strictly through formatSafeUiError and BYOK_SYSCALL_TAIL_RE so
-  // sockets, host paths, pipes, errno tails, and stack frames are rejected.
-  const candidate = trimmed.replaceAll("'/bin/ps'", "'ps'");
-  if (BYOK_SYSCALL_TAIL_RE.test(candidate)) return "";
-  return formatSafeUiError({ message: candidate }, "") ? trimmed : "";
+  // token strictly through formatSafeUiError so sockets, host paths, pipes,
+  // errno tails, ANSI/U+FFFD escapes, and stack frames are rejected.
+  const candidate = rawDetail.replaceAll("'/bin/ps'", "'ps'");
+  if (!formatSafeUiError({ message: candidate }, "")) return "";
+  return stripAnsiEscapes(rawDetail).trim();
 }
 
 /**
@@ -658,11 +663,13 @@ export function modelSourceFailureCopy(
   if (error?.code === "MODEL_SOURCE_UNCONFIRMED") {
     return modelSourceErrorCopy(error.code, t);
   }
-  return byokFailureCopy(
-    error?.code,
-    typeof error?.message === "string" ? error.message : "",
-    t,
-  );
+  const rawMessage =
+    typeof error?.serverMessage === "string"
+      ? error.serverMessage
+      : typeof error?.message === "string"
+        ? error.message
+        : "";
+  return byokFailureCopy(error?.code, rawMessage, t);
 }
 
 /** Why a request to a BYOK endpoint (a test or a model listing) failed. */
@@ -674,9 +681,11 @@ export function byokFailureCopy(
   if (code === "MODEL_SOURCE_UNCONFIRMED") {
     return t(m.sourceByokProbeUnconfirmed);
   }
-  return code && byokEndpointRefusals.has(code) && message
-    ? message
-    : modelSourceErrorCopy(code, t);
+  if (code && byokEndpointRefusals.has(code) && typeof message === "string") {
+    const safeMessage = sanitizeByokGatewayDetail(message);
+    if (safeMessage) return safeMessage;
+  }
+  return modelSourceErrorCopy(code, t);
 }
 
 /** Why reading a Computer's model source failed. */

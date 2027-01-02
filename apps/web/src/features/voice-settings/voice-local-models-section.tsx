@@ -110,6 +110,7 @@ interface LocalSpeechActionVariables {
   deleteSeq?: number;
   request: TeamHubLocalSpeechActionRequest;
   requestTenantId?: string;
+  retryLoadSeq?: number;
 }
 
 interface LocalSpeechActionContext {
@@ -162,8 +163,7 @@ export function VoiceLocalModelsSection({
     if (deleteTarget !== null) setDeleteTarget(null);
   }
   const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
-  const cancelLock = useScopedActionLock(tenantId, computerId);
-  const useLock = useScopedActionLock(tenantId, computerId);
+  const actionLock = useScopedActionLock(tenantId, computerId);
   const [refreshingByComputer, setRefreshingByComputer] = useState<
     Record<string, number>
   >({});
@@ -399,11 +399,13 @@ export function VoiceLocalModelsSection({
         deleteSeq,
         request,
         requestTenantId,
+        retryLoadSeq,
       },
       context,
     ) => {
       deleteLock.releaseDelete(deleteSeq);
-      cancelLock.release(cancelSeq, request.model_id ?? "");
+      actionLock.release(cancelSeq, `cancel:${request.model_id ?? ""}`);
+      actionLock.release(retryLoadSeq, `load:${request.model_id ?? ""}`);
       const actionTenantId = requestTenantId ?? tenantId;
       if (request.model_id) {
         actionState.clearPending(
@@ -464,7 +466,7 @@ export function VoiceLocalModelsSection({
       { computerId: targetComputerId, model, requestTenantId, useSeq },
       context,
     ) => {
-      useLock.release(useSeq);
+      actionLock.release(useSeq, "use");
       const actionTenantId = requestTenantId ?? tenantId;
       actionState.clearPending(targetComputerId, model.id, context?.seq);
       void queryClient.invalidateQueries({
@@ -478,46 +480,51 @@ export function VoiceLocalModelsSection({
     },
   });
 
-  const refreshMutation = useMutation<unknown, Error, string>({
-    mutationFn: async (targetComputerId) => {
-      if (!targetComputerId) throw new Error("No computer selected");
-      return refreshLocalComputerSpeech(client, tenantId, targetComputerId);
-    },
-    onError: (error, targetComputerId) => {
-      const code = error instanceof TeamHubError ? error.code : undefined;
-      setComputerRefreshError(targetComputerId, speechActionErrorCopy(code, t));
-    },
-    onMutate: (targetComputerId) => {
-      clearComputerRefreshError(targetComputerId);
-      setRefreshingByComputer((cur) =>
-        incrementScopedCounter(cur, targetComputerId),
+  const refreshMutation = useMutation<
+    unknown,
+    Error,
+    { computerId: string; refreshSeq?: number; requestTenantId?: string }
+  >({
+    mutationFn: async ({ computerId: id, requestTenantId }) => {
+      if (!id) throw new Error("No computer selected");
+      return refreshLocalComputerSpeech(
+        client,
+        requestTenantId ?? tenantId,
+        id,
       );
     },
-    onSuccess: (_data, targetComputerId) => {
-      clearComputerRefreshError(targetComputerId);
+    onError: (error, { computerId: id }) => {
+      const code = error instanceof TeamHubError ? error.code : undefined;
+      setComputerRefreshError(id, speechActionErrorCopy(code, t));
     },
-    onSettled: (_data, _error, targetComputerId) => {
-      if (targetComputerId) {
-        setRefreshingByComputer((cur) =>
-          decrementScopedCounter(cur, targetComputerId),
-        );
-        void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, targetComputerId),
-        });
-      }
+    onMutate: ({ computerId: id }) => {
+      clearComputerRefreshError(id);
+      setRefreshingByComputer((cur) => incrementScopedCounter(cur, id));
+    },
+    onSuccess: (_data, { computerId: id }) => clearComputerRefreshError(id),
+    onSettled: (
+      _data,
+      _error,
+      { computerId: id, refreshSeq, requestTenantId },
+    ) => {
+      actionLock.release(refreshSeq, "refresh");
+      if (!id) return;
+      setRefreshingByComputer((cur) => decrementScopedCounter(cur, id));
+      void queryClient.invalidateQueries({
+        queryKey: localSpeechQueryKey(requestTenantId ?? tenantId, id),
+      });
     },
   });
   const isRefreshing = Boolean(
     computerId && (refreshingByComputer[computerId] ?? 0) > 0,
   );
 
-  function startDownload(
-    targetComputerId: string,
-    model: TeamHubLocalSpeechModel,
-  ) {
-    if (!actionState.tryStartDownload(targetComputerId, model.id)) return;
+  function handleDownload(model: TeamHubLocalSpeechModel) {
+    if (!computerId || !actionState.tryStartDownload(computerId, model.id)) {
+      return;
+    }
     actionMutation.mutate({
-      computerId: targetComputerId,
+      computerId,
       request: {
         action: "download",
         include_gpu_engine: settings.use_gpu && model.gpu_supported,
@@ -526,51 +533,50 @@ export function VoiceLocalModelsSection({
     });
   }
 
-  function handleDownload(model: TeamHubLocalSpeechModel) {
+  function runLockedModelAction(
+    action: "cancel" | "load",
+    model: TeamHubLocalSpeechModel,
+  ) {
     if (!computerId) return;
-    startDownload(computerId, model);
+    actionLock.tryRun(tenantId, computerId, `${action}:${model.id}`, (tok) =>
+      actionMutation.mutate({
+        computerId: tok.computerId,
+        request: { action, model_id: model.id },
+        requestTenantId: tok.tenantId,
+        ...(action === "cancel"
+          ? { cancelSeq: tok.seq }
+          : { retryLoadSeq: tok.seq }),
+      }),
+    );
   }
 
-  function handleCancel(model: TeamHubLocalSpeechModel) {
-    if (!computerId) return;
-    const token = cancelLock.tryAcquire(tenantId, computerId, model.id);
-    if (!token) return;
-    try {
-      actionMutation.mutate({
-        cancelSeq: token.seq,
-        computerId: token.computerId,
-        request: { action: "cancel", model_id: model.id },
-        requestTenantId: token.tenantId,
-      });
-    } catch (error) {
-      cancelLock.release(token.seq, model.id);
-      throw error;
-    }
-  }
+  const handleCancel = (model: TeamHubLocalSpeechModel) =>
+    runLockedModelAction("cancel", model);
+
+  const handleRetryLoad = (model: TeamHubLocalSpeechModel) =>
+    runLockedModelAction("load", model);
 
   function handleUse(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    const token = useLock.tryAcquire(tenantId, computerId);
-    if (!token) return;
-    try {
+    actionLock.tryRun(tenantId, computerId, "use", (tok) =>
       useModelMutation.mutate({
-        computerId: token.computerId,
+        computerId: tok.computerId,
         model,
-        requestTenantId: token.tenantId,
-        useSeq: token.seq,
-      });
-    } catch (error) {
-      useLock.release(token.seq);
-      throw error;
-    }
+        requestTenantId: tok.tenantId,
+        useSeq: tok.seq,
+      }),
+    );
   }
 
-  function handleRetryLoad(model: TeamHubLocalSpeechModel) {
+  function handleRefresh() {
     if (!computerId) return;
-    actionMutation.mutate({
-      computerId,
-      request: { action: "load", model_id: model.id },
-    });
+    actionLock.tryRun(tenantId, computerId, "refresh", (tok) =>
+      refreshMutation.mutate({
+        computerId: tok.computerId,
+        refreshSeq: tok.seq,
+        requestTenantId: tok.tenantId,
+      }),
+    );
   }
 
   function handleConfirmDelete() {
@@ -751,7 +757,7 @@ export function VoiceLocalModelsSection({
             canAct ? (
               <Button
                 loading={isRefreshing}
-                onClick={() => refreshMutation.mutate(computerId)}
+                onClick={handleRefresh}
                 size="compact"
               >
                 {isRefreshing ? null : <Icon icon={RefreshIcon} size={14} />}

@@ -226,4 +226,54 @@ describe("formatSafeUiError", () => {
       ),
     ).toBe("This email was already sent.");
   });
+
+  it("strips ANSI CSI/OSC sequences before matching and rejects userless/single-token URL credentials and Python tracebacks", () => {
+    const bypassSamples = [
+      "\u001b[31m/Users/qa_host/Library/Application Support/LingerX/tts-sidecar\u001b[0m",
+      "\u001b[31m/tmp/linger-daemon/ipc\u001b[0m",
+      "\u001b]8;;file:///etc/passwd\u0007/Users/qa_host/.lingerx/secret.key\u001b]8;;\u001b\\",
+      "https://:sk_live_qa_synthetic_999@api.example.invalid/v1",
+      "postgres://:qa_synthetic_pass@db.example.invalid:5432/prod",
+      "https://tok_secret@host.example.invalid/path",
+      'Traceback (most recent call last): File "loader.py", line 42, in load',
+      'File "loader.py", line 42, in load',
+    ];
+    for (const sample of bypassSamples) {
+      expect(hasUnsafeErrorDetail(sample), sample).toBe(true);
+      expect(formatSafeUiError({ message: sample }, fallback), sample).toBe(
+        fallback,
+      );
+    }
+
+    // Benign text wrapped in ANSI must have ANSI escapes stripped before return.
+    expect(
+      formatSafeUiError(
+        { message: "\u001b[31mRate limit reached.\u001b[0m" },
+        fallback,
+      ),
+    ).toBe("Rate limit reached.");
+  });
+
+  it("rejects U+FFFD-corrupted C1 CSI sequences, valid C1 U+009B, syscall tails, and at <anonymous> without line:col", () => {
+    const r2BypassSamples = [
+      "\ufffd31m/Users/qa_host/secret\ufffdm",
+      "\ufffd31m/etc/passwd",
+      "\u009b31m/Users/qa_host/secret\u009bm",
+      "err\ufffd31m/Users/qa_host/secret\ufffdm",
+      "listen: connection refused",
+      "stat: no such file or directory",
+      "unlink: permission denied",
+      "mkdir: file exists",
+      "rename: not a directory",
+      "at <anonymous> (eval)",
+      "at <anonymous> ()",
+      "at async <anonymous> (vm)",
+    ];
+    for (const sample of r2BypassSamples) {
+      expect(hasUnsafeErrorDetail(sample), sample).toBe(true);
+      expect(formatSafeUiError({ message: sample }, fallback), sample).toBe(
+        fallback,
+      );
+    }
+  });
 });

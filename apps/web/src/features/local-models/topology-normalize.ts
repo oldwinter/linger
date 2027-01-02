@@ -1,5 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { formatSafeUiError } from "@/lib/safe-error-detail";
+
 type Schemas = components["schemas"];
 type LocalAiCompanionDecisionHealth = Schemas["LocalAiCompanionDecisionHealth"];
 type LocalAiCompanionHealthSummary = Schemas["LocalAiCompanionHealthSummary"];
@@ -293,6 +295,60 @@ export function normalizeLocalModelsViewPools<
     ...view,
     pools: normalizedPools,
   };
+}
+
+function normalizeLocalModelErrorDetail(rawError: unknown): unknown {
+  if (!isPlainObject(rawError) || !("detail" in rawError)) return rawError;
+  const rawDetail = rawError.detail;
+  if (rawDetail === undefined) return rawError;
+  const safeDetail =
+    typeof rawDetail === "string"
+      ? formatSafeUiError({ message: rawDetail }, "") || undefined
+      : undefined;
+  if (safeDetail === rawDetail) return rawError;
+  const copy: Record<string, unknown> = { ...rawError };
+  if (safeDetail !== undefined) copy.detail = safeDetail;
+  else delete copy.detail;
+  return copy;
+}
+
+export function normalizeLocalModelsView<
+  TView extends {
+    readonly models?: readonly unknown[];
+    readonly pools?: readonly unknown[];
+  },
+>(view: TView): TView {
+  const pooled = normalizeLocalModelsViewPools(view);
+  if (!isPlainObject(pooled) || !Array.isArray(pooled.models)) return pooled;
+  let changed = false;
+  const normalizedModels = pooled.models.map((entry) => {
+    if (!isPlainObject(entry) || !isPlainObject(entry.model)) return entry;
+    const model = entry.model;
+    const nextError = normalizeLocalModelErrorDetail(model.error);
+    const engineUpdate = isPlainObject(model.engine_update)
+      ? model.engine_update
+      : undefined;
+    const nextEngineError = engineUpdate
+      ? normalizeLocalModelErrorDetail(engineUpdate.error)
+      : undefined;
+    const errorChanged = nextError !== model.error;
+    const engineErrorChanged =
+      engineUpdate !== undefined && nextEngineError !== engineUpdate.error;
+    if (!errorChanged && !engineErrorChanged) return entry;
+    changed = true;
+    return {
+      ...entry,
+      model: {
+        ...model,
+        ...(errorChanged ? { error: nextError } : {}),
+        ...(engineErrorChanged && engineUpdate
+          ? { engine_update: { ...engineUpdate, error: nextEngineError } }
+          : {}),
+      },
+    };
+  });
+  if (!changed) return pooled;
+  return { ...pooled, models: normalizedModels };
 }
 
 export function extractSafeMeshPeers(

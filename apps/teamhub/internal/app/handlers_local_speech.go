@@ -151,7 +151,15 @@ func localSpeechView(record agentruntimestate.LocalSpeechRecord, viewerID string
 	}
 	if rt := snapshot.Runtime; rt == nil ||
 		!voice.RetiredRuntime(rt.ActiveModel, rt.State == httpapi.LocalSpeechRuntimeStateError, configRetired) {
-		view.Runtime = rt
+		if rt != nil {
+			rtCopy := *rt
+			if !view.ViewerIsOwner {
+				rtCopy.FallbackDetail = nil
+			} else {
+				rtCopy.FallbackDetail = sanitizeOptionalLocalDiagnosticDetail(rtCopy.FallbackDetail, 512)
+			}
+			view.Runtime = &rtCopy
+		}
 	}
 	for _, model := range snapshot.Models {
 		if !voice.RetiredLocalModel(model.Id) {
@@ -399,6 +407,7 @@ func sanitizeLocalSpeechSnapshot(snapshot *teamhubinternal.LocalSpeechSnapshot) 
 		if rt.FallbackReason != nil && !rt.FallbackReason.Valid() {
 			rt.FallbackReason = nil
 		}
+		rt.FallbackDetail = sanitizeOptionalLocalDiagnosticDetail(rt.FallbackDetail, 512)
 		if rt.VadDetector != nil && !rt.VadDetector.Valid() {
 			rt.VadDetector = nil
 		}

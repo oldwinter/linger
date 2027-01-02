@@ -102,18 +102,13 @@ function normalizeVoiceRuntime<
   };
 }
 
-const VOICE_SYSCALL_TAIL_RE =
-  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
-
 /**
  * Sanitizes a raw local voice model error message for UI display, rejecting
  * Unix sockets, host paths, Windows pipes, raw syscall/errno tails, and stack
  * frames while preserving clean human-readable messages.
  */
 export function sanitizeVoiceErrorMessage(rawMessage: unknown): string {
-  const safe = formatSafeUiError({ message: asString(rawMessage) }, "");
-  if (!safe || VOICE_SYSCALL_TAIL_RE.test(safe)) return "";
-  return safe;
+  return formatSafeUiError({ message: asString(rawMessage) }, "");
 }
 
 function normalizeModelError<TError>(raw: unknown): TError | undefined {

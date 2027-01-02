@@ -108,7 +108,7 @@ function sameEndpointOrigin(
 
 const failureCopy = (error: unknown, t: Translate) =>
   error instanceof TeamHubError
-    ? byokFailureCopy(error.code, error.message, t)
+    ? byokFailureCopy(error.code, error.serverMessage ?? error.message, t)
     : byokFailureCopy(undefined, "", t);
 
 function abortController(ref: { current: AbortController | null }) {
