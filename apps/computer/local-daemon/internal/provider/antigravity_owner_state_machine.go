@@ -169,7 +169,9 @@ func (c *LocalAntigravityOwnerCoordinator) ReconcileAntigravityLKG(
 		}
 		return next, false
 	}
-	if hasPrevious && updated.AccountEmail == "" && previous.AccountEmail != "" && previous.AccountKeyHash == updated.AccountKeyHash {
+	if hasPrevious && !antigravityIdentityConflictsWithPrevious(previous, next) &&
+		updated.AccountEmail == "" && previous.AccountEmail != "" &&
+		previous.AccountKeyHash != "" && previous.AccountKeyHash == updated.AccountKeyHash {
 		updated.AccountEmail = previous.AccountEmail
 		updated.AccountIdentityKnown = previous.AccountIdentityKnown
 		updated.AntigravityLoginSource = previous.AntigravityLoginSource
@@ -393,15 +395,22 @@ func (d *RuntimeDiagnostic) applyNonReadyIdentity(outcome runtimeProbeOutcome) {
 	d.AccountIdentityKnown = outcome.accountIdentityKnown || d.AccountKeyHash != "" || strings.TrimSpace(outcome.accountEmail) != ""
 }
 
-// antigravityIdentityConflictsWithPrevious reports whether next carries an
+// AntigravityIdentityConflictsWithPrevious reports whether next carries an
 // authoritative identity, auth-mode, or executable signal that conflicts with
-// previous, forbidding transient retention or model carry-over from previous.
+// previous, forbidding transient retention or model/metadata carry-over.
+func AntigravityIdentityConflictsWithPrevious(previous, next RuntimeDiagnostic) bool {
+	return antigravityIdentityConflictsWithPrevious(previous, next)
+}
+
 func antigravityIdentityConflictsWithPrevious(previous, next RuntimeDiagnostic) bool {
 	if next.Type != "antigravity" {
 		return false
 	}
 	if next.AntigravityExecutableWithdrawn {
 		return true
+	}
+	if sameRuntimeDiagnosticIdentity(previous, next) {
+		return false
 	}
 	if next.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey &&
 		previous.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
@@ -413,21 +422,27 @@ func antigravityIdentityConflictsWithPrevious(previous, next RuntimeDiagnostic) 
 	}
 	prevHash := strings.TrimSpace(previous.AccountKeyHash)
 	nextHash := strings.TrimSpace(next.AccountKeyHash)
+	prevFileHash := strings.TrimSpace(previous.AntigravityFileLogin.AccountKeyHash)
+	nextFileHash := strings.TrimSpace(next.AntigravityFileLogin.AccountKeyHash)
 	if nextHash != "" && prevHash != "" && nextHash != prevHash {
 		return true
 	}
-	if nextHash != "" && prevHash == "" && previous.AccountIdentityKnown {
+	if nextHash != "" && prevHash == "" {
 		return true
 	}
 	if next.AccountIdentityKnown && nextHash == "" && prevHash != "" {
 		return true
 	}
-	if nextFileHash := strings.TrimSpace(next.AntigravityFileLogin.AccountKeyHash); nextFileHash != "" && prevHash != "" && nextFileHash != prevHash {
+	if nextFileHash != "" && nextFileHash != prevFileHash &&
+		((prevHash != "" && nextFileHash != prevHash) || prevFileHash != "" || prevHash == "") {
 		return true
 	}
 	prevEmail := strings.TrimSpace(previous.AccountEmail)
 	nextEmail := strings.TrimSpace(next.AccountEmail)
 	if nextEmail != "" && prevEmail != "" && !strings.EqualFold(nextEmail, prevEmail) {
+		return true
+	}
+	if nextEmail != "" && prevEmail == "" && prevHash == "" {
 		return true
 	}
 	return false
@@ -583,13 +598,50 @@ func shouldBlockAntigravityRetention(previous, next RuntimeDiagnostic, retention
 	if next.Type != "antigravity" {
 		return false
 	}
-	if antigravityIdentityConflictsWithPrevious(previous, next) {
+	if antigravityWrapperChanged(previous) || antigravityIdentityConflictsWithPrevious(previous, next) {
 		return true
 	}
 	if !retentionAllowed && (!isAntigravityCustomWrapperDiagnostic(previous) || previous.AntigravityFileLogin.FollowsHost) {
 		return true
 	}
 	return false
+}
+
+// canCarryPreviousModelsOnError reports whether an error diagnostic may keep
+// or copy previous.Models from the preceding tick. For Antigravity, any
+// identity conflict, API-key switch, executable withdrawal, blocked retention,
+// or account-hash divergence strictly forbids carrying previous models or
+// commands onto the error diagnostic.
+func canCarryPreviousModelsOnError(previous, next RuntimeDiagnostic, antigravityRetentionAllowed bool) bool {
+	if next.Type != "antigravity" {
+		return next.Error == nil || !isRuntimeCatalogSpecificErrorCode(next.Error.Code)
+	}
+	if next.Status != "error" || next.AntigravityExecutableWithdrawn ||
+		next.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey {
+		return false
+	}
+	if shouldBlockAntigravityRetention(previous, next, antigravityRetentionAllowed) {
+		return false
+	}
+	if strings.TrimSpace(next.AccountKeyHash) != strings.TrimSpace(previous.AccountKeyHash) {
+		return false
+	}
+	if strings.TrimSpace(next.AntigravityFileLogin.AccountKeyHash) != strings.TrimSpace(previous.AntigravityFileLogin.AccountKeyHash) {
+		return false
+	}
+	if next.AntigravityLoginSource != "" && next.AntigravityLoginSource != previous.AntigravityLoginSource {
+		return false
+	}
+	return true
+}
+
+func clearNonReadyAntigravityCarryOver(diag *RuntimeDiagnostic) {
+	if diag == nil || diag.Type != "antigravity" || diag.Status == "ready" {
+		return
+	}
+	diag.Models = []RuntimeModel{}
+	diag.AvailableCommands = nil
+	diag.ModelCatalogError = ""
 }
 
 func isUnidentifiedAntigravityError(diag RuntimeDiagnostic) bool {
@@ -639,15 +691,18 @@ func antigravityMonitorApplyPostProbe(
 	updated = withAntigravityObservationCached(updated, !fresh)
 	if agyDiag := findRuntimeDiagnostic(updated.Diagnostics, "antigravity"); agyDiag != nil && fresh {
 		observedConflict = antigravityObservedAccountConflicts(updated.Diagnostics, fresh, quotaCooldown)
+		prevFreshDiag := findRuntimeDiagnostic(tracker.previousFreshDiagnostics(), "antigravity")
+		identityConflict := prevFreshDiag != nil && antigravityIdentityConflictsWithPrevious(*prevFreshDiag, *agyDiag)
 		shouldNotify := !credChanged && !hostShifted && !tracker.awaitingHostObservation &&
-			(observedConflict || (antigravityDiagnosticAccountChanged(tracker.previousFreshDiagnostics(), updated.Diagnostics) &&
-				(quotaCooldown == nil || agyDiag.Status != "ready" || !quotaCooldown.MatchesObservedAccount("antigravity", agyDiag.AccountKeyHash))))
+			(observedConflict || identityConflict ||
+				(antigravityDiagnosticAccountChanged(tracker.previousFreshDiagnostics(), updated.Diagnostics) &&
+					(quotaCooldown == nil || agyDiag.Status != "ready" || !quotaCooldown.MatchesObservedAccount("antigravity", agyDiag.AccountKeyHash))))
 		transition := owner.ObserveAntigravityIdentityTransition(nextOwnerGen, *agyDiag, shouldNotify)
 		nextOwnerGen = transition.NextOwnerGen
 		if transition.Stale {
 			fresh = false
 			updated = withAntigravityObservationCached(updated, true)
-		} else if transition.ForcePublish {
+		} else if transition.ForcePublish || identityConflict {
 			forceReconcile = true
 		}
 	}

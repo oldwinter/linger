@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -833,4 +834,308 @@ func TestSlice2BLocalAntigravityOwnerCoordinatorConcurrentRace(t *testing.T) {
 	if !ok || snap.Key.AccountKeyHash != hashB {
 		t.Fatalf("LKG snapshot after stale A race = (%+v, %v), want verified Account B", snap, ok)
 	}
+}
+
+// TestSlice2BMultiTickConflictingWrapperAndAPIKeyEmptyCatalogNeverCarriesAccountAModels
+// proves Grok 4.7 R1 P1 closure across multi-tick MonitorRuntimeDiagnostics
+// (tick 1 ready Account A -> tick 2+ conflicting wrapper B or API-key B
+// empty-catalog error, including after an interim blank-hash error tick):
+// previous.Models and previous.AvailableCommands are NEVER carried onto the
+// conflicting empty-catalog error, Account A's LKG is purged, and
+// OnCredentialsChanged fires so the daemon evicts Account A residents.
+func TestSlice2BMultiTickConflictingWrapperAndAPIKeyEmptyCatalogNeverCarriesAccountAModels(t *testing.T) {
+	root := t.TempDir()
+	agyBin := filepath.Join(root, "agy-wrapper")
+	if err := os.WriteFile(agyBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalBin, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	hashB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	makeReadyA := func() RuntimeDiagnostic {
+		return RuntimeDiagnostic{
+			Type:                   "antigravity",
+			Status:                 "ready",
+			Protocol:               "acp",
+			Version:                "1.6.4",
+			ExecutablePath:         canonicalBin,
+			EntryPath:              agyBin,
+			ExecutableOverride:     agyBin,
+			AccountKeyHash:         hashA,
+			AccountEmail:           "a@example.com",
+			AccountIdentityKnown:   true,
+			AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+			Models:                 []RuntimeModel{{ID: "account-a-model", Label: "Account A Model"}},
+			AvailableCommands:      []RuntimeCommand{{Name: "acct-a-cmd"}},
+		}
+	}
+
+	t.Run("multi_tick_custom_wrapper_A_to_conflicting_wrapper_B_empty_catalog", func(t *testing.T) {
+		// Direct multi-tick retention check (tick 1 ready A -> tick 2 wrapper B
+		// empty catalog, AND tick 1 error with stale A models -> tick 2 wrapper B).
+		readyA := makeReadyA()
+		wrapperBEmpty := RuntimeDiagnostic{
+			Type:                   "antigravity",
+			Status:                 "error",
+			Protocol:               "acp",
+			Version:                "1.6.4",
+			ExecutablePath:         canonicalBin,
+			EntryPath:              agyBin,
+			ExecutableOverride:     agyBin,
+			AccountKeyHash:         hashB,
+			AccountIdentityKnown:   true,
+			AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+			authProbeFailed:        true,
+			Error:                  &DiagnosticError{Code: RuntimeErrorCodeCatalogEmpty, Message: "empty catalog"},
+		}
+		failures := map[string]int{"antigravity": transientRuntimeFailureThreshold - 1}
+		baseA := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyA}}
+		resTick2 := retainReadyRuntimesDuringTransientFailuresWithPolicy(baseA, baseA, DiscoveryResult{Diagnostics: []RuntimeDiagnostic{wrapperBEmpty}}, failures, false, true)
+		if got := resTick2.Diagnostics[0]; got.Status != "error" || len(got.Models) != 0 || len(got.AvailableCommands) != 0 {
+			t.Fatalf("tick 2 conflicting wrapper B carried Account A models/commands: %+v", got)
+		}
+
+		// Even if an earlier tick left an unhashed error carrying stale models,
+		// tick 2 conflicting wrapper B must still strip/refuse previous.Models.
+		staleBlankErr := RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "error",
+			Version:        "1.6.4",
+			ExecutablePath: canonicalBin,
+			EntryPath:      agyBin,
+			Models:         []RuntimeModel{{ID: "account-a-model"}},
+		}
+		baseErr := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{staleBlankErr}}
+		resFromErr := retainReadyRuntimesDuringTransientFailuresWithPolicy(baseErr, baseErr, DiscoveryResult{Diagnostics: []RuntimeDiagnostic{wrapperBEmpty}}, map[string]int{}, false, true)
+		if got := resFromErr.Diagnostics[0]; got.Status != "error" || len(got.Models) != 0 {
+			t.Fatalf("tick 2+ conflicting wrapper B after blank error copied Account A models: %+v", got)
+		}
+
+		// Full multi-tick MonitorRuntimeDiagnostics: tick 1 ready A -> tick 2 & 3
+		// conflicting wrapper B empty-catalog error.
+		cachePath := filepath.Join(t.TempDir(), "wrapper-multi-tick-lkg.json")
+		cache := NewAntigravityLKGCache(cachePath)
+		if !cache.SaveFromDiagnostic(readyA) {
+			t.Fatal("SaveFromDiagnostic(A) failed")
+		}
+		initial := DiscoveryResult{
+			Diagnostics:   []RuntimeDiagnostic{readyA},
+			Installations: InstallationsFromDiagnostics([]RuntimeDiagnostic{readyA}),
+		}
+
+		var (
+			tickNum    atomic.Int32
+			credNotify atomic.Int32
+			mu         sync.Mutex
+			emitted    []DiscoveryResult
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+			RefreshInterval:       10 * time.Millisecond,
+			FullRefreshEveryTicks: 1,
+			ReadyRefreshInterval:  0,
+			CatalogLKGCache:       cache,
+			OnCredentialsChanged: func(rt string) {
+				if rt == "antigravity" {
+					credNotify.Add(1)
+				}
+			},
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				n := tickNum.Add(1)
+				if n == 1 {
+					return initial, nil
+				}
+				if n >= 3 {
+					cancel()
+				}
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{wrapperBEmpty}}, nil
+			},
+			OnChanged: func(next DiscoveryResult) error {
+				mu.Lock()
+				emitted = append(emitted, next)
+				mu.Unlock()
+				return nil
+			},
+		})
+		if !errors.Is(monErr, context.Canceled) {
+			t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) == 0 {
+			t.Fatal("expected OnChanged for tick 2 conflicting wrapper B empty catalog")
+		}
+		for i, res := range emitted {
+			d := res.Diagnostics[0]
+			if d.Status != "error" || len(d.Models) != 0 || len(d.AvailableCommands) != 0 {
+				t.Fatalf("emitted[%d] leaked Account A state onto wrapper B: %+v", i, d)
+			}
+		}
+		if credNotify.Load() < 1 {
+			t.Fatal("expected OnCredentialsChanged to fire on conflicting wrapper B empty catalog")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("expected Account A LKG purged in memory on multi-tick wrapper B empty catalog")
+		}
+		if _, ok := NewAntigravityLKGCache(cachePath).Snapshot("antigravity"); ok {
+			t.Fatal("expected Account A LKG purged on disk on multi-tick wrapper B empty catalog")
+		}
+	})
+
+	t.Run("multi_tick_oauth_A_to_apikey_B_empty_catalog", func(t *testing.T) {
+		readyA := makeReadyA()
+		apiKeyEmpty := RuntimeDiagnostic{
+			Type:                   "antigravity",
+			Status:                 "error",
+			Protocol:               "acp",
+			Version:                "1.6.4",
+			ExecutablePath:         canonicalBin,
+			EntryPath:              agyBin,
+			ExecutableOverride:     agyBin,
+			AccountIdentityKnown:   true,
+			AntigravityLoginSource: localworkspace.AntigravityStorageAPIKey,
+			authProbeFailed:        true,
+			Error:                  &DiagnosticError{Code: RuntimeErrorCodeCatalogEmpty, Message: "empty catalog"},
+		}
+		failures := map[string]int{"antigravity": transientRuntimeFailureThreshold - 1}
+		baseA := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyA}}
+		resTick2 := retainReadyRuntimesDuringTransientFailuresWithPolicy(baseA, baseA, DiscoveryResult{Diagnostics: []RuntimeDiagnostic{apiKeyEmpty}}, failures, false, true)
+		if got := resTick2.Diagnostics[0]; got.Status != "error" || len(got.Models) != 0 || len(got.AvailableCommands) != 0 {
+			t.Fatalf("tick 2 API-key B empty catalog carried Account A models/commands: %+v", got)
+		}
+
+		cachePath := filepath.Join(t.TempDir(), "apikey-multi-tick-lkg.json")
+		cache := NewAntigravityLKGCache(cachePath)
+		if !cache.SaveFromDiagnostic(readyA) {
+			t.Fatal("SaveFromDiagnostic(A) failed")
+		}
+		initial := DiscoveryResult{
+			Diagnostics:   []RuntimeDiagnostic{readyA},
+			Installations: InstallationsFromDiagnostics([]RuntimeDiagnostic{readyA}),
+		}
+
+		var (
+			tickNum    atomic.Int32
+			credNotify atomic.Int32
+			mu         sync.Mutex
+			emitted    []DiscoveryResult
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+			RefreshInterval:       10 * time.Millisecond,
+			FullRefreshEveryTicks: 1,
+			ReadyRefreshInterval:  0,
+			CatalogLKGCache:       cache,
+			OnCredentialsChanged: func(rt string) {
+				if rt == "antigravity" {
+					credNotify.Add(1)
+				}
+			},
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				switch tickNum.Add(1) {
+				case 1:
+					return initial, nil
+				default:
+					return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{apiKeyEmpty}}, nil
+				}
+			},
+			OnChanged: func(next DiscoveryResult) error {
+				mu.Lock()
+				emitted = append(emitted, next)
+				mu.Unlock()
+				cancel()
+				return nil
+			},
+		})
+		if !errors.Is(monErr, context.Canceled) {
+			t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) == 0 {
+			t.Fatal("expected OnChanged for tick 2 API-key B empty catalog")
+		}
+		d := emitted[len(emitted)-1].Diagnostics[0]
+		if d.Status != "error" || len(d.Models) != 0 || len(d.AvailableCommands) != 0 || d.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
+			t.Fatalf("tick 2 API-key B leaked Account A models/commands: %+v", d)
+		}
+		if credNotify.Load() < 1 {
+			t.Fatal("expected OnCredentialsChanged to fire on OAuth A -> API-key B empty catalog")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("expected Account A LKG purged in memory on multi-tick API-key B empty catalog")
+		}
+		if _, ok := NewAntigravityLKGCache(cachePath).Snapshot("antigravity"); ok {
+			t.Fatal("expected Account A LKG purged on disk on multi-tick API-key B empty catalog")
+		}
+	})
+
+	t.Run("auth_refresh_tick_oauth_A_to_apikey_B_empty_catalog_clears_previous_models", func(t *testing.T) {
+		t.Cleanup(native.OverrideAntigravityProbeTimingsForTest(30*time.Millisecond, 60*time.Millisecond, 25*time.Millisecond, 10*time.Millisecond))
+		selfBin, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalSelf, err := canonicalExecutable(selfBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subRoot := t.TempDir()
+		home := filepath.Join(subRoot, "home")
+		tokenA, idA := makeSlice2BOAuthToken(t, "sub-auth-refresh-a", "auth-a@example.com")
+		env := map[string]string{
+			"HOME":                  home,
+			"XDG_CONFIG_HOME":       filepath.Join(home, ".config"),
+			"APPDATA":               filepath.Join(home, "AppData", "Roaming"),
+			"PATH":                  filepath.Dir(selfBin),
+			"GEMINI_API_KEY":        "test-slice2b-api-key",
+			testAgySlice2BHelperEnv: "reject-oauth-apikey-empty",
+		}
+		hostDir := localworkspace.AntigravityUserAppDataDir(env)
+		if err := os.MkdirAll(hostDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(tokenA), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		currentA := DiscoveryResult{
+			Diagnostics: []RuntimeDiagnostic{{
+				Type:                   "antigravity",
+				Status:                 "ready",
+				Protocol:               "acp",
+				Version:                "1.6.4",
+				ExecutablePath:         canonicalSelf,
+				EntryPath:              selfBin,
+				AccountKeyHash:         idA.AccountKeyHash,
+				AccountEmail:           "auth-a@example.com",
+				AccountIdentityKnown:   true,
+				AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+				Models:                 []RuntimeModel{{ID: "account-a-model"}},
+				AvailableCommands:      []RuntimeCommand{{Name: "acct-a-cmd"}},
+			}},
+		}
+		refreshed, err := RefreshRuntimeAuthentication(context.Background(), currentA, DiscoveryOptions{
+			TempBase:    filepath.Join(subRoot, "tmp"),
+			Environment: env,
+			Timeout:     5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("RefreshRuntimeAuthentication err = %v", err)
+		}
+		got := refreshed.Diagnostics[0]
+		if got.Status != "error" || got.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey ||
+			len(got.Models) != 0 || len(got.AvailableCommands) != 0 || got.AccountEmail != "" {
+			t.Fatalf("RefreshRuntimeAuthentication leaked Account A carry-over onto API-key empty catalog: %+v", got)
+		}
+	})
 }

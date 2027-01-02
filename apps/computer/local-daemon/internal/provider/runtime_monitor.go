@@ -942,10 +942,14 @@ func retainReadyRuntimesDuringTransientFailuresWithPolicy(current, published, ne
 		// that file, even when its replacement reports the same CLI version.
 		if previous == nil || (previous.AntigravityFileLogin.Script != nil && runtimeExecutableChanged(*previous)) {
 			delete(failures, diagnostics[index].Type)
+			if previous != nil {
+				clearNonReadyAntigravityCarryOver(&diagnostics[index])
+			}
 			continue
 		}
 		if shouldBlockAntigravityRetention(*previous, diagnostics[index], antigravityRetentionAllowed) {
 			delete(failures, diagnostics[index].Type)
+			clearNonReadyAntigravityCarryOver(&diagnostics[index])
 			continue
 		}
 		antigravityVersionChanged := diagnostics[index].Type == "antigravity" && previous.Version != "" && diagnostics[index].Version != "" && previous.Version != diagnostics[index].Version
@@ -1012,10 +1016,17 @@ func retainReadyRuntimesDuringTransientFailuresWithPolicy(current, published, ne
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
 		// executable, so cached models are not wiped to zero and auth-only
-		// recovery restores the full catalog.
-		if !envChanged && sameExecutable && diagnostics[index].Status == "error" &&
-			diagnostics[index].ModelCatalogError == "" && len(diagnostics[index].Models) == 0 && len(previous.Models) > 0 {
-			diagnostics[index].Models = slices.Clone(previous.Models)
+		// recovery restores the full catalog. Never carry previous models onto
+		// conflicting, API-key, or account-divergent Antigravity errors.
+		if diagnostics[index].Status == "error" {
+			if canCarryPreviousModelsOnError(*previous, diagnostics[index], antigravityRetentionAllowed) {
+				if !envChanged && sameExecutable &&
+					diagnostics[index].ModelCatalogError == "" && len(diagnostics[index].Models) == 0 && len(previous.Models) > 0 {
+					diagnostics[index].Models = slices.Clone(previous.Models)
+				}
+			} else {
+				clearNonReadyAntigravityCarryOver(&diagnostics[index])
+			}
 		}
 	}
 	return next.WithDiagnostics(diagnostics)
@@ -1043,6 +1054,8 @@ func retainReadyRuntimesDuringInconclusiveProbesWithPolicy(current, published, n
 			continue
 		}
 		if shouldBlockAntigravityRetention(*previous, diagnostics[index], antigravityRetentionAllowed) {
+			clearNonReadyAntigravityCarryOver(&diagnostics[index])
+			changed = true
 			continue
 		}
 		diagnostics[index] = *previous
@@ -1549,6 +1562,7 @@ func refreshRuntimeAuthenticationScheduled(
 		if err := ctx.Err(); err != nil {
 			return DiscoveryResult{}, nil, nil, context.Cause(ctx)
 		}
+		previousDiag := current.Diagnostics[index]
 		diagnostic := diagnostics[index]
 		if slices.Contains(skipTypes, diagnostic.Type) {
 			continue
@@ -1607,12 +1621,18 @@ func refreshRuntimeAuthenticationScheduled(
 		} else {
 			diagnostic.applyNonReadyIdentity(outcome)
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
+			if !canCarryPreviousModelsOnError(previousDiag, diagnostic, true) {
+				clearNonReadyAntigravityCarryOver(&diagnostic)
+			}
 			// Preserve the raw failure for backoff before retaining a ready view.
 			diagnostics[index] = diagnostic
 			continue
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {
 			previousModels := diagnostic.Models
+			if diagnostic.Type == "antigravity" && antigravityIdentityConflictsWithPrevious(previousDiag, diagnostic) {
+				previousModels = nil
+			}
 			catalogBudget := boundedAuthTimeout(options.Timeout)
 			if diagnostic.Type == "antigravity" {
 				catalogBudget = boundedAntigravityAuthTimeout(options.Timeout)

@@ -169,6 +169,7 @@ func (i *runtimeInventory) ReconcileAntigravityLKG(
 
 	prevHash := ""
 	if hasPrevious && fallbackAllowed && !i.antigravityWithdrawn &&
+		!provider.AntigravityIdentityConflictsWithPrevious(previous, next) &&
 		(previous.ExecutablePath == "" || next.ExecutablePath == "" || previous.ExecutablePath == next.ExecutablePath) &&
 		(previous.Version == "" || next.Version == "" || previous.Version == next.Version) {
 		prevHash = strings.TrimSpace(previous.AccountKeyHash)
@@ -177,7 +178,9 @@ func (i *runtimeInventory) ReconcileAntigravityLKG(
 	if !applied {
 		return next, false
 	}
-	if hasPrevious && updated.AccountEmail == "" && previous.AccountEmail != "" && previous.AccountKeyHash == updated.AccountKeyHash {
+	if hasPrevious && !provider.AntigravityIdentityConflictsWithPrevious(previous, next) &&
+		updated.AccountEmail == "" && previous.AccountEmail != "" &&
+		previous.AccountKeyHash != "" && previous.AccountKeyHash == updated.AccountKeyHash {
 		updated.AccountEmail = previous.AccountEmail
 		updated.AccountIdentityKnown = previous.AccountIdentityKnown
 		updated.AntigravityLoginSource = previous.AntigravityLoginSource
@@ -294,10 +297,15 @@ func (i *runtimeInventory) ObserveAntigravityIdentityTransition(
 		return provider.AntigravityIdentityTransitionOutcome{NextOwnerGen: gen, Stale: true}
 	}
 	incoming := []provider.RuntimeDiagnostic{next}
-	liveReady := hasReadyAntigravityDiagnostic(i.diagnostics)
-	pubReady := hasReadyAntigravityDiagnostic(i.publishedDiagnostics)
+	liveAgy, hasLiveAgy := findAntigravityDiagnostic(i.diagnostics)
+	pubAgy, hasPubAgy := findAntigravityDiagnostic(i.publishedDiagnostics)
+	liveReady := hasLiveAgy && liveAgy.Status == "ready"
+	pubReady := hasPubAgy && pubAgy.Status == "ready"
+	identityConflict := (hasLiveAgy && provider.AntigravityIdentityConflictsWithPrevious(liveAgy, next)) ||
+		(hasPubAgy && provider.AntigravityIdentityConflictsWithPrevious(pubAgy, next))
 	differs := antigravityReadyAccountChanged(i.diagnostics, incoming) ||
 		antigravityReadyAccountChanged(i.publishedDiagnostics, incoming) ||
+		identityConflict ||
 		(next.Status != "ready" && (liveReady || pubReady)) ||
 		next.AntigravityExecutableWithdrawn
 	if !differs {

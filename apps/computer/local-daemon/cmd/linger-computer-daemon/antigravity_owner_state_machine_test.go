@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -755,4 +756,138 @@ func TestSlice2BStartupFinalizedSnapshotAndColdAPIKeyEmptyCatalog(t *testing.T) 
 			t.Fatalf("startup diagnosticsJSON leaked persisted Account A model: %s", string(snap.diagnosticsJSON))
 		}
 	})
+}
+
+// TestSlice2BMultiTickDaemonWrapperAndAPIKeyEmptyCatalogEvictsResidentsAndModels
+// verifies end-to-end across MonitorRuntimeDiagnostics + runtimeInventory +
+// ProviderCatalog + AntigravityLKGCache + live Daemon that multi-tick switches
+// from Account A ready to conflicting wrapper B or API-key B empty-catalog
+// errors never carry or advertise Account A models, purge Account A LKG, remove
+// Antigravity from ProviderCatalog, and notify localDaemon to evict Account A
+// residents.
+func TestSlice2BMultiTickDaemonWrapperAndAPIKeyEmptyCatalogEvictsResidentsAndModels(t *testing.T) {
+	hashA := "6666666666666666666666666666666666666666666666666666666666666666"
+	hashB := "7777777777777777777777777777777777777777777777777777777777777777"
+
+	lastPublishedDiagJSON := func(stream *mainTestStream) string {
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		for i := len(stream.events) - 1; i >= 0; i-- {
+			if stream.events[i].Type == protocol.EventRuntimeDiagnostics {
+				return string(stream.events[i].Payload)
+			}
+		}
+		return ""
+	}
+
+	cases := []struct {
+		name      string
+		makeNextB func(canonicalBin, entryBin string) provider.RuntimeDiagnostic
+	}{
+		{
+			name: "multi_tick_wrapper_A_to_conflicting_wrapper_B_empty_catalog",
+			makeNextB: func(canonicalBin, entryBin string) provider.RuntimeDiagnostic {
+				return provider.RuntimeDiagnostic{
+					Type:                   "antigravity",
+					Status:                 "error",
+					Protocol:               "acp",
+					Version:                "1.6.4",
+					CheckedAt:              time.Now().UTC(),
+					ExecutablePath:         canonicalBin,
+					EntryPath:              entryBin,
+					ExecutableOverride:     entryBin,
+					AccountKeyHash:         hashB,
+					AccountIdentityKnown:   true,
+					AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+					Error:                  &provider.DiagnosticError{Code: provider.RuntimeErrorCodeCatalogEmpty, Message: "empty catalog"},
+				}
+			},
+		},
+		{
+			name: "multi_tick_oauth_A_to_apikey_B_empty_catalog",
+			makeNextB: func(canonicalBin, entryBin string) provider.RuntimeDiagnostic {
+				return provider.RuntimeDiagnostic{
+					Type:                   "antigravity",
+					Status:                 "error",
+					Protocol:               "acp",
+					Version:                "1.6.4",
+					CheckedAt:              time.Now().UTC(),
+					ExecutablePath:         canonicalBin,
+					EntryPath:              entryBin,
+					AccountIdentityKnown:   true,
+					AntigravityLoginSource: localworkspace.AntigravityStorageAPIKey,
+					Error:                  &provider.DiagnosticError{Code: provider.RuntimeErrorCodeCatalogEmpty, Message: "empty catalog"},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initDiag := makeSlice2BReadyDiag("", "", "a@example.com", hashA, "account-a-secret-model")
+			initDiag.AvailableCommands = []provider.RuntimeCommand{{Name: "acct-a-only"}}
+			h := newSlice2BDaemonHarness(t, initDiag, nil)
+
+			readyA := makeSlice2BReadyDiag(h.agyCanonical, h.agyBin, "a@example.com", hashA, "account-a-secret-model")
+			readyA.AvailableCommands = []provider.RuntimeCommand{{Name: "acct-a-only"}}
+			initial := provider.DiscoveryResult{
+				Diagnostics:   []provider.RuntimeDiagnostic{readyA},
+				Installations: provider.InstallationsFromDiagnostics([]provider.RuntimeDiagnostic{readyA}),
+			}
+			nextB := tc.makeNextB(h.agyCanonical, h.agyBin)
+
+			var tickNum atomic.Int32
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			monErr := provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{
+				Initial:               initial,
+				Discovery:             provider.DiscoveryOptions{Runtimes: []string{"antigravity"}, Environment: h.env},
+				RefreshInterval:       10 * time.Millisecond,
+				FullRefreshEveryTicks: 1,
+				ReadyRefreshInterval:  0,
+				CatalogLKGCache:       h.lkgCache,
+				AntigravityOwner:      h.inventory,
+				Discover: func(context.Context, provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
+					switch tickNum.Add(1) {
+					case 1:
+						return initial, nil
+					default:
+						return provider.DiscoveryResult{Diagnostics: []provider.RuntimeDiagnostic{nextB}}, nil
+					}
+				},
+				OnChanged: func(next provider.DiscoveryResult) error {
+					if err := applyRuntimeDiscovery(ctx, next, h.env, "", h.providerCatalog, h.controller, h.inventory); err != nil {
+						return err
+					}
+					if tickNum.Load() >= 2 {
+						cancel()
+					}
+					return nil
+				},
+			})
+			if monErr != nil && !errors.Is(monErr, context.Canceled) {
+				t.Fatalf("MonitorRuntimeDiagnostics err = %v", monErr)
+			}
+
+			diags := h.inventory.diagnosticsSnapshot()
+			if len(diags) != 1 || diags[0].Status != "error" || len(diags[0].Models) != 0 || len(diags[0].AvailableCommands) != 0 {
+				t.Fatalf("inventory retained Account A models/commands after %s: %+v", tc.name, diags)
+			}
+			if _, ok := h.lkgCache.Snapshot("antigravity"); ok {
+				t.Fatalf("LKG cache not purged in memory after %s", tc.name)
+			}
+			if _, ok := provider.NewAntigravityLKGCache(h.lkgCache.Path()).Snapshot("antigravity"); ok {
+				t.Fatalf("LKG cache not purged on disk after %s", tc.name)
+			}
+			if _, ok, _ := h.providerCatalog.Lookup(context.Background(), "antigravity"); ok {
+				t.Fatalf("ProviderCatalog still exposes antigravity after %s", tc.name)
+			}
+			if payload := lastPublishedDiagJSON(h.stream); strings.Contains(payload, "account-a-secret-model") {
+				t.Fatalf("Gateway diagnostics payload advertised Account A model after %s: %s", tc.name, payload)
+			}
+			if !h.localDaemon.HasPendingAntigravityCredentialNotification() {
+				t.Fatalf("localDaemon was not notified to evict Account A residents after %s", tc.name)
+			}
+		})
+	}
 }

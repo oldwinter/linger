@@ -292,7 +292,20 @@ func (i *runtimeInventory) commitAndPublish(
 					i.lkgCache.Invalidate("antigravity")
 				}
 			}
-			if hasLiveAgy && liveAgy.Status == "ready" {
+			pubAgy, hasPubAgy := findAntigravityDiagnostic(i.publishedDiagnostics)
+			conflict := (hasLiveAgy && provider.AntigravityIdentityConflictsWithPrevious(liveAgy, inAgy)) ||
+				(hasPubAgy && provider.AntigravityIdentityConflictsWithPrevious(pubAgy, inAgy))
+			if conflict {
+				if agyIdx := slices.IndexFunc(diagnostics, func(d provider.RuntimeDiagnostic) bool {
+					return d.Type == "antigravity"
+				}); agyIdx >= 0 {
+					diagnostics[agyIdx].Models = nil
+					diagnostics[agyIdx].AvailableCommands = nil
+					diagnostics[agyIdx].ModelCatalogError = ""
+				}
+				notifyCredChanged = true
+			}
+			if (hasLiveAgy && liveAgy.Status == "ready") || conflict {
 				rejGen, rejRev, hasCutoff := i.sampleAntigravityRefusalCutoffLocked()
 				i.invalidateAntigravityRefusalsAtCutoffLocked(rejGen, rejRev, hasCutoff)
 				i.antigravityOwnerGen++

@@ -887,7 +887,13 @@ func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, freshObservat
 		return false
 	}
 	curr := findRuntimeDiagnostic(next, "antigravity")
-	if curr == nil || curr.Status != "ready" || curr.AccountObservationCached {
+	if curr == nil || curr.AccountObservationCached {
+		return false
+	}
+	if curr.Status != "ready" {
+		if curr.Status == "error" && strings.TrimSpace(curr.AccountKeyHash) != "" {
+			return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
+		}
 		return false
 	}
 	return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
@@ -916,7 +922,11 @@ func notifyAntigravityAccountSwitch(
 		return true
 	}
 	if !antigravityDiagnosticAccountChanged(previous, next) {
-		return false
+		prev := findRuntimeDiagnostic(previous, "antigravity")
+		curr := findRuntimeDiagnostic(next, "antigravity")
+		if prev == nil || curr == nil || !antigravityIdentityConflictsWithPrevious(*prev, *curr) {
+			return false
+		}
 	}
 	if tracker != nil {
 		if curr := findRuntimeDiagnostic(next, "antigravity"); curr != nil &&
