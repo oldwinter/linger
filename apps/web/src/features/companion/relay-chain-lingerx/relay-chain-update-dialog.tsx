@@ -136,7 +136,7 @@ export function RelayChainUpdateDialog({
       }
     >
       <form
-        className="space-y-3"
+        className="space-y-3 px-5 py-4"
         data-testid="relay-chain-update-dialog-form"
         id="relay-chain-update-form"
         onSubmit={handleSubmit}
