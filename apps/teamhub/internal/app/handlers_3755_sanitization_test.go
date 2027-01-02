@@ -1,0 +1,431 @@
+package app
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
+)
+
+func TestChaosQA3755P11SanitizerBlocksAnsiUrlCredsTracebacksAndPaths(t *testing.T) {
+	t.Parallel()
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	rejectAllCases := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "ansi csi wrapped macos user path",
+			input:     "\x1b[31m/Users/qa_host/Library/Application Support/LingerX/tts-sidecar\x1b[0m",
+			forbidden: []string{"\x1b[", "/Users/qa_host", "Application Support", "tts-sidecar"},
+		},
+		{
+			name:      "ansi csi wrapped tmp path",
+			input:     "\x1b[31m/tmp/linger-daemon/ipc\x1b[0m",
+			forbidden: []string{"\x1b[", "/tmp/linger-daemon"},
+		},
+		{
+			name:      "ansi osc hyperlink escape",
+			input:     "\x1b]8;;file:///etc/passwd\x07/Users/qa_host/.lingerx/secret.key\x1b]8;;\x1b\\",
+			forbidden: []string{"\x1b]", "/etc/passwd", "/Users/qa_host", "secret.key"},
+		},
+		{
+			name:      "python traceback",
+			input:     `Traceback (most recent call last): File "loader.py", line 42, in load`,
+			forbidden: []string{"Traceback", "loader.py", "line 42"},
+		},
+		{
+			name:      "go panic runtime error",
+			input:     "panic: runtime error: invalid memory address or nil pointer dereference",
+			forbidden: []string{"panic:", "runtime error:"},
+		},
+		{
+			name:      "node bare stack frame",
+			input:     "worker crashed at /srv/gateway/index.js:42:13",
+			forbidden: []string{"/srv/gateway/index.js", ":42:13"},
+		},
+		{
+			name:      "node anonymous stack frame",
+			input:     "failed at <anonymous> (/srv/gateway/index.js:42:13)",
+			forbidden: []string{"<anonymous>", "/srv/gateway/index.js"},
+		},
+		{
+			name:      "listen syscall tail",
+			input:     "listen: address already in use",
+			forbidden: []string{"listen:", "address already in use"},
+		},
+		{
+			name:      "stat syscall tail",
+			input:     "stat: no such file or directory",
+			forbidden: []string{"stat:", "no such file or directory"},
+		},
+		{
+			name:      "unlink syscall tail",
+			input:     "unlink: permission denied",
+			forbidden: []string{"unlink:", "permission denied"},
+		},
+		{
+			name:      "mkdir syscall tail",
+			input:     "mkdir: permission denied",
+			forbidden: []string{"mkdir:", "permission denied"},
+		},
+		{
+			name:      "rename syscall tail",
+			input:     "rename: invalid argument",
+			forbidden: []string{"rename:", "invalid argument"},
+		},
+		{
+			name:      "file url path",
+			input:     "file:///Users/qa_host/.lingerx/secret.key",
+			forbidden: []string{"file://", "/Users/qa_host", "secret.key"},
+		},
+		{
+			name:      "unc network share path",
+			input:     `\\corp-fs01\private\models\secret.key`,
+			forbidden: []string{"corp-fs01", "private", "secret.key"},
+		},
+		{
+			name:      "non-Users windows drive path",
+			input:     `C:\ProgramData\Linger\bifrost.conf`,
+			forbidden: []string{`C:\ProgramData`, "bifrost.conf"},
+		},
+		{
+			name:      "unix system path /Applications",
+			input:     "/Applications/LingerX.app/Contents/MacOS/LingerX",
+			forbidden: []string{"/Applications/", "LingerX.app"},
+		},
+		{
+			name:      "unix system path /data-ssd",
+			input:     "/data-ssd/models/qwen3-4b.gguf",
+			forbidden: []string{"/data-ssd/", "qwen3-4b.gguf"},
+		},
+		{
+			name:      "unix system path /mnt",
+			input:     "/mnt/private/weights/model.bin",
+			forbidden: []string{"/mnt/", "weights"},
+		},
+	}
+
+	for _, tc := range rejectAllCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeVoiceModelErrorMessage(tc.input); got != "" {
+				t.Fatalf("sanitizeVoiceModelErrorMessage(%q) = %q, want empty", tc.input, got)
+			}
+			if got := safeComputerMessage(tc.input); got != "" {
+				t.Fatalf("safeComputerMessage(%q) = %q, want empty", tc.input, got)
+			}
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Set("request_id", "req-3755")
+			c.Request = httptest.NewRequest(http.MethodPost, "/model-source", nil)
+			a.writeModelSourceFailure(c, "comp_1", "apply", &roomagent.ModelSourceError{
+				Code:    "BYOK_GATEWAY_FAILED",
+				Message: tc.input,
+			})
+			rawBody := w.Body.String()
+			for _, bad := range tc.forbidden {
+				if strings.Contains(rawBody, bad) {
+					t.Fatalf("writeModelSourceFailure(%s) leaked %q in %s", tc.name, bad, rawBody)
+				}
+			}
+		})
+	}
+
+	// Userless password URLs and single-token userinfo URLs must be rejected by
+	// sanitizeVoiceModelErrorMessage and scrubbed of all credentials in scrubComputerMessage/safeComputerMessage.
+	urlCredCases := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "userless https api key url",
+			input:     "https://:sk_live_qa_synthetic_999@api.example.invalid/v1 rejected (HTTP 401)",
+			forbidden: []string{"sk_live_qa_synthetic_999", ":sk_live"},
+		},
+		{
+			name:      "userless postgres password url",
+			input:     "postgres://:qa_synthetic_pass@db.example.invalid:5432/prod failed",
+			forbidden: []string{"qa_synthetic_pass", ":qa_synthetic"},
+		},
+		{
+			name:      "single token https userinfo url",
+			input:     "https://tok_secret@host.example.invalid/path failed",
+			forbidden: []string{"tok_secret"},
+		},
+		{
+			name:      "ansi wrapped userless url",
+			input:     "\x1b[31mhttps://:sk_live_qa_synthetic_999@api.example.invalid/v1\x1b[0m rejected",
+			forbidden: []string{"\x1b[", "sk_live_qa_synthetic_999"},
+		},
+	}
+	for _, tc := range urlCredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeVoiceModelErrorMessage(tc.input); got != "" {
+				t.Fatalf("sanitizeVoiceModelErrorMessage(%q) = %q, want empty", tc.input, got)
+			}
+			scrubbed := scrubComputerMessage(tc.input)
+			safe := safeComputerMessage(tc.input)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(scrubbed, bad) {
+					t.Fatalf("scrubComputerMessage(%s) leaked %q in %q", tc.name, bad, scrubbed)
+				}
+				if strings.Contains(safe, bad) {
+					t.Fatalf("safeComputerMessage(%s) leaked %q in %q", tc.name, bad, safe)
+				}
+			}
+		})
+	}
+
+	// Preserve benign messages expected by existing contracts.
+	benignMessages := []string{
+		"cannot record Bifrost process identity ([Errno 1] Operation not permitted: '/bin/ps'); stopped it",
+		"port 18100 in use",
+		"ONNX runtime DLL failed to initialize",
+		"network unreachable",
+		"Model is retired; remove it to free disk space.",
+	}
+	for _, benign := range benignMessages {
+		if got := safeComputerMessage(benign); got != benign {
+			t.Fatalf("safeComputerMessage altered benign message %q -> %q", benign, got)
+		}
+	}
+	for _, benignVoice := range []string{
+		"port 18100 in use",
+		"ONNX runtime DLL failed to initialize",
+		"network unreachable",
+		"Model is retired; remove it to free disk space.",
+	} {
+		if got := sanitizeVoiceModelErrorMessage(benignVoice); got != benignVoice {
+			t.Fatalf("sanitizeVoiceModelErrorMessage altered benign message %q -> %q", benignVoice, got)
+		}
+	}
+}
+
+func TestChaosQA3755P12SanitizesAndRedactsFallbackDetailModelErrorDetailAndRefusalDetail(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	seen := now.Add(-10 * time.Second)
+	rawSocket := "dial unix /Users/qa_host/.lingerx/localmodels.sock: connect: no such file or directory"
+	benignDetail := "GPU memory below threshold; using CPU fallback"
+	benignModelDetail := "Model is retired; remove it to free disk space."
+
+	t.Run("speech FallbackDetail write and read sanitization plus non-owner redaction", func(t *testing.T) {
+		unsafeFallback := rawSocket
+		snap := teamhubinternal.LocalSpeechSnapshot{
+			Available:  true,
+			ObservedAt: now,
+			Runtime: &teamhubinternal.LocalSpeechRuntime{
+				Running:           false,
+				State:             teamhubinternal.LocalSpeechRuntimeStateError,
+				RequestedDevice:   teamhubinternal.LocalSpeechRequestedDeviceGpu,
+				FallbackDetail:    &unsafeFallback,
+				KeepLoadedSeconds: 900,
+			},
+			Models: []teamhubinternal.LocalSpeechModel{},
+		}
+		sanitizeLocalSpeechSnapshot(&snap)
+		if snap.Runtime.FallbackDetail != nil {
+			t.Fatalf("write path leaked speech FallbackDetail: %q", *snap.Runtime.FallbackDetail)
+		}
+
+		// Legacy stored snapshot read path: unsafe scrubbed for owner; benign kept for owner, stripped for non-owner.
+		legacyUnsafe := json.RawMessage(`{"available":true,"observed_at":"2027-01-02T03:00:00Z","runtime":{"running":false,"state":"error","requested_device":"gpu","fallback_detail":"dial unix /Users/qa_host/.lingerx/asr.sock: connect: no such file or directory","keep_loaded_seconds":900},"models":[]}`)
+		ownerUnsafeView, err := localSpeechView(agentruntimestate.LocalSpeechRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyUnsafe,
+		}, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerUnsafeView.Runtime == nil || ownerUnsafeView.Runtime.FallbackDetail != nil {
+			t.Fatalf("owner speech view leaked unsafe FallbackDetail: %+v", ownerUnsafeView.Runtime)
+		}
+
+		legacyBenign := json.RawMessage(`{"available":true,"observed_at":"2027-01-02T03:00:00Z","runtime":{"running":true,"state":"loaded","requested_device":"gpu","fallback_detail":"` + benignDetail + `","keep_loaded_seconds":900},"models":[]}`)
+		ownerBenignView, err := localSpeechView(agentruntimestate.LocalSpeechRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyBenign,
+		}, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerBenignView.Runtime == nil || ownerBenignView.Runtime.FallbackDetail == nil || *ownerBenignView.Runtime.FallbackDetail != benignDetail {
+			t.Fatalf("owner speech view lost benign FallbackDetail: %+v", ownerBenignView.Runtime)
+		}
+		memberBenignView, err := localSpeechView(agentruntimestate.LocalSpeechRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyBenign,
+		}, "member_2", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if memberBenignView.Runtime == nil || memberBenignView.Runtime.FallbackDetail != nil {
+			t.Fatalf("non-owner speech view leaked FallbackDetail: %+v", memberBenignView.Runtime)
+		}
+	})
+
+	t.Run("tts FallbackDetail write and read sanitization plus non-owner redaction", func(t *testing.T) {
+		unsafeFallback := rawSocket
+		snap := teamhubinternal.LocalTtsSnapshot{
+			Available:  true,
+			ObservedAt: now,
+			Runtime: &teamhubinternal.LocalTtsRuntime{
+				Running:           false,
+				State:             teamhubinternal.LocalSpeechRuntimeStateError,
+				RequestedDevice:   teamhubinternal.LocalSpeechRequestedDeviceGpu,
+				FallbackDetail:    &unsafeFallback,
+				KeepLoadedSeconds: 600,
+			},
+			Models: []teamhubinternal.LocalTtsModel{},
+		}
+		sanitizeLocalTtsSnapshot(&snap)
+		if snap.Runtime.FallbackDetail != nil {
+			t.Fatalf("write path leaked tts FallbackDetail: %q", *snap.Runtime.FallbackDetail)
+		}
+
+		legacyUnsafe := json.RawMessage(`{"available":true,"observed_at":"2027-01-02T03:00:00Z","runtime":{"running":false,"state":"error","requested_device":"gpu","fallback_detail":"dial unix /Users/qa_host/.lingerx/tts.sock: connect: no such file or directory","keep_loaded_seconds":600},"models":[]}`)
+		ownerUnsafeView, err := localTtsView(agentruntimestate.LocalTtsRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyUnsafe,
+		}, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerUnsafeView.Runtime == nil || ownerUnsafeView.Runtime.FallbackDetail != nil {
+			t.Fatalf("owner tts view leaked unsafe FallbackDetail: %+v", ownerUnsafeView.Runtime)
+		}
+
+		legacyBenign := json.RawMessage(`{"available":true,"observed_at":"2027-01-02T03:00:00Z","runtime":{"running":true,"state":"loaded","requested_device":"gpu","fallback_detail":"` + benignDetail + `","keep_loaded_seconds":600},"models":[]}`)
+		ownerBenignView, err := localTtsView(agentruntimestate.LocalTtsRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyBenign,
+		}, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerBenignView.Runtime == nil || ownerBenignView.Runtime.FallbackDetail == nil || *ownerBenignView.Runtime.FallbackDetail != benignDetail {
+			t.Fatalf("owner tts view lost benign FallbackDetail: %+v", ownerBenignView.Runtime)
+		}
+		memberBenignView, err := localTtsView(agentruntimestate.LocalTtsRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: legacyBenign,
+		}, "member_2", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if memberBenignView.Runtime == nil || memberBenignView.Runtime.FallbackDetail != nil {
+			t.Fatalf("non-owner tts view leaked FallbackDetail: %+v", memberBenignView.Runtime)
+		}
+	})
+
+	t.Run("local models Error.Detail write/read sanitization, non-owner redaction, and Refusal.Detail sanitization", func(t *testing.T) {
+		var snap teamhubinternal.LocalModelsSnapshot
+		if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snap); err != nil {
+			t.Fatal(err)
+		}
+		unsafeDetail := rawSocket
+		safeDetail := benignModelDetail
+		snap.Models[0].Error = &teamhubinternal.LocalModelError{
+			Code:   teamhubinternal.INVALIDSTATE,
+			Detail: &unsafeDetail,
+		}
+		snap.Models[1].Error = &teamhubinternal.LocalModelError{
+			Code:   teamhubinternal.INVALIDSTATE,
+			Detail: &safeDetail,
+		}
+		sanitizeLocalModelsSnapshot(&snap)
+		if snap.Models[0].Error == nil || snap.Models[0].Error.Detail != nil {
+			t.Fatalf("write path leaked unsafe LocalModel.Error.Detail: %+v", snap.Models[0].Error)
+		}
+		if snap.Models[1].Error == nil || snap.Models[1].Error.Detail == nil || *snap.Models[1].Error.Detail != benignModelDetail {
+			t.Fatalf("write path altered benign LocalModel.Error.Detail: %+v", snap.Models[1].Error)
+		}
+
+		// Re-inject unsafe detail directly into stored JSON to verify read-path projection + non-owner redaction.
+		var rawSnap map[string]any
+		if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &rawSnap); err != nil {
+			t.Fatal(err)
+		}
+		models := rawSnap["models"].([]any)
+		models[0].(map[string]any)["error"] = map[string]any{"code": "INVALID_STATE", "detail": rawSocket}
+		models[1].(map[string]any)["error"] = map[string]any{"code": "INVALID_STATE", "detail": benignModelDetail}
+		encodedSnap, err := json.Marshal(rawSnap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := agentruntimestate.LocalModelsRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: encodedSnap,
+		}
+		ownerView, err := localModelsView(rec, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerView.Models[0].Model.Error == nil || ownerView.Models[0].Model.Error.Detail != nil {
+			t.Fatalf("owner read path leaked unsafe LocalModel.Error.Detail: %+v", ownerView.Models[0].Model.Error)
+		}
+		if ownerView.Models[1].Model.Error == nil || ownerView.Models[1].Model.Error.Detail == nil || *ownerView.Models[1].Model.Error.Detail != benignModelDetail {
+			t.Fatalf("owner read path lost benign LocalModel.Error.Detail: %+v", ownerView.Models[1].Model.Error)
+		}
+
+		memberView, err := localModelsView(rec, "member_2", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if memberView.Models[0].Model.Error == nil || memberView.Models[0].Model.Error.Detail != nil {
+			t.Fatalf("non-owner read path leaked unsafe LocalModel.Error.Detail: %+v", memberView.Models[0].Model.Error)
+		}
+		if memberView.Models[1].Model.Error == nil || memberView.Models[1].Model.Error.Detail != nil {
+			t.Fatalf("non-owner read path leaked benign LocalModel.Error.Detail: %+v", memberView.Models[1].Model.Error)
+		}
+
+		// localModelRefusalDetails: unsafe scrubbed, benign preserved.
+		if details := localModelRefusalDetails(&roomagent.LocalModelActionRefusal{
+			Code:   "INVALID_STATE",
+			Detail: rawSocket,
+		}); len(details) != 0 {
+			t.Fatalf("localModelRefusalDetails leaked unsafe detail: %+v", details)
+		}
+		if details := localModelRefusalDetails(&roomagent.LocalModelActionRefusal{
+			Code:   "INVALID_STATE",
+			Detail: benignModelDetail,
+		}); len(details) != 1 || details[0].Field != "detail" || details[0].Reason != benignModelDetail {
+			t.Fatalf("localModelRefusalDetails lost benign detail: %+v", details)
+		}
+	})
+
+	t.Run("local models kit Refusal.Detail sanitization", func(t *testing.T) {
+		if details := localModelsKitRefusalDetails(&roomagent.LocalModelsKitActionRefusal{
+			Code:   "KIT_UPDATE_IN_PROGRESS",
+			Detail: rawSocket,
+		}); len(details) != 0 {
+			t.Fatalf("localModelsKitRefusalDetails leaked socket: %+v", details)
+		}
+		if details := localModelsKitRefusalDetails(&roomagent.LocalModelsKitActionRefusal{
+			Code:   "KIT_UPDATE_IN_PROGRESS",
+			Detail: "Another update check is running",
+		}); len(details) != 1 || details[0].Field != "detail" || details[0].Reason != "Another update check is running" {
+			t.Fatalf("localModelsKitRefusalDetails altered benign message: %+v", details)
+		}
+	})
+}

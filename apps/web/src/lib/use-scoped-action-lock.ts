@@ -79,8 +79,26 @@ export function useScopedActionLock(
     }
   }
 
+  function tryRun(
+    targetTenantId: string,
+    targetComputerId: string | undefined,
+    key: string,
+    fn: (token: ScopedActionLockToken) => void,
+  ): boolean {
+    const token = tryAcquire(targetTenantId, targetComputerId, key);
+    if (!token) return false;
+    try {
+      fn(token);
+      return true;
+    } catch (error) {
+      queueMicrotask(() => release(token.seq, key));
+      throw error;
+    }
+  }
+
   return {
     release,
     tryAcquire,
+    tryRun,
   };
 }

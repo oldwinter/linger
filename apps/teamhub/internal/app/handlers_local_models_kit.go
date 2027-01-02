@@ -200,10 +200,7 @@ func (a *App) actOnLocalComputerModelsKitUpdate(c *gin.Context) {
 			a.logger.Warn("local_models_kit.action_refused", "computer_id", computerID, "action", command.Action, "refusal_code", result.Refusal.Code)
 			code = httpapi.LocalModelsKitErrorCodeActionFailed
 		}
-		var details []httpapi.ErrorDetail
-		if detail := strings.TrimSpace(result.Refusal.Detail); detail != "" {
-			details = append(details, httpapi.ErrorDetail{Field: "detail", Reason: detail})
-		}
+		details := localModelsKitRefusalDetails(result.Refusal)
 		a.writeLocalModelsKitErrorDetails(c, code, details)
 	case errors.Is(err, roomagent.ErrLocalComputerNotFound):
 		a.writeError(c, http.StatusNotFound, "LOCAL_COMPUTER_NOT_FOUND", "Local Computer was not found")
@@ -447,6 +444,16 @@ func publicLocalModelsKitStatusFromInternal(status *nodeservicesinternal.LocalMo
 		return nil
 	}
 	return &out
+}
+
+func localModelsKitRefusalDetails(refusal *roomagent.LocalModelsKitActionRefusal) []httpapi.ErrorDetail {
+	if refusal == nil {
+		return nil
+	}
+	if detail := clipLocalModelString(sanitizeLocalDiagnosticDetail(refusal.Detail), 512); detail != "" {
+		return []httpapi.ErrorDetail{{Field: "detail", Reason: detail}}
+	}
+	return nil
 }
 
 func (a *App) writeLocalModelsKitError(c *gin.Context, code httpapi.LocalModelsKitErrorCode) {

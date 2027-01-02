@@ -264,7 +264,10 @@ func localModelsView(record agentruntimestate.LocalModelsRecord, viewerID string
 		// Host filesystem paths and raw error details belong to the owner's machine.
 		if !view.ViewerIsOwner {
 			if model.Error != nil {
-				model.Error.Path = nil
+				errCopy := *model.Error
+				errCopy.Path = nil
+				errCopy.Detail = nil
+				model.Error = &errCopy
 			}
 			if model.EngineUpdate != nil && model.EngineUpdate.Error != nil {
 				copied := *model.EngineUpdate
@@ -275,16 +278,23 @@ func localModelsView(record agentruntimestate.LocalModelsRecord, viewerID string
 				model.EngineUpdate = &copied
 			}
 			model.Storage = nil
-		} else if model.EngineUpdate != nil && model.EngineUpdate.Error != nil && model.EngineUpdate.Error.Detail != nil {
-			copied := *model.EngineUpdate
-			errCopy := *copied.Error
-			if scrubbed := clipLocalModelString(scrubComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
-				errCopy.Detail = &scrubbed
-			} else {
-				errCopy.Detail = nil
+		} else {
+			if model.Error != nil && model.Error.Detail != nil {
+				errCopy := *model.Error
+				errCopy.Detail = sanitizeOptionalLocalDiagnosticDetail(errCopy.Detail, 512)
+				model.Error = &errCopy
 			}
-			copied.Error = &errCopy
-			model.EngineUpdate = &copied
+			if model.EngineUpdate != nil && model.EngineUpdate.Error != nil && model.EngineUpdate.Error.Detail != nil {
+				copied := *model.EngineUpdate
+				errCopy := *copied.Error
+				if scrubbed := clipLocalModelString(scrubComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
+					errCopy.Detail = &scrubbed
+				} else {
+					errCopy.Detail = nil
+				}
+				copied.Error = &errCopy
+				model.EngineUpdate = &copied
+			}
 		}
 		view.Models = append(view.Models, httpapi.LocalModelView{Model: model, UsedBy: users})
 	}
@@ -544,7 +554,7 @@ func localModelRefusalDetails(refusal *roomagent.LocalModelActionRefusal) []http
 		details = append(details, httpapi.ErrorDetail{Field: "can_force", Reason: strconv.FormatBool(*refusal.CanForce)})
 	}
 	if refusal.Code == "INVALID_STATE" {
-		if detail := strings.TrimSpace(refusal.Detail); detail != "" {
+		if detail := clipLocalModelString(sanitizeLocalDiagnosticDetail(refusal.Detail), 512); detail != "" {
 			details = append(details, httpapi.ErrorDetail{Field: "detail", Reason: detail})
 		}
 	}
@@ -727,6 +737,7 @@ func sanitizeLocalModelsSnapshot(snapshot *teamhubinternal.LocalModelsSnapshot) 
 			if model.Error.ShortfallBytes != nil && *model.Error.ShortfallBytes < 0 {
 				model.Error.ShortfallBytes = nil
 			}
+			model.Error.Detail = sanitizeOptionalLocalDiagnosticDetail(model.Error.Detail, 512)
 		}
 		if model.Note != nil && !model.Note.Code.Valid() {
 			model.Note = nil

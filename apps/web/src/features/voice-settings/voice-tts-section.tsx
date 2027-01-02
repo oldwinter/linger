@@ -130,6 +130,7 @@ function useLocalTtsLibrary({
   } | null>(null);
   const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
   const cancelLock = useScopedActionLock(tenantId, computerId);
+  const refreshLock = useScopedActionLock(tenantId, computerId);
 
   useEffect(
     () => () => {
@@ -215,20 +216,30 @@ function useLocalTtsLibrary({
   );
   const canAct = Boolean(canRefresh && view?.available && !view.remote);
 
-  const refreshMutation = useMutation({
-    mutationFn: async () => {
-      if (!computerId) throw new Error("No computer selected");
-      return refreshLocalComputerTts(client, tenantId, computerId);
+  const refreshMutation = useMutation<
+    unknown,
+    Error,
+    { computerId: string; refreshSeq?: number; requestTenantId: string }
+  >({
+    mutationFn: async ({ computerId: targetComputerId, requestTenantId }) => {
+      if (!targetComputerId) throw new Error("No computer selected");
+      return refreshLocalComputerTts(client, requestTenantId, targetComputerId);
     },
-    onError: (error) => {
+    onError: (error, { computerId: targetComputerId }) => {
       const code = error instanceof TeamHubError ? error.code : undefined;
-      setComputerActionError(computerId, ttsActionErrorCopy(code, t));
+      setComputerActionError(targetComputerId, ttsActionErrorCopy(code, t));
     },
-    onMutate: () => clearComputerActionError(computerId),
-    onSettled: () => {
-      if (computerId) {
+    onMutate: ({ computerId: targetComputerId }) =>
+      clearComputerActionError(targetComputerId),
+    onSettled: (
+      _data,
+      _error,
+      { computerId: targetComputerId, refreshSeq, requestTenantId },
+    ) => {
+      refreshLock.release(refreshSeq);
+      if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(tenantId, computerId),
+          queryKey: localTtsQueryKey(requestTenantId, targetComputerId),
         });
       }
     },
@@ -434,6 +445,17 @@ function useLocalTtsLibrary({
     );
   }
 
+  function handleRefresh() {
+    if (!computerId) return;
+    refreshLock.tryRun(tenantId, computerId, "", (token) => {
+      refreshMutation.mutate({
+        computerId: token.computerId,
+        refreshSeq: token.seq,
+        requestTenantId: token.tenantId,
+      });
+    });
+  }
+
   return {
     actionError,
     canAct,
@@ -445,6 +467,7 @@ function useLocalTtsLibrary({
     handleCancel,
     handleConfirmDelete,
     handleDownload,
+    handleRefresh,
     handleSelectModel,
     models,
     refreshMutation,
@@ -664,7 +687,7 @@ export function VoiceTtsSection({
               models={library.models}
               onCancel={library.handleCancel}
               onDownload={library.handleDownload}
-              onRefresh={() => library.refreshMutation.mutate()}
+              onRefresh={library.handleRefresh}
               onRemoveRequest={library.requestDeleteTarget}
               onRetryQuery={() => void library.ttsQuery.refetch()}
               onSelectModel={library.handleSelectModel}

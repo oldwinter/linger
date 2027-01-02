@@ -7,7 +7,7 @@ import type {
   TeamHubLocalTtsView,
   TeamHubLocalTtsVoice,
 } from "@/features/teamhub/teamhub-types";
-import { formatSafeUiError } from "@/lib/safe-error-detail";
+import { formatSafeUiError, stripAnsiEscapes } from "@/lib/safe-error-detail";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -111,7 +111,8 @@ const VOICE_SYSCALL_TAIL_RE =
  * frames while preserving clean human-readable messages.
  */
 export function sanitizeVoiceErrorMessage(rawMessage: unknown): string {
-  const safe = formatSafeUiError({ message: asString(rawMessage) }, "");
+  const stripped = stripAnsiEscapes(asString(rawMessage));
+  const safe = formatSafeUiError({ message: stripped }, "");
   if (!safe || VOICE_SYSCALL_TAIL_RE.test(safe)) return "";
   return safe;
 }

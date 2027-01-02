@@ -1,5 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { formatSafeUiError, stripAnsiEscapes } from "@/lib/safe-error-detail";
+
 type Schemas = components["schemas"];
 type LocalAiCompanionDecisionHealth = Schemas["LocalAiCompanionDecisionHealth"];
 type LocalAiCompanionHealthSummary = Schemas["LocalAiCompanionHealthSummary"];
@@ -293,6 +295,66 @@ export function normalizeLocalModelsViewPools<
     ...view,
     pools: normalizedPools,
   };
+}
+
+const LOCAL_MODEL_SYSCALL_TAIL_RE =
+  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
+
+function normalizeLocalModelErrorDetail(rawError: unknown): unknown {
+  if (!isPlainObject(rawError) || !("detail" in rawError)) return rawError;
+  const rawDetail = rawError.detail;
+  if (rawDetail === undefined) return rawError;
+  let safeDetail: string | undefined;
+  if (typeof rawDetail === "string") {
+    const stripped = stripAnsiEscapes(rawDetail).trim();
+    if (stripped && !LOCAL_MODEL_SYSCALL_TAIL_RE.test(stripped)) {
+      safeDetail = formatSafeUiError({ message: stripped }, "") || undefined;
+    }
+  }
+  if (safeDetail === rawDetail) return rawError;
+  const copy: Record<string, unknown> = { ...rawError };
+  if (safeDetail !== undefined) copy.detail = safeDetail;
+  else delete copy.detail;
+  return copy;
+}
+
+export function normalizeLocalModelsView<
+  TView extends {
+    readonly models?: readonly unknown[];
+    readonly pools?: readonly unknown[];
+  },
+>(view: TView): TView {
+  const pooled = normalizeLocalModelsViewPools(view);
+  if (!isPlainObject(pooled) || !Array.isArray(pooled.models)) return pooled;
+  let changed = false;
+  const normalizedModels = pooled.models.map((entry) => {
+    if (!isPlainObject(entry) || !isPlainObject(entry.model)) return entry;
+    const model = entry.model;
+    const nextError = normalizeLocalModelErrorDetail(model.error);
+    const engineUpdate = isPlainObject(model.engine_update)
+      ? model.engine_update
+      : undefined;
+    const nextEngineError = engineUpdate
+      ? normalizeLocalModelErrorDetail(engineUpdate.error)
+      : undefined;
+    const errorChanged = nextError !== model.error;
+    const engineErrorChanged =
+      engineUpdate !== undefined && nextEngineError !== engineUpdate.error;
+    if (!errorChanged && !engineErrorChanged) return entry;
+    changed = true;
+    return {
+      ...entry,
+      model: {
+        ...model,
+        ...(errorChanged ? { error: nextError } : {}),
+        ...(engineErrorChanged && engineUpdate
+          ? { engine_update: { ...engineUpdate, error: nextEngineError } }
+          : {}),
+      },
+    };
+  });
+  if (!changed) return pooled;
+  return { ...pooled, models: normalizedModels };
 }
 
 export function extractSafeMeshPeers(
