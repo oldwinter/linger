@@ -3,13 +3,22 @@ import {
   Cancel01Icon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type ReactNode,
+} from "react";
 import { Link, useInRouterContext, useParams } from "react-router";
 
 import {
   desktopPlatform,
   desktopShortcuts,
+  invokeBridge,
   isDesktopShell,
+  subscribeBridge,
   type DesktopGlobalShortcutBindingState,
   type DesktopQuickNoteShortcutPatch,
   type DesktopQuickNoteShortcutState,
@@ -198,7 +207,7 @@ function normalizeNonEmptyString(value: unknown): string | null {
 function normalizeDesktopShortcutState(
   raw: unknown,
 ): DesktopQuickNoteShortcutState | null {
-  return raw !== null && typeof raw === "object"
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw)
     ? (raw as DesktopQuickNoteShortcutState)
     : null;
 }
@@ -329,26 +338,43 @@ export function ShortcutsSettingsPage() {
     useState<DesktopQuickNoteShortcutState | null>(null);
   const [recordingTarget, setRecordingTarget] =
     useState<ShortcutRecordTarget | null>(null);
+  const shortcutRevisionRef = useRef(0);
+
+  const handleDesktopShortcutStateChange = useCallback(
+    (next: DesktopQuickNoteShortcutState) => {
+      shortcutRevisionRef.current += 1;
+      setDesktopShortcutState(next);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!desktopBridge) return;
     let active = true;
-    void desktopBridge
-      .get()
+    const reqRev = shortcutRevisionRef.current;
+    const unsubscribe = subscribeBridge(() =>
+      desktopBridge.onChange?.((state) => {
+        if (!active) return;
+        const normalized = normalizeDesktopShortcutState(state);
+        if (normalized) {
+          shortcutRevisionRef.current += 1;
+          setDesktopShortcutState(normalized);
+        }
+      }),
+    );
+    void invokeBridge(() => desktopBridge.get())
       .then((state) => {
-        if (active) {
-          setDesktopShortcutState(normalizeDesktopShortcutState(state));
+        if (!active || shortcutRevisionRef.current !== reqRev) return;
+        const normalized = normalizeDesktopShortcutState(state);
+        if (normalized) {
+          shortcutRevisionRef.current += 1;
+          setDesktopShortcutState(normalized);
         }
       })
       .catch(() => undefined);
-    const unsubscribe = desktopBridge.onChange?.((state) => {
-      if (active) {
-        setDesktopShortcutState(normalizeDesktopShortcutState(state));
-      }
-    });
     return () => {
       active = false;
-      unsubscribe?.();
+      unsubscribe();
     };
   }, [desktopBridge]);
 
@@ -475,8 +501,9 @@ export function ShortcutsSettingsPage() {
         <DesktopGlobalShortcutsSection
           bridge={desktopBridge}
           onRecordingTargetChange={setRecordingTarget}
-          onStateChange={setDesktopShortcutState}
+          onStateChange={handleDesktopShortcutStateChange}
           recordingTarget={recordingTarget}
+          revisionRef={shortcutRevisionRef}
           state={desktopShortcutState}
         />
       ) : null}
@@ -585,32 +612,61 @@ function DesktopGlobalShortcutsSection({
   onRecordingTargetChange,
   onStateChange,
   recordingTarget,
+  revisionRef,
   state,
 }: {
   bridge: DesktopShortcutsApi;
   onRecordingTargetChange: (target: ShortcutRecordTarget | null) => void;
   onStateChange: (state: DesktopQuickNoteShortcutState) => void;
   recordingTarget: ShortcutRecordTarget | null;
+  revisionRef: MutableRefObject<number>;
   state: DesktopQuickNoteShortcutState;
 }) {
   const t = useT();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const platform = desktopPlatform();
 
-  async function applyPatch(patch: DesktopQuickNoteShortcutPatch) {
-    setSaving(true);
-    setError(null);
-    try {
-      const next = await bridge.set(patch);
-      const normalized = normalizeDesktopShortcutState(next);
-      if (normalized) onStateChange(normalized);
-    } catch {
-      setError(t(m.desktopShortcutSaveFailed));
-    } finally {
-      setSaving(false);
-    }
-  }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
+
+  const applyPatch = useCallback(
+    async (patch: DesktopQuickNoteShortcutPatch) => {
+      if (savingRef.current) return;
+      savingRef.current = true;
+      setSaving(true);
+      setError(null);
+      const before = revisionRef.current;
+      try {
+        const next = await invokeBridge(() => bridge.set(patch));
+        const normalized = normalizeDesktopShortcutState(next);
+        if (
+          mountedRef.current &&
+          normalized &&
+          revisionRef.current === before
+        ) {
+          onStateChange(normalized);
+        }
+      } catch {
+        if (mountedRef.current) {
+          setError(t(m.desktopShortcutSaveFailed));
+        }
+      } finally {
+        savingRef.current = false;
+        if (mountedRef.current) {
+          setSaving(false);
+        }
+      }
+    },
+    [bridge, onStateChange, revisionRef, t],
+  );
 
   useEffect(() => {
     if (!recordingTarget) return;
@@ -633,28 +689,15 @@ function DesktopGlobalShortcutsSection({
       }
       const target = recordingTarget;
       onRecordingTargetChange(null);
-      setSaving(true);
-      setError(null);
       const patch: DesktopQuickNoteShortcutPatch =
         target === "quickPanel"
           ? { quickPanel: { accelerator, enabled: true } }
           : { accelerator, enabled: true };
-      void bridge
-        .set(patch)
-        .then((next) => {
-          const normalized = normalizeDesktopShortcutState(next);
-          if (normalized) onStateChange(normalized);
-        })
-        .catch(() => {
-          setError(t(m.desktopShortcutSaveFailed));
-        })
-        .finally(() => {
-          setSaving(false);
-        });
+      void applyPatch(patch);
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [bridge, onRecordingTargetChange, onStateChange, recordingTarget, t]);
+  }, [applyPatch, onRecordingTargetChange, recordingTarget, t]);
 
   const renderBindingRow = ({
     binding,

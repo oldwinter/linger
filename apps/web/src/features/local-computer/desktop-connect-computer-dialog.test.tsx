@@ -362,4 +362,109 @@ describe("DesktopConnectComputerDialog", () => {
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
+
+  it("ignores stale initial getState() and stale run() resolutions after live onState() without wiping invite or flipping tab in en and zh-CN (#3748 P1-A)", async () => {
+    let resolveInitialGetState!: (state: DesktopTailscaleMeshState) => void;
+    let resolveRun!: (state: DesktopTailscaleMeshState) => void;
+    const listeners = new Set<(state: DesktopTailscaleMeshState) => void>();
+
+    const staleRemoteOff = makeMeshState({
+      mode: "remote_spoke",
+      hubRunning: false,
+      config: { enabled: false, port: 48220, allowLan: true },
+      invite: undefined,
+    });
+    const liveHubInvite = makeMeshState({
+      mode: "local_hub",
+      hubRunning: true,
+      config: { enabled: true, port: 48220, allowLan: true },
+      invite: {
+        inviteToken: "linger-mesh-v1.dialogLive3748",
+        hubUrl: "http://192.168.1.10:48220",
+        expiresAt: Date.now() + 300_000,
+      },
+    });
+    const newerHubInvite = makeMeshState({
+      mode: "local_hub",
+      hubRunning: true,
+      config: { enabled: true, port: 48220, allowLan: true },
+      invite: {
+        inviteToken: "linger-mesh-v1.dialogNewer3748",
+        hubUrl: "http://192.168.1.10:48220",
+        expiresAt: Date.now() + 300_000,
+      },
+    });
+
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(
+        () =>
+          new Promise<DesktopTailscaleMeshState>((resolve) => {
+            resolveInitialGetState = resolve;
+          }),
+      ),
+      onState: vi.fn((cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      }),
+      run: vi.fn(
+        () =>
+          new Promise<DesktopTailscaleMeshState>((resolve) => {
+            resolveRun = resolve;
+          }),
+      ),
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <DesktopConnectComputerDialog
+          bridge={bridge}
+          connected={false}
+          onClose={vi.fn()}
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>,
+    );
+
+    act(() => {
+      for (const listener of listeners) listener(liveHubInvite);
+    });
+    expect(
+      await screen.findByText("linger-mesh-v1.dialogLive3748"),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: "Add a device here" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Stale initial getState with remote_spoke + Hub Off resolves late -> discarded, tab stays "add", invite preserved.
+    await act(async () => {
+      resolveInitialGetState(staleRemoteOff);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("linger-mesh-v1.dialogLive3748")).toBeTruthy();
+    expect(screen.getByText("Hub Live")).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: "Add a device here" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Stale run() resolving after a newer onState push does not clobber newer invite.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    act(() => {
+      for (const listener of listeners) listener(newerHubInvite);
+    });
+    expect(
+      await screen.findByText("linger-mesh-v1.dialogNewer3748"),
+    ).toBeTruthy();
+    await act(async () => {
+      resolveRun(staleRemoteOff);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("linger-mesh-v1.dialogNewer3748")).toBeTruthy();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByText("linger-mesh-v1.dialogNewer3748")).toBeTruthy();
+    expect(screen.getByText(zhCN.tailscaleMesh.statusHubActive)).toBeTruthy();
+  });
 });

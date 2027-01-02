@@ -1,5 +1,57 @@
 import { useCallback, useEffect, useState } from "react";
 
+/**
+ * Invokes a synchronous-or-async Electron preload bridge method safely,
+ * converting synchronous throws into rejected promises so callers share one
+ * async error and cleanup path without duplicating try/catch blocks.
+ */
+export function invokeBridge<T>(fn: () => Promise<T> | T): Promise<T> {
+  try {
+    return Promise.resolve(fn());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/**
+ * Subscribes to an Electron preload bridge listener safely and returns an
+ * idempotent cleanup that ignores non-function or throwing unsubscribes.
+ */
+export function subscribeBridge(fn: () => unknown): () => void {
+  let off: unknown;
+  try {
+    off = fn();
+  } catch {
+    // Degrade cleanly if preload subscription throws synchronously.
+  }
+  return () => {
+    if (typeof off === "function") {
+      try {
+        (off as () => void)();
+      } catch {
+        // Ignore preload unsubscribe errors on unmount.
+      }
+    }
+  };
+}
+
+function desktopApiMethod<T>(
+  prop: string,
+  keys: string,
+  darwinOnly?: boolean,
+): T | undefined {
+  const desktop = readDesktopApi();
+  if (!desktop || (darwinOnly && desktop.platform !== "darwin")) {
+    return undefined;
+  }
+  const target = desktop[prop];
+  if (!target || typeof target !== "object") return undefined;
+  const record = target as Record<string, unknown>;
+  return keys.split(" ").every((key) => typeof record[key] === "function")
+    ? (target as T)
+    : undefined;
+}
+
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 
 /**
@@ -15,9 +67,7 @@ export function isDesktopShell(): boolean {
 
 /** Operating system reported by the running Linger Desktop shell, if any. */
 export function desktopPlatform(): DesktopPlatform | undefined {
-  if (typeof window === "undefined") return undefined;
-  const platform = (window as { lingerDesktop?: { platform?: unknown } })
-    .lingerDesktop?.platform;
+  const platform = readDesktopApi()?.platform;
   return platform === "darwin" || platform === "win32" || platform === "linux"
     ? platform
     : undefined;
@@ -33,11 +83,7 @@ export interface DesktopDiagnostics {
 }
 
 export function desktopDiagnostics(): DesktopDiagnostics | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { diagnostics?: DesktopDiagnostics } }
-  ).lingerDesktop?.diagnostics;
-  return typeof candidate?.save === "function" ? candidate : undefined;
+  return desktopApiMethod("diagnostics", "save");
 }
 
 export type DesktopCdpRuntimeSource = "cli" | "config" | "disabled";
@@ -103,19 +149,10 @@ export interface DesktopDeveloperModeBridge {
  * browsers and older Desktop builds.
  */
 export function desktopDeveloperMode(): DesktopDeveloperModeBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { developerMode?: DesktopDeveloperModeBridge } }
-  ).lingerDesktop?.developerMode;
-  if (
-    typeof candidate?.getState === "function" &&
-    typeof candidate?.update === "function" &&
-    typeof candidate?.onState === "function" &&
-    typeof candidate?.openDevTools === "function"
-  ) {
-    return candidate;
-  }
-  return undefined;
+  return desktopApiMethod(
+    "developerMode",
+    "getState update onState openDevTools",
+  );
 }
 
 export type DesktopAgentPackageSaveResult =
@@ -159,14 +196,7 @@ export interface DesktopAgentPackagesApi {
  * desktop builds, where Web falls back to a standard file download.
  */
 export function desktopAgentPackages(): DesktopAgentPackagesApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { agentPackages?: DesktopAgentPackagesApi } }
-  ).lingerDesktop?.agentPackages;
-  return typeof candidate?.savePackage === "function" &&
-    typeof candidate?.revealSavedPackage === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("agentPackages", "savePackage revealSavedPackage");
 }
 
 export type DesktopVaultMirrorActionResult =
@@ -193,18 +223,10 @@ export interface DesktopVaultMirrorBridge {
  * absent in Web-only browsers and desktop builds that predate it.
  */
 export function desktopVaultMirror(): DesktopVaultMirrorBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { vaultMirror?: DesktopVaultMirrorBridge } }
-  ).lingerDesktop?.vaultMirror;
-  if (
-    typeof candidate?.openFolder === "function" &&
-    typeof candidate?.revealPath === "function" &&
-    typeof candidate?.openInObsidian === "function"
-  ) {
-    return candidate;
-  }
-  return undefined;
+  return desktopApiMethod(
+    "vaultMirror",
+    "openFolder revealPath openInObsidian",
+  );
 }
 
 interface DesktopLocalServerProbe {
@@ -223,15 +245,12 @@ interface DesktopLocalAccountProbe {
 export function desktopLocalServerCheck():
   | (() => Promise<boolean>)
   | undefined {
-  if (typeof window === "undefined") return undefined;
-  const desktop = (
-    window as {
-      lingerDesktop?: {
+  const desktop = readDesktopApi() as
+    | {
         localServer?: DesktopLocalServerProbe;
         localAccount?: DesktopLocalAccountProbe;
-      };
-    }
-  ).lingerDesktop;
+      }
+    | undefined;
   if (typeof desktop?.localServer?.owned === "function") {
     return () => desktop.localServer!.owned!();
   }
@@ -251,44 +270,46 @@ let desktopNavigateBridgeUnsubscribe: (() => void) | undefined;
 let desktopNavigateBridgePinned = false;
 let pendingDesktopNavigatePath: string | undefined;
 
+function resetDesktopNavigateBridge(clearPinned: boolean): void {
+  desktopNavigateBridgeUnsubscribe?.();
+  desktopNavigateBridgeUnsubscribe = undefined;
+  desktopNavigateBridgeSource = undefined;
+  if (clearPinned) desktopNavigateBridgePinned = false;
+  pendingDesktopNavigatePath = undefined;
+}
+
 function desktopWindowNavigateSubscribe():
   | DesktopWindowNavigateSubscribe
   | undefined {
-  if (typeof window === "undefined") return undefined;
   const subscribe = (
-    window as {
-      lingerDesktop?: {
-        window?: { onNavigate?: DesktopWindowNavigateSubscribe };
-      };
-    }
-  ).lingerDesktop?.window?.onNavigate;
+    readDesktopApi() as
+      | { window?: { onNavigate?: DesktopWindowNavigateSubscribe } }
+      | undefined
+  )?.window?.onNavigate;
   return typeof subscribe === "function" ? subscribe : undefined;
 }
 
 function attachDesktopNavigateBridge(pin: boolean): boolean {
   const subscribe = desktopWindowNavigateSubscribe();
   if (!subscribe) {
-    desktopNavigateBridgeUnsubscribe?.();
-    desktopNavigateBridgeUnsubscribe = undefined;
-    desktopNavigateBridgeSource = undefined;
-    desktopNavigateBridgePinned = false;
-    pendingDesktopNavigatePath = undefined;
+    resetDesktopNavigateBridge(true);
     return false;
   }
   if (desktopNavigateBridgeSource !== subscribe) {
-    desktopNavigateBridgeUnsubscribe?.();
+    resetDesktopNavigateBridge(false);
     desktopNavigateBridgeSource = subscribe;
     desktopNavigateBridgePinned = pin;
-    pendingDesktopNavigatePath = undefined;
-    desktopNavigateBridgeUnsubscribe = subscribe((path) => {
-      if (desktopNavigateListeners.size === 0) {
-        pendingDesktopNavigatePath = path;
-        return;
-      }
-      for (const listener of [...desktopNavigateListeners]) {
-        listener(path);
-      }
-    });
+    desktopNavigateBridgeUnsubscribe = subscribeBridge(() =>
+      subscribe((path) => {
+        if (desktopNavigateListeners.size === 0) {
+          pendingDesktopNavigatePath = path;
+          return;
+        }
+        for (const listener of [...desktopNavigateListeners]) {
+          listener(path);
+        }
+      }),
+    );
   } else if (pin) {
     desktopNavigateBridgePinned = true;
   }
@@ -299,10 +320,12 @@ export type DesktopLocalWorkspaceState = "pending" | "local" | "remote";
 
 const localWorkspaceCache = new WeakMap<object, boolean>();
 
-function desktopHostRef(): object | undefined {
+function readDesktopApi(): Record<string, unknown> | undefined {
   if (typeof window === "undefined") return undefined;
   const candidate = (window as { lingerDesktop?: unknown }).lingerDesktop;
-  return candidate && typeof candidate === "object" ? candidate : undefined;
+  return candidate && typeof candidate === "object"
+    ? (candidate as Record<string, unknown>)
+    : undefined;
 }
 
 /**
@@ -314,7 +337,7 @@ export function useDesktopLocalWorkspaceState(): DesktopLocalWorkspaceState {
   const [state, setState] = useState<DesktopLocalWorkspaceState>(() => {
     const check = desktopLocalServerCheck();
     if (!check) return "remote";
-    const ref = desktopHostRef();
+    const ref = readDesktopApi();
     const cached = ref ? localWorkspaceCache.get(ref) : undefined;
     if (cached !== undefined) return cached ? "local" : "remote";
     return "pending";
@@ -322,13 +345,13 @@ export function useDesktopLocalWorkspaceState(): DesktopLocalWorkspaceState {
 
   useEffect(() => {
     const check = desktopLocalServerCheck();
-    const ref = desktopHostRef();
+    const ref = readDesktopApi();
     if (!check || !ref) {
       setState("remote");
       return;
     }
     let active = true;
-    void check()
+    void invokeBridge(check)
       .catch(() => false)
       .then((owned) => {
         localWorkspaceCache.set(ref, Boolean(owned));
@@ -395,22 +418,16 @@ export interface DesktopPocketNoteUpdateEvent {
  */
 export function focusDesktopWindow(): void {
   if (typeof window === "undefined") return;
-  const desktop = (
-    window as {
-      lingerDesktop?: {
+  const desktop = readDesktopApi() as
+    | {
         window?: { showAndFocus?: () => Promise<void> };
         voiceWindow?: { showMainWindow?: () => Promise<void> };
-      };
-    }
-  ).lingerDesktop;
+      }
+    | undefined;
   const wake =
     desktop?.window?.showAndFocus ?? desktop?.voiceWindow?.showMainWindow;
   if (typeof wake === "function") {
-    try {
-      void Promise.resolve(wake()).catch(() => undefined);
-    } catch {
-      // Ignore synchronous preload bridge failures so callers still complete.
-    }
+    void invokeBridge(wake).catch(() => undefined);
   }
   try {
     window.focus();
@@ -421,14 +438,7 @@ export function focusDesktopWindow(): void {
 
 /** Configurable global desktop shortcuts bridge when running in LingerX Desktop. */
 export function desktopShortcuts(): DesktopShortcutsApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { shortcuts?: DesktopShortcutsApi } }
-  ).lingerDesktop?.shortcuts;
-  return typeof candidate?.get === "function" &&
-    typeof candidate?.set === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("shortcuts", "get set");
 }
 
 export type DesktopPointChatAutoCloseOnBlur =
@@ -683,25 +693,12 @@ export interface DesktopShellApi {
 
 /** Local Teach-a-Task demonstration recorder bridge when running in LingerX Desktop. */
 export function desktopTeachTask(): DesktopTeachTaskApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (window as { lingerDesktop?: DesktopShellApi })
-    .lingerDesktop?.teachTask;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.startSession === "function" &&
-    typeof candidate?.stopSession === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("teachTask", "getState startSession stopSession");
 }
 
 /** Configurable global Point & Chat bridge when running in LingerX Desktop. */
 export function desktopPointChat(): DesktopPointChatApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (window as { lingerDesktop?: DesktopShellApi })
-    .lingerDesktop?.pointChat;
-  return typeof candidate?.getSettings === "function" &&
-    typeof candidate?.updateSettings === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("pointChat", "getSettings updateSettings");
 }
 
 export type DesktopPinnedCardSizePreset = "compact" | "medium" | "wide";
@@ -780,18 +777,10 @@ export interface DesktopPinnedCardsApi {
 
 /** Isolated frameless floating-card window bridge when running in LingerX Desktop. */
 export function desktopPinnedCards(): DesktopPinnedCardsApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { pinnedCards?: DesktopPinnedCardsApi } }
-  ).lingerDesktop?.pinnedCards;
-  return typeof candidate?.list === "function" &&
-    typeof candidate?.open === "function" &&
-    typeof candidate?.update === "function" &&
-    typeof candidate?.close === "function" &&
-    typeof candidate?.closeAll === "function" &&
-    typeof candidate?.onChange === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod(
+    "pinnedCards",
+    "list open update close closeAll onChange",
+  );
 }
 
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -1014,27 +1003,12 @@ export interface DesktopOnboardingLxApi {
 
 /** Headless Desktop onboarding native capabilities bridge (absent in browsers). */
 export function desktopOnboardingLx(): DesktopOnboardingLxApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { onboardingLx?: DesktopOnboardingLxApi } }
-  ).lingerDesktop?.onboardingLx;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.onState === "function" &&
-    typeof candidate?.onOpen === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("onboardingLx", "getState onState onOpen");
 }
 
 /** Active account interface mode sync bridge when running in LingerX Desktop. */
 export function desktopInterfaceMode(): DesktopInterfaceModeApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { interfaceMode?: DesktopInterfaceModeApi } }
-  ).lingerDesktop?.interfaceMode;
-  return typeof candidate?.report === "function" &&
-    typeof candidate?.onSet === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("interfaceMode", "report onSet");
 }
 
 /** Subscribes to main-process navigation requests (e.g. macOS menu Settings…). */
@@ -1051,10 +1025,7 @@ export function subscribeDesktopWindowNavigate(
   return () => {
     desktopNavigateListeners.delete(callback);
     if (desktopNavigateListeners.size === 0 && !desktopNavigateBridgePinned) {
-      desktopNavigateBridgeUnsubscribe?.();
-      desktopNavigateBridgeUnsubscribe = undefined;
-      desktopNavigateBridgeSource = undefined;
-      pendingDesktopNavigatePath = undefined;
+      resetDesktopNavigateBridge(false);
     }
   };
 }
@@ -1063,20 +1034,19 @@ export function subscribeDesktopWindowNavigate(
 export function subscribeDesktopPocketNoteUpdated(
   callback: (event: DesktopPocketNoteUpdateEvent) => void,
 ): () => void {
-  if (typeof window === "undefined") return () => undefined;
   const subscribe = (
-    window as {
-      lingerDesktop?: {
-        pocketNotes?: {
-          onUpdated?: (
-            cb: (event: DesktopPocketNoteUpdateEvent) => void,
-          ) => () => void;
-        };
-      };
-    }
-  ).lingerDesktop?.pocketNotes?.onUpdated;
+    readDesktopApi() as
+      | {
+          pocketNotes?: {
+            onUpdated?: (
+              cb: (event: DesktopPocketNoteUpdateEvent) => void,
+            ) => () => void;
+          };
+        }
+      | undefined
+  )?.pocketNotes?.onUpdated;
   return typeof subscribe === "function"
-    ? subscribe(callback)
+    ? subscribeBridge(() => subscribe(callback))
     : () => undefined;
 }
 
@@ -1360,18 +1330,7 @@ export interface DesktopGatewayModeApi {
  * Absent in browser sessions or older desktop shells.
  */
 export function desktopGatewayMode(): DesktopGatewayModeApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as {
-      lingerDesktop?: { gatewayMode?: DesktopGatewayModeApi };
-    }
-  ).lingerDesktop?.gatewayMode;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.checkBusy === "function" &&
-    typeof candidate?.enter === "function" &&
-    typeof candidate?.exit === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("gatewayMode", "getState checkBusy enter exit");
 }
 
 /**
@@ -1379,18 +1338,10 @@ export function desktopGatewayMode(): DesktopGatewayModeApi | undefined {
  * Absent in browser sessions or older desktop shells.
  */
 export function desktopUnifiedGateway(): DesktopUnifiedGatewayApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as {
-      lingerDesktop?: { unifiedGateway?: DesktopUnifiedGatewayApi };
-    }
-  ).lingerDesktop?.unifiedGateway;
-  return typeof candidate?.getStatus === "function" &&
-    typeof candidate?.start === "function" &&
-    typeof candidate?.stop === "function" &&
-    typeof candidate?.updateConfig === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod(
+    "unifiedGateway",
+    "getStatus start stop updateConfig",
+  );
 }
 
 export type DesktopPowerAwakeMode =
@@ -1457,30 +1408,11 @@ export interface DesktopComputerStatusBridge {
 }
 
 export function desktopComputer(): DesktopComputerStatusBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as Window & {
-      lingerDesktop?: { computer?: DesktopComputerStatusBridge };
-    }
-  ).lingerDesktop?.computer;
-  if (!candidate || typeof candidate.getStatus !== "function") {
-    return undefined;
-  }
-  return candidate;
+  return desktopApiMethod("computer", "getStatus");
 }
 
 export function desktopPowerAwake(): DesktopPowerAwakeBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as {
-      lingerDesktop?: { powerAwake?: DesktopPowerAwakeBridge };
-    }
-  ).lingerDesktop?.powerAwake;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.update === "function" &&
-    typeof candidate?.setTemporaryPause === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("powerAwake", "getState update setTemporaryPause");
 }
 
 export interface DesktopDockVisibilityStateSnapshot {
@@ -1510,21 +1442,7 @@ export interface DesktopDockVisibilityBridge {
 export function desktopDockVisibility():
   | DesktopDockVisibilityBridge
   | undefined {
-  if (typeof window === "undefined") return undefined;
-  const desktop = (
-    window as {
-      lingerDesktop?: {
-        platform?: string;
-        dockVisibility?: DesktopDockVisibilityBridge;
-      };
-    }
-  ).lingerDesktop;
-  if (desktop?.platform !== "darwin") return undefined;
-  const candidate = desktop.dockVisibility;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.update === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("dockVisibility", "getState update", true);
 }
 
 export type DesktopHapticsMode = "edc" | "subtle" | "off";
@@ -1546,20 +1464,5 @@ export interface DesktopHapticsBridge {
  * Returns `undefined` on Windows, Linux, pure Web browsers, and older shells.
  */
 export function desktopHaptics(): DesktopHapticsBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const desktop = (
-    window as {
-      lingerDesktop?: {
-        platform?: string;
-        haptics?: DesktopHapticsBridge;
-      };
-    }
-  ).lingerDesktop;
-  if (desktop?.platform !== "darwin") return undefined;
-  const candidate = desktop.haptics;
-  return typeof candidate?.getState === "function" &&
-    typeof candidate?.setMode === "function" &&
-    typeof candidate?.tick === "function"
-    ? candidate
-    : undefined;
+  return desktopApiMethod("haptics", "getState setMode tick", true);
 }

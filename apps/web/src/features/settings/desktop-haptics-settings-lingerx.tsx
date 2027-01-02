@@ -10,6 +10,8 @@ import {
 
 import {
   desktopHaptics,
+  invokeBridge,
+  subscribeBridge,
   type DesktopHapticsBridge,
   type DesktopHapticsMode,
   type DesktopHapticsStateSnapshot,
@@ -49,70 +51,82 @@ export function DesktopHapticsSettingsLingerx({
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const revision = useRef(0);
-  const saveSeq = useRef(0);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
-    if (!bridge) return;
-    let mounted = true;
-    let receivedPush = false;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
 
-    void bridge
-      .getState()
+  useEffect(() => {
+    if (!bridge) return;
+    let active = true;
+    const reqRev = revision.current;
+
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active || !next || typeof next !== "object") return;
+        revision.current += 1;
+        setState(next);
+        syncHapticsState(next);
+        setFailed(false);
+      }),
+    );
+
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
-        if (!mounted || receivedPush || !initial) return;
+        if (
+          !active ||
+          revision.current !== reqRev ||
+          !initial ||
+          typeof initial !== "object"
+        ) {
+          return;
+        }
+        revision.current += 1;
         setState(initial);
         syncHapticsState(initial);
       })
       .catch(() => undefined);
 
-    const off =
-      typeof bridge.onState === "function"
-        ? bridge.onState((next) => {
-            if (!mounted || !next) return;
-            receivedPush = true;
-            revision.current += 1;
-            setState(next);
-            syncHapticsState(next);
-            setFailed(false);
-          })
-        : undefined;
-
     return () => {
-      mounted = false;
-      off?.();
+      active = false;
+      off();
     };
   }, [bridge]);
 
   const selectMode = useCallback(
-    (mode: DesktopHapticsMode) => {
-      if (!bridge || saving) return;
+    async (mode: DesktopHapticsMode) => {
+      if (!bridge || savingRef.current) return;
+      savingRef.current = true;
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      const reqSeq = (saveSeq.current += 1);
-      bridge
-        .setMode(mode)
-        .then((next) => {
-          if (reqSeq !== saveSeq.current) return;
-          if (next) {
-            if (revision.current === before) {
-              setState(next);
-              syncHapticsState(next);
-            }
-            if (next.supported && next.mode !== "off") {
-              triggerTogglePreview(next.mode);
-            }
+      try {
+        const next = await invokeBridge(() => bridge.setMode(mode));
+        if (mountedRef.current && next && typeof next === "object") {
+          if (revision.current === before) {
+            revision.current += 1;
+            setState(next);
+            syncHapticsState(next);
           }
-        })
-        .catch(() => setFailed(true))
-        .finally(() => {
-          if (reqSeq === saveSeq.current) {
-            setSaving(false);
+          if (next.supported && next.mode !== "off") {
+            triggerTogglePreview(next.mode);
           }
-        });
+        }
+      } catch {
+        if (mountedRef.current) setFailed(true);
+      } finally {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
     },
-    [bridge, saving],
+    [bridge],
   );
 
   const handleRadioKeyDown = useCallback(
@@ -132,7 +146,7 @@ export function DesktopHapticsSettingsLingerx({
       event.preventDefault();
       const nextOption = HAPTICS_OPTIONS[nextIndex];
       if (!nextOption) return;
-      selectMode(nextOption.value);
+      void selectMode(nextOption.value);
       radioRefs.current[nextIndex]?.focus();
     },
     [selectMode],
@@ -182,7 +196,7 @@ export function DesktopHapticsSettingsLingerx({
               data-voice-risk="never"
               disabled={saving}
               key={option.value}
-              onClick={() => selectMode(option.value)}
+              onClick={() => void selectMode(option.value)}
               onKeyDown={(event) => handleRadioKeyDown(event, index)}
               ref={(node) => {
                 radioRefs.current[index] = node;

@@ -1,190 +1,48 @@
-import { useCallback, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   desktopDeveloperMode,
-  type DesktopCdpRuntimeStatus,
+  invokeBridge,
+  subscribeBridge,
   type DesktopDeveloperModeBridge,
   type DesktopDeveloperModePatch,
-  type DesktopDeveloperModeState,
   type DesktopOpenDevToolsResult,
 } from "@/app/desktop-shell";
 
-export const DEFAULT_CDP_PORT = 9222;
-export const MIN_CDP_PORT = 1024;
-export const MAX_CDP_PORT = 65534;
-export const DEVELOPER_MODE_STORAGE_KEY = "linger.developerMode.v1";
-export const CLIENT_ID_STORAGE_KEY = "linger.clientId.v1";
+import {
+  CLIENT_ID_STORAGE_KEY,
+  DEVELOPER_MODE_STORAGE_KEY,
+  isValidCdpPort,
+  makeDesktopPendingState,
+  makeWebFallbackState,
+  normalizeDesktopDeveloperModeState,
+  resetCachedWebClientId,
+  writeWebDeveloperModeEnabled,
+  type DeveloperModeState,
+} from "./developer-mode-normalize";
 
-export type DeveloperModeLoadStatus = "loading" | "ready" | "error";
-
-export interface DeveloperModeState extends DesktopDeveloperModeState {
-  readonly isDesktop: boolean;
-  readonly loadStatus: DeveloperModeLoadStatus;
-}
-
-const INACTIVE_CDP_RUNTIME: DesktopCdpRuntimeStatus = {
-  active: false,
-  host: "127.0.0.1",
-  source: "disabled",
-  bindState: "inactive",
-};
-
-export function isValidCdpPort(value: number): boolean {
-  return (
-    Number.isInteger(value) && value >= MIN_CDP_PORT && value <= MAX_CDP_PORT
-  );
-}
-
-export function formatCdpAddress(port: number): string {
-  return `127.0.0.1:${port}`;
-}
+export {
+  CLIENT_ID_STORAGE_KEY,
+  DEFAULT_CDP_PORT,
+  DEVELOPER_MODE_STORAGE_KEY,
+  formatCdpAddress,
+  getOrCreateWebClientId,
+  isValidCdpPort,
+  MAX_CDP_PORT,
+  MIN_CDP_PORT,
+  type DeveloperModeLoadStatus,
+  type DeveloperModeState,
+} from "./developer-mode-normalize";
 
 function hasDesktopHost(): boolean {
   if (typeof window === "undefined") return false;
   return Boolean((window as { lingerDesktop?: unknown }).lingerDesktop);
-}
-
-function generateLocalUuid(): string {
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.randomUUID === "function"
-  ) {
-    return crypto.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.getRandomValues === "function"
-  ) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
-    "",
-  );
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-let cachedWebClientId: string | undefined;
-
-function browserStorage(): Storage | undefined {
-  if (typeof window !== "undefined") {
-    try {
-      return window.localStorage;
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Returns a stable browser-local UUID for pure Web sessions. Never uploaded by
- * default; Desktop sessions use `config.installId` via IPC and never write
- * `linger.clientId.v1` to localStorage.
- */
-export function getOrCreateWebClientId(): string {
-  if (cachedWebClientId) return cachedWebClientId;
-  try {
-    const storage = browserStorage();
-    const existing = storage?.getItem(CLIENT_ID_STORAGE_KEY)?.trim();
-    if (existing && existing.length >= 8 && existing.length <= 128) {
-      cachedWebClientId = existing;
-      return existing;
-    }
-    const created = generateLocalUuid();
-    storage?.setItem(CLIENT_ID_STORAGE_KEY, created);
-    cachedWebClientId = created;
-    return created;
-  } catch {
-    const ephemeral = generateLocalUuid();
-    cachedWebClientId = ephemeral;
-    return ephemeral;
-  }
-}
-
-function readWebDeveloperModeEnabled(): boolean {
-  try {
-    const raw = browserStorage()?.getItem(DEVELOPER_MODE_STORAGE_KEY);
-    if (!raw) return false;
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      (parsed as { enabled?: unknown }).enabled === true
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function writeWebDeveloperModeEnabled(enabled: boolean): void {
-  try {
-    browserStorage()?.setItem(
-      DEVELOPER_MODE_STORAGE_KEY,
-      JSON.stringify({ version: 1, enabled }),
-    );
-  } catch {
-    // Private browsing or quota errors degrade to in-memory state.
-  }
-}
-
-function normalizeDesktopDeveloperModeState(
-  next: DesktopDeveloperModeState,
-): DeveloperModeState {
-  const cdpPort = isValidCdpPort(next.cdpPort)
-    ? next.cdpPort
-    : DEFAULT_CDP_PORT;
-  return {
-    ...next,
-    cdpPort,
-    savedCdpAddress: next.savedCdpAddress || formatCdpAddress(cdpPort),
-    isDesktop: true,
-    loadStatus: "ready",
-  };
-}
-
-function makeDesktopPendingState(
-  loadStatus: "loading" | "error",
-): DeveloperModeState {
-  return {
-    enabled: false,
-    cdpEnabled: false,
-    cdpPort: DEFAULT_CDP_PORT,
-    savedCdpAddress: formatCdpAddress(DEFAULT_CDP_PORT),
-    clientId: "",
-    cdpRuntime: INACTIVE_CDP_RUNTIME,
-    restartRequired: false,
-    devToolsAvailable: false,
-    isDesktop: true,
-    loadStatus,
-  };
-}
-
-function makeWebFallbackState(
-  enabled = readWebDeveloperModeEnabled(),
-): DeveloperModeState {
-  return {
-    enabled,
-    cdpEnabled: false,
-    cdpPort: DEFAULT_CDP_PORT,
-    savedCdpAddress: formatCdpAddress(DEFAULT_CDP_PORT),
-    clientId: getOrCreateWebClientId(),
-    cdpRuntime: INACTIVE_CDP_RUNTIME,
-    restartRequired: false,
-    devToolsAvailable: false,
-    isDesktop: false,
-    loadStatus: "ready",
-  };
 }
 
 // Single module-level external store so all subscribers share one subscription,
@@ -224,21 +82,42 @@ function ensureInitialSnapshot(): DeveloperModeState {
   return currentState;
 }
 
+function bindDesktopBridge(bridge: DesktopDeveloperModeBridge): void {
+  desktopUnsubscribe?.();
+  activeBridge = bridge;
+  desktopUnsubscribe = subscribeBridge(() =>
+    bridge.onState((next) => {
+      try {
+        if (activeBridge !== bridge) return;
+        const normalized = normalizeDesktopDeveloperModeState(next);
+        if (normalized.loadStatus === "ready") publishState(normalized);
+      } catch {
+        // Absorb unexpected preload push errors.
+      }
+    }),
+  );
+}
+
 function fetchDesktopState(bridge: DesktopDeveloperModeBridge): void {
   const requestRevision = stateRevision;
-  void bridge
-    .getState()
+  const apply = (next: DeveloperModeState) => {
+    if (stateRevision === requestRevision && activeBridge === bridge) {
+      publishState(next);
+    }
+  };
+  void invokeBridge(() => bridge.getState())
     .then((next) => {
-      // Ignore stale initial fetch if a newer update() or onState push landed.
-      if (stateRevision !== requestRevision) return;
-      if (activeBridge !== bridge) return;
-      publishState(normalizeDesktopDeveloperModeState(next));
+      apply(normalizeDesktopDeveloperModeState(next));
     })
     .catch(() => {
-      if (stateRevision !== requestRevision) return;
-      if (activeBridge !== bridge) return;
-      publishState(makeDesktopPendingState("error"));
+      apply(makeDesktopPendingState("error"));
     });
+}
+
+function teardownDesktopBridge(): void {
+  desktopUnsubscribe?.();
+  desktopUnsubscribe = undefined;
+  activeBridge = undefined;
 }
 
 function onWindowStorage(event: StorageEvent): void {
@@ -249,15 +128,14 @@ function onWindowStorage(event: StorageEvent): void {
     event.key === null
   ) {
     if (event.key === CLIENT_ID_STORAGE_KEY || event.key === null) {
-      cachedWebClientId = undefined;
+      resetCachedWebClientId();
     }
     publishState(makeWebFallbackState());
   }
 }
 
 function ensureExternalSubscriptions(): void {
-  const desktopHost = hasDesktopHost();
-  if (desktopHost) {
+  if (hasDesktopHost()) {
     const bridge = desktopDeveloperMode();
     if (!bridge) {
       if (currentState?.loadStatus !== "error" || !currentState.isDesktop) {
@@ -266,20 +144,11 @@ function ensureExternalSubscriptions(): void {
       return;
     }
     if (activeBridge !== bridge) {
-      desktopUnsubscribe?.();
-      activeBridge = bridge;
-      desktopUnsubscribe = bridge.onState((next) => {
-        if (activeBridge !== bridge) return;
-        publishState(normalizeDesktopDeveloperModeState(next));
-      });
+      bindDesktopBridge(bridge);
       fetchDesktopState(bridge);
     }
   } else {
-    if (desktopUnsubscribe) {
-      desktopUnsubscribe();
-      desktopUnsubscribe = undefined;
-      activeBridge = undefined;
-    }
+    teardownDesktopBridge();
     if (!storageListenerAttached && typeof window !== "undefined") {
       storageListenerAttached = true;
       window.addEventListener("storage", onWindowStorage);
@@ -288,9 +157,7 @@ function ensureExternalSubscriptions(): void {
 }
 
 function teardownExternalSubscriptions(): void {
-  desktopUnsubscribe?.();
-  desktopUnsubscribe = undefined;
-  activeBridge = undefined;
+  teardownDesktopBridge();
   if (storageListenerAttached && typeof window !== "undefined") {
     storageListenerAttached = false;
     window.removeEventListener("storage", onWindowStorage);
@@ -323,12 +190,7 @@ export function retryDeveloperModeLoad(): void {
     return;
   }
   if (activeBridge !== bridge) {
-    desktopUnsubscribe?.();
-    activeBridge = bridge;
-    desktopUnsubscribe = bridge.onState((next) => {
-      if (activeBridge !== bridge) return;
-      publishState(normalizeDesktopDeveloperModeState(next));
-    });
+    bindDesktopBridge(bridge);
   }
   publishState(makeDesktopPendingState("loading"));
   fetchDesktopState(bridge);
@@ -351,7 +213,7 @@ export function shouldShowDeveloperModeSection(options: {
   return (
     options.state.enabled ||
     options.state.cdpEnabled ||
-    options.state.cdpRuntime.active ||
+    Boolean(options.state.cdpRuntime?.active) ||
     options.state.loadStatus === "error"
   );
 }
@@ -359,7 +221,7 @@ export function shouldShowDeveloperModeSection(options: {
 /** Resets cached module state for deterministic unit tests. */
 export function resetDeveloperModeStoreForTest(): void {
   teardownExternalSubscriptions();
-  cachedWebClientId = undefined;
+  resetCachedWebClientId();
   currentState = undefined;
   initializedForDesktop = undefined;
   stateRevision = 0;
@@ -374,9 +236,19 @@ export function useDeveloperModeStore() {
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const update = useCallback(
     async (patch: DesktopDeveloperModePatch): Promise<boolean> => {
+      if (savingRef.current) return false;
       setError(null);
       if (patch.cdpPort !== undefined && !isValidCdpPort(patch.cdpPort)) {
         setError("invalid_port");
@@ -388,16 +260,26 @@ export function useDeveloperModeStore() {
           setError("save_failed");
           return false;
         }
+        savingRef.current = true;
         setSaving(true);
+        const reqRev = stateRevision;
         try {
-          const next = await bridge.update(patch);
-          publishState(normalizeDesktopDeveloperModeState(next));
+          const next = await invokeBridge(() => bridge.update(patch));
+          const normalized = normalizeDesktopDeveloperModeState(next);
+          if (normalized.loadStatus !== "ready") {
+            if (mountedRef.current) setError("save_failed");
+            return false;
+          }
+          if (stateRevision === reqRev) {
+            publishState(normalized);
+          }
           return true;
         } catch {
-          setError("save_failed");
+          if (mountedRef.current) setError("save_failed");
           return false;
         } finally {
-          setSaving(false);
+          savingRef.current = false;
+          if (mountedRef.current) setSaving(false);
         }
       }
       if (patch.enabled !== undefined) {
@@ -416,7 +298,7 @@ export function useDeveloperModeStore() {
         return { ok: false, reason: "unsupported" };
       }
       try {
-        return await bridge.openDevTools();
+        return await invokeBridge(() => bridge.openDevTools());
       } catch {
         return { ok: false, reason: "window_unavailable" };
       }

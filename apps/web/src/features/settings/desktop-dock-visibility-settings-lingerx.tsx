@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   desktopDockVisibility,
+  invokeBridge,
+  subscribeBridge,
   type DesktopDockVisibilityBridge,
   type DesktopDockVisibilityStateSnapshot,
 } from "@/app/desktop-shell";
@@ -31,51 +33,78 @@ export function DesktopDockVisibilitySettingsLingerx({
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const revision = useRef(0);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!bridge) return;
-    let mounted = true;
-    let receivedPush = false;
+    let active = true;
+    const reqRev = revision.current;
 
-    void bridge
-      .getState()
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active || !next || typeof next !== "object") return;
+        revision.current += 1;
+        setState(next);
+        setFailed(false);
+      }),
+    );
+
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
-        if (!mounted || receivedPush || !initial) return;
+        if (
+          !active ||
+          revision.current !== reqRev ||
+          !initial ||
+          typeof initial !== "object"
+        ) {
+          return;
+        }
+        revision.current += 1;
         setState(initial);
       })
       .catch(() => undefined);
 
-    const off =
-      typeof bridge.onState === "function"
-        ? bridge.onState((next) => {
-            if (!mounted || !next) return;
-            receivedPush = true;
-            revision.current += 1;
-            setState(next);
-            setFailed(false);
-          })
-        : undefined;
-
     return () => {
-      mounted = false;
-      off?.();
+      active = false;
+      off();
     };
   }, [bridge]);
 
   const toggle = useCallback(
-    (hideDockOnClose: boolean) => {
-      if (!bridge) return;
+    async (hideDockOnClose: boolean) => {
+      if (!bridge || savingRef.current) return;
+      savingRef.current = true;
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      bridge
-        .update({ hideDockOnClose })
-        .then((next) => {
-          if (revision.current !== before) return;
-          if (next) setState(next);
-        })
-        .catch(() => setFailed(true))
-        .finally(() => setSaving(false));
+      try {
+        const next = await invokeBridge(() =>
+          bridge.update({ hideDockOnClose }),
+        );
+        if (
+          mountedRef.current &&
+          revision.current === before &&
+          next &&
+          typeof next === "object"
+        ) {
+          revision.current += 1;
+          setState(next);
+        }
+      } catch {
+        if (mountedRef.current) setFailed(true);
+      } finally {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
     },
     [bridge],
   );
@@ -105,7 +134,7 @@ export function DesktopDockVisibilitySettingsLingerx({
         data-testid="dock-visibility-switch"
         data-voice-risk="never"
         disabled={saving}
-        onChange={(event) => toggle(event.target.checked)}
+        onChange={(event) => void toggle(event.target.checked)}
         role="switch"
         type="checkbox"
       />

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -243,5 +244,116 @@ describe("DesktopHapticsSettingsLingerx", () => {
     ]) {
       expect(allCopy).not.toContain(forbidden);
     }
+  });
+
+  it("guards sync bridge throws, non-function unsubscribes, stale getState(), and same-frame double-clicks without deadlock in en and zh-CN (#3748 P1-C)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("haptics unsubscribe boom");
+      },
+    ]) {
+      setDesktopMock({
+        platform: "darwin",
+        haptics: {
+          getState: vi.fn(() => {
+            throw new Error("sync haptics getState boom");
+          }),
+          setMode: vi.fn(),
+          tick: vi.fn(),
+          onState: vi.fn(() => offReturn as () => void),
+        },
+      });
+      const { unmount } = render(<DesktopHapticsSettingsLingerx />);
+      expect(() => unmount()).not.toThrow();
+    }
+
+    let resolveInitial!: (s: DesktopHapticsStateSnapshot) => void;
+    let resolveFirstSet!: (s: DesktopHapticsStateSnapshot) => void;
+    let setCalls = 0;
+    const listeners = new Set<(state: DesktopHapticsStateSnapshot) => void>();
+    const setMode = vi.fn(() => {
+      setCalls += 1;
+      if (setCalls === 1) {
+        return new Promise<DesktopHapticsStateSnapshot>((resolve) => {
+          resolveFirstSet = resolve;
+        });
+      }
+      throw new Error("sync haptics.setMode /Users/demo/secret.key");
+    });
+
+    setDesktopMock({
+      platform: "darwin",
+      haptics: {
+        getState: vi.fn(
+          () =>
+            new Promise<DesktopHapticsStateSnapshot>((resolve) => {
+              resolveInitial = resolve;
+            }),
+        ),
+        setMode,
+        tick: vi.fn(),
+        onState: vi.fn((cb) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+            throw new Error("haptics unmount boom");
+          };
+        }),
+      },
+    });
+
+    const { unmount } = render(<DesktopHapticsSettingsLingerx />);
+    act(() => {
+      for (const listener of listeners) {
+        listener({ supported: true, mode: "subtle" });
+      }
+    });
+    const subtleBtn = await screen.findByTestId(
+      "desktop-haptics-option-subtle",
+    );
+    const offBtn = screen.getByTestId("desktop-haptics-option-off");
+    expect(subtleBtn).toHaveAttribute("aria-checked", "true");
+
+    // Stale initial getState with mode "edc" must not clobber live "subtle".
+    await act(async () => {
+      resolveInitial({ supported: true, mode: "edc" });
+      await Promise.resolve();
+    });
+    expect(subtleBtn).toHaveAttribute("aria-checked", "true");
+
+    // Same-frame double-click emits strictly 1x setMode IPC.
+    act(() => {
+      offBtn.click();
+      offBtn.click();
+    });
+    expect(setMode).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveFirstSet({ supported: true, mode: "off" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(offBtn).toBeEnabled());
+
+    // Sync throw unlocks all radio buttons and shows localized alert without leaking raw message.
+    fireEvent.click(subtleBtn);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      desktopHapticsLingerxMessages.saveFailed.source,
+    );
+    expect(alert.textContent).not.toContain("/Users/demo/secret.key");
+    expect(subtleBtn).toBeEnabled();
+    expect(offBtn).toBeEnabled();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      desktopHapticsZhCN.desktopHapticsLingerx.saveFailed,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });

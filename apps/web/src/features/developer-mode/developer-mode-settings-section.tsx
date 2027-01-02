@@ -5,8 +5,12 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 
+import {
+  invokeBridge,
+  type DesktopCdpRuntimeStatus,
+} from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
@@ -31,6 +35,13 @@ import {
   shouldShowDeveloperModeSection,
   useDeveloperModeStore,
 } from "./developer-mode-store";
+
+const SAFE_INACTIVE_CDP_RUNTIME: DesktopCdpRuntimeStatus = {
+  active: false,
+  host: "127.0.0.1",
+  source: "disabled",
+  bindState: "inactive",
+};
 
 interface DesktopAboutRestartBridge {
   restartApp?(): Promise<boolean | void>;
@@ -68,6 +79,16 @@ export function DeveloperModeSettingsSection() {
   const [portError, setPortError] = useState<string | null>(null);
   const [copiedClientId, setCopiedClientId] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [restartError, setRestartError] = useState(false);
+  const restartingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setPortDraft(String(state.cdpPort));
@@ -80,7 +101,10 @@ export function DeveloperModeSettingsSection() {
 
   const desktopReady = !state.isDesktop || state.loadStatus === "ready";
   const restartApp = getDesktopRestartApp();
-  const cdpRuntime = state.cdpRuntime;
+  const cdpRuntime =
+    state.cdpRuntime && typeof state.cdpRuntime === "object"
+      ? state.cdpRuntime
+      : SAFE_INACTIVE_CDP_RUNTIME;
 
   async function commitPortDraft() {
     if (!state.isDesktop || !desktopReady) return;
@@ -125,12 +149,21 @@ export function DeveloperModeSettingsSection() {
   }
 
   async function handleRestart() {
-    if (!restartApp || restarting) return;
+    if (!restartApp || restartingRef.current) return;
+    restartingRef.current = true;
+    setRestartError(false);
     setRestarting(true);
     try {
-      await restartApp();
+      await invokeBridge(() => restartApp());
+    } catch {
+      if (mountedRef.current) {
+        setRestartError(true);
+      }
     } finally {
-      setRestarting(false);
+      restartingRef.current = false;
+      if (mountedRef.current) {
+        setRestarting(false);
+      }
     }
   }
 
@@ -269,59 +302,64 @@ export function DeveloperModeSettingsSection() {
               : t(m.cdpWebOnlyDescription)
           }
           footer={
-            state.isDesktop && desktopReady && cdpRuntime.source === "cli" ? (
-              <div
-                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
-                data-testid="developer-mode-cdp-cli-banner"
-                role="status"
-              >
-                <span>
-                  {cdpRuntime.cliOverrideExitHint === "restart_clears_cli"
-                    ? t(m.cdpCliExitPackagedMac)
-                    : t(m.cdpCliExitRelaunch)}
-                </span>
-                {cdpRuntime.cliOverrideExitHint === "restart_clears_cli" &&
-                restartApp ? (
-                  <Button
-                    data-voice-risk="never"
-                    loading={restarting}
-                    onClick={() => void handleRestart()}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon icon={RefreshIcon} size={13} />
-                    {restarting ? t(m.cdpRestarting) : t(m.cdpRestartNow)}
-                  </Button>
-                ) : null}
-              </div>
-            ) : state.isDesktop && desktopReady && state.restartRequired ? (
-              <div
-                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
-                data-testid="developer-mode-cdp-restart-banner"
-                role="status"
-              >
-                <span>{t(m.cdpRestartNotice)}</span>
-                {restartApp ? (
-                  <Button
-                    data-voice-risk="never"
-                    loading={restarting}
-                    onClick={() => void handleRestart()}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon icon={RefreshIcon} size={13} />
-                    {restarting ? t(m.cdpRestarting) : t(m.cdpRestartNow)}
-                  </Button>
-                ) : null}
-              </div>
-            ) : storeError === "save_failed" ? (
-              <p
-                className="mt-2 text-xs text-(--app-status-danger-text)"
-                role="alert"
-              >
-                {t(m.cdpSaveError)}
-              </p>
-            ) : undefined
+            <>
+              {state.isDesktop &&
+              desktopReady &&
+              cdpRuntime.source === "cli" ? (
+                <div
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+                  data-testid="developer-mode-cdp-cli-banner"
+                  role="status"
+                >
+                  <span>
+                    {cdpRuntime.cliOverrideExitHint === "restart_clears_cli"
+                      ? t(m.cdpCliExitPackagedMac)
+                      : t(m.cdpCliExitRelaunch)}
+                  </span>
+                  {cdpRuntime.cliOverrideExitHint === "restart_clears_cli" &&
+                  restartApp ? (
+                    <Button
+                      data-voice-risk="never"
+                      loading={restarting}
+                      onClick={() => void handleRestart()}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={RefreshIcon} size={13} />
+                      {restarting ? t(m.cdpRestarting) : t(m.cdpRestartNow)}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : state.isDesktop && desktopReady && state.restartRequired ? (
+                <div
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+                  data-testid="developer-mode-cdp-restart-banner"
+                  role="status"
+                >
+                  <span>{t(m.cdpRestartNotice)}</span>
+                  {restartApp ? (
+                    <Button
+                      data-voice-risk="never"
+                      loading={restarting}
+                      onClick={() => void handleRestart()}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={RefreshIcon} size={13} />
+                      {restarting ? t(m.cdpRestarting) : t(m.cdpRestartNow)}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+              {restartError || storeError === "save_failed" ? (
+                <p
+                  className="mt-2 text-xs text-(--app-status-danger-text)"
+                  role="alert"
+                >
+                  {t(m.cdpSaveError)}
+                </p>
+              ) : null}
+            </>
           }
           label={
             <span className="flex flex-wrap items-center gap-2">

@@ -71,6 +71,7 @@ export function DesktopTailscaleMeshSection({
   const copiedTimerRef = useRef<number | null>(null);
   const runInFlightRef = useRef(false);
   const retryingLoadRef = useRef(false);
+  const revisionRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -87,14 +88,32 @@ export function DesktopTailscaleMeshSection({
 
   useEffect(() => {
     let active = true;
+    const reqRev = revisionRef.current;
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (!normalized) return;
+        revisionRef.current += 1;
+        setLoadError(null);
+        setState(normalized);
+        if (!draftInitializedRef.current) {
+          draftInitializedRef.current = true;
+          setDraftPort(String(normalized.config.port));
+          setDraftCustomHost(normalized.config.customHost ?? "");
+        }
+      }),
+    );
+
     void invokeBridge(() => bridge.getState())
       .then((initial) => {
-        if (!active) return;
+        if (!active || revisionRef.current !== reqRev) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
         if (!normalized) {
           setLoadError(m.loadFailed);
           return;
         }
+        revisionRef.current += 1;
         setLoadError(null);
         setState(normalized);
         if (!draftInitializedRef.current) {
@@ -104,19 +123,10 @@ export function DesktopTailscaleMeshSection({
         }
       })
       .catch((error: unknown) => {
-        if (!active) return;
+        if (!active || revisionRef.current !== reqRev) return;
         setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = subscribeBridge(() =>
-      bridge.onState?.((next) => {
-        if (!active) return;
-        const normalized = normalizeDesktopTailscaleMeshState(next);
-        if (!normalized) return;
-        setLoadError(null);
-        setState(normalized);
-      }),
-    );
     return () => {
       active = false;
       off();
@@ -168,14 +178,16 @@ export function DesktopTailscaleMeshSection({
     if (retryingLoadRef.current) return;
     retryingLoadRef.current = true;
     setRetryingLoad(true);
+    const reqRev = revisionRef.current;
     try {
-      const initial = await Promise.resolve(bridge.getState());
-      if (!mountedRef.current) return;
+      const initial = await invokeBridge(() => bridge.getState());
+      if (!mountedRef.current || revisionRef.current !== reqRev) return;
       const normalized = normalizeDesktopTailscaleMeshState(initial);
       if (!normalized) {
         setLoadError(m.loadFailed);
         return;
       }
+      revisionRef.current += 1;
       setLoadError(null);
       setState(normalized);
       if (!draftInitializedRef.current) {
@@ -184,7 +196,7 @@ export function DesktopTailscaleMeshSection({
         setDraftCustomHost(normalized.config.customHost ?? "");
       }
     } catch (error: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || revisionRef.current !== reqRev) return;
       setLoadError(resolveTailscaleMeshError(error, "load"));
     } finally {
       retryingLoadRef.current = false;
@@ -234,10 +246,12 @@ export function DesktopTailscaleMeshSection({
     runInFlightRef.current = true;
     setBusy(true);
     setErrorMessage(null);
+    const reqRev = revisionRef.current;
     try {
-      const rawNext = await Promise.resolve(bridge.run(command));
+      const rawNext = await invokeBridge(() => bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
-      if (mountedRef.current && next) {
+      if (mountedRef.current && next && revisionRef.current === reqRev) {
+        revisionRef.current += 1;
         setState(next);
         if (command.op === "config.update") {
           setDraftPort(String(next.config.port));

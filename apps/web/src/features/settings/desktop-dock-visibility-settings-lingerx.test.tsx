@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -199,5 +200,124 @@ describe("DesktopDockVisibilitySettingsLingerx", () => {
       name: dockVisibilityZhCN.dockVisibilityLingerx.title,
     });
     expect(toggle).not.toBeChecked();
+  });
+
+  it("guards sync bridge throws, non-function unsubscribes, stale getState(), and same-frame double-clicks without deadlock in en and zh-CN (#3748 P1-C)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("dock unsubscribe boom");
+      },
+    ]) {
+      setDesktopMock({
+        platform: "darwin",
+        dockVisibility: {
+          getState: vi.fn(() => {
+            throw new Error("sync dock getState boom");
+          }),
+          update: vi.fn(),
+          onState: vi.fn(() => offReturn as () => void),
+        },
+      });
+      const { unmount } = render(<DesktopDockVisibilitySettingsLingerx />);
+      expect(() => unmount()).not.toThrow();
+    }
+
+    // Stale getState() resolving after live onState() + same-frame double-click + sync throw unlock.
+    let resolveInitial!: (s: DesktopDockVisibilityStateSnapshot) => void;
+    let resolveFirstUpdate!: (s: DesktopDockVisibilityStateSnapshot) => void;
+    let updateAttempt = 0;
+    const listeners = new Set<
+      (state: DesktopDockVisibilityStateSnapshot) => void
+    >();
+    const update = vi.fn(() => {
+      updateAttempt += 1;
+      if (updateAttempt === 1) {
+        return new Promise<DesktopDockVisibilityStateSnapshot>((resolve) => {
+          resolveFirstUpdate = resolve;
+        });
+      }
+      throw new Error("sync dock update /Users/demo/secret.key");
+    });
+
+    setDesktopMock({
+      platform: "darwin",
+      dockVisibility: {
+        getState: vi.fn(
+          () =>
+            new Promise<DesktopDockVisibilityStateSnapshot>((resolve) => {
+              resolveInitial = resolve;
+            }),
+        ),
+        update,
+        onState: vi.fn((cb) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+            throw new Error("unmount boom");
+          };
+        }),
+      },
+    });
+
+    const { unmount } = render(<DesktopDockVisibilitySettingsLingerx />);
+    act(() => {
+      for (const listener of listeners) {
+        listener({
+          supported: true,
+          hideDockOnClose: true,
+          dockHidden: false,
+        });
+      }
+    });
+    const toggle = await screen.findByTestId("dock-visibility-switch");
+    expect(toggle).toBeChecked();
+
+    await act(async () => {
+      resolveInitial({
+        supported: true,
+        hideDockOnClose: false,
+        dockHidden: false,
+      });
+      await Promise.resolve();
+    });
+    expect(toggle).toBeChecked();
+
+    // Same-frame double-click emits strictly 1x update IPC.
+    act(() => {
+      toggle.click();
+      toggle.click();
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveFirstUpdate({
+        supported: true,
+        hideDockOnClose: false,
+        dockHidden: false,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    // Sync throw unlocks the switch and displays localized alert without raw error leakage.
+    fireEvent.click(toggle);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not update Dock icon setting. Try again.",
+    );
+    expect(alert.textContent).not.toContain("/Users/demo/secret.key");
+    expect(toggle).toBeEnabled();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      dockVisibilityZhCN.dockVisibilityLingerx.saveFailed,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });
