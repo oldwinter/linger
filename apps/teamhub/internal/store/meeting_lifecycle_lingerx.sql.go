@@ -11,6 +11,525 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkActiveHumanActorInTenant = `-- name: CheckActiveHumanActorInTenant :one
+SELECT EXISTS (
+    SELECT 1
+    FROM public.actors owner_actor
+    WHERE owner_actor.id = $1::text
+      AND owner_actor.tenant_id = $2::text
+      AND owner_actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.enterprise_memberships em
+          WHERE em.tenant_id = owner_actor.tenant_id
+            AND (
+                em.actor_id = owner_actor.id
+                OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+            )
+            AND em.status IN ('suspended', 'offboarded')
+      )
+)::boolean AS active
+`
+
+type CheckActiveHumanActorInTenantParams struct {
+	OwnerActorID string `json:"owner_actor_id"`
+	TenantID     string `json:"tenant_id"`
+}
+
+// Confirms that owner_actor_id is an active, non-suspended, non-offboarded human
+// actor inside tenant_id.
+func (q *Queries) CheckActiveHumanActorInTenant(ctx context.Context, arg CheckActiveHumanActorInTenantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, checkActiveHumanActorInTenant, arg.OwnerActorID, arg.TenantID)
+	var active bool
+	err := row.Scan(&active)
+	return active, err
+}
+
+const completeOwnedPreBriefCommandReplay = `-- name: CompleteOwnedPreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET resource_id = $1::text,
+    response_status = $2::int,
+    response_body = $3::bytea,
+    state = 'completed'
+WHERE scope = $4::text
+  AND operation = $5::text
+  AND key = $6::text
+  AND state = 'reserved'
+  AND resource_id = $7::text
+`
+
+type CompleteOwnedPreBriefCommandReplayParams struct {
+	BriefID        string `json:"brief_id"`
+	ResponseStatus int32  `json:"response_status"`
+	ResponseBody   []byte `json:"response_body"`
+	Scope          string `json:"scope"`
+	Operation      string `json:"operation"`
+	Key            string `json:"key"`
+	OwnerToken     string `json:"owner_token"`
+}
+
+// Transitions a pre-brief reservation to completed ONLY if the caller still
+// holds the exact reservation ownership token in resource_id.
+func (q *Queries) CompleteOwnedPreBriefCommandReplay(ctx context.Context, arg CompleteOwnedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeOwnedPreBriefCommandReplay,
+		arg.BriefID,
+		arg.ResponseStatus,
+		arg.ResponseBody,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteOwnedReservedPreBriefCommandReplay = `-- name: DeleteOwnedReservedPreBriefCommandReplay :execrows
+DELETE FROM public.command_replays
+WHERE scope = $1::text
+  AND operation = $2::text
+  AND key = $3::text
+  AND state = 'reserved'
+  AND resource_id = $4::text
+`
+
+type DeleteOwnedReservedPreBriefCommandReplayParams struct {
+	Scope      string `json:"scope"`
+	Operation  string `json:"operation"`
+	Key        string `json:"key"`
+	OwnerToken string `json:"owner_token"`
+}
+
+// Releases a pre-brief reservation ONLY if it is still reserved by owner_token,
+// ensuring a late/aborted previous attempt can never delete a newer owner's lock.
+func (q *Queries) DeleteOwnedReservedPreBriefCommandReplay(ctx context.Context, arg DeleteOwnedReservedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOwnedReservedPreBriefCommandReplay,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getCachedMeetingPreBriefByHash = `-- name: GetCachedMeetingPreBriefByHash :one
+SELECT id, tenant_id, owner_actor_id, calendar_series_id, target_meeting_id, scheduled_for, headline, brief_markdown, sections, suggested_agenda, open_action_items, attendee_context, source_capture_ids, generation_mode, model_name, trigger_kind, skipped, skip_reason, request_hash, created_at, updated_at
+FROM public.meeting_pre_briefs
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND calendar_series_id = $3::text
+  AND request_hash = $4::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+type GetCachedMeetingPreBriefByHashParams struct {
+	TenantID         string `json:"tenant_id"`
+	OwnerActorID     string `json:"owner_actor_id"`
+	CalendarSeriesID string `json:"calendar_series_id"`
+	RequestHash      string `json:"request_hash"`
+}
+
+// Returns the most recent persisted pre-meeting brief (including skipped or
+// no-history results) matching exact normalized request_hash for this owner/series.
+func (q *Queries) GetCachedMeetingPreBriefByHash(ctx context.Context, arg GetCachedMeetingPreBriefByHashParams) (MeetingPreBrief, error) {
+	row := q.db.QueryRow(ctx, getCachedMeetingPreBriefByHash,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CalendarSeriesID,
+		arg.RequestHash,
+	)
+	var i MeetingPreBrief
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.CalendarSeriesID,
+		&i.TargetMeetingID,
+		&i.ScheduledFor,
+		&i.Headline,
+		&i.BriefMarkdown,
+		&i.Sections,
+		&i.SuggestedAgenda,
+		&i.OpenActionItems,
+		&i.AttendeeContext,
+		&i.SourceCaptureIds,
+		&i.GenerationMode,
+		&i.ModelName,
+		&i.TriggerKind,
+		&i.Skipped,
+		&i.SkipReason,
+		&i.RequestHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getPreBriefCommandReplay = `-- name: GetPreBriefCommandReplay :one
+SELECT
+    request_hash,
+    resource_id,
+    response_status,
+    response_body,
+    state,
+    created_at,
+    (created_at <= clock_timestamp() - make_interval(secs => $1::double precision))::boolean AS is_stale
+FROM public.command_replays
+WHERE scope = $2::text
+  AND operation = $3::text
+  AND key = $4::text
+`
+
+type GetPreBriefCommandReplayParams struct {
+	StaleTtlSecs float64 `json:"stale_ttl_secs"`
+	Scope        string  `json:"scope"`
+	Operation    string  `json:"operation"`
+	Key          string  `json:"key"`
+}
+
+type GetPreBriefCommandReplayRow struct {
+	RequestHash    []byte             `json:"request_hash"`
+	ResourceID     pgtype.Text        `json:"resource_id"`
+	ResponseStatus pgtype.Int4        `json:"response_status"`
+	ResponseBody   []byte             `json:"response_body"`
+	State          string             `json:"state"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	IsStale        bool               `json:"is_stale"`
+}
+
+// Reads a pre-brief idempotency record together with its reservation ownership
+// token (stored in resource_id while state='reserved') and server-side staleness
+// check so abandoned reservations can be recovered safely without racing active owners.
+func (q *Queries) GetPreBriefCommandReplay(ctx context.Context, arg GetPreBriefCommandReplayParams) (GetPreBriefCommandReplayRow, error) {
+	row := q.db.QueryRow(ctx, getPreBriefCommandReplay,
+		arg.StaleTtlSecs,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+	)
+	var i GetPreBriefCommandReplayRow
+	err := row.Scan(
+		&i.RequestHash,
+		&i.ResourceID,
+		&i.ResponseStatus,
+		&i.ResponseBody,
+		&i.State,
+		&i.CreatedAt,
+		&i.IsStale,
+	)
+	return i, err
+}
+
+const insertMeetingPreBrief = `-- name: InsertMeetingPreBrief :one
+INSERT INTO public.meeting_pre_briefs (
+    id,
+    tenant_id,
+    owner_actor_id,
+    calendar_series_id,
+    target_meeting_id,
+    scheduled_for,
+    headline,
+    brief_markdown,
+    sections,
+    suggested_agenda,
+    open_action_items,
+    attendee_context,
+    source_capture_ids,
+    generation_mode,
+    model_name,
+    trigger_kind,
+    skipped,
+    skip_reason,
+    request_hash
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::timestamptz,
+    $7::text,
+    $8::text,
+    $9::jsonb,
+    $10::jsonb,
+    $11::jsonb,
+    $12::jsonb,
+    $13::jsonb,
+    $14::text,
+    $15::text,
+    $16::text,
+    $17::boolean,
+    $18::text,
+    $19::text
+)
+RETURNING id, tenant_id, owner_actor_id, calendar_series_id, target_meeting_id, scheduled_for, headline, brief_markdown, sections, suggested_agenda, open_action_items, attendee_context, source_capture_ids, generation_mode, model_name, trigger_kind, skipped, skip_reason, request_hash, created_at, updated_at
+`
+
+type InsertMeetingPreBriefParams struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CalendarSeriesID string             `json:"calendar_series_id"`
+	TargetMeetingID  pgtype.Text        `json:"target_meeting_id"`
+	ScheduledFor     pgtype.Timestamptz `json:"scheduled_for"`
+	Headline         string             `json:"headline"`
+	BriefMarkdown    string             `json:"brief_markdown"`
+	Sections         []byte             `json:"sections"`
+	SuggestedAgenda  []byte             `json:"suggested_agenda"`
+	OpenActionItems  []byte             `json:"open_action_items"`
+	AttendeeContext  []byte             `json:"attendee_context"`
+	SourceCaptureIds []byte             `json:"source_capture_ids"`
+	GenerationMode   string             `json:"generation_mode"`
+	ModelName        string             `json:"model_name"`
+	TriggerKind      string             `json:"trigger_kind"`
+	Skipped          bool               `json:"skipped"`
+	SkipReason       string             `json:"skip_reason"`
+	RequestHash      string             `json:"request_hash"`
+}
+
+func (q *Queries) InsertMeetingPreBrief(ctx context.Context, arg InsertMeetingPreBriefParams) (MeetingPreBrief, error) {
+	row := q.db.QueryRow(ctx, insertMeetingPreBrief,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CalendarSeriesID,
+		arg.TargetMeetingID,
+		arg.ScheduledFor,
+		arg.Headline,
+		arg.BriefMarkdown,
+		arg.Sections,
+		arg.SuggestedAgenda,
+		arg.OpenActionItems,
+		arg.AttendeeContext,
+		arg.SourceCaptureIds,
+		arg.GenerationMode,
+		arg.ModelName,
+		arg.TriggerKind,
+		arg.Skipped,
+		arg.SkipReason,
+		arg.RequestHash,
+	)
+	var i MeetingPreBrief
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.CalendarSeriesID,
+		&i.TargetMeetingID,
+		&i.ScheduledFor,
+		&i.Headline,
+		&i.BriefMarkdown,
+		&i.Sections,
+		&i.SuggestedAgenda,
+		&i.OpenActionItems,
+		&i.AttendeeContext,
+		&i.SourceCaptureIds,
+		&i.GenerationMode,
+		&i.ModelName,
+		&i.TriggerKind,
+		&i.Skipped,
+		&i.SkipReason,
+		&i.RequestHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const listAuthorizedVisibleMeetingCaptureIDs = `-- name: ListAuthorizedVisibleMeetingCaptureIDs :many
+SELECT capture.id::text
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+WHERE capture.tenant_id = $1::text
+  AND capture.id = ANY($2::text[])
+  AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = $3::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $3::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
+  AND (
+      (
+          capture.created_by_actor_id = $3::text
+          AND (
+              access_room.direct_human_actor_id = $3::text
+              OR access_room.channel_human_actor_id = $3::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $3::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $3::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $3::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = access_room.id
+            AND membership.actor_id = $3::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = membership.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
+            )
+      )
+  )
+`
+
+type ListAuthorizedVisibleMeetingCaptureIDsParams struct {
+	TenantID          string   `json:"tenant_id"`
+	CaptureSessionIds []string `json:"capture_session_ids"`
+	OwnerActorID      string   `json:"owner_actor_id"`
+}
+
+// Batched visibility re-authorization check enforcing full AuthorizeMeetingWorkspaceCapture
+// parity (active root/parent room, non-deleted/non-deleting, non-hidden, not personally
+// hidden, active non-suspended/non-offboarded human actor, and personal ownership or active
+// non-departed membership respecting rejoin event floors).
+func (q *Queries) ListAuthorizedVisibleMeetingCaptureIDs(ctx context.Context, arg ListAuthorizedVisibleMeetingCaptureIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listAuthorizedVisibleMeetingCaptureIDs, arg.TenantID, arg.CaptureSessionIds, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var capture_id string
+		if err := rows.Scan(&capture_id); err != nil {
+			return nil, err
+		}
+		items = append(items, capture_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMeetingSeriesHistory = `-- name: ListMeetingSeriesHistory :many
 SELECT
     capture.id,
@@ -316,6 +835,528 @@ func (q *Queries) ListMeetingSeriesHistory(ctx context.Context, arg ListMeetingS
 	return items, nil
 }
 
+const listOwnerBoundPersonalWikiPages = `-- name: ListOwnerBoundPersonalWikiPages :many
+SELECT
+    page.page_key,
+    page.document_id,
+    COALESCE(doc.title, '')::text AS title,
+    left(COALESCE(dt.markdown, ''), 4000)::text AS markdown
+FROM public.personal_wikis wiki
+JOIN public.document_wiki_pages page
+  ON page.wiki_id = wiki.id
+ AND page.tenant_id = wiki.tenant_id
+JOIN public.documents doc
+  ON doc.id = page.document_id
+ AND doc.tenant_id = page.tenant_id
+ AND doc.status = 'active'
+LEFT JOIN public.document_texts dt
+  ON dt.document_id = doc.id
+ AND dt.tenant_id = doc.tenant_id
+WHERE wiki.tenant_id = $1::text
+  AND wiki.owner_actor_id = $2::text
+  AND wiki.deleted_at IS NULL
+  AND (
+      page.document_id = ANY($3::text[])
+      OR lower(page.page_key) = ANY($4::text[])
+  )
+ORDER BY page.page_key COLLATE "C"
+`
+
+type ListOwnerBoundPersonalWikiPagesParams struct {
+	TenantID     string   `json:"tenant_id"`
+	OwnerActorID string   `json:"owner_actor_id"`
+	DocumentIds  []string `json:"document_ids"`
+	PageKeys     []string `json:"page_keys"`
+}
+
+type ListOwnerBoundPersonalWikiPagesRow struct {
+	PageKey    string `json:"page_key"`
+	DocumentID string `json:"document_id"`
+	Title      string `json:"title"`
+	Markdown   string `json:"markdown"`
+}
+
+// Resolves explicitly bound or unambiguously matched Personal Wiki pages
+// strictly scoped to the authenticated Human owner inside tenant_id by exact
+// document_id or exact lower(page_key) (aligned with VerifyOwnerWikiContact),
+// with no 200-row cap.
+func (q *Queries) ListOwnerBoundPersonalWikiPages(ctx context.Context, arg ListOwnerBoundPersonalWikiPagesParams) ([]ListOwnerBoundPersonalWikiPagesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerBoundPersonalWikiPages,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.DocumentIds,
+		arg.PageKeys,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerBoundPersonalWikiPagesRow{}
+	for rows.Next() {
+		var i ListOwnerBoundPersonalWikiPagesRow
+		if err := rows.Scan(
+			&i.PageKey,
+			&i.DocumentID,
+			&i.Title,
+			&i.Markdown,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerOpenTrackingItemsForMeetings = `-- name: ListOwnerOpenTrackingItemsForMeetings :many
+SELECT
+    ti.id,
+    ti.kind,
+    ti.content,
+    ti.due_at,
+    ti.due_text,
+    ti.source_ref,
+    (regexp_match(
+        btrim(ti.source_ref),
+        '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+    ))[1]::text AS matched_capture_id,
+    ti.created_at
+FROM memory_index.tracking_items ti
+WHERE ti.tenant_id = $1::text
+  AND ti.owner_actor_id = $2::text
+  AND ti.status = 'open'
+  AND ti.kind IN ('todo', 'question')
+  AND (regexp_match(
+      btrim(ti.source_ref),
+      '^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$'
+  ))[1] = ANY($3::text[])
+ORDER BY ti.created_at DESC, ti.id DESC
+LIMIT $4::integer
+`
+
+type ListOwnerOpenTrackingItemsForMeetingsParams struct {
+	TenantID          string   `json:"tenant_id"`
+	OwnerActorID      string   `json:"owner_actor_id"`
+	CaptureSessionIds []string `json:"capture_session_ids"`
+	LimitRows         int32    `json:"limit_rows"`
+}
+
+type ListOwnerOpenTrackingItemsForMeetingsRow struct {
+	ID               string             `json:"id"`
+	Kind             string             `json:"kind"`
+	Content          string             `json:"content"`
+	DueAt            pgtype.Timestamptz `json:"due_at"`
+	DueText          pgtype.Text        `json:"due_text"`
+	SourceRef        string             `json:"source_ref"`
+	MatchedCaptureID string             `json:"matched_capture_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+// Reads open personal action items (todos/questions) strictly scoped to the
+// requesting Human owner inside tenant_id, matching ONLY the exact canonical
+// recording path (`evidence/YYYY-MM-DD/sessions/recordings/<capture_id>.md`)
+// BEFORE applying LIMIT so partial-ID lookalikes never match and unrelated
+// recent open tasks cannot truncate older series action items.
+func (q *Queries) ListOwnerOpenTrackingItemsForMeetings(ctx context.Context, arg ListOwnerOpenTrackingItemsForMeetingsParams) ([]ListOwnerOpenTrackingItemsForMeetingsRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerOpenTrackingItemsForMeetings,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionIds,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerOpenTrackingItemsForMeetingsRow{}
+	for rows.Next() {
+		var i ListOwnerOpenTrackingItemsForMeetingsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Content,
+			&i.DueAt,
+			&i.DueText,
+			&i.SourceRef,
+			&i.MatchedCaptureID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerPersonalWikiAttendeeIndex = `-- name: ListOwnerPersonalWikiAttendeeIndex :many
+SELECT
+    page.page_key,
+    page.document_id,
+    COALESCE(doc.title, '')::text AS title
+FROM public.personal_wikis wiki
+JOIN public.document_wiki_pages page
+  ON page.wiki_id = wiki.id
+ AND page.tenant_id = wiki.tenant_id
+JOIN public.documents doc
+  ON doc.id = page.document_id
+ AND doc.tenant_id = page.tenant_id
+ AND doc.status = 'active'
+WHERE wiki.tenant_id = $1::text
+  AND wiki.owner_actor_id = $2::text
+  AND wiki.deleted_at IS NULL
+  AND page.page_key ~* '^/?(contacts|clients)/'
+ORDER BY page.page_key COLLATE "C", page.document_id COLLATE "C"
+`
+
+type ListOwnerPersonalWikiAttendeeIndexParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+type ListOwnerPersonalWikiAttendeeIndexRow struct {
+	PageKey    string `json:"page_key"`
+	DocumentID string `json:"document_id"`
+	Title      string `json:"title"`
+}
+
+// Lists ALL active Personal Wiki contacts/clients page metadata (without body
+// markdown and with no row cap) strictly scoped to the authenticated Human
+// owner inside tenant_id so Go applies one canonical Unicode normalization
+// rule identically to attendee candidates, page titles, and final slug segments
+// regardless of PostgreSQL database locale.
+func (q *Queries) ListOwnerPersonalWikiAttendeeIndex(ctx context.Context, arg ListOwnerPersonalWikiAttendeeIndexParams) ([]ListOwnerPersonalWikiAttendeeIndexRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerPersonalWikiAttendeeIndex, arg.TenantID, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerPersonalWikiAttendeeIndexRow{}
+	for rows.Next() {
+		var i ListOwnerPersonalWikiAttendeeIndexRow
+		if err := rows.Scan(&i.PageKey, &i.DocumentID, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentPublishedSeriesCaptures = `-- name: ListRecentPublishedSeriesCaptures :many
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.room_id,
+    room.name AS room_name,
+    capture.created_by_actor_id,
+    capture.calendar_series_id,
+    COALESCE(CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes_state END, '')::text AS quick_notes_state,
+    (CASE WHEN NOT capture.quick_notes_memo_fused THEN capture.quick_notes END)::jsonb AS quick_notes,
+    capture.quick_notes_memo_fused,
+    capture.created_at,
+    capture.updated_at,
+    COALESCE(cfg.last_summary_memo_fused, false)::boolean AS last_summary_memo_fused
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+LEFT JOIN public.meeting_summary_configs cfg
+  ON cfg.tenant_id = capture.tenant_id
+ AND cfg.owner_actor_id = $1::text
+ AND cfg.capture_session_id = capture.id
+WHERE capture.tenant_id = $2::text
+  AND capture.calendar_series_id = $3::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND NOT capture.quick_notes_memo_fused
+  AND (
+      (NOT $4::boolean AND NOT COALESCE(cfg.last_summary_memo_fused, false))
+      OR (capture.quick_notes_state = 'ready' AND capture.quick_notes IS NOT NULL)
+  )
+  AND ($5::text IS NULL OR capture.id <> $5::text)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = $1::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $1::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
+  AND (
+      (
+          capture.created_by_actor_id = $1::text
+          AND (
+              access_room.direct_human_actor_id = $1::text
+              OR access_room.channel_human_actor_id = $1::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $1::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $1::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $1::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = access_room.id
+            AND membership.actor_id = $1::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = membership.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
+            )
+      )
+  )
+  AND (
+      $6::timestamptz IS NULL
+      OR (capture.created_at, capture.id) < ($6::timestamptz, $7::text)
+  )
+ORDER BY capture.created_at DESC, capture.id DESC
+LIMIT $8::integer
+`
+
+type ListRecentPublishedSeriesCapturesParams struct {
+	OwnerActorID           string             `json:"owner_actor_id"`
+	TenantID               string             `json:"tenant_id"`
+	CalendarSeriesID       string             `json:"calendar_series_id"`
+	RequireQuickNotesReady bool               `json:"require_quick_notes_ready"`
+	ExcludeMeetingID       pgtype.Text        `json:"exclude_meeting_id"`
+	CursorCreatedAt        pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID               string             `json:"cursor_id"`
+	LimitRows              int32              `json:"limit_rows"`
+}
+
+type ListRecentPublishedSeriesCapturesRow struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	RoomID               string             `json:"room_id"`
+	RoomName             string             `json:"room_name"`
+	CreatedByActorID     string             `json:"created_by_actor_id"`
+	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
+	QuickNotesState      string             `json:"quick_notes_state"`
+	QuickNotes           []byte             `json:"quick_notes"`
+	QuickNotesMemoFused  bool               `json:"quick_notes_memo_fused"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
+}
+
+// Lists the latest finalized, non-hidden meetings in calendar_series_id for
+// pre-meeting brief synthesis. Strictly isolated to tenant_id and full
+// AuthorizeMeetingWorkspaceCapture visibility parity; NEVER queries public.meeting_memos.
+func (q *Queries) ListRecentPublishedSeriesCaptures(ctx context.Context, arg ListRecentPublishedSeriesCapturesParams) ([]ListRecentPublishedSeriesCapturesRow, error) {
+	rows, err := q.db.Query(ctx, listRecentPublishedSeriesCaptures,
+		arg.OwnerActorID,
+		arg.TenantID,
+		arg.CalendarSeriesID,
+		arg.RequireQuickNotesReady,
+		arg.ExcludeMeetingID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentPublishedSeriesCapturesRow{}
+	for rows.Next() {
+		var i ListRecentPublishedSeriesCapturesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.RoomName,
+			&i.CreatedByActorID,
+			&i.CalendarSeriesID,
+			&i.QuickNotesState,
+			&i.QuickNotes,
+			&i.QuickNotesMemoFused,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.LastSummaryMemoFused,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSeriesSpeakerBindingsForOwner = `-- name: ListSeriesSpeakerBindingsForOwner :many
+SELECT DISTINCT speaker_id, display_name, wiki_contact_id, contact_document_id, is_self
+FROM public.meeting_speaker_bindings
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND capture_session_id = ANY($3::text[])
+ORDER BY is_self DESC, display_name ASC, speaker_id ASC
+`
+
+type ListSeriesSpeakerBindingsForOwnerParams struct {
+	TenantID          string   `json:"tenant_id"`
+	OwnerActorID      string   `json:"owner_actor_id"`
+	CaptureSessionIds []string `json:"capture_session_ids"`
+}
+
+type ListSeriesSpeakerBindingsForOwnerRow struct {
+	SpeakerID         string      `json:"speaker_id"`
+	DisplayName       string      `json:"display_name"`
+	WikiContactID     pgtype.Text `json:"wiki_contact_id"`
+	ContactDocumentID pgtype.Text `json:"contact_document_id"`
+	IsSelf            bool        `json:"is_self"`
+}
+
+// Reads the calling owner's own speaker bindings across prior captures in a series.
+func (q *Queries) ListSeriesSpeakerBindingsForOwner(ctx context.Context, arg ListSeriesSpeakerBindingsForOwnerParams) ([]ListSeriesSpeakerBindingsForOwnerRow, error) {
+	rows, err := q.db.Query(ctx, listSeriesSpeakerBindingsForOwner, arg.TenantID, arg.OwnerActorID, arg.CaptureSessionIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSeriesSpeakerBindingsForOwnerRow{}
+	for rows.Next() {
+		var i ListSeriesSpeakerBindingsForOwnerRow
+		if err := rows.Scan(
+			&i.SpeakerID,
+			&i.DisplayName,
+			&i.WikiContactID,
+			&i.ContactDocumentID,
+			&i.IsSelf,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listVerifiedAudioObjectKeysForCaptures = `-- name: ListVerifiedAudioObjectKeysForCaptures :many
 WITH target_captures AS (
     SELECT
@@ -533,6 +1574,38 @@ func (q *Queries) LockCaptureSeriesStateForUpdate(ctx context.Context, arg LockC
 	return i, err
 }
 
+const renewOwnedPreBriefCommandReplay = `-- name: RenewOwnedPreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET created_at = clock_timestamp()
+WHERE scope = $1::text
+  AND operation = $2::text
+  AND key = $3::text
+  AND state = 'reserved'
+  AND resource_id = $4::text
+`
+
+type RenewOwnedPreBriefCommandReplayParams struct {
+	Scope      string `json:"scope"`
+	Operation  string `json:"operation"`
+	Key        string `json:"key"`
+	OwnerToken string `json:"owner_token"`
+}
+
+// Extends an active pre-brief reservation lease ONLY if the caller still holds
+// the exact reservation ownership token in resource_id while state='reserved'.
+func (q *Queries) RenewOwnedPreBriefCommandReplay(ctx context.Context, arg RenewOwnedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renewOwnedPreBriefCommandReplay,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setCaptureCalendarSeriesID = `-- name: SetCaptureCalendarSeriesID :one
 UPDATE public.capture_sessions
 SET calendar_series_id = $1::text,
@@ -620,6 +1693,44 @@ func (q *Queries) SyncCaptureCalendarSeriesFromConfirm(ctx context.Context, arg 
 		arg.ExpectedSeriesVersion,
 	)
 	return err
+}
+
+const takeOverStalePreBriefCommandReplay = `-- name: TakeOverStalePreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET resource_id = $1::text,
+    created_at = clock_timestamp()
+WHERE scope = $2::text
+  AND operation = $3::text
+  AND key = $4::text
+  AND state = 'reserved'
+  AND resource_id IS NOT DISTINCT FROM $5::text
+  AND created_at = $6::timestamptz
+`
+
+type TakeOverStalePreBriefCommandReplayParams struct {
+	NewOwnerToken      string             `json:"new_owner_token"`
+	Scope              string             `json:"scope"`
+	Operation          string             `json:"operation"`
+	Key                string             `json:"key"`
+	ExpectedOwnerToken pgtype.Text        `json:"expected_owner_token"`
+	ExpectedCreatedAt  pgtype.Timestamptz `json:"expected_created_at"`
+}
+
+// Atomically replaces an abandoned pre-brief reservation only when it is still
+// reserved and matches the exact observed owner token and reservation timestamp.
+func (q *Queries) TakeOverStalePreBriefCommandReplay(ctx context.Context, arg TakeOverStalePreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, takeOverStalePreBriefCommandReplay,
+		arg.NewOwnerToken,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.ExpectedOwnerToken,
+		arg.ExpectedCreatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateMeetingSummaryConfigCalendarSeriesID = `-- name: UpdateMeetingSummaryConfigCalendarSeriesID :exec

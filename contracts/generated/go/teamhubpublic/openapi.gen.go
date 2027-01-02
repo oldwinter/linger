@@ -11489,6 +11489,45 @@ func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
 	}
 }
 
+// Defines values for MeetingPreBriefGenerationMode.
+const (
+	MeetingPreBriefGenerationModeDeterministic MeetingPreBriefGenerationMode = "deterministic"
+	MeetingPreBriefGenerationModeLocalLlm      MeetingPreBriefGenerationMode = "local_llm"
+	MeetingPreBriefGenerationModeRuntimeLlm    MeetingPreBriefGenerationMode = "runtime_llm"
+)
+
+// Valid indicates whether the value is a known member of the MeetingPreBriefGenerationMode enum.
+func (e MeetingPreBriefGenerationMode) Valid() bool {
+	switch e {
+	case MeetingPreBriefGenerationModeDeterministic:
+		return true
+	case MeetingPreBriefGenerationModeLocalLlm:
+		return true
+	case MeetingPreBriefGenerationModeRuntimeLlm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingPreBriefTriggerKind.
+const (
+	MeetingPreBriefTriggerKindOnDemand  MeetingPreBriefTriggerKind = "on_demand"
+	MeetingPreBriefTriggerKindScheduled MeetingPreBriefTriggerKind = "scheduled"
+)
+
+// Valid indicates whether the value is a known member of the MeetingPreBriefTriggerKind enum.
+func (e MeetingPreBriefTriggerKind) Valid() bool {
+	switch e {
+	case MeetingPreBriefTriggerKindOnDemand:
+		return true
+	case MeetingPreBriefTriggerKindScheduled:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingShareFormat.
 const (
 	MeetingShareFormatJson     MeetingShareFormat = "json"
@@ -26558,6 +26597,31 @@ type GenerateLivePanelRequest struct {
 // GenerateLivePanelRequestTemplateKind defines model for GenerateLivePanelRequest.TemplateKind.
 type GenerateLivePanelRequestTemplateKind string
 
+// GenerateMeetingPreBriefRequest defines model for GenerateMeetingPreBriefRequest.
+type GenerateMeetingPreBriefRequest struct {
+	Attendees        *[]string `json:"attendees,omitempty"`
+	CalendarSeriesId string    `json:"calendar_series_id"`
+
+	// ForceRegenerate Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted).
+	ForceRegenerate *bool   `json:"force_regenerate,omitempty"`
+	IdempotencyKey  *string `json:"idempotency_key,omitempty"`
+
+	// LocalOnly Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted).
+	LocalOnly *bool `json:"local_only,omitempty"`
+
+	// MaxPriorMeetings Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted).
+	MaxPriorMeetings *int    `json:"max_prior_meetings,omitempty"`
+	MeetingTitle     *string `json:"meeting_title,omitempty"`
+	OutputLanguage   *string `json:"output_language,omitempty"`
+
+	// ScheduledFor UTC timestamp in RFC 3339 format with an explicit offset.
+	ScheduledFor *Timestamp `json:"scheduled_for,omitempty"`
+
+	// TargetMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetMeetingId *Id                         `json:"target_meeting_id,omitempty"`
+	TriggerKind     *MeetingPreBriefTriggerKind `json:"trigger_kind,omitempty"`
+}
+
 // GenerationLanguageRequest defines model for GenerationLanguageRequest.
 type GenerationLanguageRequest struct {
 	Language GenerationLanguageRequestLanguage `json:"language"`
@@ -32834,6 +32898,67 @@ type MeetingOriginalTranscriptSegment struct {
 	StartOffsetMs int64   `json:"start_offset_ms"`
 	Text          string  `json:"text"`
 }
+
+// MeetingPreBriefActionItem defines model for MeetingPreBriefActionItem.
+type MeetingPreBriefActionItem struct {
+	Content string  `json:"content"`
+	DueText *string `json:"due_text,omitempty"`
+	Id      *string `json:"id,omitempty"`
+	Source  string  `json:"source"`
+
+	// SourceMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceMeetingId *Id `json:"source_meeting_id,omitempty"`
+}
+
+// MeetingPreBriefAttendeeContext defines model for MeetingPreBriefAttendeeContext.
+type MeetingPreBriefAttendeeContext struct {
+	DisplayName string `json:"display_name"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Excerpt    string `json:"excerpt"`
+	PageKey    string `json:"page_key"`
+}
+
+// MeetingPreBriefGenerationMode defines model for MeetingPreBriefGenerationMode.
+type MeetingPreBriefGenerationMode string
+
+// MeetingPreBriefResult defines model for MeetingPreBriefResult.
+type MeetingPreBriefResult struct {
+	AttendeeContext  []MeetingPreBriefAttendeeContext `json:"attendee_context"`
+	BriefMarkdown    string                           `json:"brief_markdown"`
+	CalendarSeriesId string                           `json:"calendar_series_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt       Timestamp                     `json:"created_at"`
+	GenerationMode  MeetingPreBriefGenerationMode `json:"generation_mode"`
+	Headline        string                        `json:"headline"`
+	Id              string                        `json:"id"`
+	ModelName       *string                       `json:"model_name,omitempty"`
+	OfflineEnforced bool                          `json:"offline_enforced"`
+	OpenActionItems []MeetingPreBriefActionItem   `json:"open_action_items"`
+
+	// ScheduledFor UTC timestamp in RFC 3339 format with an explicit offset.
+	ScheduledFor     *Timestamp               `json:"scheduled_for,omitempty"`
+	Sections         []MeetingPreBriefSection `json:"sections"`
+	SkipReason       *string                  `json:"skip_reason,omitempty"`
+	Skipped          bool                     `json:"skipped"`
+	SourceMeetingIds []Id                     `json:"source_meeting_ids"`
+	SuggestedAgenda  []string                 `json:"suggested_agenda"`
+
+	// TargetMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetMeetingId *Id                        `json:"target_meeting_id,omitempty"`
+	TriggerKind     MeetingPreBriefTriggerKind `json:"trigger_kind"`
+}
+
+// MeetingPreBriefSection defines model for MeetingPreBriefSection.
+type MeetingPreBriefSection struct {
+	Bullets []string `json:"bullets"`
+	Heading string   `json:"heading"`
+}
+
+// MeetingPreBriefTriggerKind defines model for MeetingPreBriefTriggerKind.
+type MeetingPreBriefTriggerKind string
 
 // MeetingSelfSpeakerProfile defines model for MeetingSelfSpeakerProfile.
 type MeetingSelfSpeakerProfile struct {
@@ -44541,6 +44666,11 @@ type DeleteMySharedDocumentFolderParams struct {
 // DeleteMySharedDocumentFolderParamsMode defines parameters for DeleteMySharedDocumentFolder.
 type DeleteMySharedDocumentFolderParamsMode string
 
+// GenerateMeetingPreBriefParams defines parameters for GenerateMeetingPreBrief.
+type GenerateMeetingPreBriefParams struct {
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // GetMeetingSeriesHistoryParams defines parameters for GetMeetingSeriesHistory.
 type GetMeetingSeriesHistoryParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -45824,6 +45954,9 @@ type UpdateMySharedDocumentFolderJSONRequestBody = DocumentPlacementUpdateReques
 
 // MoveMySharedDocumentJSONRequestBody defines body for MoveMySharedDocument for application/json ContentType.
 type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
+
+// GenerateMeetingPreBriefJSONRequestBody defines body for GenerateMeetingPreBrief for application/json ContentType.
+type GenerateMeetingPreBriefJSONRequestBody = GenerateMeetingPreBriefRequest
 
 // SetMeetingSeriesJSONRequestBody defines body for SetMeetingSeries for application/json ContentType.
 type SetMeetingSeriesJSONRequestBody = SetMeetingSeriesRequest

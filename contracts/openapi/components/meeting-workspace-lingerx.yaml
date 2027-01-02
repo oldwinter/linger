@@ -644,6 +644,25 @@ components:
         force:
           type: boolean
 
+    MeetingPreBriefTriggerKind:
+      type: string
+      enum: [on_demand, scheduled]
+      x-enum-varnames:
+        [
+          MeetingPreBriefTriggerKindOnDemand,
+          MeetingPreBriefTriggerKindScheduled,
+        ]
+
+    MeetingPreBriefGenerationMode:
+      type: string
+      enum: [local_llm, runtime_llm, deterministic]
+      x-enum-varnames:
+        [
+          MeetingPreBriefGenerationModeLocalLlm,
+          MeetingPreBriefGenerationModeRuntimeLlm,
+          MeetingPreBriefGenerationModeDeterministic,
+        ]
+
     SetMeetingSeriesRequest:
       type: object
       additionalProperties: false
@@ -756,3 +775,157 @@ components:
           type: string
         series_defaults:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesTemplateDefault"
+
+    MeetingPreBriefSection:
+      type: object
+      additionalProperties: false
+      required: [heading, bullets]
+      properties:
+        heading:
+          type: string
+        bullets:
+          type: array
+          items:
+            type: string
+
+    MeetingPreBriefActionItem:
+      type: object
+      additionalProperties: false
+      required: [source, content]
+      properties:
+        id:
+          type: string
+        source:
+          type: string
+        source_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        content:
+          type: string
+        due_text:
+          type: string
+
+    MeetingPreBriefAttendeeContext:
+      type: object
+      additionalProperties: false
+      required: [display_name, page_key, document_id, excerpt]
+      properties:
+        display_name:
+          type: string
+        page_key:
+          type: string
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        excerpt:
+          type: string
+
+    GenerateMeetingPreBriefRequest:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id]
+      properties:
+        calendar_series_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        meeting_title:
+          type: string
+          maxLength: 240
+        target_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        attendees:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        scheduled_for:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        max_prior_meetings:
+          type: integer
+          minimum: 3
+          maximum: 5
+          description: Maximum prior published series summaries to inspect (3-5; server defaults to 5 when omitted).
+        trigger_kind:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefTriggerKind"
+        force_regenerate:
+          type: boolean
+          description: Bypass cached pre-brief reuse and synthesize a fresh brief (server defaults to false when omitted).
+        local_only:
+          type: boolean
+          description: Force strictly local or deterministic synthesis with zero cloud LLM calls (server defaults to false when omitted).
+        output_language:
+          type: string
+          maxLength: 32
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+
+    MeetingPreBriefResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          calendar_series_id,
+          headline,
+          brief_markdown,
+          sections,
+          suggested_agenda,
+          open_action_items,
+          attendee_context,
+          source_meeting_ids,
+          generation_mode,
+          trigger_kind,
+          offline_enforced,
+          skipped,
+          created_at,
+        ]
+      properties:
+        id:
+          type: string
+        calendar_series_id:
+          type: string
+        target_meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scheduled_for:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        headline:
+          type: string
+        brief_markdown:
+          type: string
+        sections:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefSection"
+        suggested_agenda:
+          type: array
+          items:
+            type: string
+        open_action_items:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefActionItem"
+        attendee_context:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefAttendeeContext"
+        source_meeting_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        generation_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefGenerationMode"
+        model_name:
+          type: string
+        trigger_kind:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefTriggerKind"
+        offline_enforced:
+          type: boolean
+        skipped:
+          type: boolean
+        skip_reason:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"

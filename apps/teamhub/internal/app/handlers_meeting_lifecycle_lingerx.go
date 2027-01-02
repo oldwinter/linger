@@ -113,6 +113,102 @@ func (a *App) setMeetingSeries(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+func (a *App) generateMeetingPreBrief(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	params := contractParams[httpapi.GenerateMeetingPreBriefParams](c)
+	var req httpapi.GenerateMeetingPreBriefRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &req, "invalid pre-brief request"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Pre-meeting brief request is invalid")
+		return
+	}
+	idemKey, keyOK := a.resolveOptionalIdempotencyKey(c, params.IdempotencyKey, req.IdempotencyKey, false)
+	if !keyOK {
+		return
+	}
+	input := meetingworkspace.GeneratePreBriefInput{
+		AccountID:        currentPrincipal(c).Session.AccountID,
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
+		CalendarSeriesID: req.CalendarSeriesId,
+		ScheduledFor:     req.ScheduledFor,
+		IdempotencyKey:   idemKey,
+	}
+	if req.MeetingTitle != nil {
+		input.MeetingTitle = *req.MeetingTitle
+	}
+	if req.TargetMeetingId != nil {
+		input.TargetMeetingID = *req.TargetMeetingId
+	}
+	if req.Attendees != nil {
+		input.Attendees = *req.Attendees
+	}
+	if req.MaxPriorMeetings != nil {
+		input.MaxPriorMeetings = *req.MaxPriorMeetings
+	}
+	if req.TriggerKind != nil {
+		input.TriggerKind = string(*req.TriggerKind)
+	}
+	if req.ForceRegenerate != nil {
+		input.ForceRegenerate = *req.ForceRegenerate
+	}
+	if req.LocalOnly != nil {
+		input.LocalOnly = *req.LocalOnly
+	}
+	if req.OutputLanguage != nil {
+		input.OutputLanguage = *req.OutputLanguage
+	}
+	brief, err := a.meetingWorkspace.GeneratePreMeetingBrief(c.Request.Context(), input)
+	if a.writeMeetingWorkspaceError(c, "generate pre-meeting brief", err) {
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, meetingPreBriefResultModel(brief))
+}
+
+func (a *App) resolveOptionalIdempotencyKey(c *gin.Context, headerKey, bodyKey *string, required bool) (string, bool) {
+	rawHeaderVals := c.Request.Header.Values("Idempotency-Key")
+	if len(rawHeaderVals) > 1 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Multiple Idempotency-Key headers are not allowed")
+		return "", false
+	}
+	headerPresent := headerKey != nil || len(rawHeaderVals) > 0
+	hk := ""
+	if headerKey != nil {
+		hk = strings.TrimSpace(*headerKey)
+	} else if len(rawHeaderVals) == 1 {
+		hk = strings.TrimSpace(rawHeaderVals[0])
+	}
+	bodyPresent := bodyKey != nil
+	bk := ""
+	if bodyKey != nil {
+		bk = strings.TrimSpace(*bodyKey)
+	}
+	if headerPresent && hk == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header cannot be empty")
+		return "", false
+	}
+	if bodyPresent && bk == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "idempotency_key cannot be empty")
+		return "", false
+	}
+	if headerPresent && bodyPresent && hk != bk {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Header and body idempotency keys must match")
+		return "", false
+	}
+	key := hk
+	if key == "" {
+		key = bk
+	}
+	if required && key == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is required")
+		return "", false
+	}
+	return key, true
+}
+
 func meetingSeriesTemplateDefaultModel(d meetingworkspace.SeriesTemplateDefault) httpapi.MeetingSeriesTemplateDefault {
 	out := httpapi.MeetingSeriesTemplateDefault{
 		CalendarSeriesId: d.CalendarSeriesID,
@@ -124,5 +220,80 @@ func meetingSeriesTemplateDefaultModel(d meetingworkspace.SeriesTemplateDefault)
 		v := d.DefaultFolderID
 		out.DefaultFolderId = &v
 	}
+	return out
+}
+
+func meetingPreBriefResultModel(b meetingworkspace.PreMeetingBriefResult) httpapi.MeetingPreBriefResult {
+	sections := make([]httpapi.MeetingPreBriefSection, 0, len(b.Sections))
+	for _, sec := range b.Sections {
+		sections = append(sections, httpapi.MeetingPreBriefSection{
+			Heading: sec.Heading,
+			Bullets: nonNilStringSlice(sec.Bullets),
+		})
+	}
+	actions := make([]httpapi.MeetingPreBriefActionItem, 0, len(b.OpenActionItems))
+	for _, item := range b.OpenActionItems {
+		out := httpapi.MeetingPreBriefActionItem{
+			Source:  item.Source,
+			Content: item.Content,
+		}
+		if item.ID != "" {
+			v := item.ID
+			out.Id = &v
+		}
+		if item.SourceMeetingID != "" {
+			v := item.SourceMeetingID
+			out.SourceMeetingId = &v
+		}
+		if item.DueText != "" {
+			v := item.DueText
+			out.DueText = &v
+		}
+		actions = append(actions, out)
+	}
+	attendees := make([]httpapi.MeetingPreBriefAttendeeContext, 0, len(b.AttendeeContext))
+	for _, att := range b.AttendeeContext {
+		attendees = append(attendees, httpapi.MeetingPreBriefAttendeeContext{
+			DisplayName: att.DisplayName,
+			PageKey:     att.PageKey,
+			DocumentId:  att.DocumentID,
+			Excerpt:     att.Excerpt,
+		})
+	}
+	resp := httpapi.MeetingPreBriefResult{
+		Id:               b.ID,
+		CalendarSeriesId: b.CalendarSeriesID,
+		ScheduledFor:     b.ScheduledFor,
+		Headline:         b.Headline,
+		BriefMarkdown:    b.BriefMarkdown,
+		Sections:         sections,
+		SuggestedAgenda:  nonNilStringSlice(b.SuggestedAgenda),
+		OpenActionItems:  actions,
+		AttendeeContext:  attendees,
+		SourceMeetingIds: nonNilStringSlice(b.SourceMeetingIDs),
+		GenerationMode:   httpapi.MeetingPreBriefGenerationMode(b.GenerationMode),
+		TriggerKind:      httpapi.MeetingPreBriefTriggerKind(b.TriggerKind),
+		OfflineEnforced:  b.OfflineEnforced,
+		Skipped:          b.Skipped,
+		CreatedAt:        b.CreatedAt,
+	}
+	if b.TargetMeetingID != "" {
+		v := b.TargetMeetingID
+		resp.TargetMeetingId = &v
+	}
+	if b.ModelName != "" {
+		v := b.ModelName
+		resp.ModelName = &v
+	}
+	if b.SkipReason != "" {
+		v := b.SkipReason
+		resp.SkipReason = &v
+	}
+	return resp
+}
+
+func nonNilStringSlice(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }

@@ -539,6 +539,52 @@ meetingSeriesHistory:
       "404":
         { $ref: "../components/common.yaml#/components/responses/NotFound" }
 
+meetingPreBrief:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: generateMeetingPreBrief
+    summary: Synthesize an on-demand or scheduled pre-meeting brief from prior published series summaries, open action items, and read-only Personal Wiki attendee context.
+    description: Strictly enforces tenant/user isolation, zero private memo leakage, post-revocation replay authorization checks, untrusted prompt boundaries, and Air-Gap offline safety (never invokes cloud LLMs or external web search when offline).
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/GenerateMeetingPreBriefRequest"
+    responses:
+      "200":
+        description: Generated or idempotently replayed pre-meeting brief (or skipped status when scheduled with auto_prepare_meeting_briefs=false).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingPreBriefResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+
 meetingSeriesLink:
   parameters:
     - name: tenantId
