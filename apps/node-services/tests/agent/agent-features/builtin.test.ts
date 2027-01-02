@@ -186,7 +186,12 @@ const input = (text: string): AgentInput => ({ type: "text", text });
 
 describe("createBuiltinAgentFeatures", () => {
   it("considers every generated manifest module across the binding stages", () => {
-    const builtin = createBuiltinAgentFeatures({ services: fullServices() });
+    const builtin = createBuiltinAgentFeatures({
+      services: {
+        ...fullServices(),
+        crystal: { root: os.tmpdir(), clerk: () => async () => undefined },
+      },
+    });
     const { host } = hostPorts(inboxHost());
     // Every manifest module is covered exactly once: service/context-bound
     // declarations plus run-bound task-input.

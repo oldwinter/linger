@@ -101,6 +101,7 @@ export interface BootstrapAgentManagerOptions {
    */
   modelCall?: RuntimeModelCall;
   /** Independent sidecar soul-growth service; off when absent. */
+  crystal?: import("../agent-features/builtin.js").BuiltinFeatureServices["crystal"];
   soulGrowth?: import("../agent-features/builtin.js").BuiltinFeatureServices["soulGrowth"];
   /** Optional live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
   hybridRouterBridge?: HybridRouterBridgeProvider;
@@ -193,6 +194,7 @@ export const bootstrapAgentManager = async (
     ...(memoryModelCall
       ? { agentMemoryMaintenance: { modelCall: memoryModelCall } }
       : {}),
+    ...(options.crystal ? { crystal: options.crystal } : {}),
     ...(options.soulGrowth ? { soulGrowth: options.soulGrowth } : {}),
     identityResolver:
       options.identityResolver ??

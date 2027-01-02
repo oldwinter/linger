@@ -184,6 +184,8 @@ export interface ModelTarget {
   /** Optional explicit Seam 4B task-tier classification override and caller policy. */
   readonly taskTier?: RoutableTaskKind;
   readonly callerPolicy?: TaskCallerPolicy;
+  /** Require the exact local model on the explicit placement to stay loaded. */
+  readonly requireLoadedPi?: boolean;
 }
 
 /** What one call asks the model. */
@@ -431,6 +433,7 @@ export interface RuntimeModelGateway {
       readonly temperature?: number;
       readonly maxTokens?: number;
       readonly requireBoundLocalModel?: boolean;
+      readonly requireLoadedPi?: boolean;
       readonly callLease?: ModelLease;
       readonly queue: ModelQueueWork & {
         readonly runOperationId?: string;
@@ -739,6 +742,7 @@ function targetOf(request: ModelTarget): ModelTarget {
       : {}),
     ...(request.workloadKind ? { workloadKind: request.workloadKind } : {}),
     ...(request.taskTier ? { taskTier: request.taskTier } : {}),
+    ...(request.requireLoadedPi ? { requireLoadedPi: true } : {}),
     ...(request.callerPolicy ? { callerPolicy: request.callerPolicy } : {}),
   };
 }
@@ -1617,12 +1621,14 @@ async function invokeAttempt(
   // for any override pointing to local, legacy-local (localmodels-llm/),
   // retired, unknown, or default (pi-default) targets. Only an explicit
   // override matching a live non-local target in the current catalog exits.
-  const localOnlyConstraint = shouldEnforceLocalOnlyConstraint(
-    state.options.gateway,
-    placement,
-    overridden,
-    preference?.localOnly === true,
-  );
+  const localOnlyConstraint =
+    call.target.requireLoadedPi === true ||
+    shouldEnforceLocalOnlyConstraint(
+      state.options.gateway,
+      placement,
+      overridden,
+      preference?.localOnly === true,
+    );
   const rawPreference = overridden ? undefined : preference;
   const resolved = resolveTarget(
     state.options.gateway,
@@ -1653,7 +1659,7 @@ async function invokeAttempt(
     currentModel?: string,
     reactive = false,
   ) =>
-    overridden
+    overridden || call.target.requireLoadedPi
       ? undefined
       : selectStandbyFallback({
           gateway: state.options.gateway,
@@ -1852,6 +1858,19 @@ async function invokeAttempt(
       );
     try {
       if (
+        call.target.requireLoadedPi &&
+        (placement.computerId !== call.target.placement?.computerId ||
+          wireModel !== call.target.placement.model ||
+          !localSnapshotBeforeInvoke?.available ||
+          !localSnapshotBeforeInvoke.models.some(
+            (m) => m.pi_model === wireModel && m.state === "loaded",
+          ))
+      )
+        throw new ModelCallError(
+          "local_model_standby",
+          "The requested local model is no longer loaded",
+        );
+      if (
         localOnlyConstraint &&
         (!isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel) ||
           !supportsExplicitModelSelection(
@@ -1962,6 +1981,7 @@ async function invokeAttempt(
               ? { maxTokens: effectiveMaxTokens }
               : {}),
             ...(localOnlyConstraint ? { requireBoundLocalModel: true } : {}),
+            ...(call.target.requireLoadedPi ? { requireLoadedPi: true } : {}),
             ...(call.instructions ? { instructions: call.instructions } : {}),
             input,
             ...(wireSchema
