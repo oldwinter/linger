@@ -12,6 +12,15 @@ export interface TeamHubContentAccess {
   token: string;
 }
 
+/** Non-2xx HTTP status returned by TeamHub document version content fetch. */
+export class TeamHubContentHttpError extends Error {
+  override readonly name = "TeamHubContentHttpError";
+
+  constructor(readonly status: number) {
+    super(`TeamHub content read failed with HTTP ${status}`);
+  }
+}
+
 export function teamHubContentAccess(
   environment: NodeJS.ProcessEnv = process.env,
 ): TeamHubContentAccess {
@@ -27,6 +36,7 @@ export async function fetchTeamHubDocumentVersionContent(
   documentVersionId: string,
   maxBytes = 1_000_000,
   signal?: AbortSignal,
+  subjectActorId?: string,
 ): Promise<Uint8Array> {
   const requestSignal = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(120_000)])
@@ -39,6 +49,7 @@ export async function fetchTeamHubDocumentVersionContent(
       fetch: teamHubFetch(access.fetch),
       serviceToken: access.token,
       signal: requestSignal,
+      ...(subjectActorId ? { subjectActorId } : {}),
       tenantId,
     });
   } catch (error) {
@@ -47,7 +58,7 @@ export async function fetchTeamHubDocumentVersionContent(
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    throw new Error(`TeamHub content read failed with HTTP ${response.status}`);
+    throw new TeamHubContentHttpError(response.status);
   }
   if (!response.body) throw new Error("TeamHub content response has no body");
   const reader = response.body.getReader();

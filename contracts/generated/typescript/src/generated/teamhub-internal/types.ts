@@ -1407,7 +1407,7 @@ export interface paths {
     };
     /**
      * Fetch one exact TeamHub Document Version for the trusted Memory service.
-     * @description TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. The Memory service never receives a physical filesystem path.
+     * @description TeamHub resolves the tenant-scoped immutable version and opens it from its local artifact storage. When subject_actor_id is supplied, TeamHub enforces memory_source.human_can_read_document for that Human actor. The Memory service never receives a physical filesystem path.
      */
     get: operations["fetchSession"];
     put?: never;
@@ -8336,7 +8336,10 @@ export interface operations {
   };
   fetchSession: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Optional represented Human actor ID to authorize document read access against. */
+        subject_actor_id?: string;
+      };
       header?: never;
       path: {
         tenantId: components["parameters"]["TenantId"];

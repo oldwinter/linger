@@ -9370,6 +9370,12 @@ type TransitionAgentWorkItemParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// FetchSessionParams defines parameters for FetchSession.
+type FetchSessionParams struct {
+	// SubjectActorId Optional represented Human actor ID to authorize document read access against.
+	SubjectActorId *string `form:"subject_actor_id,omitempty" json:"subject_actor_id,omitempty"`
+}
+
 // GetPersonalWikiDocumentRevisionParams defines parameters for GetPersonalWikiDocumentRevision.
 type GetPersonalWikiDocumentRevisionParams struct {
 	// IfNoneMatch ETag of the complete cached representation; authorization and current state are checked first.

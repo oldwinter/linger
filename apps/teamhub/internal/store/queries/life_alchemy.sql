@@ -442,47 +442,69 @@ WITH member_rooms AS MATERIALIZED (
         room.id,
         room.parent_room_id,
         membership.membership_epoch_id,
-        membership.joined_at,
+        GREATEST(
+            membership.joined_at,
+            COALESCE(parent_floor.updated_at, membership.joined_at),
+            COALESCE(
+                (
+                    SELECT MAX(rejoin_ev.occurred_at)
+                    FROM public.room_events rejoin_ev
+                    WHERE rejoin_ev.room_id = membership.room_id
+                      AND rejoin_ev.tenant_id = membership.tenant_id
+                      AND rejoin_ev.resource_id = membership.actor_id
+                      AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                      AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                      AND (
+                          rejoin_ev.event_type <> 'room.participation.changed'::text
+                          OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                      )
+                ),
+                membership.joined_at
+            )
+        ) AS joined_at,
         coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
         (
-            coalesce(parent_floor.floor_room_seq, 0) > 0
-            AND (
-                EXISTS (
-                    SELECT 1
-                    FROM public.room_member_states prior_departure
-                    WHERE prior_departure.room_id = membership.room_id
-                      AND prior_departure.actor_id = membership.actor_id
-                      AND prior_departure.left_at IS NOT NULL
-                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_removed
-                    WHERE prior_removed.room_id = membership.room_id
-                      AND prior_removed.tenant_id = membership.tenant_id
-                      AND prior_removed.event_type = 'room.member.removed'
-                      AND prior_removed.resource_id = membership.actor_id
-                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_added
-                    WHERE prior_added.room_id = membership.room_id
-                      AND prior_added.tenant_id = membership.tenant_id
-                      AND prior_added.event_type = 'room.member.added'
-                      AND prior_added.resource_id = membership.actor_id
-                    OFFSET 1
-                    LIMIT 1
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_left
-                    WHERE prior_left.room_id = membership.room_id
-                      AND prior_left.tenant_id = membership.tenant_id
-                      AND prior_left.event_type = 'room.participation.changed'
-                      AND prior_left.resource_id = membership.actor_id
-                      AND prior_left.payload ->> 'status' = 'left'
-                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+            parent_floor.updated_at IS NOT NULL
+            OR (
+                coalesce(parent_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= parent_floor.floor_room_seq
+                    )
                 )
             )
         )::boolean AS has_parent_rejoin_floor
@@ -517,10 +539,11 @@ accessible_rooms AS (
     UNION ALL
     SELECT
         thread.id AS room_id,
-        mr.joined_at AS floor_joined_at,
+        GREATEST(mr.joined_at, COALESCE(thread_floor.updated_at, mr.joined_at)) AS floor_joined_at,
         coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
         (
             mr.has_parent_rejoin_floor
+            OR thread_floor.updated_at IS NOT NULL
             OR (
                 coalesce(thread_floor.floor_room_seq, 0) > 0
                 AND (
@@ -616,47 +639,69 @@ WITH member_rooms AS MATERIALIZED (
         room.id,
         room.parent_room_id,
         membership.membership_epoch_id,
-        membership.joined_at,
+        GREATEST(
+            membership.joined_at,
+            COALESCE(parent_floor.updated_at, membership.joined_at),
+            COALESCE(
+                (
+                    SELECT MAX(rejoin_ev.occurred_at)
+                    FROM public.room_events rejoin_ev
+                    WHERE rejoin_ev.room_id = membership.room_id
+                      AND rejoin_ev.tenant_id = membership.tenant_id
+                      AND rejoin_ev.resource_id = membership.actor_id
+                      AND rejoin_ev.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                      AND rejoin_ev.event_type = ANY (ARRAY['room.member.removed'::text, 'room.participation.changed'::text, 'room.member.added'::text])
+                      AND (
+                          rejoin_ev.event_type <> 'room.participation.changed'::text
+                          OR rejoin_ev.payload ->> 'status' IN ('left', 'joined')
+                      )
+                ),
+                membership.joined_at
+            )
+        ) AS joined_at,
         coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
         (
-            coalesce(parent_floor.floor_room_seq, 0) > 0
-            AND (
-                EXISTS (
-                    SELECT 1
-                    FROM public.room_member_states prior_departure
-                    WHERE prior_departure.room_id = membership.room_id
-                      AND prior_departure.actor_id = membership.actor_id
-                      AND prior_departure.left_at IS NOT NULL
-                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_removed
-                    WHERE prior_removed.room_id = membership.room_id
-                      AND prior_removed.tenant_id = membership.tenant_id
-                      AND prior_removed.event_type = 'room.member.removed'
-                      AND prior_removed.resource_id = membership.actor_id
-                      AND prior_removed.room_seq <= parent_floor.floor_room_seq
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_added
-                    WHERE prior_added.room_id = membership.room_id
-                      AND prior_added.tenant_id = membership.tenant_id
-                      AND prior_added.event_type = 'room.member.added'
-                      AND prior_added.resource_id = membership.actor_id
-                    OFFSET 1
-                    LIMIT 1
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.room_events prior_left
-                    WHERE prior_left.room_id = membership.room_id
-                      AND prior_left.tenant_id = membership.tenant_id
-                      AND prior_left.event_type = 'room.participation.changed'
-                      AND prior_left.resource_id = membership.actor_id
-                      AND prior_left.payload ->> 'status' = 'left'
-                      AND prior_left.room_seq <= parent_floor.floor_room_seq
+            parent_floor.updated_at IS NOT NULL
+            OR (
+                coalesce(parent_floor.floor_room_seq, 0) > 0
+                AND (
+                    EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= parent_floor.floor_room_seq
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= parent_floor.floor_room_seq
+                    )
                 )
             )
         )::boolean AS has_parent_rejoin_floor
@@ -691,10 +736,11 @@ accessible_capture_rooms AS (
     UNION ALL
     SELECT
         thread.id AS room_id,
-        mr.joined_at AS floor_joined_at,
+        GREATEST(mr.joined_at, COALESCE(thread_floor.updated_at, mr.joined_at)) AS floor_joined_at,
         coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
         (
             mr.has_parent_rejoin_floor
+            OR thread_floor.updated_at IS NOT NULL
             OR (
                 coalesce(thread_floor.floor_room_seq, 0) > 0
                 AND (

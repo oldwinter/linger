@@ -531,6 +531,8 @@ export async function collectRecordingSession(
     subject.tenantId,
     candidate.documentVersionId,
     MAX_TRANSCRIPT_BYTES,
+    undefined,
+    subject.representedHumanActorId,
   );
   if (
     bytes.byteLength !== candidate.sizeBytes ||
