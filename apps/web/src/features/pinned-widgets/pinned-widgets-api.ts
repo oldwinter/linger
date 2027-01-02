@@ -15,6 +15,7 @@ import {
 } from "@/features/teamhub/teamhub-client";
 
 import {
+  isPlainRecord,
   normalizeWidget,
   normalizeWidgetList,
 } from "./pinned-widget-normalize";
@@ -55,6 +56,18 @@ export function pinnedWidgetsQueryKey(tenantId: string) {
   return ["teamhub", "pinned-widgets", tenantId] as const;
 }
 
+function safePositiveInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.trunc(value)
+    : fallback;
+}
+
+function safeNonNegativeInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : fallback;
+}
+
 export async function listPinnedWidgets(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
@@ -66,10 +79,22 @@ export async function listPinnedWidgets(
       signal,
     }),
   );
-  const items = normalizeWidgetList(raw?.items);
+  const record = isPlainRecord(raw) ? raw : undefined;
+  const items = normalizeWidgetList(record?.items);
+  const desktopPinnedFallback = items.filter(
+    (item) => item.desktop_pinned,
+  ).length;
   return {
-    ...raw,
+    desktop_pinned_count: safeNonNegativeInt(
+      record?.desktop_pinned_count,
+      desktopPinnedFallback,
+    ),
     items,
+    max_desktop_pinned: safePositiveInt(
+      record?.max_desktop_pinned,
+      MAX_DESKTOP_PINNED_WIDGETS,
+    ),
+    max_widgets: safePositiveInt(record?.max_widgets, MAX_PINNED_WIDGETS),
   };
 }
 
@@ -206,9 +231,11 @@ export function upsertPinnedWidgetInCache(
       ).length;
       return {
         items: nextItems,
-        max_widgets: current?.max_widgets ?? MAX_PINNED_WIDGETS,
-        max_desktop_pinned:
-          current?.max_desktop_pinned ?? MAX_DESKTOP_PINNED_WIDGETS,
+        max_widgets: safePositiveInt(current?.max_widgets, MAX_PINNED_WIDGETS),
+        max_desktop_pinned: safePositiveInt(
+          current?.max_desktop_pinned,
+          MAX_DESKTOP_PINNED_WIDGETS,
+        ),
         desktop_pinned_count: desktopPinnedCount,
       };
     },

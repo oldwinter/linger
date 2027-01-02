@@ -208,6 +208,14 @@ export function normalizeCompanionSyncResponse(
   value: unknown,
 ): CompanionSyncResponse {
   const record = requirePlainRecord(value);
+  const hasSyncIdentity =
+    Boolean(nonEmptyString(record.commit_id)) ||
+    Boolean(nonEmptyString(record.synced_at)) ||
+    (typeof record.server_seq === "number" &&
+      Number.isFinite(record.server_seq));
+  if (!hasSyncIdentity) {
+    throw new CompanionPayloadError();
+  }
   return {
     commit_id: safeString(record.commit_id),
     conflicts_created: nonNegativeInt(record.conflicts_created, 0),
@@ -223,6 +231,10 @@ export function normalizePublishCompanionGardenResponse(
   value: unknown,
 ): PublishCompanionGardenResponse {
   const record = requirePlainRecord(value);
+  const slug = nonEmptyString(record.slug)?.trim();
+  if (!slug) {
+    throw new CompanionPayloadError();
+  }
   const files = Array.isArray(record.files)
     ? record.files.flatMap((entry) => {
         if (!isPlainRecord(entry)) return [];
@@ -247,7 +259,7 @@ export function normalizePublishCompanionGardenResponse(
     page_count: nonNegativeInt(record.page_count, 0),
     public_url: normalizePublicUrlInput(record.public_url),
     published_at: safeString(record.published_at),
-    slug: safeString(record.slug),
+    slug,
     title: safeString(record.title),
   };
 }

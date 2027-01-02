@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
-  existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -12,6 +11,7 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,6 +25,23 @@ import {
   type Crystal,
   type Material,
 } from "../../crystal-lingerx.js";
+import {
+  fitNewestMaterials,
+  parseAnchorHash,
+  parseMaterial,
+  parseMaterialLedgerRow,
+  retainAnchorsForCompaction,
+  sameFileStamp,
+  selectMaterialsForCompaction,
+  shouldCompactAnchors,
+  type AnchorCache,
+  type FileStamp,
+} from "./compaction.js";
+export {
+  MATERIALS_COMPACT_WATERMARK,
+  MAX_PROCESSED_ANCHORS,
+  PROCESSED_ANCHORS_COMPACT_TRIGGER,
+} from "./compaction.js";
 
 export interface Occurrence {
   anchorId: string;
@@ -55,9 +72,26 @@ export const scopeKey = ({ accountId, tenantId }: Scope) => {
 export function crystalDirectory(root: string, scope: Scope) {
   return join(root, scopeKey(scope));
 }
+function readFileStamp(file: string): FileStamp | null {
+  let st: BigIntStats;
+  try {
+    st = lstatSync(file, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return null;
+    throw error;
+  }
+  if (!st.isFile()) throw Error("invalid_file");
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+  };
+}
 function read(file: string) {
   try {
-    if (!lstatSync(file).isFile()) throw Error("invalid_file");
+    if (!readFileStamp(file)) return;
     return readFileSync(file, "utf8");
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return;
@@ -84,98 +118,14 @@ export interface CrystalStoreLimits {
   readonly maxMaterialsBytes?: number;
 }
 
-const VALID_MATERIAL_SOURCES: Record<Material["source"], true> = {
-  historical: true,
-  "auto-lexical": true,
-  "auto-semantic": true,
-  manual: true,
-};
-
-function isSafePlainRecord(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
-  for (const prop of Object.keys(value)) {
-    if (prop === "__proto__" || prop === "constructor" || prop === "prototype")
-      return false;
-  }
-  return true;
-}
-
-function parseMaterial(value: unknown): Material | undefined {
-  if (!isSafePlainRecord(value)) return undefined;
-  if (
-    typeof value.crystalId !== "string" ||
-    !value.crystalId ||
-    (value.kind !== "turn" && value.kind !== "note") ||
-    typeof value.refHash !== "string" ||
-    !value.refHash ||
-    typeof value.at !== "number" ||
-    !Number.isFinite(value.at) ||
-    typeof value.excerpt !== "string" ||
-    typeof value.source !== "string" ||
-    !Object.hasOwn(VALID_MATERIAL_SOURCES, value.source)
-  )
-    return undefined;
-  if (value.roomId !== undefined && typeof value.roomId !== "string")
-    return undefined;
-  if (value.messageId !== undefined && typeof value.messageId !== "string")
-    return undefined;
-  return {
-    crystalId: value.crystalId,
-    kind: value.kind,
-    refHash: value.refHash,
-    at: value.at,
-    excerpt: value.excerpt,
-    source: value.source as Material["source"],
-    ...(typeof value.roomId === "string" ? { roomId: value.roomId } : {}),
-    ...(typeof value.messageId === "string"
-      ? { messageId: value.messageId }
-      : {}),
-  };
-}
-
-interface Tombstone {
-  type: "tombstone";
-  removed: string;
-}
-
-function parseTombstone(value: unknown): Tombstone | undefined {
-  if (!isSafePlainRecord(value)) return undefined;
-  if (
-    typeof value.removed !== "string" ||
-    !value.removed ||
-    "crystalId" in value ||
-    "kind" in value
-  )
-    return undefined;
-  const keys = Object.keys(value);
-  const isLegacy = keys.length === 1 && keys[0] === "removed";
-  const isTyped =
-    keys.length === 2 && value.type === "tombstone" && keys.includes("removed");
-  return isLegacy || isTyped
-    ? { type: "tombstone", removed: value.removed }
-    : undefined;
-}
-
-type MaterialLedgerRow =
-  | { entry: "material"; material: Material }
-  | { entry: "tombstone"; removed: string };
-
-function parseMaterialLedgerRow(value: unknown): MaterialLedgerRow | undefined {
-  // Always validate as a Material before checking Tombstone so a material row
-  // with an extraneous `removed` property is never misclassified as deleted.
-  const material = parseMaterial(value);
-  if (material) return { entry: "material", material };
-  const tombstone = parseTombstone(value);
-  if (tombstone) return { entry: "tombstone", removed: tombstone.removed };
-  return undefined;
-}
-
-function append(file: string, item: unknown) {
-  if (existsSync(file) && !lstatSync(file).isFile())
-    throw Error("invalid_file");
-  appendFileSync(file, JSON.stringify(item) + "\n", { mode: 0o600 });
+function appendMany(file: string, items: readonly unknown[]) {
+  if (!items.length) return;
+  readFileStamp(file);
+  appendFileSync(
+    file,
+    items.map((item) => JSON.stringify(item) + "\n").join(""),
+    { mode: 0o600 },
+  );
 }
 
 interface ReplayResult<T> {
@@ -409,31 +359,6 @@ export function reduceTerms(
   return { kept, evictedCrystalIds };
 }
 
-function fitNewestMaterials(
-  rows: readonly Material[],
-  maxBytes: number,
-): { kept: Material[]; totalBytes: number; dropped: boolean } {
-  const keptReversed: Material[] = [];
-  let totalBytes = 0;
-  let dropped = false;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i]!;
-    const lineBytes = Buffer.byteLength(JSON.stringify(row) + "\n", "utf8");
-    if (lineBytes > maxBytes) {
-      dropped = true;
-      continue;
-    }
-    if (totalBytes + lineBytes > maxBytes) {
-      dropped = true;
-      break;
-    }
-    keptReversed.push(row);
-    totalBytes += lineBytes;
-  }
-  keptReversed.reverse();
-  return { kept: keptReversed, totalBytes, dropped };
-}
-
 const key = (m: Material) => m.crystalId + "/" + materialTag(m);
 
 const STALE_LOCK_MS = 30_000;
@@ -488,6 +413,7 @@ export class CrystalStore {
   readonly maxTermsRows: number;
   readonly maxTermsBytes: number;
   readonly maxMaterialsBytes: number;
+  private anchorCache: AnchorCache | undefined;
   constructor(root: string, scope: Scope, limits?: CrystalStoreLimits) {
     this.dir = crystalDirectory(root, scope);
     this.maxTermsRows = clampBudget(limits?.maxTermsRows, MAX_TERMS_ROWS);
@@ -573,12 +499,28 @@ export class CrystalStore {
   }
   claim(ids: string[]) {
     const file = join(this.dir, "processed-anchors.jsonl");
-    const { rows, needsRepair } = replay(file, (value) =>
-      typeof value === "string" && value.length > 0 && value.length <= 128
-        ? value
-        : undefined,
+    const cached = this.anchorCache;
+    // Drop cached state up front so any stat/replay/write error never leaves stale entries.
+    this.anchorCache = undefined;
+    const currentStamp = readFileStamp(file);
+    const cacheHit = Boolean(
+      cached && sameFileStamp(cached.stamp, currentStamp),
     );
-    const seen = new Set(rows);
+    let seen: Set<string>;
+    let lineCount: number;
+    let needsRepair = false;
+    if (cacheHit && cached) {
+      seen = cached.seen;
+      lineCount = cached.lineCount;
+    } else if (currentStamp === null) {
+      seen = new Set();
+      lineCount = 0;
+    } else {
+      const replayed = replay(file, parseAnchorHash);
+      seen = new Set(replayed.rows);
+      lineCount = replayed.rows.length;
+      needsRepair = replayed.needsRepair;
+    }
     const fresh: string[] = [];
     const addedHashes: string[] = [];
     for (const id of ids) {
@@ -588,9 +530,25 @@ export class CrystalStore {
       fresh.push(id);
       addedHashes.push(hash);
     }
-    if (needsRepair || seen.size > 50000)
-      compact(file, [...seen].slice(-50000));
-    else for (const hash of addedHashes) append(file, hash);
+    const nextLineCount = lineCount + addedHashes.length;
+    let finalStamp = currentStamp;
+    if (shouldCompactAnchors(needsRepair, seen.size, nextLineCount)) {
+      const retained = retainAnchorsForCompaction(seen);
+      compact(file, retained);
+      seen = new Set(retained);
+      lineCount = retained.length;
+      finalStamp = readFileStamp(file);
+    } else if (addedHashes.length > 0) {
+      appendMany(file, addedHashes);
+      lineCount = nextLineCount;
+      finalStamp = readFileStamp(file);
+    } else if (!cacheHit) {
+      // Re-verify stat after replay() before caching a read-only miss.
+      const afterStamp = readFileStamp(file);
+      if (!sameFileStamp(currentStamp, afterStamp)) return fresh;
+      finalStamp = afterStamp;
+    }
+    this.anchorCache = { stamp: finalStamp, seen, lineCount };
     return fresh;
   }
   private readMaterialsState() {
@@ -629,22 +587,26 @@ export class CrystalStore {
       accepted.push(row);
       addedBytes += lineBytes;
     }
-    const overBudget =
-      rawBytes > this.maxMaterialsBytes ||
+    const liveOverBudget =
       liveBytes > this.maxMaterialsBytes ||
-      liveBytes + addedBytes > this.maxMaterialsBytes ||
+      liveBytes + addedBytes > this.maxMaterialsBytes;
+    const overBudget =
+      liveOverBudget ||
+      rawBytes > this.maxMaterialsBytes ||
       rawBytes + addedBytes > this.maxMaterialsBytes;
     const shouldCompact =
       overBudget || needsRepair || rawCount - existingLive.length >= 64;
     if (shouldCompact) {
-      const { kept } = fitNewestMaterials(
+      const kept = selectMaterialsForCompaction(
         [...live.values()],
+        accepted,
         this.maxMaterialsBytes,
+        liveOverBudget,
       );
       compact(file, kept);
       return;
     }
-    for (const row of accepted) append(file, row);
+    appendMany(file, accepted);
   }
   removeMaterials(rows: readonly (Material | string)[]) {
     const { file, live, needsRepair, rawBytes } = this.readMaterialsState();

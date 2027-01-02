@@ -238,4 +238,25 @@ describe("IntranetTunnelCard", () => {
       expect(screen.queryByText(m.hostOnly)).toBeNull();
     },
   );
+
+  it("falls back to read-only mode when desktop intranetTunnel bridge lacks callable get/set methods (#3760 P2/P3 #3)", () => {
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { intranetTunnel: { get: "not-a-fn", set: null } },
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <IntranetTunnelCard
+          tenantId="test-bad-bridge"
+          localClient
+          enabled={false}
+          airGapped={false}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText(m.hostOnly)).toBeVisible();
+    expect(screen.getByRole("switch", { name: m.title })).toBeDisabled();
+  });
 });

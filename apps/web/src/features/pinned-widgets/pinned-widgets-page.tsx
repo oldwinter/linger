@@ -579,6 +579,7 @@ function PinnedWidgetCardTile({
   );
   const mountedRef = useRef(true);
   const busyRef = useRef<string | null>(null);
+  const alwaysOnTopPendingRef = useRef(false);
   const opacityRafRef = useRef<number | null>(null);
   const pendingOpacityRef = useRef<number | null>(null);
 
@@ -892,10 +893,15 @@ function PinnedWidgetCardTile({
 
   async function handleToggleAlwaysOnTop() {
     const api = desktopPinnedCards();
-    if (!api || !isFloating) return;
-    await api.update(widget.id, { alwaysOnTop: !alwaysOnTop }).catch(() => {
+    if (!api || !isFloating || alwaysOnTopPendingRef.current) return;
+    alwaysOnTopPendingRef.current = true;
+    try {
+      await api.update(widget.id, { alwaysOnTop: !alwaysOnTop });
+    } catch {
       if (mountedRef.current) setCardError(t(m.errorDesktopFailed));
-    });
+    } finally {
+      alwaysOnTopPendingRef.current = false;
+    }
   }
 
   async function handleRemove() {

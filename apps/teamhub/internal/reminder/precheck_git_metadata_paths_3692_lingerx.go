@@ -356,9 +356,17 @@ func isValidGitReftableEntryName(name string) bool {
 	return true
 }
 
+func isGitRefNamespaceTail(tail string) bool {
+	return tail == "refs" || strings.HasPrefix(tail, "refs/") ||
+		tail == "logs/refs" || strings.HasPrefix(tail, "logs/refs/")
+}
+
 func isGitReftableDirRelPath(childRel, childPath string) bool {
 	if childRel == "reftable" {
 		return true
+	}
+	if isGitRefNamespaceTail(childRel) {
+		return false
 	}
 	if rest, ok := strings.CutPrefix(childRel, "worktrees/"); ok {
 		wtName, tail, hasSlash := strings.Cut(rest, "/")
@@ -366,15 +374,93 @@ func isGitReftableDirRelPath(childRel, childPath string) bool {
 			return true
 		}
 	}
-	if (strings.HasPrefix(childRel, "worktrees/") || strings.HasPrefix(childRel, "modules/")) &&
-		strings.HasSuffix(childRel, "/reftable") {
-		parentRel := strings.TrimSuffix(childRel, "/reftable")
-		if parentRel != "worktrees" && parentRel != "modules" &&
-			!strings.Contains(parentRel, "/refs/") && !strings.HasSuffix(parentRel, "/refs") {
-			if _, err := os.Lstat(joinSingleRawSegment(filepath.Dir(childPath), "HEAD")); err == nil {
-				return true
-			}
+	if (!strings.HasPrefix(childRel, "worktrees/") && !strings.HasPrefix(childRel, "modules/")) ||
+		!strings.HasSuffix(childRel, "/reftable") {
+		return false
+	}
+	parentRel := strings.TrimSuffix(childRel, "/reftable")
+	if parentRel == "worktrees" || parentRel == "modules" {
+		return false
+	}
+	parentDir := filepath.Dir(childPath)
+	parts := strings.Split(parentRel, "/")
+	curAncestorDir := parentDir
+	for i := len(parts) - 1; i >= 2; i-- {
+		curAncestorDir = filepath.Dir(curAncestorDir)
+		tail := strings.Join(parts[i:], "/")
+		if !isGitRefNamespaceTail(tail) {
+			continue
+		}
+		if _, err := os.Lstat(joinSingleRawSegment(curAncestorDir, "HEAD")); err == nil {
+			return false
 		}
 	}
-	return false
+	_, err := os.Lstat(joinSingleRawSegment(parentDir, "HEAD"))
+	return err == nil
+}
+
+const maxGitNestedDotGitCount = 256
+
+type confinedNestedGitRepo struct {
+	repoDir string
+	gitDir  string
+}
+
+type gitMetadataWalkBudget struct {
+	metaVisited map[string]struct{}
+	treeVisited map[string]struct{}
+	entriesSeen int
+	nestedCount int
+	nestedRepos []confinedNestedGitRepo
+}
+
+func newGitMetadataWalkBudget() *gitMetadataWalkBudget {
+	return &gitMetadataWalkBudget{
+		metaVisited: make(map[string]struct{}, 4),
+		treeVisited: make(map[string]struct{}, 4),
+	}
+}
+
+func verifyConfinedGitDirMetadataWithBudget(resolvedRoot, gitDir string, budget *gitMetadataWalkBudget) error {
+	if budget == nil {
+		budget = newGitMetadataWalkBudget()
+	}
+	cleanGitDir := filepath.Clean(gitDir)
+	if _, seen := budget.metaVisited[cleanGitDir]; seen {
+		return nil
+	}
+	headPath := filepath.Join(cleanGitDir, "HEAD")
+	headInfo, err := os.Lstat(headPath)
+	if err != nil || headInfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(headPath, headInfo) || !headInfo.Mode().IsRegular() {
+		return errors.New("git repository HEAD is missing or unsafe")
+	}
+	if err := rejectHardLinkPrecheckFile(headPath); err != nil {
+		return errors.New("git repository HEAD hardlink is forbidden")
+	}
+	if err := verifyConfinedGitDirTree(cleanGitDir, false, budget.treeVisited, &budget.entriesSeen); err != nil {
+		return err
+	}
+	if err := verifyConfinedGitReftableTablesList(resolvedRoot, cleanGitDir); err != nil {
+		return err
+	}
+	if err := verifyConfinedGitAlternates(resolvedRoot, cleanGitDir, budget.treeVisited, &budget.entriesSeen); err != nil {
+		return err
+	}
+	resolvedCommon, hasCommon, commonErr := resolveConfinedGitCommonDir(resolvedRoot, cleanGitDir)
+	if commonErr != nil {
+		return commonErr
+	}
+	if hasCommon {
+		if err := verifyConfinedGitDirTree(resolvedCommon, false, budget.treeVisited, &budget.entriesSeen); err != nil {
+			return err
+		}
+		if err := verifyConfinedGitReftableTablesList(resolvedRoot, resolvedCommon); err != nil {
+			return err
+		}
+		if err := verifyConfinedGitAlternates(resolvedRoot, resolvedCommon, budget.treeVisited, &budget.entriesSeen); err != nil {
+			return err
+		}
+	}
+	budget.metaVisited[cleanGitDir] = struct{}{}
+	return nil
 }

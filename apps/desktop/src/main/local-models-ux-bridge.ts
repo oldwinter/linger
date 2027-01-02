@@ -522,18 +522,14 @@ function isIndeterminateTransportError(error: unknown): boolean {
 export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   readonly reuseModels = modelReuseApi(this, this.#controlCall.bind(this));
   readonly #requestDaemon: DaemonControlRequester;
-  readonly #daemonLogPath: string;
+  readonly #userDataDir: string;
   readonly #pickDirectory?: () => Promise<string | undefined>;
   readonly #pr4: OmlxWave2Pr4Bridge;
 
   constructor(options: LocalModelsUxBridgeOptions) {
     this.#pickDirectory = options.pickDirectory;
     this.#requestDaemon = options.requestDaemon;
-    this.#daemonLogPath = path.join(
-      options.userDataDir,
-      "logs",
-      "computer-daemon.log",
-    );
+    this.#userDataDir = options.userDataDir;
     this.#pr4 = new OmlxWave2Pr4Bridge({
       requestDaemon: options.requestDaemon,
       ...(options.resolveStateDirectory
@@ -551,6 +547,20 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
 
   stopBenchStream(): void {
     this.#pr4.stopBenchStream();
+  }
+
+  #readDaemonLogTail(maxLines: number): Promise<string | undefined> {
+    const cap = 128 * 1024;
+    return readSanitizedLogTail(
+      path.join(this.#userDataDir, "logs", "computer-daemon.log"),
+      {
+        rootDir: this.#userDataDir,
+        maxBytes: cap,
+        maxLines,
+        maxChars: cap,
+        maskPartialLines: true,
+      },
+    );
   }
 
   async getEngineLogs(
@@ -597,12 +607,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           (item) => item.id === "local-daemon",
         );
         if (!daemonInfo?.available) {
-          const fallbackTail = await readSanitizedLogTail(this.#daemonLogPath, {
-            maxBytes: 128 * 1024,
-            maxLines: lines,
-            maxChars: 128 * 1024,
-            maskPartialLines: true,
-          });
+          const fallbackTail = await this.#readDaemonLogTail(lines);
           if (fallbackTail) {
             mappedSources = mappedSources.map((item) =>
               item.id === "local-daemon" ? { ...item, available: true } : item,
@@ -630,12 +635,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       // Fall through to safe local-daemon fallback when daemon control.sock is temporarily down.
     }
 
-    const fallbackTail = await readSanitizedLogTail(this.#daemonLogPath, {
-      maxBytes: 128 * 1024,
-      maxLines: lines,
-      maxChars: 128 * 1024,
-      maskPartialLines: true,
-    });
+    const fallbackTail = await this.#readDaemonLogTail(lines);
     const fallbackLines = fallbackTail ? fallbackTail.split("\n") : [];
     const daemonAvailable = fallbackLines.length > 0;
     const sources = defaultSources().map((item) =>

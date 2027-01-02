@@ -16,7 +16,7 @@ import type { AgentMemoryActivityEvent } from "./activity-group/activity-group-m
 
 import { useDesktopComputer } from "../../local-computer/desktop-computer";
 import { useT } from "@/i18n/use-translation";
-import { isPlainRecord } from "@/lib/payload-records";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 import { readRoomComposerDraft } from "../room-drafts";
 import {
   anotherMeQueryOptions,
@@ -831,57 +831,76 @@ export function useRoomComposerOptions(
       if (!agent?.actor?.id || !roomAgentIds.has(agent.actor.id)) {
         continue;
       }
-      if (!Array.isArray(agent.skill_bindings)) {
-        continue;
-      }
       const seenNames = new Set<string>();
-      for (const skill of agent.skill_bindings) {
-        if (!skill) continue;
+      for (const skill of Array.isArray(agent.skill_bindings)
+        ? agent.skill_bindings
+        : []) {
+        if (!isPlainRecord(skill)) continue;
+        const skillId = safeString(skill.skill_id);
+        const skillName = safeString(skill.name);
+        if (!skillId || !skillName) continue;
+        const manifestVersion = safeString(skill.manifest_version);
         const manifest = manifestsByIdentity.get(
-          `${skill.skill_id}\u0000${skill.manifest_version}`,
+          `${skillId}\u0000${manifestVersion}`,
         );
-        seenNames.add(skill.name.toLocaleLowerCase());
+        seenNames.add(skillName.toLocaleLowerCase());
         skillOptions.push({
           agent: agent.actor,
           description:
-            skill.description ??
-            (typeof manifest?.description === "string"
-              ? manifest.description
-              : undefined),
-          manifestVersion: skill.manifest_version,
-          name: skill.name,
-          skillId: skill.skill_id,
-          source: skill.is_default ? "builtin" : "custom",
+            typeof skill.description === "string"
+              ? skill.description
+              : typeof manifest?.description === "string"
+                ? manifest.description
+                : undefined,
+          manifestVersion,
+          name: skillName,
+          skillId,
+          source: skill.is_default === true ? "builtin" : "custom",
           structured: true,
         });
       }
       const computerId =
-        agent.runtime?.placement?.type === "local"
-          ? agent.runtime.placement.computer_id
+        isPlainRecord(agent.runtime) &&
+        isPlainRecord(agent.runtime.placement) &&
+        agent.runtime.placement.type === "local"
+          ? safeString(agent.runtime.placement.computer_id) || undefined
           : undefined;
       if (computerId) {
         const computer = computersById.get(computerId);
         if (!computer) continue;
-        for (const plugin of computer.local_plugins ?? []) {
-          if (!plugin.enabled) continue;
+        for (const plugin of Array.isArray(computer.local_plugins)
+          ? computer.local_plugins
+          : []) {
+          if (!isPlainRecord(plugin) || !plugin.enabled) continue;
           const manifestVersion =
-            plugin.plugin_version &&
+            typeof plugin.plugin_version === "string" &&
             SKILL_MANIFEST_VERSION_PATTERN.test(plugin.plugin_version)
               ? plugin.plugin_version
               : "1.0.0";
-          for (const skill of plugin.skills ?? []) {
+          for (const skill of Array.isArray(plugin.skills)
+            ? plugin.skills
+            : []) {
+            if (!isPlainRecord(skill)) continue;
+            const skillName = safeString(skill.name);
+            if (!skillName) continue;
             if (skill.has_scripts && localExecutionBlocked(computer, plugin))
               continue;
-            const normalizedName = skill.name.toLocaleLowerCase();
+            const normalizedName = skillName.toLocaleLowerCase();
             if (seenNames.has(normalizedName)) continue;
             seenNames.add(normalizedName);
             skillOptions.push({
               agent: agent.actor,
-              description: skill.description,
+              description:
+                typeof skill.description === "string"
+                  ? skill.description
+                  : undefined,
               localOnly: true,
               manifestVersion,
-              name: skill.name,
-              skillId: `plugin:${plugin.id}:${skill.name}`.slice(0, 128),
+              name: skillName,
+              skillId: `plugin:${safeString(plugin.id)}:${skillName}`.slice(
+                0,
+                128,
+              ),
             });
           }
         }
@@ -890,7 +909,9 @@ export function useRoomComposerOptions(
     skillOptions.sort(
       (left, right) =>
         left.name.localeCompare(right.name) ||
-        left.agent.display_name.localeCompare(right.agent.display_name),
+        safeString(left.agent.display_name).localeCompare(
+          safeString(right.agent.display_name),
+        ),
     );
     return { documentOptions, documentTitles, skillOptions };
   }, [agents, documents, localComputers, members, skillManifests, tenantId]);

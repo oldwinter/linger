@@ -91,7 +91,7 @@ export function ModelAngleTabs({
             {typeof count === "number" ? (
               <span
                 className={cn(
-                  "rounded px-1 py-0.5 text-[10px] tabular-nums leading-none",
+                  "rounded px-1 py-0.5 text-[11px] tabular-nums leading-none",
                   selected
                     ? "bg-muted text-foreground"
                     : "bg-background/70 text-muted-foreground",

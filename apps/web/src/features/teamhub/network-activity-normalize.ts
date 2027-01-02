@@ -10,7 +10,12 @@ type ActivityEvent = components["schemas"]["NetworkActivityEvent"];
 type ActivitySnapshotResponse =
   components["schemas"]["NetworkActivitySnapshot"];
 
-function normalizeActivityEvent(value: unknown): ActivityEvent | null {
+function safeByteCount(value: unknown): number {
+  const count = safeFiniteNumber(value, 0);
+  return count > 0 ? count : 0;
+}
+
+export function normalizeActivityEvent(value: unknown): ActivityEvent | null {
   if (!isPlainRecord(value)) return null;
   return {
     at: safeFiniteNumber(value.at, 0),
@@ -19,14 +24,25 @@ function normalizeActivityEvent(value: unknown): ActivityEvent | null {
     id: safeString(value.id),
     kind: safeString(value.kind),
     ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
-    received: safeFiniteNumber(value.received, 0),
+    received: safeByteCount(value.received),
     ...(typeof value.room === "string" ? { room: value.room } : {}),
-    sent: safeFiniteNumber(value.sent, 0),
+    sent: safeByteCount(value.sent),
     source: safeString(value.source),
     state: safeString(value.state),
     target: safeString(value.target),
     ...(typeof value.turn === "string" ? { turn: value.turn } : {}),
   };
+}
+
+export function isValidNetworkActivitySnapshot(
+  raw: unknown,
+): raw is ActivitySnapshotResponse {
+  return (
+    isPlainRecord(raw) &&
+    (Array.isArray(raw.events) ||
+      Array.isArray(raw.pending) ||
+      typeof raw.confirm === "boolean")
+  );
 }
 
 export function normalizeNetworkActivitySnapshot(

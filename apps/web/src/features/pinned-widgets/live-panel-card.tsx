@@ -63,6 +63,7 @@ import {
 import { livePanelsMessages as m } from "./live-panels.messages";
 import {
   isPlainRecord,
+  nonEmptyString,
   normalizeLivePanelSpec,
 } from "./pinned-widget-normalize";
 import {
@@ -372,7 +373,18 @@ export function LivePanelCard({
     webFloatingTarget?.widgetId === widget.id;
   const isFloating = desktopAvailable ? desktopFloating : isWebFloating;
 
-  const boundRoutine = routines.find(
+  const safeRoutines = useMemo(
+    () =>
+      Array.isArray(routines)
+        ? routines.filter(
+            (routine): routine is TeamHubRoutine =>
+              isPlainRecord(routine) && Boolean(nonEmptyString(routine.id)),
+          )
+        : [],
+    [routines],
+  );
+
+  const boundRoutine = safeRoutines.find(
     (routine) => routine.id === widget.bound_routine_id,
   );
 
@@ -804,7 +816,9 @@ export function LivePanelCard({
               </span>
               {boundRoutine ? (
                 <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                  {t(m.automationBoundPrefix, { name: boundRoutine.name })}
+                  {t(m.automationBoundPrefix, {
+                    name: nonEmptyString(boundRoutine.name) ?? boundRoutine.id,
+                  })}
                 </span>
               ) : null}
               {busyOp === "save" ? (
@@ -1066,7 +1080,7 @@ export function LivePanelCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {routines.length > 0 ? (
+          {safeRoutines.length > 0 ? (
             <Select
               aria-label={t(m.automationLabel)}
               className="max-w-40 text-[11px]"
@@ -1076,9 +1090,9 @@ export function LivePanelCard({
               variant="subtle"
             >
               <SelectItem value="">{t(m.automationUnbound)}</SelectItem>
-              {routines.map((routine) => (
+              {safeRoutines.map((routine) => (
                 <SelectItem key={routine.id} value={routine.id}>
-                  {routine.name}
+                  {nonEmptyString(routine.name) ?? routine.id}
                 </SelectItem>
               ))}
             </Select>

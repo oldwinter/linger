@@ -1,5 +1,10 @@
 import { InformationCircleIcon } from "@hugeicons/core-free-icons";
-import { type ComponentProps, type ReactNode, useId } from "react";
+import {
+  type ComponentProps,
+  type HTMLAttributes,
+  type ReactNode,
+  useId,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { Hint } from "@/features/local-computer/computer-hint";
@@ -10,42 +15,75 @@ import { cn } from "@/lib/cn";
 // needs a variation changes it here for all of them rather than restyling its
 // own copy.
 
+export const SETTINGS_PAGE_WIDTHS = {
+  reading: 680,
+  wide: 832,
+} as const;
+
+export type SettingsPageWidth = keyof typeof SETTINGS_PAGE_WIDTHS;
+
 /**
- * One Settings page: the shared width and bottom spacing, and, when `title` is
- * given, the page heading, optional `tabs` and a body whose sections sit
- * `gap-8` apart; heading, tabs and body are `mt-6` apart. A page whose heading
- * depends on state it loads itself omits `title` and renders
- * `SettingsPageHeader` and `SettingsPageBody` where it has that state.
+ * One Settings page: shared width (`832px` wide default for untouched pages and
+ * hubs, or `680px` reading opt-in via `width="reading"`) and bottom spacing,
+ * and, when `title` is given, the page heading, optional `tabs` and a body
+ * whose sections sit `gap-8` apart; heading, tabs and body are `mt-6` apart.
  */
 export function SettingsPage({
   actions,
   children,
   className,
+  embedded = false,
   tabs,
   title,
+  width = "wide",
   ...props
-}: Omit<ComponentProps<"main">, "title"> & {
+}: Omit<HTMLAttributes<HTMLElement>, "title"> & {
   actions?: ReactNode;
+  embedded?: boolean;
   tabs?: ReactNode;
   title?: string;
+  width?: SettingsPageWidth;
 }) {
+  const containerClassName = cn(
+    "mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-10",
+    width === "reading" ? "settings-page-reading" : "settings-page-wide",
+    className,
+  );
+  const content =
+    title === undefined ? (
+      children
+    ) : embedded ? (
+      <>
+        {actions ? (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {actions}
+          </div>
+        ) : null}
+        <SettingsPageBody tabs={tabs}>{children}</SettingsPageBody>
+      </>
+    ) : (
+      <>
+        <SettingsPageHeader actions={actions} title={title} />
+        <SettingsPageBody tabs={tabs}>{children}</SettingsPageBody>
+      </>
+    );
+
+  // Settings owns the scrolling, so a page never nests a second bar.
+  if (embedded) {
+    return (
+      <div
+        {...props}
+        className={containerClassName}
+        data-settings-width={width}
+      >
+        {content}
+      </div>
+    );
+  }
+
   return (
-    <main
-      {...props}
-      // Settings owns the scrolling, so a page never nests a second bar.
-      className={cn(
-        "mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-10",
-        className,
-      )}
-    >
-      {title === undefined ? (
-        children
-      ) : (
-        <>
-          <SettingsPageHeader actions={actions} title={title} />
-          <SettingsPageBody tabs={tabs}>{children}</SettingsPageBody>
-        </>
-      )}
+    <main {...props} className={containerClassName} data-settings-width={width}>
+      {content}
     </main>
   );
 }

@@ -33,10 +33,12 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard } from "../channel-card";
 import {
+  assertValidChannelBinding,
   extractChannelActiveCode,
   isValidChannelConfigureResponse,
   isValidChannelRefreshCodeResponse,
   isValidChannelTestResponse,
+  nonEmptyString,
   normalizeTrimmedString,
   type ActiveChannelCodeState,
 } from "./channel-payload-guards";
@@ -180,23 +182,10 @@ export function TokenPairingChannelCard({
   const { enabled: airgapEnabled } = useAirgap();
   const tokenInputId = useId();
 
-  const safeBotUsername =
-    typeof binding?.bot_username === "string" && binding.bot_username.trim()
-      ? binding.bot_username
-      : undefined;
-  const safeDisplayLabel =
-    typeof binding?.display_label === "string" && binding.display_label.trim()
-      ? binding.display_label
-      : undefined;
-  const safeRemoteDisplayName =
-    typeof binding?.remote_display_name === "string" &&
-    binding.remote_display_name.trim()
-      ? binding.remote_display_name
-      : undefined;
-  const safeRemoteUserId =
-    typeof binding?.remote_user_id === "string" && binding.remote_user_id.trim()
-      ? binding.remote_user_id
-      : undefined;
+  const safeBotUsername = nonEmptyString(binding?.bot_username);
+  const safeDisplayLabel = nonEmptyString(binding?.display_label);
+  const safeRemoteDisplayName = nonEmptyString(binding?.remote_display_name);
+  const safeRemoteUserId = nonEmptyString(binding?.remote_user_id);
   const status = channelBindingStatusMeta(binding, t, airgapEnabled);
   const statusError = bindingErrorHint(binding, airgapEnabled);
   const isPaired = Boolean(safeRemoteUserId);
@@ -452,21 +441,25 @@ export function TokenPairingChannelCard({
     },
   });
 
-  const toggleMutation = useMutation({
+  const toggleMutation = useMutation<IMChannelBinding, unknown, boolean>({
     mutationFn: async (enabled: boolean) => {
       try {
-        return await teamHubData(
-          client.api.PATCH("/v0/channels/{provider}", {
-            params: { path: { provider } },
-            body: { enabled },
-          }),
+        return assertValidChannelBinding(
+          await teamHubData(
+            client.api.PATCH("/v0/channels/{provider}", {
+              params: { path: { provider } },
+              body: { enabled },
+            }),
+          ),
+          { expectedProvider: provider, expectedEnabled: enabled },
         );
       } finally {
         toggleInFlightRef.current = false;
       }
     },
     onMutate: () => setActionError(null),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      setOpen(res.enabled);
       setActiveCode(null);
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
@@ -596,7 +589,6 @@ export function TokenPairingChannelCard({
     if ((!binding.enabled && !available) || isAnyMutationInFlight()) return;
     const nextEnabled = !binding.enabled;
     toggleInFlightRef.current = true;
-    setOpen(nextEnabled);
     toggleMutation.mutate(nextEnabled);
   }
 

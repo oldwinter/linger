@@ -10,10 +10,10 @@ import {
   isPlainObject,
   mergeUpdatedSavingsSnapshot,
   normalizePrivacyRouterOverview,
+  parseStrictGlossaryEntries,
   parseStrictPrivacyClassifierCompareResponse,
   parseStrictPrivacyPolicyState,
   parseStrictSavingsCockpitSnapshot,
-  sanitizeGlossaryEntries,
   type DecisionChoice,
   type GlossaryEntry,
   type PrivacyClassifierCompareResponse,
@@ -104,10 +104,10 @@ export function useUpdateGlossaryMutation(
     mutationFn: async (entries: readonly GlossaryEntry[]) => {
       const capturedKey = key;
       const rawGlossary = await client.updateGlossary(entries);
-      if (!Array.isArray(rawGlossary)) {
+      const updatedGlossary = parseStrictGlossaryEntries(rawGlossary);
+      if (!updatedGlossary) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const updatedGlossary = sanitizeGlossaryEntries(rawGlossary);
       queryClient.setQueryData<PrivacyRouterOverview>(capturedKey, (current) =>
         current ? { ...current, glossary: updatedGlossary } : current,
       );

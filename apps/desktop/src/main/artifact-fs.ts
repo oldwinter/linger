@@ -2,7 +2,25 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { renameRetrying } from "@linger/local-installation/fs-retry";
+
+import {
+  ensureChildDirectory,
+  isSafeSingleBasename,
+  matchesEntryIdentity,
+  openRegularFileInPinnedDir,
+  pinParentDirectoryForTarget,
+  readEntryIdentity,
+  readRegularFileInPinnedDir,
+  removeConfinedEntryRecursive,
+  writeStreamedFileAtomicInPinnedDir,
+  type EntryIdentity,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import { isPathWithinRoot } from "./local-models-storage.js";
+
+export const MAX_ARTIFACT_COMPLETE_MARKER_BYTES = 64 * 1024;
+const COMPLETE_MARKER = ".complete.json";
 
 const MAX_SEGMENT_LENGTH = 160;
 const MAX_PRESERVED_EXT_LENGTH = 24;
@@ -151,50 +169,293 @@ export async function placeFileWithoutClobber(
   throw new Error("TOO_MANY_COPIES");
 }
 
+async function writeAllBytes(
+  handle: fs.FileHandle,
+  bytes: Uint8Array,
+): Promise<void> {
+  let written = 0;
+  while (written < bytes.byteLength) {
+    const res = await handle.write(bytes, written, bytes.byteLength - written);
+    written += res.bytesWritten;
+  }
+}
+
 /**
- * Streams an HTTP `Response` body to `destPath` with `0o600` permissions while
- * enforcing a strict `maxBytes` ceiling. Throws `ARCHIVE_TOO_LARGE` if the
- * `Content-Length` header or streamed byte count exceeds `maxBytes`.
+ * Streams an HTTP `Response` body atomically into a confined `0o600` regular
+ * file via exclusive staging (`O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`),
+ * rejecting symlinks, directories, hardlinks (`nlink > 1`), and payloads
+ * exceeding `maxBytes` (`ARCHIVE_TOO_LARGE`).
  */
 export async function writeBoundedResponseToFile(
   response: Response,
   destPath: string,
   maxBytes: number,
+  options?: {
+    readonly pinnedDir?: PinnedConfinedDirectory;
+    readonly platform?: NodeJS.Platform;
+  },
 ): Promise<void> {
   const contentLength = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw new Error("ARCHIVE_TOO_LARGE");
   }
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    if (buf.byteLength > maxBytes) throw new Error("ARCHIVE_TOO_LARGE");
-    await fs.writeFile(destPath, buf, { mode: 0o600 });
-    return;
-  }
-  const handle = await fs.open(destPath, "w", 0o600);
-  const reader = response.body.getReader();
-  let total = 0;
+  const dest = await pinParentDirectoryForTarget(destPath, options?.pinnedDir);
+  if (!dest) throw new Error("Destination directory failed confinement");
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new Error("ARCHIVE_TOO_LARGE");
-      }
-      let written = 0;
-      while (written < value.byteLength) {
-        const result = await handle.write(
-          value,
-          written,
-          value.byteLength - written,
-        );
-        written += result.bytesWritten;
-      }
-    }
+    await writeStreamedFileAtomicInPinnedDir(
+      dest.dir,
+      dest.filename,
+      async (handle) => {
+        if (!response.body) {
+          const buf = new Uint8Array(await response.arrayBuffer());
+          if (buf.byteLength > maxBytes) throw new Error("ARCHIVE_TOO_LARGE");
+          await writeAllBytes(handle, buf);
+          return;
+        }
+        const reader = response.body.getReader();
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel();
+              throw new Error("ARCHIVE_TOO_LARGE");
+            }
+            await writeAllBytes(handle, value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      },
+      { mode: 0o600, platform: options?.platform },
+    );
   } finally {
-    reader.releaseLock();
-    await handle.close();
+    if (dest.owned) await dest.dir.close();
+  }
+}
+
+/**
+ * Checks whether `entryName` inside pinned `cacheRoot` is absent or a real
+ * non-symlink directory (rejecting static symlinks and non-directory files).
+ */
+export async function isMissingOrRealDirInPinnedCache(
+  cacheRoot: PinnedConfinedDirectory,
+  entryName: string,
+): Promise<boolean> {
+  if (!isSafeSingleBasename(entryName)) return false;
+  if (!(await cacheRoot.verifyStillConfined())) return false;
+  const info = await cacheRoot.lstatEntry(entryName);
+  return !info || (!info.isSymbolicLink() && info.isDirectory());
+}
+
+/**
+ * Reads a completed immutable single-file artifact cache entry via pinned dirfd
+ * and bounded regular-file I/O, rejecting symlinks, hardlinks, FIFOs, and
+ * oversized `.complete.json` markers.
+ */
+export async function readConfinedArtifactFileCache(
+  cacheRoot: PinnedConfinedDirectory,
+  entryName: string,
+): Promise<string | null> {
+  const openedDir = await cacheRoot.openChildDirectory(entryName);
+  if (openedDir.kind !== "ok") return null;
+  try {
+    const marker = await readRegularFileInPinnedDir(
+      openedDir.dir,
+      COMPLETE_MARKER,
+      MAX_ARTIFACT_COMPLETE_MARKER_BYTES,
+    );
+    if (!marker.ok) return null;
+    const parsed = JSON.parse(marker.data.toString("utf8")) as {
+      filename?: unknown;
+    };
+    if (typeof parsed.filename !== "string") return null;
+    const safe = sanitizeFolderSegment(parsed.filename);
+    if (!safe || safe !== parsed.filename || !isSafeSingleBasename(safe)) {
+      return null;
+    }
+    const openedFile = await openRegularFileInPinnedDir(openedDir.dir, safe);
+    if (!openedFile.ok) return null;
+    await openedFile.handle.close().catch(() => undefined);
+    return openedFile.realPath;
+  } catch {
+    return null;
+  } finally {
+    await openedDir.dir.close();
+  }
+}
+
+/**
+ * Replaces `targetName` inside pinned `cacheRoot` with verified `stagingName`
+ * without following symlinks, verifying BigInt `(dev, ino)` across cleanup,
+ * rename, and post-rename re-open.
+ */
+export async function replaceConfinedArtifactDir(
+  cacheRoot: PinnedConfinedDirectory,
+  stagingName: string,
+  stagingId: EntryIdentity,
+  targetName: string,
+): Promise<PinnedConfinedDirectory | null> {
+  if (
+    !isSafeSingleBasename(stagingName) ||
+    !isSafeSingleBasename(targetName) ||
+    !(await cacheRoot.verifyStillConfined())
+  ) {
+    return null;
+  }
+  const existing = await cacheRoot.lstatEntry(targetName);
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) return null;
+    const existingId = readEntryIdentity(existing);
+    if (!existingId) return null;
+    const removed = await removeConfinedEntryRecursive(cacheRoot, targetName, {
+      expectedIdentity: existingId,
+      unlinkTopLevelSymlink: false,
+      unlinkNestedSymlinks: true,
+    });
+    if (removed.aborted || removed.skippedSymlink) return null;
+  }
+  if (!(await cacheRoot.verifyStillConfined())) return null;
+  const preStaging = await cacheRoot.lstatEntry(stagingName);
+  if (!preStaging || !matchesEntryIdentity(preStaging, stagingId)) return null;
+  await renameRetrying(
+    cacheRoot.entryPath(stagingName),
+    cacheRoot.entryPath(targetName),
+  );
+  const opened = await cacheRoot.openChildDirectory(targetName, stagingId);
+  return opened.kind === "ok" ? opened.dir : null;
+}
+
+/**
+ * Best-effort dirfd-anchored cleanup of older mutable sibling directories
+ * inside pinned `entryDir`, verifying BigInt `(dev, ino)` and confinement so
+ * static symlinks and `renameat2(RENAME_EXCHANGE)` swaps delete 0 outside files.
+ */
+export async function pruneConfinedSiblingCopies(
+  entryDir: PinnedConfinedDirectory,
+  keepRunId: string,
+): Promise<void> {
+  try {
+    if (!(await entryDir.verifyStillConfined())) return;
+    for (const sibling of await entryDir.readdir()) {
+      if (sibling === keepRunId || !isSafeSingleBasename(sibling)) continue;
+      if (!(await entryDir.verifyStillConfined())) return;
+      const info = await entryDir.lstatEntry(sibling);
+      if (!info || info.isSymbolicLink()) continue;
+      const siblingId = readEntryIdentity(info);
+      if (!siblingId) continue;
+      await removeConfinedEntryRecursive(entryDir, sibling, {
+        expectedIdentity: siblingId,
+        unlinkTopLevelSymlink: false,
+        unlinkNestedSymlinks: false,
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Best-effort cleanup; ignore directory read or lock errors (EBUSY/EPERM).
+  }
+}
+
+/** Creates and pins a private staging directory inside pinned `cacheRoot`. */
+export async function openPinnedArtifactStaging(
+  cacheRoot: PinnedConfinedDirectory,
+  stagingName: string,
+  platform: NodeJS.Platform,
+): Promise<{
+  readonly dir: PinnedConfinedDirectory;
+  readonly id: EntryIdentity;
+} | null> {
+  const dir = await ensureChildDirectory(cacheRoot, stagingName, {
+    mode: 0o700,
+    exclusive: true,
+    platform,
+  });
+  if (!dir) return null;
+  const id = readEntryIdentity(await dir.stat());
+  if (!id) {
+    await dir.close();
+    return null;
+  }
+  return { dir, id };
+}
+
+/** Removes a confined cache entry by expected (or freshly inspected) identity. */
+export async function removePinnedCacheEntry(
+  parentDir: PinnedConfinedDirectory,
+  entryName: string,
+  expectedIdentity?: EntryIdentity | null,
+): Promise<void> {
+  const id =
+    expectedIdentity ??
+    readEntryIdentity(await parentDir.lstatEntry(entryName));
+  if (!id) return;
+  await removeConfinedEntryRecursive(parentDir, entryName, {
+    expectedIdentity: id,
+    unlinkTopLevelSymlink: false,
+    unlinkNestedSymlinks: true,
+  }).catch(() => undefined);
+}
+
+/** Closes any non-null pinned directory handles. */
+export async function closePinnedDirs(
+  dirs: readonly (PinnedConfinedDirectory | null | undefined)[],
+): Promise<void> {
+  for (const dir of dirs) {
+    if (dir) await dir.close();
+  }
+}
+
+/** Verifies `filename` is a confined single-link regular file in `dir` and returns its path. */
+export async function verifyRegularFilePathInPinnedDir(
+  dir: PinnedConfinedDirectory,
+  filename: string,
+): Promise<string | null> {
+  const opened = await openRegularFileInPinnedDir(dir, filename);
+  if (!opened.ok) return null;
+  await opened.handle.close().catch(() => undefined);
+  return opened.realPath;
+}
+
+/**
+ * Moves a staged mutable copy into `<cacheRoot>/<entryKey>/<runId>` via pinned
+ * dirfds and prunes older siblings without following symlinks.
+ */
+export async function commitMutableArtifactDir(
+  cacheRoot: PinnedConfinedDirectory,
+  stagingName: string,
+  stagingId: EntryIdentity,
+  entryKey: string,
+  runId: string,
+  platform: NodeJS.Platform,
+): Promise<{
+  readonly entryDir: PinnedConfinedDirectory;
+  readonly finalDir: PinnedConfinedDirectory;
+} | null> {
+  const entryDir = await ensureChildDirectory(cacheRoot, entryKey, {
+    mode: 0o700,
+    platform,
+  });
+  if (!entryDir) return null;
+  let keep = false;
+  try {
+    if (!(await cacheRoot.verifyStillConfined())) return null;
+    const preStaging = await cacheRoot.lstatEntry(stagingName);
+    if (!preStaging || !matchesEntryIdentity(preStaging, stagingId)) {
+      return null;
+    }
+    await renameRetrying(
+      cacheRoot.entryPath(stagingName),
+      entryDir.entryPath(runId),
+    );
+    const openedRun = await entryDir.openChildDirectory(runId, stagingId);
+    if (openedRun.kind !== "ok") return null;
+    await pruneConfinedSiblingCopies(entryDir, runId);
+    keep = true;
+    return { entryDir, finalDir: openedRun.dir };
+  } catch {
+    return null;
+  } finally {
+    if (!keep) await entryDir.close();
   }
 }

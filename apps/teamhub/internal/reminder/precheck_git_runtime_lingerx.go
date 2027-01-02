@@ -44,9 +44,20 @@ func verifyConfinedGitRuntimePolicy(
 	if !ok {
 		return gitRuntimePolicyOutcome{}
 	}
-	topLevel, outsideSymlinkDirs, ctrlOK := verifyConfinedGitControlFiles(inv, workDir, resolvedRoot)
+	var nestedRepos []confinedNestedGitRepo
+	topLevel, outsideSymlinkDirs, ctrlOK := verifyConfinedGitControlFiles(inv, workDir, resolvedRoot, func(repos []confinedNestedGitRepo) {
+		nestedRepos = repos
+	})
 	if !ctrlOK {
 		return gitRuntimePolicyOutcome{}
+	}
+	if len(nestedRepos) > 0 {
+		nestedOK, nestedTO, nestedCanc := verifyConfinedNestedGitDirConfigs(
+			runCtx, parentCtx, execPath, env, resolvedRoot, nestedRepos,
+		)
+		if !nestedOK || nestedTO || nestedCanc {
+			return gitRuntimePolicyOutcome{timedOut: nestedTO, canceled: nestedCanc}
+		}
 	}
 	if len(outsideSymlinkDirs) > 0 {
 		unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
@@ -349,6 +360,9 @@ func verifyTrackedGitIndexEntryOnDisk(topLevel, record string, checkedDirs map[s
 		}
 		return true, slashed
 	}
+	if !finfo.Mode().IsRegular() && !finfo.IsDir() {
+		return false, ""
+	}
 	if finfo.Mode().IsRegular() {
 		links, lerr := precheckFileLinkCount(fullPath, finfo)
 		if errors.Is(lerr, os.ErrNotExist) {
@@ -427,9 +441,17 @@ func verifyConfinedGitGitlinks(
 		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
 		}
-		subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub)
+		subOutsideSymlinks, subNestedRepos, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedRoot, resolvedSub)
 		if !subCtrlOK {
 			return false, false, false
+		}
+		if len(subNestedRepos) > 0 {
+			nestedOK, nestedTO, nestedCanc := verifyConfinedNestedGitDirConfigs(
+				runCtx, parentCtx, execPath, env, resolvedRoot, subNestedRepos,
+			)
+			if !nestedOK || nestedTO || nestedCanc {
+				return false, nestedTO, nestedCanc
+			}
 		}
 		// Audit submodule config (starting with isolated --file --no-includes
 		// pre-scan) strictly before spawning any repo-discovering git subprocess

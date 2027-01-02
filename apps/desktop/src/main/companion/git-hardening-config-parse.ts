@@ -1,311 +1,415 @@
-import { UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE } from "./git-hardening-policy.js";
+import type { BigIntStats } from "node:fs";
+import * as fsp from "node:fs/promises";
+import path from "node:path";
+
+import {
+  isCaseInsensitivePlatform,
+  isPathWithinRoot,
+  isWindowsDeviceNamespacePath,
+  normalizePlatformPath,
+} from "../local-models-storage.js";
+import { normalizeWorkspacePath } from "../workspace-grants.js";
+import {
+  parseAndValidateRepoLocalConfigText,
+  parseAndValidateSubmoduleConfigText,
+  parseCoreWorktreeValuesFromConfigText,
+  parseRepoLocalIncludesFromConfigText,
+  parseSubmodulePathsFromGitmodulesText,
+  validateRepoLocalExtensionsFromConfigText,
+} from "./git-hardening-config-lexer.js";
+import {
+  CONFIG_AFFECTING_ENV_KEYS,
+  STRICT_UTF8_DECODER,
+  decodeProbeEntries,
+  isAbsWorktreeAnchored,
+} from "./git-hardening-policy.js";
+import {
+  hasWindowsAdsPath,
+  isHardlinkedRegularFile,
+  isValidPreOpenRegularFileIdentity,
+  readConfinedRegularFileAsync,
+} from "./workspace-path-guard.js";
+
+export {
+  decodeProbeEntries,
+  isAbsWorktreeAnchored,
+  parseAndValidateRepoLocalConfigText,
+  parseAndValidateSubmoduleConfigText,
+  parseCoreWorktreeValuesFromConfigText,
+  parseRepoLocalIncludesFromConfigText,
+  parseSubmodulePathsFromGitmodulesText,
+  validateRepoLocalExtensionsFromConfigText,
+};
 
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
+export const MAX_INTERNAL_POINTER_BYTES = 4096;
+const MAX_ALTERNATES_FILE_BYTES = 64 * 1024;
 
-interface ConfigParseFailure {
+export interface GitInternalsFailure {
   readonly ok: false;
   readonly reason: string;
 }
 
-interface ParsedGitConfigEntry {
-  readonly section: string;
-  readonly hasSubsection: boolean;
-  readonly key: string;
-  readonly hasValue: boolean;
-  readonly value: string;
+export type GitInternalsCheckResult =
+  | { readonly ok: true }
+  | GitInternalsFailure;
+
+export function isNotFoundErr(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
-type LexGitConfigResult =
-  | {
-      readonly ok: true;
-      readonly entries: readonly ParsedGitConfigEntry[];
-      readonly hasIncludeIfSection: boolean;
-    }
-  | ConfigParseFailure;
-
-const fail = (reason: string): ConfigParseFailure => ({ ok: false, reason });
-
-function isAsciiAlpha(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isKeyChar(code: number): boolean {
+export function isUnsafeFileStat(lst: BigIntStats): boolean {
   return (
-    isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 45 // '-'
+    lst.isFIFO() ||
+    lst.isSocket() ||
+    lst.isBlockDevice() ||
+    lst.isCharacterDevice() ||
+    !lst.isFile() ||
+    isHardlinkedRegularFile(lst) ||
+    !isValidPreOpenRegularFileIdentity(lst)
   );
 }
 
-function isSectionHeaderChar(code: number): boolean {
-  return isKeyChar(code) || code === 46; // '.'
+export function pathApiFor(platform: NodeJS.Platform): typeof path.posix {
+  return platform === "win32" ? path.win32 : path.posix;
 }
 
-/**
- * Single-pass character-level Git config lexer matching `git` `config.c`:
- * - `#` and `;` outside double quotes start a comment that ends strictly at
- *   raw `\n` (never continued by a trailing `\`).
- * - Backslash escapes (`\"`, `\\`, `\n`, `\t`, `\b`) and `\`+`\n` line
- *   continuations are handled identically both inside and outside double quotes;
- *   pending unquoted whitespace after at least one emitted value character is
- *   flushed before any non-whitespace token (including `\`+`\n` and `"`), and
- *   discarded only at an unquoted `#`/`;` comment or EOL/EOF.
- * - Fails closed on bare `\r`, NUL bytes, unknown escape sequences, dangling
- *   `\` at EOF, unclosed double quotes, and malformed section/key syntax.
- */
-function lexGitConfig(rawConfig: string): LexGitConfigResult {
-  const reject = (): ConfigParseFailure =>
-    fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-  const start = rawConfig.startsWith("\uFEFF") ? 1 : 0;
-
-  let hasCr = false;
-  for (let k = start; k < rawConfig.length; k += 1) {
-    const code = rawConfig.charCodeAt(k);
-    if (code === 0) return reject();
-    if (code === 13) {
-      if (rawConfig.charCodeAt(k + 1) !== 10) return reject();
-      hasCr = true;
-    }
-  }
-
-  const sliced = start === 0 ? rawConfig : rawConfig.slice(start);
-  const text = hasCr ? sliced.replace(/\r\n/gu, "\n") : sliced;
-  const len = text.length;
-
-  const entries: ParsedGitConfigEntry[] = [];
-  let currentSection = "";
-  let currentHasSubsection = false;
-  let hasIncludeIfSection = false;
-  let i = 0;
-
-  const skipHorizWs = (): void => {
-    while (i < len && (text[i] === " " || text[i] === "\t")) {
-      i += 1;
-    }
-  };
-
-  const skipCommentToEol = (): void => {
-    while (i < len && text[i] !== "\n") {
-      i += 1;
-    }
-  };
-
-  while (i < len) {
-    while (
-      i < len &&
-      (text[i] === " " || text[i] === "\t" || text[i] === "\n")
-    ) {
-      i += 1;
-    }
-    if (i >= len) break;
-
-    const ch = text[i]!;
-    if (ch === "#" || ch === ";") {
-      skipCommentToEol();
-      continue;
-    }
-
-    if (ch === "[") {
-      i += 1;
-      const nameStart = i;
-      while (i < len && isSectionHeaderChar(text.charCodeAt(i))) {
-        i += 1;
-      }
-      const rawName = text.slice(nameStart, i);
-      if (rawName.length === 0 || i >= len) return reject();
-
-      const dotIdx = rawName.indexOf(".");
-      const baseName = (
-        dotIdx === -1 ? rawName : rawName.slice(0, dotIdx)
-      ).toLowerCase();
-      if (baseName.length === 0) return reject();
-      let hasSub = dotIdx !== -1;
-
-      if (text[i] === "]") {
-        i += 1;
-      } else if (text[i] === " " || text[i] === "\t") {
-        skipHorizWs();
-        if (i >= len || text[i] !== '"') return reject();
-        hasSub = true;
-        i += 1;
-        let closed = false;
-        while (i < len) {
-          const sc = text[i]!;
-          if (sc === "\n") return reject();
-          if (sc === "\\") {
-            i += 1;
-            if (i >= len || text[i] === "\n") return reject();
-            i += 1;
-          } else if (sc === '"') {
-            i += 1;
-            closed = true;
-            break;
-          } else {
-            i += 1;
-          }
-        }
-        if (!closed || i >= len || text[i] !== "]") return reject();
-        i += 1;
-      } else {
-        return reject();
-      }
-
-      currentSection = baseName;
-      currentHasSubsection = hasSub;
-      if (baseName === "includeif") hasIncludeIfSection = true;
-      continue;
-    }
-
-    if (!isAsciiAlpha(text.charCodeAt(i))) return reject();
-    const keyStart = i;
-    i += 1;
-    while (i < len && isKeyChar(text.charCodeAt(i))) {
-      i += 1;
-    }
-    const key = text.slice(keyStart, i).toLowerCase();
-    skipHorizWs();
-
-    if (i >= len || text[i] === "\n") {
-      entries.push({
-        section: currentSection,
-        hasSubsection: currentHasSubsection,
-        key,
-        hasValue: false,
-        value: "",
-      });
-      if (i < len) i += 1;
-      continue;
-    }
-
-    if (text[i] !== "=") return reject();
-    i += 1;
-
-    let inQuotes = false;
-    const chars: string[] = [];
-    const pendingWs: string[] = [];
-
-    while (i < len) {
-      const vc = text[i]!;
-      if (vc === "\n") {
-        if (inQuotes) return reject();
-        i += 1;
-        break;
-      }
-      if (!inQuotes && (vc === "#" || vc === ";")) {
-        skipCommentToEol();
-        if (i < len && text[i] === "\n") i += 1;
-        break;
-      }
-      if (!inQuotes && (vc === " " || vc === "\t")) {
-        if (chars.length > 0) pendingWs.push(vc);
-        i += 1;
-        continue;
-      }
-      if (pendingWs.length > 0) {
-        for (const ws of pendingWs) chars.push(ws);
-        pendingWs.length = 0;
-      }
-      if (vc === '"') {
-        inQuotes = !inQuotes;
-        i += 1;
-        continue;
-      }
-      if (vc === "\\") {
-        i += 1;
-        if (i >= len) return reject();
-        const esc = text[i]!;
-        i += 1;
-        if (esc === "\n") continue;
-        if (esc === "\\" || esc === '"') chars.push(esc);
-        else if (esc === "n") chars.push("\n");
-        else if (esc === "t") chars.push("\t");
-        else if (esc === "b") chars.push("\b");
-        else return reject();
-        continue;
-      }
-      chars.push(vc);
-      i += 1;
-    }
-
-    if (inQuotes) return reject();
-    entries.push({
-      section: currentSection,
-      hasSubsection: currentHasSubsection,
-      key,
-      hasValue: true,
-      value: chars.join(""),
-    });
-  }
-
-  return { ok: true, entries, hasIncludeIfSection };
+export function sameCanon(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const normLeft = normalizeWorkspacePath(left, platform);
+  const normRight = normalizeWorkspacePath(right, platform);
+  return isCaseInsensitivePlatform(platform)
+    ? normLeft.toLowerCase() === normRight.toLowerCase()
+    : normLeft === normRight;
 }
 
-/**
- * Pure-FS parser extracting all `[core] worktree` values directly from a single
- * Git config file without spawning Git. Fails closed on syntax anomalies.
- */
-export function parseCoreWorktreeValuesFromConfigText(
-  rawConfig: string,
-):
-  | { readonly ok: true; readonly values: readonly string[] }
-  | ConfigParseFailure {
-  const lexed = lexGitConfig(rawConfig);
-  if (!lexed.ok || lexed.hasIncludeIfSection) {
-    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+export function isStrictDescendant(
+  rootReal: string,
+  candidateReal: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    isPathWithinRoot(rootReal, candidateReal, platform) &&
+    !sameCanon(rootReal, candidateReal, platform)
+  );
+}
+
+export function isMalformedInternalLiteral(
+  raw: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    !raw ||
+    raw.length > MAX_INTERNAL_POINTER_BYTES ||
+    CONTROL_CHAR_RE.test(raw) ||
+    hasWindowsAdsPath(raw, platform) ||
+    (platform === "win32" && isWindowsDeviceNamespacePath(raw))
+  );
+}
+
+export function failInternal(reason: string): GitInternalsFailure {
+  return { ok: false, reason };
+}
+
+export function dedupeDirs(
+  dirs: readonly (string | undefined)[],
+  platform: NodeJS.Platform,
+): string[] {
+  const out: string[] = [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const norm = normalizePlatformPath(dir, platform);
+    if (!out.some((existing) => sameCanon(existing, norm, platform))) {
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+export async function statKind(
+  p: string,
+  kind: "dir" | "file",
+): Promise<boolean> {
+  try {
+    const st = await fsp.stat(p);
+    return kind === "dir" ? st.isDirectory() : st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveVerifiedLinkedMainRoot(
+  commonDirReal: string,
+  isVerifiedLinkedWorktree: boolean | undefined,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (!isVerifiedLinkedWorktree) return undefined;
+  const pathApi = pathApiFor(platform);
+  const normCommon = normalizePlatformPath(commonDirReal, platform);
+  const base = pathApi.basename(normCommon);
+  if (
+    (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !== ".git"
+  ) {
+    return undefined;
+  }
+  const parent = normalizePlatformPath(pathApi.dirname(normCommon), platform);
+  return parent && !sameCanon(parent, normCommon, platform)
+    ? parent
+    : undefined;
+}
+
+export function probeSessionCacheKey(
+  cwd: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): string {
+  const pathApi = pathApiFor(platform);
+  const normalizedCwd = pathApi.resolve(cwd);
+  const envParts: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
+      envParts.push(`${key}=${value ?? ""}`);
+    }
+  }
+  envParts.sort();
+  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
+}
+
+export async function isContainedRealDirectory(
+  baseReal: string,
+  relSegments: readonly string[],
+  platform: NodeJS.Platform,
+): Promise<boolean> {
+  const pathApi = pathApiFor(platform);
+  const normBase = normalizePlatformPath(baseReal, platform);
+  let cur = normBase;
+  for (const seg of relSegments) {
+    cur = pathApi.join(cur, seg);
+    let lst: BigIntStats;
+    try {
+      lst = await fsp.lstat(cur, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+  }
+  try {
+    const resolved = normalizePlatformPath(await fsp.realpath(cur), platform);
+    return isStrictDescendant(normBase, resolved, platform);
+  } catch {
+    return false;
+  }
+}
+
+export async function checkContainedOptionalDirectory(
+  baseReal: string,
+  relSegments: readonly string[],
+  label: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<
+  | { readonly ok: true; readonly present: false }
+  | { readonly ok: true; readonly present: true; readonly dirReal: string }
+  | GitInternalsFailure
+> {
+  const pathApi = pathApiFor(platform);
+  const normBase = normalizePlatformPath(baseReal, platform);
+  let cur = normBase;
+  for (const seg of relSegments) {
+    cur = pathApi.join(cur, seg);
+    let lst: BigIntStats;
+    try {
+      lst = await fsp.lstat(cur, { bigint: true });
+    } catch (error) {
+      if (isNotFoundErr(error)) return { ok: true, present: false };
+      return failInternal(`Refusing to run Git: unable to inspect ${label}.`);
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      return failInternal(
+        `Refusing to run Git: ${label} must be a real non-symlink directory.`,
+      );
+    }
+  }
+  let dirReal: string;
+  try {
+    dirReal = normalizePlatformPath(await fsp.realpath(cur), platform);
+  } catch (error) {
+    if (isNotFoundErr(error)) return { ok: true, present: false };
+    return failInternal(`Refusing to run Git: unable to resolve ${label}.`);
+  }
+  if (!isStrictDescendant(normBase, dirReal, platform)) {
+    return failInternal(
+      `Refusing to run Git: ${label} escapes the verified git directory.`,
+    );
+  }
+  return { ok: true, present: true, dirReal };
+}
+
+export async function checkContainedOptionalRegularFile(
+  baseReal: string,
+  relSegments: readonly string[],
+  label: string,
+  platform: NodeJS.Platform = process.platform,
+  customFailReason?: string,
+): Promise<
+  | { readonly ok: true; readonly present: false }
+  | { readonly ok: true; readonly present: true; readonly fileReal: string }
+  | GitInternalsFailure
+> {
+  const pathApi = pathApiFor(platform);
+  const normBase = normalizePlatformPath(baseReal, platform);
+  const reject = (defaultMsg: string): GitInternalsFailure =>
+    failInternal(customFailReason ?? defaultMsg);
+
+  let cur = normBase;
+  for (let i = 0; i < relSegments.length - 1; i += 1) {
+    cur = pathApi.join(cur, relSegments[i]!);
+    let dirStat: BigIntStats;
+    try {
+      dirStat = await fsp.lstat(cur, { bigint: true });
+    } catch (error) {
+      if (isNotFoundErr(error)) return { ok: true, present: false };
+      return reject(`Refusing to run Git: unable to inspect ${label}.`);
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return reject(
+        `Refusing to run Git: ${label} parent must be a real non-symlink directory.`,
+      );
+    }
   }
 
-  const values: string[] = [];
-  for (const entry of lexed.entries) {
+  cur = pathApi.join(cur, relSegments[relSegments.length - 1]!);
+  let lst: BigIntStats;
+  try {
+    lst = await fsp.lstat(cur, { bigint: true });
+  } catch (error) {
+    if (isNotFoundErr(error)) return { ok: true, present: false };
+    return reject(`Refusing to run Git: unable to inspect ${label}.`);
+  }
+  if (lst.isSymbolicLink()) {
+    const resolvedTarget = await fsp
+      .realpath(cur)
+      .then((r) => normalizePlatformPath(r, platform))
+      .catch(() => "");
     if (
-      entry.section === "core" &&
-      !entry.hasSubsection &&
-      entry.key === "worktree"
+      resolvedTarget &&
+      !isStrictDescendant(normBase, resolvedTarget, platform)
     ) {
-      if (
-        !entry.hasValue ||
-        !entry.value ||
-        CONTROL_CHAR_RE.test(entry.value) ||
-        entry.value.includes("\uFFFD")
-      ) {
-        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-      }
-      values.push(entry.value);
+      return reject(
+        `Refusing to run Git: ${label} symlink escapes the verified git directory.`,
+      );
     }
+    return reject(
+      `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
+    );
   }
-  return { ok: true, values };
+  if (isUnsafeFileStat(lst)) {
+    return reject(
+      `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
+    );
+  }
+  let fileReal: string;
+  try {
+    fileReal = normalizePlatformPath(await fsp.realpath(cur), platform);
+  } catch {
+    return reject(`Refusing to run Git: unable to resolve ${label}.`);
+  }
+  if (!isStrictDescendant(normBase, fileReal, platform)) {
+    return reject(
+      `Refusing to run Git: ${label} escapes the verified git directory.`,
+    );
+  }
+  return { ok: true, present: true, fileReal };
 }
 
-/**
- * Pure-FS parser extracting all repo-local `[include] path` values and
- * rejecting any `[includeIf ...]` section or malformed config syntax
- * without spawning Git.
- */
-export function parseRepoLocalIncludesFromConfigText(
-  rawConfig: string,
-):
-  | { readonly ok: true; readonly includePaths: readonly string[] }
-  | ConfigParseFailure {
-  const lexed = lexGitConfig(rawConfig);
-  if (!lexed.ok || lexed.hasIncludeIfSection) {
-    return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+export async function validateRefsHeadsEntry(
+  dirReal: string,
+  refsDirReal: string,
+  allowReftableStubFile: boolean,
+  platform: NodeJS.Platform,
+): Promise<GitInternalsCheckResult> {
+  const pathApi = pathApiFor(platform);
+  const headsPath = pathApi.join(refsDirReal, "heads");
+  let lst: BigIntStats;
+  try {
+    lst = await fsp.lstat(headsPath, { bigint: true });
+  } catch (error) {
+    if (isNotFoundErr(error)) return { ok: true };
+    return failInternal(
+      "Refusing to run Git: unable to inspect git refs/heads.",
+    );
   }
+  if (lst.isSymbolicLink()) {
+    return failInternal(
+      "Refusing to run Git: git refs/heads must be a real non-symlink directory.",
+    );
+  }
+  if (lst.isDirectory()) {
+    const dirCheck = await checkContainedOptionalDirectory(
+      dirReal,
+      ["refs", "heads"],
+      "git refs/heads",
+      platform,
+    );
+    return dirCheck.ok ? { ok: true } : dirCheck;
+  }
+  if (!allowReftableStubFile) {
+    return failInternal(
+      "Refusing to run Git: git refs/heads must be a real non-symlink directory.",
+    );
+  }
+  const fileCheck = await checkContainedOptionalRegularFile(
+    dirReal,
+    ["refs", "heads"],
+    "git refs/heads",
+    platform,
+  );
+  if (!fileCheck.ok) return fileCheck;
+  if (lst.size > BigInt(MAX_INTERNAL_POINTER_BYTES)) {
+    return failInternal(
+      "Refusing to run Git: git refs/heads reftable placeholder exceeds safe size limit.",
+    );
+  }
+  return { ok: true };
+}
 
-  const includePaths: string[] = [];
-  for (const entry of lexed.entries) {
-    if (
-      entry.section === "include" &&
-      !entry.hasSubsection &&
-      entry.key === "path"
-    ) {
-      if (
-        !entry.hasValue ||
-        !entry.value ||
-        CONTROL_CHAR_RE.test(entry.value) ||
-        entry.value.includes("\uFFFD")
-      ) {
-        return fail(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-      }
-      includePaths.push(entry.value);
-    }
+export async function readOptionalAlternatesText(
+  dirReal: string,
+  fileName: "alternates" | "http-alternates",
+  platform: NodeJS.Platform,
+): Promise<
+  { readonly ok: true; readonly text?: string } | GitInternalsFailure
+> {
+  const label = `git objects/info/${fileName}`;
+  const checked = await checkContainedOptionalRegularFile(
+    dirReal,
+    ["objects", "info", fileName],
+    label,
+    platform,
+  );
+  if (!checked.ok) return checked;
+  if (!checked.present) return { ok: true };
+  const readRes = await readConfinedRegularFileAsync(
+    checked.fileReal,
+    MAX_ALTERNATES_FILE_BYTES,
+  );
+  if (!readRes.ok || readRes.sizeBytes > MAX_ALTERNATES_FILE_BYTES) {
+    return failInternal(`Refusing to run Git: unable to verify ${label}.`);
   }
-  return { ok: true, includePaths };
+  if (readRes.bytes.includes(0) || readRes.bytes.includes(13)) {
+    return failInternal(
+      `Refusing to run Git: ${label} contains disallowed control bytes.`,
+    );
+  }
+  try {
+    return { ok: true, text: STRICT_UTF8_DECODER.decode(readRes.bytes) };
+  } catch {
+    return failInternal(`Refusing to run Git: ${label} is not valid UTF-8.`);
+  }
 }

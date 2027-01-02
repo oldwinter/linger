@@ -525,42 +525,7 @@ func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (str
 }
 
 func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
-	headPath := filepath.Join(gitDir, "HEAD")
-	headInfo, err := os.Lstat(headPath)
-	if err != nil || headInfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(headPath, headInfo) || !headInfo.Mode().IsRegular() {
-		return errors.New("git repository HEAD is missing or unsafe")
-	}
-	if err := rejectHardLinkPrecheckFile(headPath); err != nil {
-		return errors.New("git repository HEAD hardlink is forbidden")
-	}
-
-	visited := make(map[string]struct{}, 4)
-	if err := verifyConfinedGitDirTree(gitDir, false, visited); err != nil {
-		return err
-	}
-	if err := verifyConfinedGitReftableTablesList(resolvedRoot, gitDir); err != nil {
-		return err
-	}
-	if err := verifyConfinedGitAlternates(resolvedRoot, gitDir, visited); err != nil {
-		return err
-	}
-
-	resolvedCommon, hasCommon, commonErr := resolveConfinedGitCommonDir(resolvedRoot, gitDir)
-	if commonErr != nil {
-		return commonErr
-	}
-	if hasCommon {
-		if err := verifyConfinedGitDirTree(resolvedCommon, false, visited); err != nil {
-			return err
-		}
-		if err := verifyConfinedGitReftableTablesList(resolvedRoot, resolvedCommon); err != nil {
-			return err
-		}
-		if err := verifyConfinedGitAlternates(resolvedRoot, resolvedCommon, visited); err != nil {
-			return err
-		}
-	}
-	return nil
+	return verifyConfinedGitDirMetadataWithBudget(resolvedRoot, gitDir, newGitMetadataWalkBudget())
 }
 
 // verifyConfinedGitDirTree recursively inspects a Git metadata directory tree
@@ -569,12 +534,16 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 // hardlink on mutable metadata files (while permitting immutable content-
 // addressed packfiles/loose objects and format-verified objects/info/packs and
 // objects/info/commit-graph files produced by `git gc` + `git clone --local`).
-func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[string]struct{}) error {
+func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[string]struct{}, entriesSeen *int) error {
 	cleanRoot := filepath.Clean(rootDir)
 	if _, seen := visited[cleanRoot]; seen {
 		return nil
 	}
 	visited[cleanRoot] = struct{}{}
+	if entriesSeen == nil {
+		var localEntries int
+		entriesSeen = &localEntries
+	}
 
 	rootInfo, err := os.Lstat(cleanRoot)
 	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(cleanRoot, rootInfo) || !rootInfo.IsDir() {
@@ -587,7 +556,6 @@ func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[st
 		depth int
 	}
 	stack := []walkItem{{dir: cleanRoot, rel: "", depth: 0}}
-	entriesSeen := 0
 
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
@@ -598,8 +566,8 @@ func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[st
 			return errors.New("git metadata directory cannot be read safely")
 		}
 		for _, de := range dirEntries {
-			entriesSeen++
-			if entriesSeen > maxGitDirWalkEntries {
+			*entriesSeen++
+			if *entriesSeen > maxGitDirWalkEntries {
 				return errors.New("git metadata directory exceeds safety walk budget")
 			}
 			name := de.Name()
@@ -745,7 +713,7 @@ func isLowerHexString(s string) bool {
 	return true
 }
 
-func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string]struct{}) error {
+func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string]struct{}, entriesSeen *int) error {
 	objectsDir := filepath.Join(gitDir, "objects")
 	objInfo, err := os.Lstat(objectsDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -759,13 +727,14 @@ func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string
 		return errors.New("git objects directory escapes confined workspace")
 	}
 	altVisited := make(map[string]struct{}, 4)
-	return verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedObjectsDir, 0, visited, altVisited)
+	return verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedObjectsDir, 0, visited, altVisited, entriesSeen)
 }
 
 func verifyConfinedGitObjectsAlternates(
 	resolvedRoot, objectsDir string,
 	depth int,
 	treeVisited, altVisited map[string]struct{},
+	entriesSeen *int,
 ) error {
 	if depth > maxGitAlternatesDepth {
 		return errors.New("git alternates chain exceeds safety depth")
@@ -815,13 +784,13 @@ func verifyConfinedGitObjectsAlternates(
 		if dirErr != nil {
 			return errors.New("git alternates target escapes confined workspace")
 		}
-		if err := verifyConfinedGitDirTree(resolvedAlt, true, treeVisited); err != nil {
+		if err := verifyConfinedGitDirTree(resolvedAlt, true, treeVisited, entriesSeen); err != nil {
 			return err
 		}
 		if depth+1 > maxGitAlternatesDepth {
 			return errors.New("git alternates chain exceeds safety depth")
 		}
-		if err := verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedAlt, depth+1, treeVisited, altVisited); err != nil {
+		if err := verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedAlt, depth+1, treeVisited, altVisited, entriesSeen); err != nil {
 			return err
 		}
 	}

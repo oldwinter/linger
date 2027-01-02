@@ -356,7 +356,7 @@ export function ModelsPage({
   return (
     // Keeps its content's height so the Settings viewport scrolls it instead
     // of squeezing the cards inside.
-    <SettingsPage>
+    <SettingsPage width="wide">
       {sharedId ? (
         <ComputerModels
           computerId={sharedId}
@@ -2539,147 +2539,6 @@ function Library({
               />
             </>
           ) : null}
-          {showAllOverview &&
-          (storage.diskFreeBytes !== undefined ||
-            storage.downloadedCount > 0) ? (
-            <section
-              aria-label={t(m.storageSummaryRegion)}
-              className={cn(
-                "mt-3 rounded-xl border px-4 py-3",
-                storage.lowDisk
-                  ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
-                  : "border-border bg-card",
-              )}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-muted-foreground">
-                  {storage.diskFreeBytes !== undefined ? (
-                    <span className="font-medium text-foreground">
-                      {t(m.storageFreeOnDisk, {
-                        free: formatGigabytes(storage.diskFreeBytes, t),
-                      })}
-                    </span>
-                  ) : null}
-                  {storage.diskFreeBytes !== undefined &&
-                  storage.downloadedCount > 0 ? (
-                    <span aria-hidden>·</span>
-                  ) : null}
-                  {storage.downloadedCount > 0 ? (
-                    <span>
-                      {t(m.storageUsedByModels, {
-                        count: storage.downloadedCount,
-                        size: formatGigabytes(storage.downloadedBytes, t),
-                      })}
-                    </span>
-                  ) : null}
-                  {storage.lowDisk ? (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-[var(--app-status-warning-surface)] px-1.5 py-0.5 text-xs font-medium text-app-warning">
-                      <Icon icon={Alert02Icon} size={12} />
-                      {t(m.storageLowDisk)}
-                    </span>
-                  ) : null}
-                </div>
-                {!readOnly && storage.reclaimable.length > 0 ? (
-                  <button
-                    aria-controls={cleanupPanelId}
-                    aria-expanded={cleanupOpen}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-                    onClick={() => setCleanupOpen((current) => !current)}
-                    type="button"
-                  >
-                    <span>
-                      {t(m.cleanUpUnusedModels, {
-                        size: formatGigabytes(storage.reclaimableBytes, t),
-                      })}
-                    </span>
-                    <Icon
-                      className={cn(
-                        "shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none",
-                        !cleanupOpen && "-rotate-90",
-                      )}
-                      icon={ArrowDown01Icon}
-                      size={14}
-                    />
-                  </button>
-                ) : null}
-              </div>
-              {pageStorageFootprint.segments.length > 1 ||
-              (pageStorageFootprint.segments.length === 1 &&
-                pageStorageFootprint.segments[0]?.id !== "free") ? (
-                <StorageFootprintBar
-                  ariaLabel={t(m.storageBreakdownAria)}
-                  className="mt-2.5"
-                  formatBytes={(bytes) => formatGigabytes(bytes, t)}
-                  segments={pageStorageFootprint.segments}
-                  totalBytes={pageStorageFootprint.totalBytes}
-                />
-              ) : null}
-              {!readOnly && cleanupOpen && storage.reclaimable.length > 0 ? (
-                <AutoHeight>
-                  <div
-                    className="mt-3 space-y-2 border-t border-border pt-3"
-                    id={cleanupPanelId}
-                  >
-                    <p className="text-xs text-muted-foreground">
-                      {t(m.cleanupDescription)}
-                    </p>
-                    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-background">
-                      {storage.reclaimable.map((entry) => {
-                        const modelId = entry.model.id;
-                        const removing = requests.get(modelId) === "remove";
-                        return (
-                          <li
-                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
-                            key={modelId}
-                          >
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                              <span className="truncate font-medium text-foreground">
-                                {entry.model.name}
-                              </span>
-                              <span
-                                className={cn(
-                                  "rounded-sm px-1.5 py-0.5 text-[11px]",
-                                  entry.status === "failed"
-                                    ? "bg-[var(--app-status-danger-surface)] text-app-danger"
-                                    : "bg-muted text-muted-foreground",
-                                )}
-                              >
-                                {t(
-                                  entry.status === "failed"
-                                    ? m.statusFailed
-                                    : m.statusIdle,
-                                )}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2.5">
-                              <span className="tabular-nums text-muted-foreground">
-                                {formatGigabytes(entry.model.download_bytes, t)}
-                              </span>
-                              <Button
-                                aria-label={t(m.removeModel, {
-                                  name: entry.model.name,
-                                })}
-                                data-voice-risk="never"
-                                disabled={offline || switching || busy(modelId)}
-                                loading={removing}
-                                onClick={() =>
-                                  setDialog({ kind: "remove", modelId })
-                                }
-                                size="compact"
-                                tone="danger"
-                              >
-                                {t(commonMessages.remove)}
-                              </Button>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                </AutoHeight>
-              ) : null}
-            </section>
-          ) : null}
           {showModelEngineering && effectiveAngle === "asr" ? (
             <VoiceModelsUnifiedSection
               computerId={computerId}
@@ -3081,6 +2940,7 @@ function Library({
                 <section
                   aria-label={t(m.title)}
                   className="flex flex-col gap-8"
+                  data-models-list-region=""
                 >
                   {filteredMyModels.length > 0 ? (
                     <SettingsSection title={t(m.sectionMyModels)}>
@@ -3149,8 +3009,151 @@ function Library({
               )}
             </>
           ) : null}
+          {showAllOverview &&
+          (storage.diskFreeBytes !== undefined ||
+            storage.downloadedCount > 0) ? (
+            <section
+              aria-label={t(m.storageSummaryRegion)}
+              className={cn(
+                "mt-3 rounded-xl border px-4 py-3",
+                storage.lowDisk
+                  ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
+                  : "border-border bg-card",
+              )}
+              data-models-storage-summary=""
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                  {storage.diskFreeBytes !== undefined ? (
+                    <span className="font-medium text-foreground">
+                      {t(m.storageFreeOnDisk, {
+                        free: formatGigabytes(storage.diskFreeBytes, t),
+                      })}
+                    </span>
+                  ) : null}
+                  {storage.diskFreeBytes !== undefined &&
+                  storage.downloadedCount > 0 ? (
+                    <span aria-hidden>·</span>
+                  ) : null}
+                  {storage.downloadedCount > 0 ? (
+                    <span>
+                      {t(m.storageUsedByModels, {
+                        count: storage.downloadedCount,
+                        size: formatGigabytes(storage.downloadedBytes, t),
+                      })}
+                    </span>
+                  ) : null}
+                  {storage.lowDisk ? (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-[var(--app-status-warning-surface)] px-1.5 py-0.5 text-xs font-medium text-app-warning">
+                      <Icon icon={Alert02Icon} size={12} />
+                      {t(m.storageLowDisk)}
+                    </span>
+                  ) : null}
+                </div>
+                {!readOnly && storage.reclaimable.length > 0 ? (
+                  <button
+                    aria-controls={cleanupPanelId}
+                    aria-expanded={cleanupOpen}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                    onClick={() => setCleanupOpen((current) => !current)}
+                    type="button"
+                  >
+                    <span>
+                      {t(m.cleanUpUnusedModels, {
+                        size: formatGigabytes(storage.reclaimableBytes, t),
+                      })}
+                    </span>
+                    <Icon
+                      className={cn(
+                        "shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none",
+                        !cleanupOpen && "-rotate-90",
+                      )}
+                      icon={ArrowDown01Icon}
+                      size={14}
+                    />
+                  </button>
+                ) : null}
+              </div>
+              {showModelEngineering &&
+              (pageStorageFootprint.segments.length > 1 ||
+                (pageStorageFootprint.segments.length === 1 &&
+                  pageStorageFootprint.segments[0]?.id !== "free")) ? (
+                <StorageFootprintBar
+                  ariaLabel={t(m.storageBreakdownAria)}
+                  className="mt-2.5"
+                  formatBytes={(bytes) => formatGigabytes(bytes, t)}
+                  segments={pageStorageFootprint.segments}
+                  totalBytes={pageStorageFootprint.totalBytes}
+                />
+              ) : null}
+              {!readOnly && cleanupOpen && storage.reclaimable.length > 0 ? (
+                <AutoHeight>
+                  <div
+                    className="mt-3 space-y-2 border-t border-border pt-3"
+                    id={cleanupPanelId}
+                  >
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.cleanupDescription)}
+                    </p>
+                    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-background">
+                      {storage.reclaimable.map((entry) => {
+                        const modelId = entry.model.id;
+                        const removing = requests.get(modelId) === "remove";
+                        return (
+                          <li
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                            key={modelId}
+                          >
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                              <span className="truncate font-medium text-foreground">
+                                {entry.model.name}
+                              </span>
+                              <span
+                                className={cn(
+                                  "rounded-sm px-1.5 py-0.5 text-[11px]",
+                                  entry.status === "failed"
+                                    ? "bg-[var(--app-status-danger-surface)] text-app-danger"
+                                    : "bg-muted text-muted-foreground",
+                                )}
+                              >
+                                {t(
+                                  entry.status === "failed"
+                                    ? m.statusFailed
+                                    : m.statusIdle,
+                                )}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2.5">
+                              <span className="tabular-nums text-muted-foreground">
+                                {formatGigabytes(entry.model.download_bytes, t)}
+                              </span>
+                              <Button
+                                aria-label={t(m.removeModel, {
+                                  name: entry.model.name,
+                                })}
+                                data-voice-risk="never"
+                                disabled={offline || switching || busy(modelId)}
+                                loading={removing}
+                                onClick={() =>
+                                  setDialog({ kind: "remove", modelId })
+                                }
+                                size="compact"
+                                tone="danger"
+                              >
+                                {t(commonMessages.remove)}
+                              </Button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                </AutoHeight>
+              ) : null}
+            </section>
+          ) : null}
           {showModelEngineering ? (
-            <div className="space-y-3">
+            <div className="space-y-3" data-models-telemetry-section="">
               <HardwareAccelCard
                 computerId={computerId}
                 offline={offline}

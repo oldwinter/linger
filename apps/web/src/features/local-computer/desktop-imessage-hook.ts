@@ -46,9 +46,11 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   const [error, setError] = useState<DesktopIMessageError>();
   const [pending, setPending] = useState(false);
   const mountedRef = useRef(true);
-  const setInFlightRef = useRef(false);
+  const inFlightSetCountRef = useRef(0);
   const epochRef = useRef(0);
-  const mutationEpochRef = useRef(0);
+  const setSeqRef = useRef(0);
+  const appliedSetSeqRef = useRef(0);
+  const actSeqRef = useRef(0);
   const inFlightActions = useRef(
     new Map<DesktopIMessageAction, Promise<void>>(),
   );
@@ -57,7 +59,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      setInFlightRef.current = false;
+      inFlightSetCountRef.current = 0;
     };
   }, []);
 
@@ -68,7 +70,6 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       const normalized = normalizeDesktopIMessageStatus(next);
       if (!active || !normalized) return;
       epochRef.current += 1;
-      mutationEpochRef.current += 1;
       setStatus(normalized);
     };
     const refresh = (): void => {
@@ -112,10 +113,10 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
 
   const set = useCallback(
     async (patch: DesktopIMessagePatch): Promise<boolean> => {
-      if (!api || setInFlightRef.current) return false;
-      setInFlightRef.current = true;
+      if (!api) return false;
+      inFlightSetCountRef.current += 1;
       epochRef.current += 1;
-      const writeEpoch = ++mutationEpochRef.current;
+      const mySetSeq = ++setSeqRef.current;
       if (mountedRef.current) {
         setPending(true);
         setError(undefined);
@@ -124,28 +125,40 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
         const result: unknown = await Promise.resolve(api.set(patch));
         if (!isPlainRecord(result) || result.ok !== true) {
           const rawCode = isPlainRecord(result) ? result.code : undefined;
-          if (mountedRef.current) {
+          if (mountedRef.current && mySetSeq === setSeqRef.current) {
             setError(normalizeDesktopIMessageError(rawCode));
           }
           return false;
         }
         const normalized = normalizeDesktopIMessageStatus(result.status);
         if (!normalized) {
-          if (mountedRef.current) setError("failed");
+          if (mountedRef.current && mySetSeq === setSeqRef.current) {
+            setError("failed");
+          }
           return false;
         }
-        if (mountedRef.current && mutationEpochRef.current === writeEpoch) {
-          epochRef.current += 1;
-          setStatus(normalized);
+        if (!mountedRef.current || mySetSeq <= appliedSetSeqRef.current) {
+          return false;
+        }
+        appliedSetSeqRef.current = mySetSeq;
+        epochRef.current += 1;
+        setStatus(normalized);
+        if (mySetSeq === setSeqRef.current) {
+          setError(undefined);
         }
         return true;
       } catch {
-        if (mountedRef.current) setError("failed");
+        if (mountedRef.current && mySetSeq === setSeqRef.current) {
+          setError("failed");
+        }
         return false;
       } finally {
-        setInFlightRef.current = false;
+        inFlightSetCountRef.current = Math.max(
+          0,
+          inFlightSetCountRef.current - 1,
+        );
         if (mountedRef.current) {
-          setPending(false);
+          setPending(inFlightSetCountRef.current > 0);
         }
       }
     },
@@ -158,18 +171,26 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       const existing = inFlightActions.current.get(action);
       if (existing) return existing;
       epochRef.current += 1;
-      const writeEpoch = ++mutationEpochRef.current;
-      if (mountedRef.current) setError(undefined);
+      const startedDuringSet = inFlightSetCountRef.current > 0;
+      const startSetSeq = setSeqRef.current;
+      const myActSeq = ++actSeqRef.current;
+      const canApplyAct = (): boolean =>
+        mountedRef.current &&
+        !startedDuringSet &&
+        inFlightSetCountRef.current === 0 &&
+        setSeqRef.current === startSetSeq &&
+        myActSeq === actSeqRef.current;
+      if (canApplyAct()) setError(undefined);
       let call: Promise<unknown>;
       try {
         call = Promise.resolve(api.act(action));
       } catch {
-        if (mountedRef.current) setError("failed");
+        if (canApplyAct()) setError("failed");
         return Promise.resolve();
       }
       const promise = call
         .then((next: unknown) => {
-          if (!mountedRef.current) return;
+          if (!canApplyAct()) return;
           if (isPlainRecord(next) && next.ok === false) {
             setError(normalizeDesktopIMessageError(next.code));
             return;
@@ -179,13 +200,12 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
             setError("failed");
             return;
           }
-          if (mutationEpochRef.current === writeEpoch) {
-            epochRef.current += 1;
-            setStatus(normalized);
-          }
+          epochRef.current += 1;
+          setStatus(normalized);
+          setError(undefined);
         })
         .catch(() => {
-          if (mountedRef.current) setError("failed");
+          if (canApplyAct()) setError("failed");
         })
         .finally(() => {
           inFlightActions.current.delete(action);

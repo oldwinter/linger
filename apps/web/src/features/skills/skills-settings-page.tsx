@@ -133,7 +133,9 @@ const CATEGORY_SORT_RANK: Readonly<Record<LibraryCategory, number>> = {
  * - Local Computers: scan user-installed Skills across Codex, Claude Code, Pi,
  *   Antigravity, Gemini, Cursor, OpenCode, and Hermes.
  */
-export function SkillsSettingsPage() {
+export function SkillsSettingsPage({
+  embedded = false,
+}: { embedded?: boolean } = {}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -645,12 +647,21 @@ export function SkillsSettingsPage() {
   );
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-6 pb-8">
+    <div
+      className="settings-page-wide mx-auto flex w-full min-w-0 max-w-(--app-settings-width) flex-col gap-6 pb-8"
+      data-settings-width="wide"
+    >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
-        <SettingsPageHeading
-          description={t(m.pageDescription)}
-          title={t(m.pageTitle)}
-        />
+        {embedded ? (
+          <p className="text-sm text-muted-foreground">
+            {t(m.pageDescription)}
+          </p>
+        ) : (
+          <SettingsPageHeading
+            description={t(m.pageDescription)}
+            title={t(m.pageTitle)}
+          />
+        )}
         <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2">
           <Button
             onClick={() => setUploadDialogMode("upload")}
@@ -808,7 +819,7 @@ export function SkillsSettingsPage() {
                             <span className="min-w-0 flex-1 truncate break-words [overflow-wrap:anywhere] font-mono text-xs font-semibold text-app-ink">
                               /{group.packageName}
                             </span>
-                            <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                            <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-app-muted">
                               {scopeLabel(group)}
                             </span>
                           </div>
@@ -1037,7 +1048,7 @@ export function SkillsSettingsPage() {
                                           {agent.actor.display_name}
                                         </span>
                                         {runtimeType ? (
-                                          <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                                          <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-app-muted">
                                             {formatLocalSkillRuntimeLabel(
                                               runtimeType,
                                             )}
@@ -1231,7 +1242,7 @@ export function SkillsSettingsPage() {
                         {agent.actor.display_name}
                       </span>
                       {runtimeType ? (
-                        <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                        <span className="max-w-full shrink-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-app-muted">
                           {formatLocalSkillRuntimeLabel(runtimeType)}
                         </span>
                       ) : null}

@@ -157,7 +157,9 @@ function matchesConnectorQuery(
   );
 }
 
-export function ConnectedAppsPage() {
+export function ConnectedAppsPage({
+  embedded = false,
+}: { embedded?: boolean } = {}) {
   const { client } = useTeamHubRuntime();
   const { tenantId } = useParams();
   const t = useT();
@@ -490,17 +492,24 @@ export function ConnectedAppsPage() {
     );
   }
 
+  const ContainerTag = embedded ? "div" : "main";
   return (
-    <main
-      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
+    <ContainerTag
+      className={cn(
+        embedded
+          ? "min-w-0 flex-1"
+          : "workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]",
+      )}
       data-apps-mode={isEverydayMode ? "everyday" : "engineering"}
     >
-      <div className="workspace-file-browser">
-        <DesktopBarTitle>
-          <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">
-            {t(m.title)}
-          </h1>
-        </DesktopBarTitle>
+      <div className={embedded ? "min-w-0" : "workspace-file-browser"}>
+        {embedded ? null : (
+          <DesktopBarTitle>
+            <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">
+              {t(m.title)}
+            </h1>
+          </DesktopBarTitle>
+        )}
         {!searchFilter && (apps.isPending || connections.isPending) ? (
           <PageMessage busy>{t(m.loadingConnectors)}</PageMessage>
         ) : !searchFilter && (apps.error || connections.error) ? (
@@ -700,7 +709,7 @@ export function ConnectedAppsPage() {
                 className={showApps ? "mt-7" : undefined}
               >
                 <h2
-                  className="mb-2.5 text-[14px] font-medium text-muted-foreground"
+                  className="mb-2.5 text-sm font-medium text-muted-foreground"
                   id="connector-group-plugin-connectors"
                 >
                   {t(m.pluginConnectorsSection)}
@@ -811,7 +820,7 @@ export function ConnectedAppsPage() {
                 }
               >
                 <h2
-                  className="mb-2.5 text-[14px] font-medium text-muted-foreground"
+                  className="mb-2.5 text-sm font-medium text-muted-foreground"
                   id="connector-provider-heading"
                 >
                   {t(m.connectorProviderHeading)}
@@ -845,7 +854,7 @@ export function ConnectedAppsPage() {
           onReady={markAppDialogReady}
         />
       ) : null}
-    </main>
+    </ContainerTag>
   );
 }
 

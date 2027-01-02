@@ -8,13 +8,16 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
+import { tenantRoutinesQueryOptions } from "@/features/routines/routines-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LivePanelCard } from "./live-panel-card";
+import { LivePanelCreatorDialog } from "./live-panel-creator-dialog";
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
 import { LivePanelsSidebarTab } from "./live-panels-sidebar-tab";
 import type { LivePanelSpec } from "./live-panels-api";
@@ -24,6 +27,9 @@ import {
 } from "./pinned-widget-normalize";
 import {
   createPinnedWidget,
+  listPinnedWidgets,
+  MAX_DESKTOP_PINNED_WIDGETS,
+  MAX_PINNED_WIDGETS,
   pinnedWidgetsQueryKey,
   upsertPinnedWidgetInCache,
   type PinnedWidget,
@@ -1147,5 +1153,183 @@ describe("pinned widget malformed payloads (#3530)", () => {
 
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("normalizes object routine.name and room.name across routines query, LivePanelCard, LivePanelCreatorDialog, and TearOffCard (#3760 P1-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [
+        null,
+        { id: null, name: "missing-id" },
+        { id: "rt_bad", name: { bad: 1 } },
+        { id: "rt_null", name: null },
+        { id: "rt_ok", name: "Morning Brief" },
+      ],
+      page: { has_more: false },
+    }));
+
+    const qc = createQueryClient();
+    const normalizedRoutines = await qc.fetchQuery(
+      tenantRoutinesQueryOptions(runtime.client, tenantId),
+    );
+    expect(normalizedRoutines.items.map((r) => [r.id, r.name])).toEqual([
+      ["rt_bad", ""],
+      ["rt_null", ""],
+      ["rt_ok", "Morning Brief"],
+    ]);
+
+    const rawMalformedRoutines = [
+      null,
+      { id: "rt_raw_obj", name: { bad: 1 } },
+    ] as never;
+    const rawMalformedRooms = [
+      null,
+      {
+        direct_peer: { display_name: { bad: 2 } },
+        id: "rm_obj",
+        kind: "channel",
+        name: { bad: 1 },
+      },
+    ] as never;
+
+    const briefingWidget = makeWidget({
+      id: "pw_briefing_obj",
+      panel_kind: "briefing",
+      summary_json: {
+        briefing: { days: 1, room_ids: ["rm_obj"], seconds: 60 },
+      },
+      tenant_id: tenantId,
+      title: "Morning Briefing",
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      desktop_pinned_count: "NaN",
+      items: [briefingWidget],
+      max_desktop_pinned: -5,
+      max_widgets: { bad: 1 },
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
+      () => ({ outline: [], outline_id: "o1" }),
+    );
+
+    const listRes = await listPinnedWidgets(runtime.client, tenantId);
+    expect(listRes.max_widgets).toBe(MAX_PINNED_WIDGETS);
+    expect(listRes.max_desktop_pinned).toBe(MAX_DESKTOP_PINNED_WIDGETS);
+    expect(listRes.desktop_pinned_count).toBe(0);
+
+    setTearOffPreviewDelayMsForTest(0);
+    render(
+      providers(
+        runtime,
+        <>
+          <LivePanelCard
+            rooms={rawMalformedRooms}
+            routines={rawMalformedRoutines}
+            skills={[]}
+            tenantId={tenantId}
+            widget={makeLiveWidget({
+              bound_routine_id: "rt_raw_obj",
+              tenant_id: tenantId,
+            })}
+          />
+          <LivePanelCreatorDialog
+            onClose={() => undefined}
+            open
+            tenantId={tenantId}
+          />
+          <TearOffCard
+            rooms={rawMalformedRooms}
+            source={{ tenantId, widgetId: "pw_briefing_obj" }}
+          />
+        </>,
+      ),
+    );
+
+    expect(await screen.findByText("rm_obj")).toBeTruthy();
+    expect(screen.getAllByText(/rt_raw_obj/).length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("locks handleToggleAlwaysOnTop with a synchronous ref against same-frame duplicate desktop IPC calls (#3760 P2/P3 #5)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const widget = makeWidget({
+      desktop_pinned: true,
+      id: "pw_float_lock",
+      tenant_id: tenantId,
+      title: "Floating Card",
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      desktop_pinned_count: 1,
+      items: [widget],
+      max_desktop_pinned: 3,
+      max_widgets: 20,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+
+    let resolveUpdate!: () => void;
+    const updateSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+    const windowView = {
+      alwaysOnTop: true,
+      opacity: 1,
+      sizePreset: "medium" as const,
+      title: "Floating Card",
+      widgetId: widget.id,
+    };
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        pinnedCards: {
+          close: vi.fn(async () => true),
+          closeAll: vi.fn(async () => true),
+          list: vi.fn(async () => ({ items: [windowView], maxWindows: 3 })),
+          onChange: vi.fn(() => () => undefined),
+          open: vi.fn(async () => ({ ok: true, window: windowView })),
+          update: updateSpy,
+        },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider initialState={{ available: true, enabled: false }}>
+            <MemoryRouter
+              initialEntries={[`/t/${tenantId}/library/pinned-cards`]}
+            >
+              <Routes>
+                <Route
+                  element={<PinnedWidgetsPage />}
+                  path="/t/:tenantId/library/pinned-cards"
+                />
+              </Routes>
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByLabelText("Always on top");
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    resolveUpdate();
   });
 });

@@ -84,7 +84,7 @@ export function BackgroundSavingsSection({
         ),
       );
       if (!isPlainObject(raw)) {
-        return undefined;
+        return null;
       }
       return normalizePrivacyRouterOverview(
         raw as unknown as PrivacyRouterOverview,

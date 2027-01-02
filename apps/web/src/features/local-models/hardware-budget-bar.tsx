@@ -258,7 +258,7 @@ function ExternalHoldersPanel({
                   {holder.name}
                 </span>
                 {holder.pid !== undefined ? (
-                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
                     {t(m.hardwareBudgetExternalPid, { pid: holder.pid })}
                   </span>
                 ) : null}
@@ -727,7 +727,7 @@ export function HardwareBudgetBar({
                 width={60}
               />
               {latestSample ? (
-                <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   {umaBudget
                     ? t(ux.budgetHostUsed, {
                         pct: Math.round(latestSample.memory_used_pct),

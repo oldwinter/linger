@@ -1,23 +1,34 @@
 import type { BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
-import path from "node:path";
 
 import {
   isCaseInsensitivePlatform,
   isPathWithinRoot,
-  isWindowsDeviceNamespacePath,
   normalizePlatformPath,
 } from "../local-models-storage.js";
-import { normalizeWorkspacePath } from "../workspace-grants.js";
-import { CONTROL_CHAR_RE } from "./git-hardening-config-parse.js";
 import {
-  STRICT_UTF8_DECODER,
-  UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
-} from "./git-hardening-policy.js";
+  MAX_INTERNAL_POINTER_BYTES,
+  checkContainedOptionalDirectory,
+  checkContainedOptionalRegularFile,
+  dedupeDirs,
+  failInternal,
+  isContainedRealDirectory,
+  isMalformedInternalLiteral,
+  isStrictDescendant,
+  parseAndValidateSubmoduleConfigText,
+  pathApiFor,
+  readOptionalAlternatesText,
+  sameCanon,
+  validateRefsHeadsEntry,
+  type GitInternalsCheckResult,
+  type GitInternalsFailure,
+} from "./git-hardening-config-parse.js";
+import { UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE } from "./git-hardening-policy.js";
 import {
   MAX_LOOSE_OBJECTS_SCAN_ENTRIES,
   isNotFoundCode,
   isUnsafeRegularFileStat,
+  readStrictGitDirPointerAsync,
   readStrictPathPointerAsync,
   validateContainedSubtreeFiles,
   validateDirectoryDirectEntries,
@@ -26,19 +37,34 @@ import {
 } from "./git-hardening-metadata.js";
 import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
 import {
+  isDisallowedAdminWorktreeTarget,
   isDotDotCollapseRejection,
   resolvePointerPathNoLexicalCollapseAsync,
   validateWorktreeAdminGitDirPointer,
 } from "./git-hardening-pointer-resolve.js";
 import {
-  hasWindowsAdsPath,
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
   readConfinedRegularFileAsync,
 } from "./workspace-path-guard.js";
 
-const MAX_ALTERNATES_FILE_BYTES = 64 * 1024;
-export const MAX_INTERNAL_POINTER_BYTES = 4096;
+export {
+  MAX_INTERNAL_POINTER_BYTES,
+  MAX_LOOSE_OBJECTS_SCAN_ENTRIES,
+  checkContainedOptionalDirectory,
+  checkContainedOptionalRegularFile,
+  dedupeDirs,
+  failInternal,
+  isContainedRealDirectory,
+  isMalformedInternalLiteral,
+  isStrictDescendant,
+  pathApiFor,
+  sameCanon,
+  type GitInternalsCheckResult,
+  type GitInternalsFailure,
+};
+
+const MAX_SUBMODULE_CONFIG_BYTES = 256 * 1024;
 const MAX_REFS_SCAN_DEPTH = 16;
 const MAX_REFS_SCAN_ENTRIES = 8192;
 const MAX_PACK_SCAN_DEPTH = 2;
@@ -47,7 +73,9 @@ const MAX_REFTABLE_SCAN_DEPTH = 0;
 const MAX_REFTABLE_SCAN_ENTRIES = 4096;
 const MAX_STATE_SUBTREE_SCAN_DEPTH = 2;
 const MAX_STATE_SUBTREE_SCAN_ENTRIES = 1024;
-export { MAX_LOOSE_OBJECTS_SCAN_ENTRIES };
+const MAX_HOOKS_SCAN_DEPTH = 4;
+const IMMUTABLE_MODULE_OBJECT_REL_RE =
+  /^(?:[^/]+\/)+objects\/(?:[0-9a-f]{2}\/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack\/pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.(?:pack|idx|rev|bitmap|mtimes))$/u;
 export const MAX_WORKTREES_SCAN_ENTRIES = 1024;
 
 const GIT_STATE_SUBTREES: readonly string[] = [
@@ -56,15 +84,6 @@ const GIT_STATE_SUBTREES: readonly string[] = [
   "sequencer",
   "rr-cache",
 ];
-
-export interface GitInternalsFailure {
-  readonly ok: false;
-  readonly reason: string;
-}
-
-export type GitInternalsCheckResult =
-  | { readonly ok: true }
-  | GitInternalsFailure;
 
 export interface ValidateGitDirInternalsOptions {
   readonly allowedAlternateObjectDirs?: readonly string[];
@@ -118,259 +137,6 @@ const WORKTREE_ADMIN_FILES: readonly string[] = [
   "config.worktree",
   "locked",
 ];
-
-export function pathApiFor(platform: NodeJS.Platform): typeof path.posix {
-  return platform === "win32" ? path.win32 : path.posix;
-}
-
-export function sameCanon(
-  left: string,
-  right: string,
-  platform: NodeJS.Platform,
-): boolean {
-  const normLeft = normalizeWorkspacePath(left, platform);
-  const normRight = normalizeWorkspacePath(right, platform);
-  return isCaseInsensitivePlatform(platform)
-    ? normLeft.toLowerCase() === normRight.toLowerCase()
-    : normLeft === normRight;
-}
-
-export function isStrictDescendant(
-  rootReal: string,
-  candidateReal: string,
-  platform: NodeJS.Platform,
-): boolean {
-  return (
-    isPathWithinRoot(rootReal, candidateReal, platform) &&
-    !sameCanon(rootReal, candidateReal, platform)
-  );
-}
-
-export function isMalformedInternalLiteral(
-  raw: string,
-  platform: NodeJS.Platform,
-): boolean {
-  return (
-    !raw ||
-    raw.length > MAX_INTERNAL_POINTER_BYTES ||
-    CONTROL_CHAR_RE.test(raw) ||
-    hasWindowsAdsPath(raw, platform) ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(raw))
-  );
-}
-
-export function failInternal(reason: string): GitInternalsFailure {
-  return { ok: false, reason };
-}
-
-export function dedupeDirs(
-  dirs: readonly (string | undefined)[],
-  platform: NodeJS.Platform,
-): string[] {
-  const out: string[] = [];
-  for (const dir of dirs) {
-    if (!dir) continue;
-    const norm = normalizePlatformPath(dir, platform);
-    if (!out.some((existing) => sameCanon(existing, norm, platform))) {
-      out.push(norm);
-    }
-  }
-  return out;
-}
-
-/**
- * Verifies every segment under `baseReal` is a real non-symlink directory whose
- * canonical `realpath` stays strictly inside `baseReal`.
- */
-export async function isContainedRealDirectory(
-  baseReal: string,
-  relSegments: readonly string[],
-  platform: NodeJS.Platform = process.platform,
-): Promise<boolean> {
-  const checked = await checkContainedOptionalDirectory(
-    baseReal,
-    relSegments,
-    relSegments.join("/"),
-    platform,
-  );
-  return checked.ok && checked.present;
-}
-
-export async function checkContainedOptionalDirectory(
-  baseReal: string,
-  relSegments: readonly string[],
-  label: string,
-  platform: NodeJS.Platform,
-): Promise<
-  | { readonly ok: true; readonly present: false }
-  | { readonly ok: true; readonly present: true; readonly dirReal: string }
-  | GitInternalsFailure
-> {
-  const pathApi = pathApiFor(platform);
-  const normBase = normalizePlatformPath(baseReal, platform);
-  let cur = normBase;
-  for (const seg of relSegments) {
-    cur = pathApi.join(cur, seg);
-    let lst: BigIntStats;
-    try {
-      lst = await fsp.lstat(cur, { bigint: true });
-    } catch (error) {
-      if (isNotFoundCode(error)) return { ok: true, present: false };
-      return failInternal(`Refusing to run Git: unable to inspect ${label}.`);
-    }
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      return failInternal(
-        `Refusing to run Git: ${label} must be a real non-symlink directory.`,
-      );
-    }
-  }
-  let dirReal: string;
-  try {
-    dirReal = normalizePlatformPath(await fsp.realpath(cur), platform);
-  } catch (error) {
-    if (isNotFoundCode(error)) return { ok: true, present: false };
-    return failInternal(`Refusing to run Git: unable to resolve ${label}.`);
-  }
-  if (!isStrictDescendant(normBase, dirReal, platform)) {
-    return failInternal(
-      `Refusing to run Git: ${label} escapes the verified git directory.`,
-    );
-  }
-  return { ok: true, present: true, dirReal };
-}
-
-/**
- * Verifies an optional file under `baseReal` (if present) is a regular,
- * single-link (`nlink === 1n`), non-symlink, non-FIFO file with no symlink
- * parent segments and `realpath` strictly inside `baseReal`.
- */
-export async function checkContainedOptionalRegularFile(
-  baseReal: string,
-  relSegments: readonly string[],
-  label: string,
-  platform: NodeJS.Platform = process.platform,
-  customFailReason?: string,
-): Promise<
-  | { readonly ok: true; readonly present: false }
-  | { readonly ok: true; readonly present: true; readonly fileReal: string }
-  | GitInternalsFailure
-> {
-  const pathApi = pathApiFor(platform);
-  const normBase = normalizePlatformPath(baseReal, platform);
-  const reject = (defaultMsg: string): GitInternalsFailure =>
-    failInternal(customFailReason ?? defaultMsg);
-
-  let cur = normBase;
-  for (let i = 0; i < relSegments.length - 1; i += 1) {
-    cur = pathApi.join(cur, relSegments[i]!);
-    let dirStat: BigIntStats;
-    try {
-      dirStat = await fsp.lstat(cur, { bigint: true });
-    } catch (error) {
-      if (isNotFoundCode(error)) return { ok: true, present: false };
-      return reject(`Refusing to run Git: unable to inspect ${label}.`);
-    }
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      return reject(
-        `Refusing to run Git: ${label} parent must be a real non-symlink directory.`,
-      );
-    }
-  }
-
-  cur = pathApi.join(cur, relSegments[relSegments.length - 1]!);
-  let lst: BigIntStats;
-  try {
-    lst = await fsp.lstat(cur, { bigint: true });
-  } catch (error) {
-    if (isNotFoundCode(error)) return { ok: true, present: false };
-    return reject(`Refusing to run Git: unable to inspect ${label}.`);
-  }
-  if (lst.isSymbolicLink()) {
-    const resolvedTarget = await fsp
-      .realpath(cur)
-      .then((r) => normalizePlatformPath(r, platform))
-      .catch(() => "");
-    if (
-      resolvedTarget &&
-      !isStrictDescendant(normBase, resolvedTarget, platform)
-    ) {
-      return reject(
-        `Refusing to run Git: ${label} symlink escapes the verified git directory.`,
-      );
-    }
-    return reject(
-      `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
-    );
-  }
-  if (isUnsafeRegularFileStat(lst)) {
-    return reject(
-      `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
-    );
-  }
-  let fileReal: string;
-  try {
-    fileReal = normalizePlatformPath(await fsp.realpath(cur), platform);
-  } catch {
-    return reject(`Refusing to run Git: unable to resolve ${label}.`);
-  }
-  if (!isStrictDescendant(normBase, fileReal, platform)) {
-    return reject(
-      `Refusing to run Git: ${label} escapes the verified git directory.`,
-    );
-  }
-  return { ok: true, present: true, fileReal };
-}
-
-async function validateRefsHeadsEntry(
-  dirReal: string,
-  refsDirReal: string,
-  allowReftableStubFile: boolean,
-  platform: NodeJS.Platform,
-): Promise<GitInternalsCheckResult> {
-  const pathApi = pathApiFor(platform);
-  const headsPath = pathApi.join(refsDirReal, "heads");
-  let lst: BigIntStats;
-  try {
-    lst = await fsp.lstat(headsPath, { bigint: true });
-  } catch (error) {
-    if (isNotFoundCode(error)) return { ok: true };
-    return failInternal(
-      "Refusing to run Git: unable to inspect git refs/heads.",
-    );
-  }
-  if (lst.isSymbolicLink()) {
-    return failInternal(
-      "Refusing to run Git: git refs/heads must be a real non-symlink directory.",
-    );
-  }
-  if (lst.isDirectory()) {
-    const dirCheck = await checkContainedOptionalDirectory(
-      dirReal,
-      ["refs", "heads"],
-      "git refs/heads",
-      platform,
-    );
-    return dirCheck.ok ? { ok: true } : dirCheck;
-  }
-  if (!allowReftableStubFile) {
-    return failInternal(
-      "Refusing to run Git: git refs/heads must be a real non-symlink directory.",
-    );
-  }
-  const fileCheck = await checkContainedOptionalRegularFile(
-    dirReal,
-    ["refs", "heads"],
-    "git refs/heads",
-    platform,
-  );
-  if (!fileCheck.ok) return fileCheck;
-  if (lst.size > BigInt(MAX_INTERNAL_POINTER_BYTES)) {
-    return failInternal(
-      "Refusing to run Git: git refs/heads reftable placeholder exceeds safe size limit.",
-    );
-  }
-  return { ok: true };
-}
 
 async function validateWorktreesSubdir(
   dirReal: string,
@@ -453,6 +219,7 @@ async function validateWorktreesSubdir(
       );
     }
 
+    let wtOwnerRoot: string | undefined;
     for (const file of WORKTREE_ADMIN_FILES) {
       const checked = await checkContainedOptionalRegularFile(
         adminReal,
@@ -519,6 +286,17 @@ async function validateWorktreesSubdir(
         if (!gitdirValid.ok) {
           return failInternal(gitdirValid.reason);
         }
+        const resolvedWt = await resolvePointerPathNoLexicalCollapseAsync(
+          adminReal,
+          rawGitdir,
+          platform,
+        );
+        if (resolvedWt.ok && resolvedWt.exists) {
+          wtOwnerRoot = normalizePlatformPath(
+            pathApi.dirname(resolvedWt.resolvedReal),
+            platform,
+          );
+        }
       }
     }
 
@@ -547,7 +325,7 @@ async function validateWorktreesSubdir(
       if (!wtInfoEntries.ok) return wtInfoEntries;
     }
 
-    for (const sub of ["logs", "refs", "reftable"] as const) {
+    for (const sub of ["logs", "refs", "reftable", "modules"] as const) {
       const subCheck = await checkContainedOptionalDirectory(
         adminReal,
         [sub],
@@ -555,26 +333,27 @@ async function validateWorktreesSubdir(
         platform,
       );
       if (!subCheck.ok) return subCheck;
-      if (subCheck.present && sub === "refs") {
-        const walked = await validateContainedSubtreeFiles(
+      if (!subCheck.present) continue;
+      if (sub === "modules") {
+        const modWalk = await validateModulesSubtree(
           adminReal,
           subCheck.dirReal,
-          "git worktree refs",
           platform,
-          MAX_REFS_SCAN_DEPTH,
-          MAX_REFS_SCAN_ENTRIES,
+          wtOwnerRoot,
         );
-        if (!walked.ok) return walked;
-      } else if (subCheck.present && sub === "reftable") {
-        const walked = await validateContainedSubtreeFiles(
-          adminReal,
-          subCheck.dirReal,
-          "git worktree reftable",
-          platform,
-          MAX_REFTABLE_SCAN_DEPTH,
-          MAX_REFTABLE_SCAN_ENTRIES,
-        );
-        if (!walked.ok) return walked;
+        if (!modWalk.ok) return modWalk;
+        continue;
+      }
+      const walked = await validateContainedSubtreeFiles(
+        adminReal,
+        subCheck.dirReal,
+        `git worktree ${sub}`,
+        platform,
+        sub === "reftable" ? MAX_REFTABLE_SCAN_DEPTH : MAX_REFS_SCAN_DEPTH,
+        sub === "reftable" ? MAX_REFTABLE_SCAN_ENTRIES : MAX_REFS_SCAN_ENTRIES,
+      );
+      if (!walked.ok) return walked;
+      if (sub === "reftable") {
         const tablesCheck = await validateReftableTablesList(
           subCheck.dirReal,
           platform,
@@ -583,26 +362,40 @@ async function validateWorktreesSubdir(
       }
     }
 
-    for (const stateDir of GIT_STATE_SUBTREES) {
-      const stateCheck = await checkContainedOptionalDirectory(
-        adminReal,
-        [stateDir],
-        `git worktree ${stateDir}`,
-        platform,
-      );
-      if (!stateCheck.ok) return stateCheck;
-      if (stateCheck.present) {
-        const walked = await validateContainedSubtreeFiles(
-          adminReal,
-          stateCheck.dirReal,
-          `git worktree ${stateDir}`,
-          platform,
-          MAX_STATE_SUBTREE_SCAN_DEPTH,
-          MAX_STATE_SUBTREE_SCAN_ENTRIES,
-        );
-        if (!walked.ok) return walked;
-      }
-    }
+    const stateRes = await validateStateSubtrees(
+      adminReal,
+      "git worktree ",
+      platform,
+    );
+    if (!stateRes.ok) return stateRes;
+  }
+  return { ok: true };
+}
+
+async function validateStateSubtrees(
+  baseReal: string,
+  labelPrefix: string,
+  platform: NodeJS.Platform,
+): Promise<GitInternalsCheckResult> {
+  for (const stateDir of GIT_STATE_SUBTREES) {
+    const label = `${labelPrefix}${stateDir}`;
+    const stateCheck = await checkContainedOptionalDirectory(
+      baseReal,
+      [stateDir],
+      label,
+      platform,
+    );
+    if (!stateCheck.ok) return stateCheck;
+    if (!stateCheck.present) continue;
+    const walked = await validateContainedSubtreeFiles(
+      baseReal,
+      stateCheck.dirReal,
+      label,
+      platform,
+      MAX_STATE_SUBTREE_SCAN_DEPTH,
+      MAX_STATE_SUBTREE_SCAN_ENTRIES,
+    );
+    if (!walked.ok) return walked;
   }
   return { ok: true };
 }
@@ -613,42 +406,19 @@ async function validateAlternatesFiles(
   platform: NodeJS.Platform,
 ): Promise<GitInternalsCheckResult> {
   const pathApi = pathApiFor(platform);
-  const altCheck = await checkContainedOptionalRegularFile(
+  const altRead = await readOptionalAlternatesText(
     dirReal,
-    ["objects", "info", "alternates"],
-    "git objects/info/alternates",
+    "alternates",
     platform,
   );
-  if (!altCheck.ok) return altCheck;
+  if (!altRead.ok) return altRead;
 
-  if (altCheck.present) {
-    const readRes = await readConfinedRegularFileAsync(
-      altCheck.fileReal,
-      MAX_ALTERNATES_FILE_BYTES,
-    );
-    if (!readRes.ok || readRes.sizeBytes > MAX_ALTERNATES_FILE_BYTES) {
-      return failInternal(
-        "Refusing to run Git: unable to verify git objects/info/alternates.",
-      );
-    }
-    if (readRes.bytes.includes(0) || readRes.bytes.includes(13)) {
-      return failInternal(
-        "Refusing to run Git: git objects/info/alternates contains disallowed control bytes.",
-      );
-    }
+  if (altRead.text !== undefined) {
     const objectsDirReal = normalizePlatformPath(
       pathApi.join(dirReal, "objects"),
       platform,
     );
-    let text: string;
-    try {
-      text = STRICT_UTF8_DECODER.decode(readRes.bytes);
-    } catch {
-      return failInternal(
-        "Refusing to run Git: git objects/info/alternates is not valid UTF-8.",
-      );
-    }
-    for (const line of text.split("\n")) {
+    for (const line of altRead.text.split("\n")) {
       if (line.length === 0 || line.startsWith("#")) continue;
       if (
         line.startsWith('"') ||
@@ -677,9 +447,8 @@ async function validateAlternatesFiles(
           "Refusing to run Git: git objects/info/alternates target must be a real directory.",
         );
       }
-      let candidateLstat: BigIntStats;
       try {
-        candidateLstat = await fsp.lstat(resolvedAlt.resolvedReal, {
+        const candidateLstat = await fsp.lstat(resolvedAlt.resolvedReal, {
           bigint: true,
         });
         if (candidateLstat.isSymbolicLink() || !candidateLstat.isDirectory()) {
@@ -705,37 +474,14 @@ async function validateAlternatesFiles(
     }
   }
 
-  const httpAltCheck = await checkContainedOptionalRegularFile(
+  const httpAltRead = await readOptionalAlternatesText(
     dirReal,
-    ["objects", "info", "http-alternates"],
-    "git objects/info/http-alternates",
+    "http-alternates",
     platform,
   );
-  if (!httpAltCheck.ok) return httpAltCheck;
-  if (httpAltCheck.present) {
-    const readRes = await readConfinedRegularFileAsync(
-      httpAltCheck.fileReal,
-      MAX_ALTERNATES_FILE_BYTES,
-    );
-    if (!readRes.ok || readRes.sizeBytes > MAX_ALTERNATES_FILE_BYTES) {
-      return failInternal(
-        "Refusing to run Git: unable to verify git objects/info/http-alternates.",
-      );
-    }
-    if (readRes.bytes.includes(0) || readRes.bytes.includes(13)) {
-      return failInternal(
-        "Refusing to run Git: git objects/info/http-alternates contains disallowed control bytes.",
-      );
-    }
-    let text: string;
-    try {
-      text = STRICT_UTF8_DECODER.decode(readRes.bytes);
-    } catch {
-      return failInternal(
-        "Refusing to run Git: git objects/info/http-alternates is not valid UTF-8.",
-      );
-    }
-    for (const line of text.split("\n")) {
+  if (!httpAltRead.ok) return httpAltRead;
+  if (httpAltRead.text !== undefined) {
+    for (const line of httpAltRead.text.split("\n")) {
       if (line.length === 0 || line.startsWith("#")) continue;
       return failInternal(
         "Refusing to run Git: git objects/info/http-alternates is not permitted.",
@@ -745,11 +491,295 @@ async function validateAlternatesFiles(
   return { ok: true };
 }
 
+async function validateModuleCommondirPointer(
+  curDir: string,
+  childPath: string,
+  modulesDirReal: string,
+  platform: NodeJS.Platform,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  const raw = await readStrictPathPointerAsync(
+    childPath,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule commondir pointer is invalid.",
+    );
+  }
+  const res = await resolvePointerPathNoLexicalCollapseAsync(
+    curDir,
+    raw,
+    platform,
+  );
+  if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
+    return failInternal(
+      !res.ok && isDotDotCollapseRejection(res)
+        ? res.reason
+        : "Refusing to run Git: submodule commondir target cannot be verified.",
+    );
+  }
+  const st = await fsp.lstat(res.resolvedReal).catch(() => undefined);
+  const nested = await fsp
+    .lstat(api.join(res.resolvedReal, "commondir"))
+    .then(() => true)
+    .catch(() => false);
+  if (
+    !st ||
+    st.isSymbolicLink() ||
+    !st.isDirectory() ||
+    nested ||
+    !isStrictDescendant(modulesDirReal, res.resolvedReal, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule commondir escapes verified modules directory.",
+    );
+  }
+  return { ok: true };
+}
+
+async function validateModuleGitdirPointer(
+  curDir: string,
+  childPath: string,
+  baseReal: string,
+  platform: NodeJS.Platform,
+  ownerRootReal?: string,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  const raw = await readStrictPathPointerAsync(
+    childPath,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (raw === undefined || isMalformedInternalLiteral(raw, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir pointer is invalid.",
+    );
+  }
+  const res = await resolvePointerPathNoLexicalCollapseAsync(
+    curDir,
+    raw,
+    platform,
+  );
+  if (!res.ok || res.leafWasSymlink || res.traversedNonRootSymlink) {
+    return failInternal(
+      !res.ok && isDotDotCollapseRejection(res)
+        ? res.reason
+        : "Refusing to run Git: submodule gitdir pointer target cannot be verified.",
+    );
+  }
+  const targetRoot = normalizePlatformPath(
+    api.dirname(res.resolvedReal),
+    platform,
+  );
+  if (
+    api.basename(res.resolvedReal).toLowerCase() !== ".git" ||
+    isDisallowedAdminWorktreeTarget(targetRoot, platform) ||
+    !ownerRootReal ||
+    !isStrictDescendant(ownerRootReal, targetRoot, platform) ||
+    isPathWithinRoot(baseReal, targetRoot, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir pointer escapes verified repository boundary.",
+    );
+  }
+  const back = await readStrictGitDirPointerAsync(
+    res.resolvedReal,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (!back || isMalformedInternalLiteral(back, platform)) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir back-pointer is invalid.",
+    );
+  }
+  const backRes = await resolvePointerPathNoLexicalCollapseAsync(
+    targetRoot,
+    back,
+    platform,
+  );
+  if (
+    !backRes.ok ||
+    backRes.leafWasSymlink ||
+    backRes.traversedNonRootSymlink ||
+    !sameCanon(backRes.resolvedReal, curDir, platform)
+  ) {
+    return failInternal(
+      "Refusing to run Git: submodule gitdir back-pointer does not match module directory.",
+    );
+  }
+  return { ok: true };
+}
+
+async function validateModuleMetadataFile(
+  curDir: string,
+  curRelLower: string,
+  childPath: string,
+  lowerName: string,
+  baseReal: string,
+  modulesDirReal: string,
+  platform: NodeJS.Platform,
+  ownerRootReal?: string,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  if (lowerName === "config" || lowerName === "config.worktree") {
+    const readRes = await readConfinedRegularFileAsync(
+      childPath,
+      MAX_SUBMODULE_CONFIG_BYTES,
+    );
+    if (
+      !readRes.ok ||
+      readRes.sizeBytes > MAX_SUBMODULE_CONFIG_BYTES ||
+      readRes.bytes.includes(0)
+    ) {
+      return failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+    }
+    const parsed = parseAndValidateSubmoduleConfigText(
+      readRes.bytes.toString("utf8"),
+    );
+    return parsed.ok ? { ok: true } : failInternal(parsed.reason);
+  }
+  if (lowerName === "commondir") {
+    return validateModuleCommondirPointer(
+      curDir,
+      childPath,
+      modulesDirReal,
+      platform,
+    );
+  }
+  if (
+    (lowerName === "alternates" || lowerName === "http-alternates") &&
+    (curRelLower.endsWith("/objects/info") || curRelLower === "objects/info")
+  ) {
+    const modDir = api.dirname(api.dirname(curDir));
+    return validateAlternatesFiles(
+      modDir,
+      [api.join(modDir, "objects")],
+      platform,
+    );
+  }
+  if (lowerName === "gitdir") {
+    return validateModuleGitdirPointer(
+      curDir,
+      childPath,
+      baseReal,
+      platform,
+      ownerRootReal,
+    );
+  }
+  return { ok: true };
+}
+
+async function validateModulesSubtree(
+  baseReal: string,
+  modulesDirReal: string,
+  platform: NodeJS.Platform,
+  ownerRootReal?: string,
+): Promise<GitInternalsCheckResult> {
+  const api = pathApiFor(platform);
+  const stack: {
+    readonly dir: string;
+    readonly rel: string;
+    readonly depth: number;
+  }[] = [{ dir: modulesDirReal, rel: "", depth: 0 }];
+  let visited = 0;
+
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const curRelLower = cur.rel.toLowerCase();
+    let entries;
+    try {
+      entries = await fsp.readdir(cur.dir, { withFileTypes: true });
+    } catch (error) {
+      if (isNotFoundCode(error)) continue;
+      return failInternal("Refusing to run Git: unable to scan git modules.");
+    }
+    for (const entry of entries) {
+      if (++visited > MAX_REFS_SCAN_ENTRIES) {
+        return failInternal(
+          "Refusing to run Git: git modules exceeded safe inspection entry limit.",
+        );
+      }
+      const childPath = api.join(cur.dir, entry.name);
+      let lst: BigIntStats;
+      try {
+        lst = await fsp.lstat(childPath, { bigint: true });
+      } catch (error) {
+        if (isNotFoundCode(error)) continue;
+        return failInternal(
+          "Refusing to run Git: unable to inspect git modules entry.",
+        );
+      }
+      if (lst.isSymbolicLink()) {
+        return failInternal(
+          "Refusing to run Git: symlink entry inside git modules is not permitted.",
+        );
+      }
+      const rel = cur.rel ? `${cur.rel}/${entry.name}` : entry.name;
+      const lowerName = entry.name.toLowerCase();
+      if (lst.isDirectory()) {
+        if (cur.depth + 1 > MAX_REFS_SCAN_DEPTH) {
+          return failInternal(
+            "Refusing to run Git: git modules exceeded safe directory depth limit.",
+          );
+        }
+        const childReal = normalizePlatformPath(
+          await fsp.realpath(childPath).catch(() => ""),
+          platform,
+        );
+        if (!childReal || !isStrictDescendant(baseReal, childReal, platform)) {
+          return failInternal(
+            "Refusing to run Git: directory inside git modules escapes git directory.",
+          );
+        }
+        if (lowerName === "reftable") {
+          const r = await validateReftableTablesList(childReal, platform);
+          if (!r.ok) return r;
+        } else if (
+          lowerName === "pack" &&
+          (curRelLower.endsWith("/objects") || curRelLower === "objects")
+        ) {
+          const r = await validateMultiPackIndexFiles(childReal, platform);
+          if (!r.ok) return r;
+        }
+        stack.push({ dir: childReal, rel, depth: cur.depth + 1 });
+        continue;
+      }
+      const isImmutableObj =
+        lst.isFile() &&
+        !lst.isFIFO() &&
+        !lst.isSocket() &&
+        !lst.isBlockDevice() &&
+        !lst.isCharacterDevice() &&
+        lst.nlink >= 1n &&
+        lst.dev >= 0n &&
+        BigInt.asUintN(64, lst.ino) !== 0n &&
+        IMMUTABLE_MODULE_OBJECT_REL_RE.test(rel);
+      if (isUnsafeRegularFileStat(lst) && !isImmutableObj) {
+        return failInternal(
+          "Refusing to run Git: git modules contains a hardlinked or non-regular file.",
+        );
+      }
+      const metaRes = await validateModuleMetadataFile(
+        cur.dir,
+        curRelLower,
+        childPath,
+        lowerName,
+        baseReal,
+        modulesDirReal,
+        platform,
+        ownerRootReal,
+      );
+      if (!metaRes.ok) return metaRes;
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Validates internal Git directories, critical single-link control files,
- * bounded `refs/`, `reftable/`, `objects/` (loose fan-out, `pack/`, `info/`),
- * `worktrees/` admin metadata, and `objects/info/alternates` confinement for
- * both `gitDirReal` and `commonDirReal`.
+ * bounded `refs/`, `logs/`, `hooks/`, `modules/`, `reftable/`, `objects/`
+ * (loose fan-out, `pack/`, `info/`), `worktrees/` admin metadata, and
+ * `objects/info/alternates` confinement for both `gitDirReal` and
+ * `commonDirReal`.
  */
 export async function validateGitDirInternals(
   gitDirReal: string,
@@ -770,47 +800,21 @@ export async function validateGitDirInternals(
     options?.maxLooseObjectEntries ?? MAX_LOOSE_OBJECTS_SCAN_ENTRIES;
 
   for (const dir of dirs) {
-    let objectsDirReal: string | undefined;
-    let objectsInfoDirReal: string | undefined;
-    let refsDirReal: string | undefined;
-    let packDirReal: string | undefined;
-    let reftableDirReal: string | undefined;
-    let infoDirReal: string | undefined;
-
+    const optDirs = new Map<string, string>();
     for (const segs of INTERNAL_OPTIONAL_DIRS) {
-      const label = `git ${segs.join("/")}`;
+      const key = segs.join("/");
       const checked = await checkContainedOptionalDirectory(
         dir,
         segs,
-        label,
+        `git ${key}`,
         platform,
       );
       if (!checked.ok) return checked;
-      if (checked.present) {
-        if (segs.length === 1 && segs[0] === "objects") {
-          objectsDirReal = checked.dirReal;
-        } else if (segs.length === 1 && segs[0] === "refs") {
-          refsDirReal = checked.dirReal;
-        } else if (segs.length === 1 && segs[0] === "reftable") {
-          reftableDirReal = checked.dirReal;
-        } else if (segs.length === 1 && segs[0] === "info") {
-          infoDirReal = checked.dirReal;
-        } else if (
-          segs.length === 2 &&
-          segs[0] === "objects" &&
-          segs[1] === "pack"
-        ) {
-          packDirReal = checked.dirReal;
-        } else if (
-          segs.length === 2 &&
-          segs[0] === "objects" &&
-          segs[1] === "info"
-        ) {
-          objectsInfoDirReal = checked.dirReal;
-        }
-      }
+      if (checked.present) optDirs.set(key, checked.dirReal);
     }
 
+    const refsDirReal = optDirs.get("refs");
+    const reftableDirReal = optDirs.get("reftable");
     if (refsDirReal) {
       const hasReftableDir =
         Boolean(reftableDirReal) ||
@@ -825,6 +829,7 @@ export async function validateGitDirInternals(
       if (!headsCheck.ok) return headsCheck;
     }
 
+    const objectsDirReal = optDirs.get("objects");
     if (objectsDirReal) {
       const objectsCheck = await validateObjectsSubtree(
         dir,
@@ -854,96 +859,77 @@ export async function validateGitDirInternals(
     );
     if (!dirEntriesCheck.ok) return dirEntriesCheck;
 
+    const infoDirReal = optDirs.get("info");
     if (infoDirReal) {
-      const infoEntriesCheck = await validateDirectoryDirectEntries(
+      const r = await validateDirectoryDirectEntries(
         dir,
         infoDirReal,
         "git info",
         platform,
       );
-      if (!infoEntriesCheck.ok) return infoEntriesCheck;
+      if (!r.ok) return r;
     }
 
-    if (refsDirReal) {
-      const refsWalk = await validateContainedSubtreeFiles(
+    for (const [key, maxD, maxE] of [
+      ["refs", MAX_REFS_SCAN_DEPTH, MAX_REFS_SCAN_ENTRIES],
+      ["logs", MAX_REFS_SCAN_DEPTH, MAX_REFS_SCAN_ENTRIES],
+      ["hooks", MAX_HOOKS_SCAN_DEPTH, MAX_STATE_SUBTREE_SCAN_ENTRIES],
+      ["reftable", MAX_REFTABLE_SCAN_DEPTH, MAX_REFTABLE_SCAN_ENTRIES],
+      ["objects/pack", MAX_PACK_SCAN_DEPTH, MAX_PACK_SCAN_ENTRIES],
+    ] as const) {
+      const subDir = optDirs.get(key);
+      if (!subDir) continue;
+      const r = await validateContainedSubtreeFiles(
         dir,
-        refsDirReal,
-        "git refs",
+        subDir,
+        `git ${key}`,
         platform,
-        MAX_REFS_SCAN_DEPTH,
-        MAX_REFS_SCAN_ENTRIES,
+        maxD,
+        maxE,
       );
-      if (!refsWalk.ok) return refsWalk;
+      if (!r.ok) return r;
     }
 
     if (reftableDirReal) {
-      const reftableWalk = await validateContainedSubtreeFiles(
-        dir,
-        reftableDirReal,
-        "git reftable",
-        platform,
-        MAX_REFTABLE_SCAN_DEPTH,
-        MAX_REFTABLE_SCAN_ENTRIES,
-      );
-      if (!reftableWalk.ok) return reftableWalk;
-      const tablesCheck = await validateReftableTablesList(
-        reftableDirReal,
-        platform,
-      );
-      if (!tablesCheck.ok) return tablesCheck;
+      const r = await validateReftableTablesList(reftableDirReal, platform);
+      if (!r.ok) return r;
     }
-
+    const packDirReal = optDirs.get("objects/pack");
     if (packDirReal) {
-      const packWalk = await validateContainedSubtreeFiles(
-        dir,
-        packDirReal,
-        "git objects/pack",
-        platform,
-        MAX_PACK_SCAN_DEPTH,
-        MAX_PACK_SCAN_ENTRIES,
-      );
-      if (!packWalk.ok) return packWalk;
-      const midxCheck = await validateMultiPackIndexFiles(
-        packDirReal,
-        platform,
-      );
-      if (!midxCheck.ok) return midxCheck;
+      const r = await validateMultiPackIndexFiles(packDirReal, platform);
+      if (!r.ok) return r;
     }
-
-    for (const stateDir of GIT_STATE_SUBTREES) {
-      const stateCheck = await checkContainedOptionalDirectory(
+    const modulesDirReal = optDirs.get("modules");
+    if (modulesDirReal) {
+      const dirBase = pathApi.basename(dir);
+      const ownerRoot =
+        (isCaseInsensitivePlatform(platform)
+          ? dirBase.toLowerCase()
+          : dirBase) === ".git"
+          ? normalizePlatformPath(pathApi.dirname(dir), platform)
+          : undefined;
+      const r = await validateModulesSubtree(
         dir,
-        [stateDir],
-        `git ${stateDir}`,
+        modulesDirReal,
         platform,
+        ownerRoot,
       );
-      if (!stateCheck.ok) return stateCheck;
-      if (stateCheck.present) {
-        const stateWalk = await validateContainedSubtreeFiles(
-          dir,
-          stateCheck.dirReal,
-          `git ${stateDir}`,
-          platform,
-          MAX_STATE_SUBTREE_SCAN_DEPTH,
-          MAX_STATE_SUBTREE_SCAN_ENTRIES,
-        );
-        if (!stateWalk.ok) return stateWalk;
-      }
+      if (!r.ok) return r;
     }
-
-    const wtCheck = await validateWorktreesSubdir(
+    const stateRes = await validateStateSubtrees(dir, "git ", platform);
+    if (!stateRes.ok) return stateRes;
+    const wtRes = await validateWorktreesSubdir(
       dir,
       normCommon,
       platform,
       options?.trustedWorktreesBase,
     );
-    if (!wtCheck.ok) return wtCheck;
-
-    const altCheck = await validateAlternatesFiles(dir, allowedAlts, platform);
-    if (!altCheck.ok) return altCheck;
-
+    if (!wtRes.ok) return wtRes;
+    const altRes = await validateAlternatesFiles(dir, allowedAlts, platform);
+    if (!altRes.ok) return altRes;
+    const objectsInfoDirReal = optDirs.get("objects/info");
     if (objectsInfoDirReal) {
-      const infoWalk = await validateContainedSubtreeFiles(
+      const r = await validateContainedSubtreeFiles(
         dir,
         objectsInfoDirReal,
         "git objects/info",
@@ -951,7 +937,7 @@ export async function validateGitDirInternals(
         MAX_PACK_SCAN_DEPTH,
         MAX_PACK_SCAN_ENTRIES,
       );
-      if (!infoWalk.ok) return infoWalk;
+      if (!r.ok) return r;
     }
   }
 
