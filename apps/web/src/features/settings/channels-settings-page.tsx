@@ -22,7 +22,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { canPairChannel } from "@/features/local-computer/local-plugin";
 import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
-import { useDesktopIMessage } from "@/features/local-computer/desktop-imessage";
+import { useDesktopIMessage } from "@/features/local-computer/desktop-imessage-hook";
 import { DesktopIMessageDetail } from "@/features/local-computer/desktop-imessage-card";
 import {
   ChannelBrandIcon,

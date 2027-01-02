@@ -558,4 +558,32 @@ describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
     expect(screen.getByTestId("telegram-token-form")).toBeVisible();
     expect(editInput).toHaveValue("999999:NEW-TOKEN");
   });
+
+  it("rejects half-malformed /config responses missing binding.id on an unconfigured card without clearing the form", async () => {
+    for (const halfMalformed of [
+      { pairing_code: "ABC123" },
+      { binding: {}, pairing_code: "ABC123" },
+      { binding: { id: "   " }, pairing_code: "ABC123" },
+    ]) {
+      const api = {
+        POST: vi.fn(),
+        PUT: vi.fn(async () => ({ data: halfMalformed })),
+        PATCH: vi.fn(),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderCard(api);
+      const tokenInput = screen.getByLabelText("Bot Token");
+      fireEvent.change(tokenInput, {
+        target: { value: "123456:KEEP-TOKEN-ON-MISSING-BINDING" },
+      });
+      fireEvent.submit(screen.getByTestId("telegram-token-form"));
+      await waitFor(() => expect(api.PUT).toHaveBeenCalledTimes(1));
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(tokenInput).toHaveValue("123456:KEEP-TOKEN-ON-MISSING-BINDING");
+      expect(screen.getByTestId("telegram-token-form")).toBeVisible();
+      expect(screen.queryByTestId("telegram-pairing-code")).toBeNull();
+      view.unmount();
+    }
+  });
 });

@@ -94,11 +94,16 @@ export function isValidChannelTestResponse(
 /** Validates PUT /v0/channels/{provider}/config response contract. */
 export function isValidChannelConfigureResponse(
   raw: unknown,
+  hasExistingBinding = false,
 ): raw is IMChannelPairingChallengeResponse {
+  if (!isRecord(raw)) return false;
+  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined) {
+    return true;
+  }
   return (
-    isRecord(raw) &&
-    ((isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined) ||
-      nonEmptyString(raw.pairing_code) !== undefined)
+    hasExistingBinding &&
+    raw.binding === undefined &&
+    nonEmptyString(raw.pairing_code) !== undefined
   );
 }
 

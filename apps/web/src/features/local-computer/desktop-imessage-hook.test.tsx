@@ -1,11 +1,11 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  useDesktopIMessage,
-  type DesktopIMessage,
-  type DesktopIMessageStatus,
+import type {
+  DesktopIMessage,
+  DesktopIMessageStatus,
 } from "./desktop-imessage";
+import { useDesktopIMessage } from "./desktop-imessage-hook";
 
 const CONNECTED_STATUS: DesktopIMessageStatus = {
   enabled: true,

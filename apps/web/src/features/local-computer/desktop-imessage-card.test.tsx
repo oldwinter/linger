@@ -6,12 +6,12 @@ import {
   DesktopIMessageDetail,
   iMessageStatusMeta,
 } from "./desktop-imessage-card";
-import {
-  useDesktopIMessage,
-  type DesktopIMessageApi,
-  type DesktopIMessageSetResult,
-  type DesktopIMessageStatus,
+import type {
+  DesktopIMessageApi,
+  DesktopIMessageSetResult,
+  DesktopIMessageStatus,
 } from "./desktop-imessage";
+import { useDesktopIMessage } from "./desktop-imessage-hook";
 
 const STATUS: DesktopIMessageStatus = {
   enabled: false,

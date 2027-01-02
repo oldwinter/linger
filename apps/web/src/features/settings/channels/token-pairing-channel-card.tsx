@@ -37,6 +37,7 @@ import {
   isValidChannelConfigureResponse,
   isValidChannelRefreshCodeResponse,
   isValidChannelTestResponse,
+  normalizeTrimmedString,
   type ActiveChannelCodeState,
 } from "./channel-payload-guards";
 import {
@@ -378,7 +379,12 @@ export function TokenPairingChannelCard({
             },
           }),
         );
-        if (!isValidChannelConfigureResponse(res)) {
+        if (
+          !isValidChannelConfigureResponse(
+            res,
+            normalizeTrimmedString(binding?.id).length > 0,
+          )
+        ) {
           throw new Error("Invalid channel configuration response");
         }
         return res;

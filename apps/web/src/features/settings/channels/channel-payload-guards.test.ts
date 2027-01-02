@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildPairedChannelTargets,
+  isValidChannelConfigureResponse,
   normalizeCapabilities,
   normalizeChannelBindings,
   normalizeChannelPlugins,
@@ -165,5 +166,32 @@ describe("channel-payload-guards", () => {
     expect(Array.from(targets.keys())).toEqual([
       "plugin.approved_marketplace.chat",
     ]);
+  });
+
+  it("requires valid binding.id on /config responses when no existing binding is present", () => {
+    expect(
+      isValidChannelConfigureResponse({ pairing_code: "ABC123" }, false),
+    ).toBe(false);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "   " }, pairing_code: "ABC123" },
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "imc_1" }, pairing_code: null },
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isValidChannelConfigureResponse({ pairing_code: "ABC123" }, true),
+    ).toBe(true);
+    expect(
+      isValidChannelConfigureResponse(
+        { binding: { id: "" }, pairing_code: "ABC123" },
+        true,
+      ),
+    ).toBe(false);
   });
 });

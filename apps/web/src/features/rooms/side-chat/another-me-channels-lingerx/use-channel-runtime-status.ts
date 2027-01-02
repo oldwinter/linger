@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import {
   normalizeDesktopIMessageStatus,
+  readDesktopIMessageBridge,
   type DesktopIMessageStatus,
 } from "@/features/local-computer/desktop-imessage";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -325,28 +326,6 @@ export function resolveChannelVisualStatus({
     default:
       return UNKNOWN_STATUS;
   }
-}
-
-interface DesktopIMessageBridgeApi {
-  getStatus(): Promise<DesktopIMessageStatus>;
-  onStatus(callback: (status: DesktopIMessageStatus) => void): () => void;
-}
-
-function readDesktopIMessageBridge(): DesktopIMessageBridgeApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate: unknown = (
-    window as { lingerDesktop?: { imessage?: unknown } }
-  ).lingerDesktop?.imessage;
-  if (
-    typeof candidate === "object" &&
-    candidate !== null &&
-    !Array.isArray(candidate) &&
-    typeof (candidate as Record<string, unknown>).getStatus === "function" &&
-    typeof (candidate as Record<string, unknown>).onStatus === "function"
-  ) {
-    return candidate as DesktopIMessageBridgeApi;
-  }
-  return undefined;
 }
 
 /**
