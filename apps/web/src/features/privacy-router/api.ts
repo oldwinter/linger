@@ -12,6 +12,7 @@ import {
   normalizeModelPricingRates,
   normalizeSavingsCockpitSnapshot,
   normalizeSessionAuditSummary,
+  parseStrictSavingsCockpitSnapshot,
   PRIVACY_CLASSIFIER_ENGINES,
   sanitizeEntityCountsMap,
   sanitizeRecordNumberMap,
@@ -33,6 +34,7 @@ export {
   normalizeModelPricingRates,
   normalizeSavingsCockpitSnapshot,
   normalizeSessionAuditSummary,
+  parseStrictSavingsCockpitSnapshot,
   PRIVACY_CLASSIFIER_ENGINES,
   type AirlockAuditEvent,
   type EntityCategory,
@@ -117,7 +119,7 @@ export interface PrivacyClassifierCompareResponse {
     Partial<Record<PrivacyClassifierEngine, PrivacyClassifierCompareTrack>>
   >;
   readonly diff: PrivacyClassifierCompareDiff;
-  readonly classifier_status: PrivacyClassifierStatus;
+  readonly classifier_status?: PrivacyClassifierStatus;
 }
 
 export function normalizeClassifierEngine(
@@ -399,17 +401,38 @@ export function normalizePrivacyPolicyState(raw: unknown): PrivacyPolicyState {
   };
 }
 
+/**
+ * Strict boundary parser for `PATCH /policy` write responses: requires an
+ * explicit valid `mode` so `200 OK {}` cannot silently downgrade active policy.
+ */
+export function parseStrictPrivacyPolicyState(
+  raw: unknown,
+): PrivacyPolicyState | null {
+  if (
+    !isPlainObject(raw) ||
+    typeof raw.mode !== "string" ||
+    !VALID_POLICY_MODES.has(raw.mode as PrivacyPolicyMode)
+  ) {
+    return null;
+  }
+  return normalizePrivacyPolicyState(raw);
+}
+
 export function normalizePrivacyClassifierStatus(
   raw: unknown,
 ): PrivacyClassifierStatus | undefined {
-  if (!isPlainObject(raw)) return undefined;
-  const activeEngine: PrivacyClassifierEngine =
-    raw.active_engine === "hot_llm" ? "hot_llm" : "l1_only";
+  if (
+    !isPlainObject(raw) ||
+    (raw.active_engine !== "hot_llm" && raw.active_engine !== "l1_only") ||
+    typeof raw.hot_llm_available !== "boolean"
+  ) {
+    return undefined;
+  }
   const hotModel = nonEmptyTrimmed(raw.hot_llm_model);
   const hotEndpoint = nonEmptyTrimmed(raw.hot_llm_endpoint);
   return {
-    active_engine: activeEngine,
-    hot_llm_available: raw.hot_llm_available === true,
+    active_engine: raw.active_engine,
+    hot_llm_available: raw.hot_llm_available,
     ...(hotModel ? { hot_llm_model: hotModel } : {}),
     ...(hotEndpoint ? { hot_llm_endpoint: hotEndpoint } : {}),
   };
@@ -488,8 +511,10 @@ export function sanitizePendingAirlockDecisions(
 function normalizePrivacyClassifierCompareTrack(
   raw: unknown,
   fallbackEngine: PrivacyClassifierEngine,
+  strict = false,
 ): PrivacyClassifierCompareTrack | undefined {
   if (!isPlainObject(raw)) return undefined;
+  if (strict && typeof raw.masked_text !== "string") return undefined;
   const engine: PrivacyClassifierEngine =
     raw.engine === "hot_llm" || raw.engine === "l1_only"
       ? raw.engine
@@ -515,24 +540,22 @@ function normalizePrivacyClassifierCompareTrack(
   };
 }
 
-/**
- * Normalizes dry-run classifier compare responses so `200 OK null`, non-object
- * bodies, or object-typed `tracks.*.masked_text` never throw V8 errors or
- * React child crashes.
- */
-export function normalizePrivacyClassifierCompareResponse(
+function buildPrivacyClassifierCompareResponse(
   raw: unknown,
+  strict: boolean,
 ): PrivacyClassifierCompareResponse | null {
-  if (!isPlainObject(raw)) return null;
-  const rawTracks = isPlainObject(raw.tracks) ? raw.tracks : {};
+  if (!isPlainObject(raw) || !isPlainObject(raw.tracks)) return null;
   const l1Only = normalizePrivacyClassifierCompareTrack(
-    rawTracks.l1_only,
+    raw.tracks.l1_only,
     "l1_only",
+    strict,
   );
   const hotLlm = normalizePrivacyClassifierCompareTrack(
-    rawTracks.hot_llm,
+    raw.tracks.hot_llm,
     "hot_llm",
+    strict,
   );
+  if (!l1Only && !hotLlm) return null;
   const tracks: Partial<
     Record<PrivacyClassifierEngine, PrivacyClassifierCompareTrack>
   > = {
@@ -542,12 +565,9 @@ export function normalizePrivacyClassifierCompareResponse(
   const rawDiff = isPlainObject(raw.diff) ? raw.diff : {};
   const classifierStatus = normalizePrivacyClassifierStatus(
     raw.classifier_status,
-  ) ?? {
-    active_engine: "l1_only",
-    hot_llm_available: false,
-  };
+  );
   return {
-    classifier_status: classifierStatus,
+    ...(classifierStatus ? { classifier_status: classifierStatus } : {}),
     diff: {
       hot_llm_count: nonNegativeFiniteInt(rawDiff.hot_llm_count),
       l1_baseline_count: nonNegativeFiniteInt(rawDiff.l1_baseline_count),
@@ -556,6 +576,28 @@ export function normalizePrivacyClassifierCompareResponse(
     input_chars: nonNegativeFiniteInt(raw.input_chars),
     tracks,
   };
+}
+
+/**
+ * Normalizes dry-run classifier compare responses for defensive UI rendering so
+ * `200 OK null`, non-object bodies, or object-typed `tracks.*.masked_text`
+ * never throw V8 errors or React child crashes.
+ */
+export function normalizePrivacyClassifierCompareResponse(
+  raw: unknown,
+): PrivacyClassifierCompareResponse | null {
+  return buildPrivacyClassifierCompareResponse(raw, false);
+}
+
+/**
+ * Strict boundary parser for `POST /privacy-router/compare` responses:
+ * requires at least one track with a string `masked_text` and omits
+ * `classifier_status` whenever absent or invalid instead of fabricating one.
+ */
+export function parseStrictPrivacyClassifierCompareResponse(
+  raw: unknown,
+): PrivacyClassifierCompareResponse | null {
+  return buildPrivacyClassifierCompareResponse(raw, true);
 }
 
 /**
@@ -659,6 +701,27 @@ export function normalizePrivacyRouterOverview(
   } as unknown as PrivacyRouterOverview;
 }
 
+async function parseOptionalObjectResponse(
+  response: Response,
+): Promise<Record<string, unknown> | undefined> {
+  if (!response.ok) {
+    await parseJsonOrThrow<never>(response);
+  }
+  if (response.status === 204) return undefined;
+  const trimmed = (await response.text()).trim();
+  if (trimmed.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    throw createInvalidPrivacyResponseError(response.status);
+  }
+  if (!isPlainObject(parsed)) {
+    throw createInvalidPrivacyResponseError(response.status);
+  }
+  return parsed;
+}
+
 export function createPrivacyRouterClient(
   options: PrivacyRouterClientOptions,
 ): PrivacyRouterClient {
@@ -669,10 +732,10 @@ export function createPrivacyRouterClient(
     options.computerId,
   );
 
-  async function requestJson<T>(
+  async function requestJsonWithStatus<T>(
     suffix: string,
     init?: RequestInit,
-  ): Promise<T> {
+  ): Promise<{ readonly data: T; readonly status: number }> {
     const response = await fetchFn(`${routeBase}${suffix}`, {
       credentials: "include",
       ...init,
@@ -681,49 +744,64 @@ export function createPrivacyRouterClient(
         ...(init?.headers ?? {}),
       },
     });
-    return parseJsonOrThrow<T>(response);
+    return {
+      data: await parseJsonOrThrow<T>(response),
+      status: response.status,
+    };
   }
 
   return {
     async getOverview(signal?: AbortSignal) {
-      const raw = await requestJson<unknown>("", {
+      const { data: raw, status } = await requestJsonWithStatus<unknown>("", {
         method: "GET",
         signal,
       });
       if (!isPlainObject(raw)) {
-        throw createInvalidPrivacyResponseError(200);
+        throw createInvalidPrivacyResponseError(status);
       }
       return normalizePrivacyRouterOverview(
         raw as unknown as PrivacyRouterOverview,
       );
     },
     async updatePrivacyPolicy(patch: Partial<PrivacyPolicyState>) {
-      const raw = await requestJson<unknown>("/policy", {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-      });
-      if (!isPlainObject(raw)) {
-        throw createInvalidPrivacyResponseError(200);
+      const { data: raw, status } = await requestJsonWithStatus<unknown>(
+        "/policy",
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      const parsed = parseStrictPrivacyPolicyState(raw);
+      if (!parsed) {
+        throw createInvalidPrivacyResponseError(status);
       }
-      return normalizePrivacyPolicyState(raw);
+      return parsed;
     },
     async updateGlossary(entries: readonly GlossaryEntry[]) {
-      const raw = await requestJson<unknown>("/glossary", {
-        method: "PUT",
-        body: JSON.stringify({ entries }),
-      });
+      const { data: raw, status } = await requestJsonWithStatus<unknown>(
+        "/glossary",
+        {
+          method: "PUT",
+          body: JSON.stringify({ entries }),
+        },
+      );
       if (!Array.isArray(raw)) {
-        throw createInvalidPrivacyResponseError(200);
+        throw createInvalidPrivacyResponseError(status);
       }
       return sanitizeGlossaryEntries(raw);
     },
     async purgeSessionVault(sessionId: string) {
-      await requestJson<void>(
-        `/sessions/${encodeURIComponent(sessionId)}/vault`,
+      const response = await fetchFn(
+        `${routeBase}/sessions/${encodeURIComponent(sessionId)}/vault`,
         {
+          credentials: "include",
           method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+          },
         },
       );
+      await parseOptionalObjectResponse(response);
     },
     async submitDecision(decisionId: string, choice: DecisionChoice) {
       const response = await fetchFn(
@@ -737,53 +815,34 @@ export function createPrivacyRouterClient(
           body: JSON.stringify({ choice }),
         },
       );
-      if (!response.ok) {
-        await parseJsonOrThrow<never>(response);
-      }
-      if (response.status === 204) {
-        return normalizeAirlockDecisionReceipt(undefined, {
-          decisionId,
-          choice,
-        });
-      }
-      const text = await response.text();
-      const trimmed = text.trim();
-      if (trimmed.length === 0) {
-        return normalizeAirlockDecisionReceipt(undefined, {
-          decisionId,
-          choice,
-        });
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed) as unknown;
-      } catch {
-        throw createInvalidPrivacyResponseError(response.status);
-      }
-      if (!isPlainObject(parsed)) {
-        throw createInvalidPrivacyResponseError(response.status);
-      }
+      const parsed = await parseOptionalObjectResponse(response);
       return normalizeAirlockDecisionReceipt(parsed, { decisionId, choice });
     },
     async setReferenceModel(modelId: string) {
-      const raw = await requestJson<unknown>("/savings/reference-model", {
-        method: "PUT",
-        body: JSON.stringify({ model_id: modelId }),
-      });
-      const normalized = normalizeSavingsCockpitSnapshot(raw);
+      const { data: raw, status } = await requestJsonWithStatus<unknown>(
+        "/savings/reference-model",
+        {
+          method: "PUT",
+          body: JSON.stringify({ model_id: modelId }),
+        },
+      );
+      const normalized = parseStrictSavingsCockpitSnapshot(raw);
       if (!normalized) {
-        throw createInvalidPrivacyResponseError(200);
+        throw createInvalidPrivacyResponseError(status);
       }
       return normalized;
     },
     async compareClassifiers(text: string) {
-      const raw = await requestJson<unknown>("/compare", {
-        method: "POST",
-        body: JSON.stringify({ text }),
-      });
-      const normalized = normalizePrivacyClassifierCompareResponse(raw);
+      const { data: raw, status } = await requestJsonWithStatus<unknown>(
+        "/compare",
+        {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        },
+      );
+      const normalized = parseStrictPrivacyClassifierCompareResponse(raw);
       if (!normalized) {
-        throw createInvalidPrivacyResponseError(200);
+        throw createInvalidPrivacyResponseError(status);
       }
       return normalized;
     },

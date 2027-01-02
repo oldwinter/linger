@@ -20,6 +20,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { normalizeRoomContextTelemetryItem } from "../context-telemetry-normalizer";
 import {
   roomContextTelemetryQueryKey,
   roomContextTelemetryQueryOptions,
@@ -230,8 +231,11 @@ export function ComposerContextGauge({
   const hasKvWarning =
     entry.availability === "exact" && Boolean(lastUsage?.kv_degraded_reason);
   const thresholdPct =
-    entry.compaction_threshold_tokens &&
-    contextWindow &&
+    typeof entry.compaction_threshold_tokens === "number" &&
+    Number.isFinite(entry.compaction_threshold_tokens) &&
+    typeof contextWindow === "number" &&
+    Number.isFinite(contextWindow) &&
+    entry.compaction_threshold_tokens > 0 &&
     entry.compaction_threshold_tokens < contextWindow
       ? (entry.compaction_threshold_tokens / contextWindow) * 100
       : null;
@@ -450,7 +454,7 @@ function isConcreteModelId(
   model: string | undefined,
   runtimeType?: TeamHubLocalRuntimeType,
 ): boolean {
-  const trimmed = model?.trim() ?? "";
+  const trimmed = typeof model === "string" ? model.trim() : "";
   if (!trimmed || trimmed.toLowerCase() === "default") return false;
   if (runtimeType && trimmed.toLowerCase() === `${runtimeType}-default`) {
     return false;
@@ -462,7 +466,7 @@ function normalizeTelemetryModelId(
   model: string,
   runtimeType?: TeamHubLocalRuntimeType,
 ): string {
-  let normalized = model.trim().toLowerCase();
+  let normalized = typeof model === "string" ? model.trim().toLowerCase() : "";
   if (runtimeType === "antigravity") {
     const slash = normalized.lastIndexOf("/");
     if (slash >= 0 && slash + 1 < normalized.length) {
@@ -805,11 +809,15 @@ function selectAgentTelemetry(
   items: readonly TeamHubRoomAgentContextTelemetry[],
   agentActorId?: string,
 ): TeamHubRoomAgentContextTelemetry | undefined {
-  if (items.length === 0) return undefined;
-  if (agentActorId) {
-    return items.find((item) => item.agent_actor_id === agentActorId);
-  }
-  return items.length === 1 ? items[0] : undefined;
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  const found = agentActorId
+    ? items.find((item) => item?.agent_actor_id === agentActorId)
+    : items.length === 1
+      ? items[0]
+      : undefined;
+  return found
+    ? (normalizeRoomContextTelemetryItem(found) ?? undefined)
+    : undefined;
 }
 
 function ComposerContextPopover({
@@ -870,8 +878,11 @@ function ComposerContextPopover({
               : t(m.contextHeadlineUnavailableEmpty);
 
   const hasCompactionMarker = Boolean(
-    entry.compaction_threshold_tokens &&
-    contextWindow &&
+    typeof entry.compaction_threshold_tokens === "number" &&
+    Number.isFinite(entry.compaction_threshold_tokens) &&
+    typeof contextWindow === "number" &&
+    Number.isFinite(contextWindow) &&
+    entry.compaction_threshold_tokens > 0 &&
     entry.compaction_threshold_tokens < contextWindow,
   );
 
