@@ -144,6 +144,14 @@ func TestDispatchSocketVoiceBridgeFailClosed(t *testing.T) {
 		key := phoneKey(t)
 		phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "inv"}, key)
 
+		// Synchronize until g.serve has completed its post-track Resume check
+		// and entered s.run() before deleting the phone from the store.
+		phone.write(frameControl, controlStream, []byte(`{"type":"ping"}`))
+		var pong controlMessage
+		if pf := phone.next(); pf.stream != controlStream || pf.kind != frameControl || json.Unmarshal(pf.payload, &pong) != nil || pong.Type != "pong" {
+			t.Fatalf("expected pong before removing phone, got %+v", pf)
+		}
+
 		// Remove phone from store after handshake without closing session.
 		phones.mu.Lock()
 		delete(phones.known, string(key.Public))
@@ -351,6 +359,13 @@ func TestLiveSessionClampTimerExpiryAndTunnelSevering(t *testing.T) {
 			tp := dialPhone(t, client, f.g.PublicKey(), key, helloPayload{Type: "resume"})
 			if tp.hello.Type != "welcome" {
 				t.Fatalf("resume hello = %+v, want welcome", tp.hello)
+			}
+			// Wait for g.serve to track the session and enter s.run() before
+			// revalidating account sessions.
+			tp.write(frameControl, controlStream, []byte(`{"type":"ping"}`))
+			var pong controlMessage
+			if pf := tp.next(); pf.stream != controlStream || pf.kind != frameControl || json.Unmarshal(pf.payload, &pong) != nil || pong.Type != "pong" {
+				t.Fatalf("expected pong after resume, got %+v", pf)
 			}
 			t.Cleanup(func() {
 				cancel()

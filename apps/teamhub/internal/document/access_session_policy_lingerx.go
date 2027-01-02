@@ -59,26 +59,7 @@ func RevokeTenantAccountsDocumentCollaborationTx(
 		return nil
 	}
 
-	sort.Slice(allPairs, func(i, j int) bool {
-		if allPairs[i].documentID != allPairs[j].documentID {
-			return allPairs[i].documentID < allPairs[j].documentID
-		}
-		return allPairs[i].actorID < allPairs[j].actorID
-	})
-	dedupedPairs := allPairs[:0]
-	for _, pair := range allPairs {
-		if len(dedupedPairs) > 0 && dedupedPairs[len(dedupedPairs)-1] == pair {
-			continue
-		}
-		dedupedPairs = append(dedupedPairs, pair)
-	}
-
-	candidateDocIDs := make([]string, 0, len(dedupedPairs))
-	for _, pair := range dedupedPairs {
-		if len(candidateDocIDs) == 0 || candidateDocIDs[len(candidateDocIDs)-1] != pair.documentID {
-			candidateDocIDs = append(candidateDocIDs, pair.documentID)
-		}
-	}
+	dedupedPairs, candidateDocIDs := dedupeSortedDocumentActorPairs(allPairs)
 
 	// Acquire FOR KEY SHARE row locks on active Documents in canonical global
 	// document_id ASC order before advisory Document event locks so concurrent
@@ -110,6 +91,59 @@ func RevokeTenantAccountsDocumentCollaborationTx(
 		return err
 	}
 
+	if err := appendTenantAccessInvalidatedEventsTx(
+		ctx, tx, tenantID, initiatedByAccountID, transactionID, groups, docsByTenant,
+	); err != nil {
+		return err
+	}
+
+	if err := incrementPermissionCountsBatch(ctx, tx, allLockedDocIDs); err != nil {
+		return err
+	}
+
+	for _, pair := range dedupedPairs {
+		if _, ok := lockedSet[pair.documentID]; !ok {
+			continue
+		}
+		if err := insertRuntimeDisconnectWithTxID(
+			ctx, tx, pair.documentID, pair.actorID, transactionID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dedupeSortedDocumentActorPairs(allPairs []documentActorPair) ([]documentActorPair, []string) {
+	sort.Slice(allPairs, func(i, j int) bool {
+		if allPairs[i].documentID != allPairs[j].documentID {
+			return allPairs[i].documentID < allPairs[j].documentID
+		}
+		return allPairs[i].actorID < allPairs[j].actorID
+	})
+	dedupedPairs := allPairs[:0]
+	for _, pair := range allPairs {
+		if len(dedupedPairs) > 0 && dedupedPairs[len(dedupedPairs)-1] == pair {
+			continue
+		}
+		dedupedPairs = append(dedupedPairs, pair)
+	}
+	candidateDocIDs := make([]string, 0, len(dedupedPairs))
+	for _, pair := range dedupedPairs {
+		if len(candidateDocIDs) == 0 || candidateDocIDs[len(candidateDocIDs)-1] != pair.documentID {
+			candidateDocIDs = append(candidateDocIDs, pair.documentID)
+		}
+	}
+	return dedupedPairs, candidateDocIDs
+}
+
+func appendTenantAccessInvalidatedEventsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, initiatedByAccountID, transactionID string,
+	groups []tenantActorGroup,
+	docsByTenant map[string][]string,
+) error {
 	fallbackActorByTenant := make(map[string]string, len(groups))
 	for _, group := range groups {
 		if len(group.actorIDs) > 0 {
@@ -120,6 +154,7 @@ func RevokeTenantAccountsDocumentCollaborationTx(
 	adminActorID := ""
 	adminTenantID := ""
 	if initiatedByAccountID != "" {
+		var err error
 		adminActorID, adminTenantID, err = resolveHumanActorByAccountIDTx(ctx, tx, initiatedByAccountID)
 		if err != nil {
 			return err
@@ -144,21 +179,6 @@ func RevokeTenantAccountsDocumentCollaborationTx(
 		}
 		if err := appendAccessInvalidatedEventsBatch(
 			ctx, tx, groupTenantID, initiatedByActorID, transactionID, docsByTenant[groupTenantID],
-		); err != nil {
-			return err
-		}
-	}
-
-	if err := incrementPermissionCountsBatch(ctx, tx, allLockedDocIDs); err != nil {
-		return err
-	}
-
-	for _, pair := range dedupedPairs {
-		if _, ok := lockedSet[pair.documentID]; !ok {
-			continue
-		}
-		if err := insertRuntimeDisconnectWithTxID(
-			ctx, tx, pair.documentID, pair.actorID, transactionID,
 		); err != nil {
 			return err
 		}
@@ -251,13 +271,7 @@ func lockActiveDocumentsForKeyShareTx(
 	return locked, nil
 }
 
-func listHumanAccessibleDocumentActorPairsTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID string,
-	humanActorIDs []string,
-) ([]documentActorPair, error) {
-	rows, err := tx.Query(ctx, `WITH RECURSIVE target_actors AS MATERIALIZED (
+const listHumanAccessibleDocumentActorPairsSQL = `WITH RECURSIVE target_actors AS MATERIALIZED (
 		SELECT actor_id
 		FROM unnest($2::text[]) AS t(actor_id)
 	),
@@ -405,7 +419,15 @@ func listHumanAccessibleDocumentActorPairsTx(
 	)
 	SELECT document_id, actor_id
 	FROM accessible_pairs
-	ORDER BY document_id ASC, actor_id ASC`, tenantID, humanActorIDs)
+	ORDER BY document_id ASC, actor_id ASC`
+
+func listHumanAccessibleDocumentActorPairsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID string,
+	humanActorIDs []string,
+) ([]documentActorPair, error) {
+	rows, err := tx.Query(ctx, listHumanAccessibleDocumentActorPairsSQL, tenantID, humanActorIDs)
 	if err != nil {
 		return nil, err
 	}
