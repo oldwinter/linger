@@ -1,12 +1,4 @@
-import { constants as fsConstants } from "node:fs";
-import {
-  lstat,
-  mkdtemp,
-  open,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -14,10 +6,14 @@ import { channelIdempotencyKey } from "@linger/service-kit/channel-bridge";
 
 import {
   isHardlinkedRegularFile,
-  isValidOpenedRegularFileIdentity,
   isValidPreOpenRegularFileIdentity,
+  readConfinedRegularFileAsync,
 } from "./companion/workspace-path-guard.js";
 import type { IMsgAttachment, IMsgMessage } from "./imsg-rpc.js";
+import {
+  isPathWithinRoot,
+  normalizePlatformPath,
+} from "./local-models-storage.js";
 
 export interface InboundAttachment {
   readonly path: string;
@@ -34,8 +30,6 @@ export const MAX_INBOUND_ATTACHMENTS = 5;
 export const MAX_INBOUND_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_OUTBOUND_DOCUMENT_BYTES = 50 * 1024 * 1024;
 export const STAGED_CLEANUP_DELAY_MS = 60_000;
-
-const READ_CHUNK_BYTES = 64 * 1024;
 
 const MEDIA_TYPE_EXTENSIONS: Record<string, string> = {
   "text/markdown": ".md",
@@ -131,66 +125,49 @@ export function createSafeAttachmentReader(
     maxBytes: number,
   ): Promise<Uint8Array | undefined> => {
     try {
-      const rootReal = await realpath(attachmentsRoot);
+      const limit = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : 0;
+      if (limit <= 0) return undefined;
+      const rootInfo = await lstat(attachmentsRoot, { bigint: true });
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+        return undefined;
+      }
+      const rootReal = normalizePlatformPath(
+        await realpath(attachmentsRoot),
+        process.platform,
+      );
       const linfo = await lstat(filePath, { bigint: true });
       if (
         isHardlinkedRegularFile(linfo) ||
-        !isValidPreOpenRegularFileIdentity(linfo)
+        !isValidPreOpenRegularFileIdentity(linfo) ||
+        linfo.size <= 0n ||
+        linfo.size > BigInt(limit)
       ) {
         return undefined;
       }
-      const targetReal = await realpath(filePath);
-      const prefix = rootReal.endsWith(path.sep)
-        ? rootReal
-        : `${rootReal}${path.sep}`;
-      if (!targetReal.startsWith(prefix)) return undefined;
-
-      const openFlags =
-        fsConstants.O_RDONLY |
-        (typeof fsConstants.O_NOFOLLOW === "number"
-          ? fsConstants.O_NOFOLLOW
-          : 0) |
-        (typeof fsConstants.O_NONBLOCK === "number"
-          ? fsConstants.O_NONBLOCK
-          : 0);
-      const handle = await open(targetReal, openFlags);
-      try {
-        const finfo = await handle.stat({ bigint: true });
-        if (
-          !isValidOpenedRegularFileIdentity(linfo, finfo) ||
-          finfo.size <= 0n ||
-          finfo.size > BigInt(Math.max(0, Math.floor(maxBytes)))
-        ) {
-          return undefined;
-        }
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        const scratch = Buffer.allocUnsafe(
-          Math.min(READ_CHUNK_BYTES, maxBytes + 1),
-        );
-        for (;;) {
-          const { bytesRead } = await handle.read(
-            scratch,
-            0,
-            scratch.length,
-            null,
-          );
-          if (bytesRead === 0) break;
-          total += bytesRead;
-          if (total > maxBytes) return undefined;
-          chunks.push(new Uint8Array(scratch.subarray(0, bytesRead)));
-        }
-        if (total === 0) return undefined;
-        const out = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          out.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        return out;
-      } finally {
-        await handle.close();
+      const targetReal = normalizePlatformPath(
+        await realpath(filePath),
+        process.platform,
+      );
+      if (
+        targetReal === rootReal ||
+        !isPathWithinRoot(rootReal, targetReal, process.platform)
+      ) {
+        return undefined;
       }
+
+      const result = await readConfinedRegularFileAsync(targetReal, limit, {
+        rootReal,
+        enforceWorkspaceSensitivity: false,
+      });
+      if (
+        !result.ok ||
+        result.sizeBytes <= 0 ||
+        result.sizeBytes > limit ||
+        result.bytes.byteLength !== result.sizeBytes
+      ) {
+        return undefined;
+      }
+      return Uint8Array.from(result.bytes);
     } catch {
       return undefined;
     }

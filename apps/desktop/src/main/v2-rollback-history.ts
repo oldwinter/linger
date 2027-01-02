@@ -1,10 +1,11 @@
-import { constants as fsConstants } from "node:fs";
-import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import { chmod, lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
 
 import { atomicPrivate } from "@linger/local-installation/private-files";
 import type { BundleModuleId } from "@linger/local-installation/release-descriptor";
 
+import { isValidPreOpenRegularFileIdentity } from "./companion/workspace-path-guard.js";
+import { readBoundedRegularFile } from "./diagnostics-fs.js";
 import { redactServiceLogText } from "./v2-service-logs.js";
 
 export const ROLLBACK_HISTORY_FILENAME = "rollback-history.jsonl";
@@ -63,36 +64,71 @@ export async function readRollbackHistory(
   limit = MAX_ROLLBACK_HISTORY_ENTRIES,
 ): Promise<RollbackHistoryEntry[]> {
   if (!Number.isFinite(limit) || limit <= 0) return [];
-  const filePath = rollbackHistoryPath(home);
+  const resolvedHome = path.resolve(home);
+  const homeInfo = await lstat(resolvedHome, { bigint: true }).catch(
+    (error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    },
+  );
+  if (!homeInfo) return [];
+  if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) {
+    throw new Error(
+      "Rollback history home directory is a symlink or not a regular folder",
+    );
+  }
+  const filePath = rollbackHistoryPath(resolvedHome);
   const stateDir = path.dirname(filePath);
-  const dirInfo = await lstat(stateDir).catch(() => undefined);
-  if (dirInfo && (dirInfo.isSymbolicLink() || !dirInfo.isDirectory())) {
+  const dirInfo = await lstat(stateDir, { bigint: true }).catch(
+    (error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    },
+  );
+  if (!dirInfo) return [];
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
     throw new Error("Rollback history state directory is not a regular folder");
   }
-  const fileInfo = await lstat(filePath).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  });
+  const fileInfo = await lstat(filePath, { bigint: true }).catch(
+    (error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    },
+  );
   if (!fileInfo) return [];
   if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
     throw new Error("Rollback history file is a symlink or not a regular file");
   }
-  if (fileInfo.size > MAX_ROLLBACK_HISTORY_BYTES) {
+  if (!isValidPreOpenRegularFileIdentity(fileInfo)) {
+    throw new Error("Rollback history file is hardlinked or invalid");
+  }
+  if (fileInfo.size > BigInt(MAX_ROLLBACK_HISTORY_BYTES)) {
     throw new Error("Rollback history file exceeds maximum allowed size");
   }
+  if (fileInfo.size === 0n) return [];
 
-  const noFollow =
-    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  let raw: string;
-  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
-  try {
-    const fdInfo = await handle.stat();
-    if (!fdInfo.isFile() || fdInfo.size > MAX_ROLLBACK_HISTORY_BYTES) {
-      throw new Error("Rollback history file is invalid or too large");
+  const raw = await readBoundedRegularFile(
+    filePath,
+    MAX_ROLLBACK_HISTORY_BYTES,
+    resolvedHome,
+  );
+  if (raw === undefined) {
+    const afterInfo = await lstat(filePath, { bigint: true }).catch(
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT")
+          return undefined;
+        throw error;
+      },
+    );
+    if (
+      !afterInfo ||
+      (isValidPreOpenRegularFileIdentity(afterInfo) && afterInfo.size === 0n)
+    ) {
+      return [];
     }
-    raw = await handle.readFile("utf8");
-  } finally {
-    await handle.close();
+    throw new Error(
+      "Rollback history file failed confined regular-file verification",
+    );
   }
 
   const parsed: RollbackHistoryEntry[] = [];
@@ -140,11 +176,25 @@ export async function appendRollbackHistory(
     ? Math.max(1, Math.min(Math.floor(rawMax), MAX_ALLOWED_HISTORY_ENTRIES))
     : MAX_ROLLBACK_HISTORY_ENTRIES;
   const platform = options.platform ?? process.platform;
-  const filePath = rollbackHistoryPath(home);
+  const resolvedHome = path.resolve(home);
+  const filePath = rollbackHistoryPath(resolvedHome);
   const stateDir = path.dirname(filePath);
 
   const runAppend = async (): Promise<void> => {
-    const existingDir = await lstat(stateDir).catch(() => undefined);
+    const existingHome = await lstat(resolvedHome, { bigint: true }).catch(
+      () => undefined,
+    );
+    if (
+      existingHome &&
+      (existingHome.isSymbolicLink() || !existingHome.isDirectory())
+    ) {
+      throw new Error(
+        "Rollback history home directory is a symlink or not a regular folder",
+      );
+    }
+    const existingDir = await lstat(stateDir, { bigint: true }).catch(
+      () => undefined,
+    );
     if (
       existingDir &&
       (existingDir.isSymbolicLink() || !existingDir.isDirectory())
@@ -154,7 +204,13 @@ export async function appendRollbackHistory(
       );
     }
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
-    const createdDir = await lstat(stateDir);
+    const createdHome = await lstat(resolvedHome, { bigint: true });
+    if (createdHome.isSymbolicLink() || !createdHome.isDirectory()) {
+      throw new Error(
+        "Rollback history home directory is a symlink or not a regular folder",
+      );
+    }
+    const createdDir = await lstat(stateDir, { bigint: true });
     if (createdDir.isSymbolicLink() || !createdDir.isDirectory()) {
       throw new Error(
         "Rollback history state directory is not a regular folder",
@@ -163,17 +219,21 @@ export async function appendRollbackHistory(
     if (platform !== "win32") {
       await chmod(stateDir, 0o700);
     }
-    const existingFile = await lstat(filePath).catch(() => undefined);
-    if (
-      existingFile &&
-      (existingFile.isSymbolicLink() || !existingFile.isFile())
-    ) {
-      throw new Error(
-        "Rollback history file is a symlink or not a regular file",
-      );
+    const existingFile = await lstat(filePath, { bigint: true }).catch(
+      () => undefined,
+    );
+    if (existingFile) {
+      if (existingFile.isSymbolicLink() || !existingFile.isFile()) {
+        throw new Error(
+          "Rollback history file is a symlink or not a regular file",
+        );
+      }
+      if (!isValidPreOpenRegularFileIdentity(existingFile)) {
+        throw new Error("Rollback history file is hardlinked or invalid");
+      }
     }
 
-    const existing = await readRollbackHistory(home, maxEntries).catch(
+    const existing = await readRollbackHistory(resolvedHome, maxEntries).catch(
       () => [],
     );
     const next = [...existing, sanitizeHistoryEntry(entry)].slice(-maxEntries);
