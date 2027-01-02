@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -161,6 +162,27 @@ fun RoomContextSheet(
     }
 }
 
+/** Resolves the composer's trailing primary affordance without branching across UI files. */
+enum class ComposerPrimaryActionMode {
+    VOICE,
+    SEND,
+    STOP_IDLE,
+    STOPPING,
+    STOP_RETRY,
+}
+
+fun resolveComposerPrimaryAction(
+    canSend: Boolean,
+    hasStopControl: Boolean,
+    stopPhase: RunStopPhase?,
+): ComposerPrimaryActionMode = when {
+    hasStopControl && stopPhase == RunStopPhase.STOPPING -> ComposerPrimaryActionMode.STOPPING
+    hasStopControl && stopPhase == RunStopPhase.RETRY_REQUIRED -> ComposerPrimaryActionMode.STOP_RETRY
+    hasStopControl && (stopPhase == null || stopPhase == RunStopPhase.IDLE) -> ComposerPrimaryActionMode.STOP_IDLE
+    canSend -> ComposerPrimaryActionMode.SEND
+    else -> ComposerPrimaryActionMode.VOICE
+}
+
 data class RoomStopControlState(
     val runId: String,
     val phase: RunStopPhase,
@@ -188,6 +210,9 @@ fun DesktopMinimalComposer(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    val pillShape = TownTheme.shapes.composerPill
+    val pillBorderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -200,21 +225,30 @@ fun DesktopMinimalComposer(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(colors.muted, RoundedCornerShape(26.dp))
-                .padding(3.dp),
+                .shadow(
+                    elevation = if (colors.isDark) 0.dp else 2.dp,
+                    shape = pillShape,
+                    ambientColor = colors.ink.copy(alpha = 0.06f),
+                    spotColor = colors.ink.copy(alpha = 0.06f),
+                )
+                .clip(pillShape)
+                .background(colors.composerSurface)
+                .border(pillBorderWidth, colors.composerBorder, pillShape)
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ComposerCircleButton(
                 iconRes = R.drawable.ic_town_plus,
                 contentDescription = stringResource(R.string.chat_attach_a11y),
-                containerColor = colors.muted,
-                tint = colors.ink,
+                containerColor = colors.composerActionBg,
+                borderColor = colors.borderHairline,
+                tint = colors.inkSecondary,
                 onClick = onOpenAttach,
             )
             Box(
                 modifier = Modifier.weight(1f)
                     .heightIn(min = TownTheme.spacing.touchTarget)
-                    .padding(horizontal = 6.dp),
+                    .padding(horizontal = 8.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (draft.isEmpty()) {
@@ -265,7 +299,7 @@ fun DesktopMinimalComposer(
                         val stoppingA11y = stringResource(R.string.run_stop_stopping_a11y)
                         Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(TownTheme.spacing.touchTarget)
                                 .clip(CircleShape)
                                 .semantics {
                                     contentDescription = stoppingA11y
@@ -274,15 +308,15 @@ fun DesktopMinimalComposer(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
                                     .background(colors.ink.copy(alpha = 0.65f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                     strokeWidth = 2.dp,
-                                    color = colors.canvasChat,
+                                    color = colors.onPrimary,
                                 )
                             }
                         }
@@ -292,7 +326,7 @@ fun DesktopMinimalComposer(
                             iconRes = R.drawable.ic_town_stop,
                             contentDescription = stringResource(R.string.run_stop_retry_a11y),
                             containerColor = if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f),
-                            tint = Color.White,
+                            tint = colors.onFill,
                             enabled = stopControl.enabled,
                             onClick = stopControl.onRetryStop,
                         )
@@ -302,7 +336,7 @@ fun DesktopMinimalComposer(
                             iconRes = R.drawable.ic_town_stop,
                             contentDescription = stringResource(R.string.bot_stop),
                             containerColor = if (stopControl.enabled) colors.ink else colors.ink.copy(alpha = 0.45f),
-                            tint = colors.canvasChat,
+                            tint = colors.onPrimary,
                             enabled = stopControl.enabled,
                             onClick = stopControl.onRequestStop,
                         )
@@ -314,13 +348,13 @@ fun DesktopMinimalComposer(
                     iconRes = R.drawable.ic_town_stop,
                     contentDescription = stringResource(R.string.bot_stop),
                     containerColor = colors.ink,
-                    tint = colors.canvasChat,
+                    tint = colors.onPrimary,
                     onClick = onStop,
                 )
             }
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(TownTheme.spacing.touchTarget)
                     .clip(CircleShape)
                     .clickable(role = Role.Button) {
                         haptics?.tick()
@@ -330,16 +364,27 @@ fun DesktopMinimalComposer(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
-                        .background(if (canSend) Color(0xFF176EE7) else colors.muted),
+                        .background(if (canSend) colors.composerSendBg else colors.composerActionBg)
+                        .then(
+                            if (canSend) {
+                                Modifier
+                            } else {
+                                Modifier.border(TownTheme.spacing.hairline, colors.borderHairline, CircleShape)
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     AnimatedContent(
                         targetState = canSend,
                         transitionSpec = {
-                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
-                                .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
+                            if (reduceMotion) {
+                                fadeIn(tween(60)).togetherWith(fadeOut(tween(60)))
+                            } else {
+                                (fadeIn(tween(130)) + scaleIn(initialScale = 0.84f, animationSpec = tween(130)))
+                                    .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.84f, animationSpec = tween(100)))
+                            }
                         },
                         label = "composer_primary_action",
                     ) { sending ->
@@ -348,8 +393,8 @@ fun DesktopMinimalComposer(
                             contentDescription = stringResource(
                                 if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
                             ),
-                            size = 17.dp,
-                            tint = if (sending) Color.White else colors.ink,
+                            size = 16.dp,
+                            tint = if (sending) colors.composerSendInk else colors.ink,
                         )
                     }
                 }
@@ -603,13 +648,14 @@ private fun ComposerCircleButton(
     contentDescription: String,
     containerColor: Color,
     tint: Color,
+    borderColor: Color? = null,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val haptics = TownTheme.haptics
     Box(
         modifier = Modifier
-            .size(48.dp)
+            .size(TownTheme.spacing.touchTarget)
             .clip(CircleShape)
             .clickable(enabled = enabled, role = Role.Button) {
                 haptics?.tick()
@@ -619,15 +665,22 @@ private fun ComposerCircleButton(
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(36.dp)
                 .clip(CircleShape)
-                .background(containerColor),
+                .background(containerColor)
+                .then(
+                    if (borderColor != null) {
+                        Modifier.border(TownTheme.spacing.hairline, borderColor, CircleShape)
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             TownIcon(
                 resId = iconRes,
                 contentDescription = contentDescription,
-                size = 17.dp,
+                size = 16.dp,
                 tint = tint,
             )
         }

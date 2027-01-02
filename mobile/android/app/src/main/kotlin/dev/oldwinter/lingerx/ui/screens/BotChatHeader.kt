@@ -23,6 +23,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.*
 import dev.oldwinter.lingerx.ui.components.*
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 
 // Closing a tab only changes this view's list. It never mutates a room, run, or draft.
 internal val LocalClosedTabs = staticCompositionLocalOf<MutableMap<String, Set<String>>> { mutableStateMapOf() }
@@ -75,29 +76,76 @@ internal fun BotChatHeader(
             restoreFocus = false
         }
     }
-    Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 58.dp).padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(colors.canvasChat)
+            .statusBarsPadding()
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         if (showBack) BotButton(R.drawable.ic_town_back, R.string.chat_back_a11y) { vm.navigateBack() }
+        if (showBack && tabs.isNotEmpty() && !TownTheme.adaptive.isNarrowCover) Spacer(Modifier.width(48.dp))
+        Column(
+            Modifier
+                .weight(1f)
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clickable(role = Role.Button) {
+                    if (peer == null) vm.openRoomInspector(detail.roomId) else profileId = peer.id
+                }
+                .padding(horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            androidx.compose.material3.Text(
+                text = peer?.name ?: title,
+                style = TownTheme.typography.subScreenTitle,
+                color = colors.ink,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            androidx.compose.material3.Text(
+                text = subtitle,
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+        }
         if (state.canWriteRoom(detail.roomId)) {
             BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
-        } else Spacer(Modifier.width(48.dp))
-        Column(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button) {
-            if (peer == null) vm.openRoomInspector(detail.roomId) else profileId = peer.id
-        }.padding(horizontal = 3.dp), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center) {
-            BotText(peer?.name ?: title, size = 17, weight = FontWeight.SemiBold)
-            BotText(subtitle, size = 13, color = colors.inkMuted)
+        } else {
+            Spacer(Modifier.width(48.dp))
         }
-        if (showBack && !TownTheme.adaptive.isNarrowCover) Spacer(Modifier.width(48.dp))
         if (tabs.isNotEmpty()) {
             val label = stringResource(R.string.bot_open_sessions, tabs.size)
-            Box(Modifier.size(48.dp).focusRequester(focus).clip(CircleShape)
-                .clickable(role = Role.Button) { restoreFocus = true; drawer = true }
-                .semantics { contentDescription = label },
-                contentAlignment = Alignment.Center) {
-                Box(Modifier.sizeIn(minWidth = 24.dp, minHeight = 24.dp)
-                    .border(1.6.dp, colors.ink, RoundedCornerShape(7.dp)).padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center) { BotText(tabs.size.toString(), size = 13, weight = FontWeight.Bold) }
+            val badgeShape = RoundedCornerShape(7.dp)
+            Box(
+                Modifier
+                    .size(TownTheme.spacing.touchTarget)
+                    .focusRequester(focus)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) { restoreFocus = true; drawer = true }
+                    .semantics { contentDescription = label },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .sizeIn(minWidth = 24.dp, minHeight = 24.dp)
+                        .clip(badgeShape)
+                        .background(colors.muted)
+                        .border(0.75.dp, colors.borderStrong, badgeShape)
+                        .padding(horizontal = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.material3.Text(
+                        text = tabs.size.toString(),
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -178,13 +226,26 @@ private fun SessionDrawer(
                     }
                     if (hiddenCount > 0) item { BotRow(stringResource(R.string.bot_restore, hiddenCount), click = restore) }
                 }
-                Row(Modifier.align(Alignment.End).padding(horizontal = 14.dp, vertical = 10.dp)
-                    .clip(RoundedCornerShape(50)).background(actionBlue).heightIn(min = 48.dp)
-                    .clickable(role = Role.Button, onClick = create).padding(horizontal = 17.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    TownIcon(R.drawable.ic_town_plus, null, 21.dp, Color.White)
-                    BotText(stringResource(R.string.bot_new_session), color = Color.White, size = 15,
-                        weight = FontWeight.SemiBold, lines = Int.MAX_VALUE)
+                Row(
+                    Modifier
+                        .align(Alignment.End)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(colors.ink)
+                        .heightIn(min = TownTheme.spacing.touchTarget)
+                        .clickable(role = Role.Button, onClick = create)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    TownIcon(R.drawable.ic_town_plus, null, 19.dp, colors.onPrimary)
+                    BotText(
+                        stringResource(R.string.bot_new_session),
+                        color = colors.onPrimary,
+                        size = 15,
+                        weight = FontWeight.SemiBold,
+                        lines = Int.MAX_VALUE,
+                    )
                 }
             }
             DialogFeedback(state, vm)

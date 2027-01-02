@@ -5,10 +5,13 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.FoldableShellKind
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.RunStopPhase
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.resolveFoldableShellKind
 import dev.oldwinter.lingerx.resolveNavigationRailTab
+import dev.oldwinter.lingerx.ui.components.ComposerPrimaryActionMode
 import dev.oldwinter.lingerx.ui.components.bottomTabLabel
+import dev.oldwinter.lingerx.ui.components.resolveComposerPrimaryAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -261,5 +264,73 @@ class TownAdaptiveTest {
         for (route in listOf(AppRoute.Helpers, AppRoute.HelperDetail("helper"), AppRoute.ArchivedHelpers)) {
             assertEquals(RootTab.MORE, resolveNavigationRailTab(route, RootTab.ROOMS))
         }
+    }
+
+    @Test
+    fun slice1OrcaTokens_meetContrastAndLightDarkOledParity() {
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.canvasChat)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasChat)
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.composerSurface)
+        assertEquals(Color(0xFF191B20), TownDarkColors.composerSurface)
+        assertEquals(Color(0xFF1A1A16), TownLightColors.composerSendBg)
+        assertEquals(Color(0xFFFFFFFF), TownLightColors.composerSendInk)
+        assertEquals(Color(0xFFFF6363), TownDarkColors.composerSendBg)
+        assertEquals(Color(0xFF07080A), TownDarkColors.composerSendInk)
+
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        assertEquals(Color(0xFF121216), oled.composerSurface)
+        assertEquals(Color(0xFF262933), oled.composerBorder)
+
+        for (palette in listOf(TownLightColors, TownDarkColors, oled)) {
+            assertTrue(
+                "Composer send contrast >= 4.5 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.composerSendInk, palette.composerSendBg) >= 4.5,
+            )
+            assertTrue(
+                "needsYouInk contrast >= 4.5 on canvasFlush (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.needsYouInk, palette.canvasFlush) >= 4.5,
+            )
+            assertTrue(
+                "Composer input text contrast >= 7.0 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.ink, palette.composerSurface) >= 7.0,
+            )
+        }
+
+        val spacing = TownSpacing()
+        assertTrue(spacing.touchTarget >= 48.dp)
+        assertEquals(40.dp, spacing.rowIconWell)
+        assertEquals(68.dp, spacing.rowDividerWellInset)
+    }
+
+    @Test
+    fun chatTimelineRhythm_separatesTurnsMoreWidelyThanGroupedMessages() {
+        assertEquals(0.dp, ChatTimelineRhythm.topSpacing(isFirst = true, groupedWithPrevious = false))
+        assertEquals(4.dp, ChatTimelineRhythm.topSpacing(isFirst = false, groupedWithPrevious = true))
+        assertEquals(16.dp, ChatTimelineRhythm.topSpacing(isFirst = false, groupedWithPrevious = false))
+        assertTrue(ChatTimelineRhythm.turnGap > ChatTimelineRhythm.groupedGap)
+    }
+
+    @Test
+    fun composerPrimaryAction_resolvesVoiceSendAndStopStates() {
+        assertEquals(
+            ComposerPrimaryActionMode.VOICE,
+            resolveComposerPrimaryAction(canSend = false, hasStopControl = false, stopPhase = null),
+        )
+        assertEquals(
+            ComposerPrimaryActionMode.SEND,
+            resolveComposerPrimaryAction(canSend = true, hasStopControl = false, stopPhase = null),
+        )
+        assertEquals(
+            ComposerPrimaryActionMode.STOP_IDLE,
+            resolveComposerPrimaryAction(canSend = true, hasStopControl = true, stopPhase = RunStopPhase.IDLE),
+        )
+        assertEquals(
+            ComposerPrimaryActionMode.STOPPING,
+            resolveComposerPrimaryAction(canSend = false, hasStopControl = true, stopPhase = RunStopPhase.STOPPING),
+        )
+        assertEquals(
+            ComposerPrimaryActionMode.STOP_RETRY,
+            resolveComposerPrimaryAction(canSend = false, hasStopControl = true, stopPhase = RunStopPhase.RETRY_REQUIRED),
+        )
     }
 }

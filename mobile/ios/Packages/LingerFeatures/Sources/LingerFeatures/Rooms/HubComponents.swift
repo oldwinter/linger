@@ -163,12 +163,18 @@ struct HubAvatar: View {
 }
 
 struct HubCount: View {
+    @Environment(\.townColors) private var colors
     let count: Int
+    var urgent: Bool = false
 
     var body: some View {
-        Text(count.formatted()).font(.caption2.bold()).monospacedDigit()
-            .foregroundStyle(.white).padding(.horizontal, 5).frame(minWidth: 17, minHeight: 17)
-            .background(Color(sRGBHex: 0xD42D3A), in: Capsule())
+        Text(count.formatted())
+            .font(TownTypography.badge.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(urgent ? colors.onFill : colors.onPrimary)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(urgent ? colors.unread : colors.ink, in: Capsule())
     }
 }
 
@@ -181,8 +187,11 @@ struct HubTime: View {
         if let date = TownTimestampFormatter.parseISO8601(value) {
             Text(date, format: .relative(presentation: .numeric, unitsStyle: .narrow))
                 .environment(\.locale, language.locale)
-                .font(.caption).monospacedDigit().foregroundStyle(colors.hubHint)
-                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                .font(TownTypography.badge)
+                .monospacedDigit()
+                .foregroundStyle(colors.inkSubtle)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -196,31 +205,50 @@ struct HubLines: View {
     var source: String?
     var unread = false
     var titleLines = 1
+    var summaryLines = 2
 
     var body: some View {
-        let layout = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(alignment: source == nil ? .bottom : .top, spacing: 8))
-        layout {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.callout.weight(.medium)).foregroundStyle(colors.ink)
-                    .lineLimit(type.isAccessibilitySize ? nil : titleLines)
-                if !summary.isEmpty {
-                    Text(summary).font(.subheadline).foregroundStyle(colors.hubHint)
-                        .lineLimit(type.isAccessibilitySize ? nil : 1)
+        VStack(alignment: .leading, spacing: 3) {
+            if type.isAccessibilitySize {
+                Text(title)
+                    .font(TownTypography.rowTitle.weight(unread ? .semibold : .medium))
+                    .foregroundStyle(colors.ink)
+                HStack(spacing: 6) {
+                    if unread {
+                        Circle().fill(colors.needsYouInk).frame(width: 7, height: 7)
+                    }
+                    HubTime(value: date)
                 }
-                if let source {
-                    Text(source).font(.caption).foregroundStyle(colors.hubHint).lineLimit(1)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .font(TownTypography.rowTitle.weight(unread ? .semibold : .medium))
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(titleLines)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
+                        if unread {
+                            Circle().fill(colors.needsYouInk).frame(width: 7, height: 7)
+                        }
+                        HubTime(value: date)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 6) {
-                if unread {
-                    Circle().fill(colors.hubAttention).frame(width: 7, height: 7)
-                }
-                HubTime(value: date)
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(TownTypography.meta)
+                    .foregroundStyle(unread ? colors.inkSecondary : colors.inkMuted)
+                    .lineLimit(type.isAccessibilitySize ? nil : summaryLines)
+            }
+            if let source, !source.isEmpty {
+                Text(source)
+                    .font(TownTypography.badge)
+                    .foregroundStyle(colors.inkSubtle)
+                    .lineLimit(1)
             }
         }
-        .frame(minHeight: 44).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: TownSpacing.touchTarget, alignment: .leading)
+        .padding(.vertical, 8)
     }
 }
 
@@ -232,19 +260,35 @@ struct HubSearch: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").foregroundStyle(colors.hubHint)
+            TownIcon(.townSearch, size: 17, tint: colors.inkMuted)
             TextField(prompt, text: $text)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .submitLabel(.search).accessibilityIdentifier("hub.search")
+                .font(TownTypography.body)
+                .foregroundStyle(colors.ink)
+                .tint(colors.focus)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .accessibilityIdentifier("hub.search")
             if !text.isEmpty {
                 Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(colors.hubHint)
-                        .frame(width: 44, height: 44)
-                }.accessibilityLabel(TownL10n.string("rooms_search_clear", language: language))
+                    TownIcon(.townClose, size: 14, tint: colors.inkMuted)
+                        .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(TownL10n.string("rooms_search_clear", language: language))
             }
         }
-        .font(.subheadline).padding(.leading, 15).padding(.trailing, text.isEmpty ? 15 : 0)
-        .frame(minHeight: 44).background(colors.hubControl, in: Capsule())
+        .padding(.leading, 14)
+        .padding(.trailing, text.isEmpty ? 14 : 0)
+        .frame(minHeight: TownSpacing.touchTarget)
+        .background(
+            Capsule()
+                .fill(colors.composerSurface)
+                .overlay(
+                    Capsule()
+                        .stroke(colors.composerBorder, lineWidth: colors.isDark ? 0.75 : 0.5)
+                )
+        )
     }
 }
 
@@ -256,26 +300,42 @@ struct HubNewButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: "plus").font(.title3)
-                .frame(width: 44, height: 44)
-                .foregroundStyle(primary ? .white : colors.ink)
-                .background(primary ? colors.hubAction : colors.hubControl, in: Circle())
+            TownIcon(.townPlus, size: 19, tint: primary ? colors.onPrimary : colors.ink)
+                .frame(width: 40, height: 40)
+                .background(
+                    Circle()
+                        .fill(primary ? colors.ink : colors.composerSurface)
+                        .overlay(
+                            Circle()
+                                .stroke(primary ? Color.clear : colors.composerBorder, lineWidth: colors.isDark ? 0.75 : 0.5)
+                        )
+                )
+                .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                .contentShape(Circle())
         }
-        .accessibilityLabel(label).accessibilityIdentifier("hub.create")
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("hub.create")
     }
 }
 
 struct HubDeviceButton: View {
+    @Environment(\.townColors) private var colors
     let store: LingerAppStore
     var body: some View {
         Button { store.showHostSwitcher = true } label: {
-            HStack {
-                Text(store.headerHostLabel).lineLimit(1)
-                Image(systemName: "chevron.down").font(.caption)
+            HStack(spacing: 5) {
+                Text(store.headerHostLabel)
+                    .font(TownTypography.meta.weight(.medium))
+                    .foregroundStyle(colors.inkSecondary)
+                    .lineLimit(1)
+                TownIcon(.townChevronDown, size: 12, tint: colors.inkSubtle)
             }
-            .font(.subheadline).foregroundStyle(.secondary)
-            .frame(minHeight: 44).contentShape(Rectangle())
-        }.accessibilityIdentifier("hub.device")
+            .frame(minHeight: TownSpacing.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("hub.device")
     }
 }
 
@@ -290,13 +350,18 @@ struct HubDisclosure: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 7) {
-                Text(title).font(.headline)
-                Text(count.formatted()).font(.subheadline).foregroundStyle(colors.hubHint)
+                Text(title)
+                    .font(TownTypography.eyebrow.weight(.semibold))
+                    .foregroundStyle(colors.inkSecondary)
+                Text(count.formatted())
+                    .font(TownTypography.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(colors.inkSubtle)
                 Spacer()
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.caption).foregroundStyle(colors.hubHint)
+                TownIcon(expanded ? .townChevronDown : .townChevronRight, size: 13, tint: colors.inkSubtle)
             }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .frame(minHeight: TownSpacing.touchTarget)
+            .contentShape(Rectangle())
         }
         .accessibilityValue(TownL10n.string(expanded ? "mode_expanded" : "mode_collapsed", language: language))
         .buttonStyle(.plain)

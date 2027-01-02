@@ -1,4 +1,6 @@
 import LingerDesignSystem
+import LingerDomain
+import LingerFeatures
 import SwiftUI
 import UIKit
 import XCTest
@@ -70,5 +72,81 @@ final class DesignSystemAndAssetsTests: XCTestCase {
         XCTAssertEqual(TownColors.dark.bubbleOwnInk, Color(sRGBHex: 0xF5F5F7))
         XCTAssertEqual(TownColors.light.bubbleOwn, Color(sRGBHex: 0xEFEEE8))
         XCTAssertEqual(TownColors.light.bubbleOwnInk, Color(sRGBHex: 0x1A1A16))
+    }
+
+    func testSlice1OrcaTokensContrastAndRhythmParity() {
+        func rgb(_ color: Color) -> (Int, Int, Int) {
+            let resolved = color.resolve(in: EnvironmentValues())
+            return (
+                Int((resolved.red * 255).rounded()),
+                Int((resolved.green * 255).rounded()),
+                Int((resolved.blue * 255).rounded())
+            )
+        }
+
+        // 1:1 Android <-> iOS Orca Slice 1 semantic token values
+        XCTAssertEqual(TownColors.light.canvasChat, Color(sRGBHex: 0xFFFFFF))
+        XCTAssertEqual(TownColors.dark.canvasChat, Color(sRGBHex: 0x07080A))
+        XCTAssertEqual(TownColors.light.composerSurface, Color(sRGBHex: 0xFFFFFF))
+        XCTAssertEqual(TownColors.dark.composerSurface, Color(sRGBHex: 0x191B20))
+        XCTAssertEqual(TownColors.light.composerSendBg, Color(sRGBHex: 0x1A1A16))
+        XCTAssertEqual(TownColors.light.composerSendInk, Color(sRGBHex: 0xFFFFFF))
+        XCTAssertEqual(TownColors.dark.composerSendBg, Color(sRGBHex: 0xFF6363))
+        XCTAssertEqual(TownColors.dark.composerSendInk, Color(sRGBHex: 0x07080A))
+
+        // WCAG AA (>= 4.5:1) contrast invariants for composer send & needs-you pills in Light & Dark
+        for palette in [TownColors.light, TownColors.dark] {
+            let sendRatio = BotBubbleTheme.contrastRatio(
+                bg: rgb(palette.composerSendBg),
+                fg: rgb(palette.composerSendInk)
+            )
+            XCTAssertGreaterThanOrEqual(sendRatio, 4.5, "Composer send contrast < 4.5 (isDark=\(palette.isDark))")
+
+            let needsRatioCanvas = BotBubbleTheme.contrastRatio(
+                bg: rgb(palette.canvasFlush),
+                fg: rgb(palette.needsYouInk)
+            )
+            XCTAssertGreaterThanOrEqual(needsRatioCanvas, 4.5, "needsYouInk on canvasFlush < 4.5 (isDark=\(palette.isDark))")
+
+            let composerTextRatio = BotBubbleTheme.contrastRatio(
+                bg: rgb(palette.composerSurface),
+                fg: rgb(palette.ink)
+            )
+            XCTAssertGreaterThanOrEqual(composerTextRatio, 7.0, "Composer text contrast < 7.0 (isDark=\(palette.isDark))")
+        }
+
+        // Layout rhythm & touch-target invariants
+        XCTAssertGreaterThanOrEqual(TownSpacing.touchTarget, 44)
+        XCTAssertEqual(TownSpacing.rowIconWell, 40)
+        XCTAssertEqual(TownSpacing.rowDividerWellInset, 68)
+        XCTAssertEqual(TownRadius.bubbleOwn, 16)
+        XCTAssertEqual(TownRadius.composerPill, 24)
+        XCTAssertEqual(TownChatRhythm.topSpacing(isFirst: true, groupedWithPrevious: false), 0)
+        XCTAssertEqual(TownChatRhythm.topSpacing(isFirst: false, groupedWithPrevious: true), 4)
+        XCTAssertEqual(TownChatRhythm.topSpacing(isFirst: false, groupedWithPrevious: false), 16)
+        XCTAssertGreaterThan(TownChatRhythm.turnGap, TownChatRhythm.groupedGap)
+    }
+
+    func testComposerPrimaryActionResolution() {
+        XCTAssertEqual(
+            ComposerPrimaryAction.resolve(canSend: false, isStreaming: false, stopPhase: .idle),
+            .voice
+        )
+        XCTAssertEqual(
+            ComposerPrimaryAction.resolve(canSend: true, isStreaming: false, stopPhase: .idle),
+            .send
+        )
+        XCTAssertEqual(
+            ComposerPrimaryAction.resolve(canSend: true, isStreaming: true, stopPhase: .idle),
+            .stopIdle
+        )
+        XCTAssertEqual(
+            ComposerPrimaryAction.resolve(canSend: false, isStreaming: true, stopPhase: .stopping),
+            .stopping
+        )
+        XCTAssertEqual(
+            ComposerPrimaryAction.resolve(canSend: false, isStreaming: true, stopPhase: .retryRequired),
+            .stopRetry
+        )
     }
 }

@@ -29,23 +29,83 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.*
 import dev.oldwinter.lingerx.ui.components.*
+import dev.oldwinter.lingerx.ui.theme.GeistSansFamily
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 
 internal val LocalBotWorkspace = staticCompositionLocalOf { BotWorkspace() }
 
-internal val actionBlue = Color(0xFF176EE7)
-internal val requestOrange @Composable get() = if (TownTheme.colors.isDark) Color(0xFFFFA044) else Color(0xFFA94800)
+internal val requestOrange @Composable get() = TownTheme.colors.needsYouInk
 
 @Composable
 internal fun BotText(
     value: String,
     modifier: Modifier = Modifier,
-    size: Int = 16,
+    size: Int = 15,
     color: Color = TownTheme.colors.ink,
     weight: FontWeight = FontWeight.Normal,
     lines: Int = 1,
-) = Text(value, modifier, color, fontSize = size.sp, fontWeight = weight,
-    lineHeight = (size + 5).sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
+    tabular: Boolean = false,
+) {
+    val base = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontSize = size.sp,
+        fontWeight = weight,
+        lineHeight = (size + 5).sp,
+        letterSpacing = if (size >= 20) (-0.35).sp else if (size >= 15) (-0.12).sp else 0.sp,
+    )
+    Text(
+        text = value,
+        modifier = modifier,
+        color = color,
+        style = if (tabular) base.tabular() else base,
+        maxLines = lines,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+internal fun BotIconWell(
+    modifier: Modifier = Modifier,
+    backgroundColor: Color = TownTheme.colors.muted,
+    borderColor: Color = TownTheme.colors.borderHairline,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(11.dp)
+    Box(
+        modifier = modifier
+            .size(TownTheme.spacing.rowIconWell)
+            .clip(shape)
+            .background(backgroundColor)
+            .border(TownTheme.spacing.hairline, borderColor, shape),
+        contentAlignment = Alignment.Center,
+        content = content,
+    )
+}
+
+@Composable
+internal fun BotNeedsYouPill(
+    count: Int,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    Box(
+        modifier = modifier
+            .defaultMinSize(minWidth = 22.dp, minHeight = 20.dp)
+            .clip(CircleShape)
+            .background(colors.needsYouBg)
+            .border(TownTheme.spacing.hairline, colors.needsYouBorder, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = count.toString(),
+            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+            color = colors.needsYouInk,
+            maxLines = 1,
+        )
+    }
+}
 
 @Composable
 internal fun BotButton(
@@ -55,24 +115,44 @@ internal fun BotButton(
     modifier: Modifier = Modifier,
     action: () -> Unit,
 ) {
-    Box(modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = action),
-        contentAlignment = Alignment.Center) {
-        Box(Modifier.size(if (primary) 46.dp else 40.dp)
-            .background(if (primary) actionBlue else Color.Transparent, CircleShape), contentAlignment = Alignment.Center) {
-            TownIcon(icon, stringResource(label), if (primary) 24.dp else 21.dp, if (primary) Color.White else TownTheme.colors.ink)
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Box(
+        modifier
+            .size(TownTheme.spacing.touchTarget)
+            .clip(CircleShape)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                action()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(if (primary) 42.dp else 38.dp)
+                .clip(CircleShape)
+                .background(if (primary) colors.ink else Color.Transparent),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = icon,
+                contentDescription = stringResource(label),
+                size = if (primary) 20.dp else 20.dp,
+                tint = if (primary) colors.onPrimary else colors.ink,
+            )
         }
     }
 }
 
 @Composable
-internal fun BotFace(id: String, size: Dp = 42.dp, ring: Boolean = true, modifier: Modifier = Modifier, progress: Boolean = false) {
+internal fun BotFace(id: String, size: Dp = 40.dp, ring: Boolean = true, modifier: Modifier = Modifier, progress: Boolean = false) {
     val index = LocalBotWorkspace.current
     val bot = index.byId[id]
     val waiting = !progress && ring && bot?.requests?.isNotEmpty() == true
     val working = progress || ring && bot?.working == true
     val online = ring && bot?.online == true
     val colors = TownTheme.colors
-    val tint = if (waiting) requestOrange else colors.warnText
+    val tint = if (waiting) colors.needsYouInk else colors.warnText
     val status = when {
         waiting -> stringResource(R.string.bot_waiting_count, bot.requests.size)
         working -> stringResource(R.string.bot_working)
@@ -81,20 +161,21 @@ internal fun BotFace(id: String, size: Dp = 42.dp, ring: Boolean = true, modifie
     }
     Box(modifier.size(size).semantics { if (status.isNotEmpty()) stateDescription = status },
         contentAlignment = Alignment.Center) {
-        TownAgentAvatar(index.avatars[id], id, null, size - if (ring) 7.dp else 0.dp, size / 2)
+        TownAgentAvatar(index.avatars[id], id, null, size - if (ring) 6.dp else 0.dp, size / 2)
         if (waiting || working) {
             Canvas(Modifier.fillMaxSize()) {
-                drawArc(tint, -82f, if (waiting) 360f else 320f, false, style = Stroke(width = 1.8.dp.toPx()))
+                drawArc(tint, -82f, if (waiting) 360f else 310f, false, style = Stroke(width = 1.6.dp.toPx()))
             }
         }
         if (waiting) {
-            Box(Modifier.align(Alignment.BottomEnd).size(18.dp).background(tint, CircleShape)
+            Box(Modifier.align(Alignment.BottomEnd).size(17.dp).background(colors.canvasFlush, CircleShape)
+                .padding(1.5.dp).background(tint, CircleShape)
                 .clearAndSetSemantics { }, contentAlignment = Alignment.Center) {
-                Text("?", color = if (colors.isDark) Color.Black else Color.White, fontSize = 12.sp,
-                    lineHeight = 14.sp, fontWeight = FontWeight.Bold)
+                Text("?", color = if (colors.isDark) colors.onPrimary else colors.onFill, fontSize = 11.sp,
+                    lineHeight = 12.sp, fontWeight = FontWeight.Bold)
             }
         } else if (online) {
-            Box(Modifier.align(Alignment.BottomEnd).size(13.dp).background(colors.canvasFlush, CircleShape)
+            Box(Modifier.align(Alignment.BottomEnd).size(12.dp).background(colors.canvasFlush, CircleShape)
                 .padding(2.dp).background(colors.successDot, CircleShape))
         }
     }
@@ -103,27 +184,70 @@ internal fun BotFace(id: String, size: Dp = 42.dp, ring: Boolean = true, modifie
 @Composable
 internal fun BotSection(title: String, count: Int, open: Boolean = true, total: Boolean = false, toggle: (() -> Unit)? = null) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val state = stringResource(if (open) R.string.bot_expanded else R.string.bot_collapsed)
-    Row(Modifier.fillMaxWidth().then(if (toggle != null) Modifier.semantics { stateDescription = state }
-        .clickable(role = Role.Button, onClick = toggle) else Modifier)
-        .heightIn(min = 48.dp).padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        BotText(title, Modifier.weight(1f, fill = total).semantics { heading() }, 16, colors.ink, FontWeight.SemiBold)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(
+                if (toggle != null) {
+                    Modifier
+                        .semantics { stateDescription = state }
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            toggle()
+                        }
+                } else {
+                    Modifier
+                },
+            )
+            .heightIn(min = 44.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Text(
+            text = title,
+            style = TownTheme.typography.eyebrow.copy(
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.1).sp,
+            ),
+            color = colors.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = total).semantics { heading() },
+        )
         if (total && count > 0) {
-            Box(Modifier.defaultMinSize(22.dp, 22.dp).background(Color(0xFFCF2934), CircleShape)
-                .padding(horizontal = 6.dp, vertical = 1.dp), contentAlignment = Alignment.Center) {
-                BotText(count.toString(), size = 13, color = Color.White, weight = FontWeight.Bold)
-            }
-        } else BotText(count.toString(), size = 14, color = colors.inkMuted)
-        if (toggle != null) TownIcon(if (open) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
-            null, 15.dp, colors.inkMuted)
+            BotNeedsYouPill(count = count)
+        } else {
+            Text(
+                text = count.toString(),
+                style = TownTheme.typography.meta.tabular(),
+                color = colors.inkSubtle,
+                maxLines = 1,
+            )
+        }
+        if (toggle != null) {
+            TownIcon(
+                resId = if (open) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
+                contentDescription = null,
+                size = 14.dp,
+                tint = colors.inkSubtle,
+            )
+        }
     }
 }
 
 @Composable
 internal fun BotEmpty(text: Int) {
-    BotText(stringResource(text), Modifier.padding(horizontal = 16.dp, vertical = 12.dp), 14,
-        TownTheme.colors.inkMuted, lines = 4)
+    Text(
+        text = stringResource(text),
+        style = TownTheme.typography.meta,
+        color = TownTheme.colors.inkMuted,
+        maxLines = 4,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+    )
 }
 
 @Composable
@@ -135,20 +259,83 @@ internal fun BotRow(
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     contextLine: String = "",
+    subtitleMaxLines: Int = 2,
+    boldTitle: Boolean = false,
     click: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
-    Row(modifier.fillMaxWidth().then(if (click == null) Modifier else Modifier.clickable(onClick = click))
-        .heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        leading?.invoke()
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            BotText(title, weight = FontWeight.Medium)
-            if (subtitle.isNotBlank()) BotText(subtitle, size = 14, color = colors.inkMuted)
-            if (contextLine.isNotBlank()) BotText(contextLine, size = 12, color = colors.inkMuted)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .then(if (click == null) Modifier else Modifier.clickable(role = Role.Button, onClick = click))
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (leading != null) {
+            Box(
+                modifier = Modifier.widthIn(min = TownTheme.spacing.rowIconWell),
+                contentAlignment = Alignment.Center,
+            ) {
+                leading()
+            }
         }
-        trailing?.invoke()
-        if (time.isNotBlank()) BotText(formatCompactTimestamp(time), Modifier.widthIn(max = 78.dp), 12, colors.inkMuted)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = TownTheme.typography.rowTitle.copy(
+                        fontWeight = if (boldTitle) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (time.isNotBlank()) {
+                    Text(
+                        text = formatCompactTimestamp(time),
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkSubtle,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (subtitle.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = subtitle,
+                        style = TownTheme.typography.meta.copy(lineHeight = 18.sp),
+                        color = colors.inkMuted,
+                        maxLines = subtitleMaxLines,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    trailing?.invoke()
+                }
+            }
+            if (contextLine.isNotBlank()) {
+                Text(
+                    text = contextLine,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (subtitle.isBlank()) {
+            trailing?.invoke()
+        }
     }
 }
 
@@ -164,14 +351,21 @@ internal fun RequestRow(
     val author = who.displayName.ifBlank { bot?.name.orEmpty().ifBlank { who.id } }
     val summary = request.card.title.ifBlank { stringResource(R.string.bot_pending) }
     val room = request.roomName.ifBlank { index.rooms.firstOrNull { it.id == request.roomId }?.title().orEmpty() }
-    BotRow(headline ?: summary, if (headline != null) summary else author, request.createdAt,
+    BotRow(
+        title = headline ?: summary,
+        subtitle = if (headline != null) summary else author,
+        time = request.createdAt,
+        boldTitle = true,
         leading = {
-            if (showBot != null && bot != null) BotFace(bot.id, 48.dp, modifier = Modifier
+            if (showBot != null && bot != null) BotFace(bot.id, 44.dp, modifier = Modifier
                 .semantics { contentDescription = bot.name }.clickable(role = Role.Button) { showBot(bot) })
-            else BotFace(who.id)
-        }, trailing = if (showBot == null || bot == null) null else {
-            { BotText(bot.requests.size.toString(), size = 14, color = requestOrange) }
-        }, contextLine = room.takeUnless { it == (headline ?: author) }.orEmpty()) {
+            else BotFace(who.id, 40.dp)
+        },
+        trailing = if (showBot == null || bot == null) null else {
+            { BotNeedsYouPill(count = bot.requests.size) }
+        },
+        contextLine = room.takeUnless { it == (headline ?: author) }.orEmpty(),
+    ) {
         vm.openSource(request.source(), state, onOpened)
     }
 }
@@ -179,15 +373,49 @@ internal fun RequestRow(
 @Composable
 internal fun BotSegments(labels: List<Int>, active: Int, onSelect: (Int) -> Unit) {
     val colors = TownTheme.colors
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
-        .background(colors.muted, RoundedCornerShape(13.dp)).padding(3.dp)) {
+    val haptics = TownTheme.haptics
+    val trackShape = RoundedCornerShape(11.dp)
+    val thumbShape = RoundedCornerShape(8.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(trackShape)
+            .background(colors.muted)
+            .border(TownTheme.spacing.hairline, colors.borderHairline, trackShape)
+            .padding(3.dp),
+    ) {
         labels.forEachIndexed { index, label ->
-            Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
-                .background(if (active == index) colors.borderStrong else Color.Transparent)
-                .semantics { selected = active == index }.clickable(role = Role.Tab) { onSelect(index) },
-                contentAlignment = Alignment.Center) {
-                BotText(stringResource(label), size = 14,
-                    color = if (index == active) colors.ink else colors.inkMuted, weight = FontWeight.Medium)
+            val isSelected = active == index
+            Box(
+                Modifier
+                    .weight(1f)
+                    .heightIn(min = 42.dp)
+                    .clip(thumbShape)
+                    .background(if (isSelected) colors.surfaceElevated else Color.Transparent)
+                    .then(
+                        if (isSelected) {
+                            Modifier.border(TownTheme.spacing.hairline, colors.borderHairline, thumbShape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .semantics { selected = isSelected }
+                    .clickable(role = Role.Tab) {
+                        if (!isSelected) haptics?.tick()
+                        onSelect(index)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(label),
+                    style = TownTheme.typography.button.copy(
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    color = if (isSelected) colors.ink else colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -198,29 +426,53 @@ internal fun RowScope.BotSearch(value: String, label: Int, onValue: (String) -> 
     val colors = TownTheme.colors
     val hint = stringResource(label)
     val focus = LocalFocusManager.current
-    BasicTextField(value, onValue, modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-        .background(colors.muted, CircleShape).semantics { contentDescription = hint },
-        textStyle = TextStyle(fontSize = 16.sp, color = colors.ink), singleLine = true,
+    val borderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
+    BasicTextField(
+        value = value,
+        onValueChange = onValue,
+        modifier = Modifier
+            .weight(1f)
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(CircleShape)
+            .background(colors.composerSurface)
+            .border(borderWidth, colors.composerBorder, CircleShape)
+            .semantics { contentDescription = hint },
+        textStyle = TownTheme.typography.body.copy(color = colors.ink),
+        singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-        cursorBrush = SolidColor(colors.info), decorationBox = { inner ->
-            Row(Modifier.padding(start = 15.dp), verticalAlignment = Alignment.CenterVertically) {
-                TownIcon(R.drawable.ic_town_search, null, 19.dp, colors.inkMuted)
+        cursorBrush = SolidColor(colors.focus),
+        decorationBox = { inner ->
+            Row(Modifier.padding(start = 14.dp, end = if (value.isEmpty()) 14.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                TownIcon(R.drawable.ic_town_search, null, 18.dp, colors.inkMuted)
                 Box(Modifier.weight(1f).padding(horizontal = 9.dp)) {
-                    if (value.isEmpty()) BotText(hint, size = 15, color = colors.inkMuted)
+                    if (value.isEmpty()) {
+                        Text(
+                            text = hint,
+                            style = TownTheme.typography.body,
+                            color = colors.inkSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     inner()
                 }
                 if (value.isNotEmpty()) BotButton(R.drawable.ic_town_close, R.string.bot_clear) { onValue("") }
             }
-        })
+        },
+    )
 }
 
 @Composable
 internal fun BotExpand(count: Int, expanded: Boolean, flip: () -> Unit) {
     if (count <= 3) return
-    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = flip).padding(horizontal = 16.dp),
+    Box(Modifier.fillMaxWidth().heightIn(min = TownTheme.spacing.touchTarget).clickable(role = Role.Button, onClick = flip).padding(horizontal = 16.dp),
         contentAlignment = Alignment.CenterStart) {
-        BotText(if (expanded) stringResource(R.string.bot_less) else stringResource(R.string.bot_more, count),
-            size = 14, color = TownTheme.colors.info)
+        Text(
+            text = if (expanded) stringResource(R.string.bot_less) else stringResource(R.string.bot_more, count),
+            style = TownTheme.typography.button,
+            color = TownTheme.colors.inkSecondary,
+            maxLines = 1,
+        )
     }
 }

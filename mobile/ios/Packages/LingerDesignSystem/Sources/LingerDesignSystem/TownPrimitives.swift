@@ -96,6 +96,88 @@ public struct TownBadge: View {
     }
 }
 
+/// Restrained warm-amber attention counter pill used for "Needs you" section headings and pending counts.
+public struct TownNeedsYouPill: View {
+    @Environment(\.townColors) private var colors
+
+    public let count: Int
+    public let accessibilityId: String?
+
+    public init(count: Int, accessibilityId: String? = nil) {
+        self.count = count
+        self.accessibilityId = accessibilityId
+    }
+
+    public var body: some View {
+        let labelText = Text(count.formatted())
+            .font(TownTypography.badge.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(colors.needsYouInk)
+            .lineLimit(1)
+
+        Group {
+            if let accessibilityId {
+                labelText.accessibilityIdentifier(accessibilityId)
+            } else {
+                labelText
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(minWidth: 22, minHeight: 20)
+        .background(
+            Capsule()
+                .fill(colors.needsYouBg)
+                .overlay(Capsule().stroke(colors.needsYouBorder, lineWidth: 0.5))
+        )
+    }
+}
+
+/// Consistent 40x40pt neutral icon well keeping Home/Feed/Sessions leading columns vertically aligned.
+public struct TownRowIconWell<Content: View>: View {
+    @Environment(\.townColors) private var colors
+    private let background: Color?
+    private let border: Color?
+    private let content: Content
+
+    public init(
+        background: Color? = nil,
+        border: Color? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.background = background
+        self.border = border
+        self.content = content()
+    }
+
+    public var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(background ?? colors.muted)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(border ?? colors.borderHairline, lineWidth: 0.5)
+                )
+            content
+        }
+        .frame(width: TownSpacing.rowIconWell, height: TownSpacing.rowIconWell)
+    }
+}
+
+/// Instant tactile press feedback for list rows without loud highlight flashes; respects Reduce Motion.
+public struct TownRowPressButtonStyle: ButtonStyle {
+    @Environment(\.townColors) private var colors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? colors.rowPressed : Color.clear)
+            .opacity(configuration.isPressed && reduceMotion ? 0.84 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 public struct ActivityHeading: View {
     @Environment(\.townColors) private var colors
 

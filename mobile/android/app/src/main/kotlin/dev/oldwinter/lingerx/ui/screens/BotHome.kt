@@ -168,7 +168,7 @@ private fun BotListContent(
         .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
         .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
         .imePadding()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val title = when (tab) {
                 RootTab.BOTS -> R.string.bot_bots
@@ -176,7 +176,14 @@ private fun BotListContent(
                 RootTab.ACTIVITY -> R.string.bot_activity
                 else -> R.string.bot_feed
             }
-            BotText(stringResource(title), Modifier.weight(1f).semantics { heading() }, 22, weight = FontWeight.Bold)
+            androidx.compose.material3.Text(
+                text = stringResource(title),
+                style = TownTheme.typography.rootHeader,
+                color = TownTheme.colors.ink,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
             when (tab) {
                 RootTab.FEED -> {
                     InterfaceLayoutModePill()
@@ -202,6 +209,7 @@ private fun BotListContent(
                 else -> Unit
             }
         }
+        TownHairline(color = TownTheme.colors.dividerInset)
         if (!online && !suppressLocalReconnectHint) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             14, requestOrange, lines = 3)
         when (tab) {
@@ -232,81 +240,211 @@ private fun ColumnScope.BotFeed(
     LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
         item("avatars") {
             if (index.bots.isEmpty()) BotEmpty(R.string.bot_no_bots)
-            else LazyRow(contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)) {
-                items(index.bots, key = { it.id }) { bot ->
-                    Column(Modifier.width(81.dp).clip(RoundedCornerShape(10.dp)).clickable { showBot(bot) }
-                        .padding(vertical = 5.dp, horizontal = 3.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        BotFace(bot.id, 61.dp)
-                        BotText(bot.name, size = 13, color = colors.inkSecondary)
+            else {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(index.bots, key = { it.id }) { bot ->
+                        Column(
+                            Modifier
+                                .width(84.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(role = Role.Button) { showBot(bot) }
+                                .padding(vertical = 5.dp, horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            BotFace(bot.id, 56.dp)
+                            androidx.compose.material3.Text(
+                                text = bot.name,
+                                style = TownTheme.typography.badge.copy(
+                                    fontWeight = if (bot.requests.isNotEmpty()) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = if (bot.requests.isNotEmpty()) colors.ink else colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
+                TownHairline(color = colors.dividerInset)
             }
         }
         item("requests") { BotSection(stringResource(R.string.bot_waiting), visibleRequestsCount, total = true) }
         if (visibleRequestsCount == 0) item { BotEmpty(R.string.bot_no_wait) }
         val limit = if (showRequests) visibleRequestsCount else 3
-        items(index.requests.take(limit), key = { "decision:${it.roomId}:${it.card.decisionId}" }) {
-            RequestRow(it, state, vm)
+        val visibleRequests = index.requests.take(limit)
+        val visibleTerminals = if (showTerminals) index.terminals.take((limit - visibleRequests.size).coerceAtLeast(0)) else emptyList()
+        itemsIndexed(visibleRequests, key = { _, it -> "decision:${it.roomId}:${it.card.decisionId}" }) { idx, req ->
+            RequestRow(req, state, vm)
+            if (idx < visibleRequests.lastIndex || visibleTerminals.isNotEmpty()) {
+                TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
+            }
         }
-        if (showTerminals) {
-            items(index.terminals.take((limit - index.requests.size).coerceAtLeast(0))) { item ->
-                BotRow(item.name.orEmpty().ifBlank { item.address }, item.blockReason ?: stringResource(R.string.bot_waiting_input),
-                    leading = { Box(Modifier.size(42.dp).background(colors.muted, CircleShape), contentAlignment = Alignment.Center) {
-                        TownIcon(R.drawable.ic_town_terminal, null, 21.dp, requestOrange)
-                    } }, trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 16.dp, colors.inkMuted) }) {
+        if (visibleTerminals.isNotEmpty()) {
+            itemsIndexed(visibleTerminals, key = { _, item -> "term:${item.computerId}:${item.address}" }) { idx, item ->
+                BotRow(
+                    title = item.name.orEmpty().ifBlank { item.address },
+                    subtitle = item.blockReason ?: stringResource(R.string.bot_waiting_input),
+                    leading = {
+                        BotIconWell(backgroundColor = colors.needsYouBg, borderColor = colors.needsYouBorder) {
+                            TownIcon(R.drawable.ic_town_terminal, null, 19.dp, colors.needsYouInk)
+                        }
+                    },
+                    trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 15.dp, colors.inkSubtle) },
+                ) {
                     vm.openTerminalDetail(item.address, item.computerId, RootTab.FEED)
+                }
+                if (idx < visibleTerminals.lastIndex) {
+                    TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
                 }
             }
         }
         item { BotExpand(visibleRequestsCount, showRequests) { showRequests = !showRequests } }
-        item("progress") { BotSection(stringResource(R.string.bot_working), working.size) }
+        item("progress") {
+            TownHairline(color = colors.dividerInset, modifier = Modifier.padding(top = 4.dp))
+            BotSection(stringResource(R.string.bot_working), working.size)
+        }
         if (working.isEmpty()) item { BotEmpty(R.string.bot_no_progress) }
-        items(if (showRuns) working else working.take(3), key = { "run:${it.id}" }) { room ->
+        val visibleWorking = if (showRuns) working else working.take(3)
+        itemsIndexed(visibleWorking, key = { _, it -> "run:${it.id}" }) { idx, room ->
             val bot = index.runningBot(room.id, state.liveScope.activeRuns)
-            BotRow(room.title(), room.summary(), room.timestamp(),
-                leading = { if (bot != null) BotFace(bot.id, progress = true) else TownRoomAvatar(room, index.avatars, 41.dp) }) {
+            BotRow(
+                title = room.title(),
+                subtitle = room.summary(),
+                time = room.timestamp(),
+                leading = {
+                    if (bot != null) BotFace(bot.id, 40.dp, progress = true)
+                    else TownRoomAvatar(room, index.avatars, 40.dp)
+                },
+            ) {
                 vm.openRoom(room.id, botId = bot?.id)
+            }
+            if (idx < visibleWorking.lastIndex) {
+                TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
             }
         }
         item { BotExpand(working.size, showRuns) { showRuns = !showRuns } }
         item("devices") {
+            TownHairline(color = colors.dividerInset, modifier = Modifier.padding(top = 4.dp))
             BotSection(stringResource(R.string.bot_devices), others.size + if (state.core.activeHost == null) 1 else 2)
             state.core.activeHost?.let { host ->
                 val online = state.canUseBotOperations() && !state.core.demoMode
-                BotRow(host.name, stringResource(when {
-                    state.core.demoMode -> R.string.bot_preview
-                    online -> R.string.bot_online
-                    else -> R.string.bot_offline
-                }), leading = { TownIcon(R.drawable.ic_town_cpu, null, 24.dp, colors.inkSecondary) },
-                    trailing = { Box(Modifier.size(9.dp).background(if (online) colors.successDot else colors.inkSubtle, CircleShape)) },
-                    click = devices)
+                BotRow(
+                    title = host.name,
+                    subtitle = stringResource(
+                        when {
+                            state.core.demoMode -> R.string.bot_preview
+                            online -> R.string.bot_online
+                            else -> R.string.bot_offline
+                        },
+                    ),
+                    leading = {
+                        BotIconWell {
+                            TownIcon(R.drawable.ic_town_cpu, null, 19.dp, colors.inkSecondary)
+                        }
+                    },
+                    trailing = {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (online) colors.successDot else colors.inkSubtle),
+                        )
+                    },
+                    click = devices,
+                )
+                TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
             }
-            BotRow(stringResource(R.string.bot_this_phone), stringResource(R.string.bot_local),
-                leading = { TownIcon(R.drawable.ic_town_phone, null, 24.dp, colors.inkSecondary) }) {
+            BotRow(
+                title = stringResource(R.string.bot_this_phone),
+                subtitle = stringResource(R.string.bot_local),
+                leading = {
+                    BotIconWell {
+                        TownIcon(R.drawable.ic_town_phone, null, 19.dp, colors.inkSecondary)
+                    }
+                },
+            ) {
                 vm.openLocalChat(state.route)
             }
+            TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
             if (others.isNotEmpty()) BotSection(stringResource(R.string.bot_disconnected), others.size, disconnected) {
                 disconnected = !disconnected
             }
         }
-        if (disconnected) items(others) { other -> BotRow(other.name, click = devices) }
+        if (disconnected) {
+            itemsIndexed(others, key = { _, other -> "other:${other.id}" }) { idx, other ->
+                BotRow(
+                    title = other.name,
+                    leading = {
+                        BotIconWell {
+                            TownIcon(R.drawable.ic_town_cpu, null, 18.dp, colors.inkMuted)
+                        }
+                    },
+                    click = devices,
+                )
+                if (idx < others.lastIndex) {
+                    TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
+                }
+            }
+        }
         item {
             if (state.core.activeHost == null && state.switchableHosts(includeOtherAccounts = true).isNotEmpty()) {
-                BotRow(stringResource(R.string.bot_saved_devices),
-                    leading = { TownIcon(R.drawable.ic_town_cpu, null, 24.dp, colors.inkSecondary) }, click = devices)
+                BotRow(
+                    title = stringResource(R.string.bot_saved_devices),
+                    leading = {
+                        BotIconWell {
+                            TownIcon(R.drawable.ic_town_cpu, null, 19.dp, colors.inkSecondary)
+                        }
+                    },
+                    click = devices,
+                )
+                TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
             }
-            BotRow(stringResource(R.string.bot_pair), leading = { TownIcon(R.drawable.ic_town_plus, null, 22.dp, colors.info) }) {
+            BotRow(
+                title = stringResource(R.string.bot_pair),
+                leading = {
+                    BotIconWell {
+                        TownIcon(R.drawable.ic_town_plus, null, 19.dp, colors.ink)
+                    }
+                },
+                trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 15.dp, colors.inkSubtle) },
+            ) {
                 vm.openConnect(state.route)
             }
         }
     }
-    Row(Modifier.padding(horizontal = 15.dp, vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.weight(1f).heightIn(min = 48.dp).background(colors.muted, CircleShape)
-            .clip(CircleShape).clickable { vm.openSearch(RootTab.FEED) }.padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            TownIcon(R.drawable.ic_town_search, null, 19.dp, colors.inkMuted)
-            BotText(stringResource(R.string.bot_search), size = 15, color = colors.inkMuted)
+    TownHairline(color = colors.dividerInset)
+    val searchBorderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(colors.canvasFlush)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier
+                .weight(1f)
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clip(CircleShape)
+                .background(colors.composerSurface)
+                .border(searchBorderWidth, colors.composerBorder, CircleShape)
+                .clickable(role = Role.Button) { vm.openSearch(RootTab.FEED) }
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            TownIcon(R.drawable.ic_town_search, null, 18.dp, colors.inkMuted)
+            androidx.compose.material3.Text(
+                text = stringResource(R.string.bot_search),
+                style = TownTheme.typography.body,
+                color = colors.inkSubtle,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
         }
         BotButton(R.drawable.ic_town_plus, R.string.bot_new_session, primary = true, action = create)
     }
