@@ -567,12 +567,12 @@ describe("GlobalDictationSection under React.StrictMode", () => {
       fireEvent.click(screen.getByTestId("global-dictation-preview-switch"));
       expect(change).toBeDisabled();
       if (race === "disabled") {
+        expect(
+          screen.queryByTestId("global-dictation-shortcut-prompt"),
+        ).toBeNull();
         act(() => {
           expect(chord()).toBe(true);
         });
-        expect(
-          screen.getByTestId("global-dictation-shortcut-prompt"),
-        ).toBeVisible();
       } else {
         expect(await screen.findByRole("alert")).toHaveTextContent(
           "Could not save the shortcut. Try again.",
@@ -582,7 +582,7 @@ describe("GlobalDictationSection under React.StrictMode", () => {
       await act(async () =>
         finish({ ...getSnapshot(), livePreviewEnabled: false }),
       );
-      if (race === "same tick") fireEvent.click(change);
+      fireEvent.click(change);
       await act(async () => {
         chord();
       });
