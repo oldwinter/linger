@@ -12,6 +12,7 @@ import { StrictMode, type ReactNode, useState } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { voiceRiskyTarget } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import {
   TeamHubRuntimeProvider,
   type TeamHubRuntime,
@@ -360,8 +361,12 @@ describe("Sidebar custom group drag-to-reorder", () => {
     ]);
   });
 
-  it("coexists cleanly with room-into-group drag, expanded groups, click-to-toggle, self-drop, and fixed system sections", () => {
+  it("coexists cleanly with room-into-group drag, expanded groups, click-to-toggle, self-drop, cancelled drag, and fixed system sections", () => {
+    const pinnedRoom = makeRoom("r-pinned", "Command Center", {
+      pinned_at: "2026-12-20T09:00:00Z",
+    });
     const looseRoom = makeRoom("r-loose", "Watercooler");
+    const remainingLooseRoom = makeRoom("r-remaining-loose", "Lobby");
     const lifeRoom = makeRoom("r-life", "Weekend Plans");
     const teamRoom = makeRoom("r-team", "Design Sync");
 
@@ -372,7 +377,7 @@ describe("Sidebar custom group drag-to-reorder", () => {
         { id: "sec-team", name: "Team Groups", roomIds: [teamRoom.id] },
       ],
       manualOrder: [],
-      pinnedOrder: [],
+      pinnedOrder: [pinnedRoom.id],
       sortMode: "default",
     });
 
@@ -382,7 +387,13 @@ describe("Sidebar custom group drag-to-reorder", () => {
           accountId="acct-coexist"
           onCloseMobile={() => undefined}
           onCreateRoom={() => undefined}
-          rooms={[looseRoom, lifeRoom, teamRoom]}
+          rooms={[
+            pinnedRoom,
+            looseRoom,
+            remainingLooseRoom,
+            lifeRoom,
+            teamRoom,
+          ]}
           tenant={{
             created_at: "2026-12-20T09:00:00Z",
             id: "tenant-a",
@@ -434,15 +445,12 @@ describe("Sidebar custom group drag-to-reorder", () => {
       "sec-team",
     ]);
 
-    // 3. Dragging a custom group onto an expanded custom group's body reorders cleanly without altering room memberships.
-    const lifeHeader = container.querySelector<HTMLElement>(
-      '[data-section-header="custom:sec-life"]',
-    )!;
+    // 3. Dragging initiated from the drag handle itself bubbles to the draggable header and reorders over an expanded group body.
     const teamMemberRow = container.querySelector<HTMLElement>(
       `[data-room-row="${teamRoom.id}"]`,
     )!;
     const groupTransfer = makeCustomSectionTransfer("sec-life");
-    fireEvent.dragStart(lifeHeader, { dataTransfer: groupTransfer });
+    fireEvent.dragStart(lifeHandle, { dataTransfer: groupTransfer });
     fireEvent.dragOver(teamMemberRow, { dataTransfer: groupTransfer });
     expect(
       container.querySelector(
@@ -450,7 +458,7 @@ describe("Sidebar custom group drag-to-reorder", () => {
       ),
     ).toBeInTheDocument();
     fireEvent.drop(teamMemberRow, { dataTransfer: groupTransfer });
-    fireEvent.dragEnd(lifeHeader);
+    fireEvent.dragEnd(lifeHandle);
 
     expect(getRenderedCustomSectionIds(container)).toEqual([
       "sec-team",
@@ -462,10 +470,13 @@ describe("Sidebar custom group drag-to-reorder", () => {
       )?.roomIds,
     ).toEqual([lifeRoom.id]);
 
-    // 4. Self-drop and cancelled drag are no-ops and leave no lingering indicators.
+    // 4. Self-drop and cancelled drag (dragOver indicator followed by dragEnd without drop) are no-ops and leave no lingering indicators.
     const selfTransfer = makeCustomSectionTransfer("sec-team");
     const refreshedTeamHeader = container.querySelector<HTMLElement>(
       '[data-section-header="custom:sec-team"]',
+    )!;
+    const refreshedLifeHeader = container.querySelector<HTMLElement>(
+      '[data-section-header="custom:sec-life"]',
     )!;
     fireEvent.dragStart(refreshedTeamHeader, { dataTransfer: selfTransfer });
     fireEvent.dragOver(refreshedTeamHeader, { dataTransfer: selfTransfer });
@@ -481,20 +492,46 @@ describe("Sidebar custom group drag-to-reorder", () => {
       "sec-life",
     ]);
 
-    // 5. Dropping a custom group onto a fixed system section (Groups / Pinned) is rejected.
+    mockHeaderRect(refreshedLifeHeader, 160, 28);
+    const cancelTransfer = makeCustomSectionTransfer("sec-team");
+    fireEvent.dragStart(refreshedTeamHeader, { dataTransfer: cancelTransfer });
+    const cancelDragOver = createEvent.dragOver(refreshedLifeHeader);
+    Object.defineProperty(cancelDragOver, "clientY", { value: 184 });
+    Object.defineProperty(cancelDragOver, "dataTransfer", {
+      value: cancelTransfer,
+    });
+    fireEvent(refreshedLifeHeader, cancelDragOver);
+    expect(
+      container.querySelector(
+        '[data-sidebar-section="custom:sec-life"] > [data-drop-indicator="after"]',
+      ),
+    ).toBeInTheDocument();
+    // End drag without firing drop: indicator clears and order stays unchanged.
+    fireEvent.dragEnd(refreshedTeamHeader);
+    expect(container.querySelector("[data-drop-indicator]")).toBeNull();
+    expect(getRenderedCustomSectionIds(container)).toEqual([
+      "sec-team",
+      "sec-life",
+    ]);
+
+    // 5. Dropping a custom group onto fixed system sections (Groups & Pinned) is strictly rejected.
     const groupsHeader = container.querySelector<HTMLElement>(
       '[data-section-header="groups"]',
     );
-    if (groupsHeader) {
+    const pinnedHeader = container.querySelector<HTMLElement>(
+      '[data-section-header="pinned"]',
+    );
+    expect(groupsHeader).not.toBeNull();
+    expect(pinnedHeader).not.toBeNull();
+
+    for (const systemHeader of [groupsHeader!, pinnedHeader!]) {
       const beforeSystemDrop = readRoomSidebarOrganization("acct-coexist");
       const sysTransfer = makeCustomSectionTransfer("sec-team");
       fireEvent.dragStart(refreshedTeamHeader, { dataTransfer: sysTransfer });
-      fireEvent.dragOver(groupsHeader, { dataTransfer: sysTransfer });
-      expect(groupsHeader.className).not.toContain("ring-2");
-      expect(
-        container.querySelector("[data-custom-section-drop-indicator]"),
-      ).toBeNull();
-      fireEvent.drop(groupsHeader, { dataTransfer: sysTransfer });
+      fireEvent.dragOver(systemHeader, { dataTransfer: sysTransfer });
+      expect(systemHeader.className).not.toContain("ring-2");
+      expect(container.querySelector("[data-drop-indicator]")).toBeNull();
+      fireEvent.drop(systemHeader, { dataTransfer: sysTransfer });
       fireEvent.dragEnd(refreshedTeamHeader);
       expect(readRoomSidebarOrganization("acct-coexist")).toEqual(
         beforeSystemDrop,
@@ -583,28 +620,44 @@ describe("Sidebar custom group drag-to-reorder", () => {
       </Providers>,
     );
 
-    // Keyboard ArrowDown on top handle moves Life below Work.
+    // Keyboard ArrowDown on top handle moves Life below Work and retains focus on the handle.
     const lifeHandle = screen.getByRole("button", {
       name: "Reorder section Life",
     });
     lifeHandle.focus();
     fireEvent.keyDown(lifeHandle, { key: "ArrowDown" });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
     expect(getRenderedCustomSectionIds(container)).toEqual([
       "sec-2",
       "sec-1",
       "sec-3",
     ]);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Reorder section Life" }),
+    );
 
-    // Alt+ArrowUp moves Life back to top.
+    // Alt+ArrowUp moves Life back to top and keeps focus on the handle.
     fireEvent.keyDown(
       screen.getByRole("button", { name: "Reorder section Life" }),
       { altKey: true, key: "ArrowUp" },
     );
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
     expect(getRenderedCustomSectionIds(container)).toEqual([
       "sec-1",
       "sec-2",
       "sec-3",
     ]);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Reorder section Life" }),
+    );
 
     // Right-click context menu exposes Move up / Move down with proper disabled states and voiceRisk hygiene.
     const firstHeader = container.querySelector<HTMLElement>(
@@ -625,7 +678,16 @@ describe("Sidebar custom group drag-to-reorder", () => {
     expect(moveDownItem).not.toBeDisabled();
     expect(moveUpItem).not.toHaveAttribute("data-voice-risk", "never");
     expect(moveDownItem).not.toHaveAttribute("data-voice-risk", "never");
+    expect(voiceRiskyTarget(moveUpItem, moveUpItem.textContent ?? "")).toBe(
+      false,
+    );
+    expect(voiceRiskyTarget(moveDownItem, moveDownItem.textContent ?? "")).toBe(
+      false,
+    );
     expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
+    expect(voiceRiskyTarget(deleteItem, deleteItem.textContent ?? "")).toBe(
+      true,
+    );
 
     fireEvent.click(moveDownItem);
     expect(getRenderedCustomSectionIds(container)).toEqual([
@@ -634,12 +696,84 @@ describe("Sidebar custom group drag-to-reorder", () => {
       "sec-3",
     ]);
 
-    // Localized zh-CN drag handle label renders cleanly.
+    // Localized zh-CN drag handle label and Move up/down actions remain non-risky in voiceRiskyTarget.
     await act(() => setLanguage("zh-CN"));
+    const zhHandle = screen.getByRole("button", {
+      name: "\u8c03\u6574\u5206\u7ec4 Life \u6392\u5e8f",
+    });
+    expect(zhHandle).toBeInTheDocument();
     expect(
-      screen.getByRole("button", {
-        name: "\u8c03\u6574\u5206\u7ec4 Life \u6392\u5e8f",
-      }),
-    ).toBeInTheDocument();
+      voiceRiskyTarget(zhHandle, zhHandle.getAttribute("aria-label") ?? ""),
+    ).toBe(false);
+
+    fireEvent.contextMenu(
+      container.querySelector<HTMLElement>(
+        '[data-section-header="custom:sec-1"]',
+      )!,
+      { clientX: 80, clientY: 120 },
+    );
+    const zhMenu = screen.getByTestId("custom-section-context-menu");
+    const zhMoveUp = within(zhMenu).getByTestId(
+      "custom-section-action-move-up",
+    );
+    const zhMoveDown = within(zhMenu).getByTestId(
+      "custom-section-action-move-down",
+    );
+    const zhDelete = within(zhMenu).getByTestId("custom-section-action-delete");
+    expect(voiceRiskyTarget(zhMoveUp, zhMoveUp.textContent ?? "")).toBe(false);
+    expect(voiceRiskyTarget(zhMoveDown, zhMoveDown.textContent ?? "")).toBe(
+      false,
+    );
+    expect(zhDelete).toHaveAttribute("data-voice-risk", "never");
+    expect(voiceRiskyTarget(zhDelete, zhDelete.textContent ?? "")).toBe(true);
+  });
+
+  it("prevents voiceRiskyTarget false positives on drag handles for user-named groups like Archive and Delete in EN and zh-CN", async () => {
+    const r1 = makeRoom("r-arch", "Old Notes");
+    const r2 = makeRoom("r-del", "Temp Notes");
+
+    writeRoomSidebarOrganization("acct-voice-safe", {
+      collapsedSections: {
+        [customSectionKey("sec-archive")]: true,
+        [customSectionKey("sec-zh-delete")]: true,
+      },
+      customSections: [
+        { id: "sec-archive", name: "Archive", roomIds: [r1.id] },
+        { id: "sec-zh-delete", name: "\u5220\u9664", roomIds: [r2.id] },
+      ],
+      manualOrder: [],
+      pinnedOrder: [],
+      sortMode: "default",
+    });
+
+    const { container } = render(
+      <Providers>
+        <RoomSecondaryNavigation
+          accountId="acct-voice-safe"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[r1, r2]}
+          tenant={{
+            created_at: "2026-12-20T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </Providers>,
+    );
+
+    for (const lang of ["en", "zh-CN"] as const) {
+      await act(() => setLanguage(lang));
+      for (const sectionId of ["sec-archive", "sec-zh-delete"]) {
+        const handle = container.querySelector<HTMLElement>(
+          `[data-custom-section-drag-handle="${sectionId}"]`,
+        )!;
+        expect(handle).toBeInTheDocument();
+        expect(handle).toHaveAttribute("data-voice-readonly", "");
+        expect(
+          voiceRiskyTarget(handle, handle.getAttribute("aria-label") ?? ""),
+        ).toBe(false);
+      }
+    }
   });
 });

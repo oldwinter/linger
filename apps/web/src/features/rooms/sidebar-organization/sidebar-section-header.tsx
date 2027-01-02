@@ -182,16 +182,14 @@ export function SidebarSectionHeader({
       return;
     }
     requestAnimationFrame(() => {
-      if (handleEl.isConnected && document.activeElement !== handleEl) {
-        handleEl.focus();
-      }
+      if (handleEl.isConnected) handleEl.focus();
     });
   }
 
   return (
     <div
       className={cn(
-        "group/section relative flex min-h-6 items-center gap-1 rounded-md transition-colors motion-reduce:transition-none",
+        "group/section relative flex min-h-6 items-center gap-1 rounded-md transition-colors",
         isDraggable ? "pl-4 pr-1.5" : "px-1.5",
         dropActive ? "bg-app-hover/90 ring-2 ring-ring" : "hover:bg-muted/50",
       )}
@@ -206,13 +204,13 @@ export function SidebarSectionHeader({
     >
       {isDraggable ? (
         <button
-          aria-keyshortcuts="ArrowUp ArrowDown Alt+ArrowUp Alt+ArrowDown"
           aria-label={t(gm.reorderSectionHandle, { name: title })}
-          className="absolute top-1/2 left-0.5 z-10 flex size-4 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-app-subtle opacity-40 transition-opacity duration-150 motion-reduce:transition-none hover:text-app-ink group-hover/section:opacity-80 group-focus-within/section:opacity-80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
+          className="absolute top-1/2 left-0.5 z-10 flex size-4 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-app-subtle opacity-40 transition-opacity duration-150 motion-reduce:transition-none hover:text-app-ink group-hover/section:opacity-80 group-focus-within/section:opacity-80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-custom-section-drag-handle={
             section.customSectionId ?? section.id
           }
           data-drag-grip=""
+          data-voice-readonly=""
           onClick={(event) => {
             event.stopPropagation();
           }}
@@ -232,7 +230,7 @@ export function SidebarSectionHeader({
       >
         <Icon
           className={cn(
-            "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+            "size-3 shrink-0 transition-transform duration-150",
             collapsed ? "-rotate-90" : "",
           )}
           icon={ArrowDown01Icon}
