@@ -405,6 +405,56 @@ export function mergeNodeGeometries(
       );
     }
   }
+  // De-overlap approval cards that heavily collide with an existing non-approval
+  // card (e.g. legacy layouts placing an approval badge directly atop an agent),
+  // nudging them into the nearest clear spot to the right without touching clean layouts.
+  const rectOverlapArea = (
+    a: OpsCanvasNodeGeometry,
+    b: OpsCanvasNodeGeometry,
+  ) => {
+    const ow = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+    if (ow <= 0) return 0;
+    const oh = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+    return oh > 0 ? ow * oh : 0;
+  };
+  for (const node of nodes) {
+    if (node.kind !== "approval") continue;
+    const g = merged.get(node.id);
+    if (!g) continue;
+    const gArea = Math.max(1, g.width * g.height);
+    let blocker: OpsCanvasNodeGeometry | null = null;
+    for (const other of nodes) {
+      if (other.id === node.id) continue;
+      const og = merged.get(other.id);
+      if (!og) continue;
+      if (rectOverlapArea(g, og) / gArea > 0.3) {
+        blocker = og;
+        break;
+      }
+    }
+    if (!blocker) continue;
+    let candidate = clampNodeGeometry({
+      ...g,
+      x: blocker.x + blocker.width + 44,
+    });
+    for (let step = 0; step < 6; step++) {
+      let collides = false;
+      for (const other of nodes) {
+        if (other.id === node.id) continue;
+        const og = merged.get(other.id);
+        if (og && rectOverlapArea(candidate, og) > 0) {
+          collides = true;
+          candidate = clampNodeGeometry({
+            ...candidate,
+            y: og.y + og.height + 28,
+          });
+          break;
+        }
+      }
+      if (!collides) break;
+    }
+    merged.set(node.id, candidate);
+  }
   return merged;
 }
 

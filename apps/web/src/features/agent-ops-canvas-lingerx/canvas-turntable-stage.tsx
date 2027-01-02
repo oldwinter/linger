@@ -246,12 +246,9 @@ export default function CanvasTurntableStage({
       />
 
       {active ? (
-        <div
-          className="pointer-events-none absolute inset-x-0 bottom-2 flex items-center justify-center"
-          style={{ paddingLeft: 8, paddingRight: 8 }}
-        >
+        <div className="pointer-events-none absolute bottom-2 right-2 flex items-center justify-end">
           <button
-            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-app-surface/90 px-2.5 py-1 text-2xs font-medium text-app-muted shadow-xs transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-app-surface/90 px-2 py-0.5 text-[10px] font-medium text-app-muted shadow-xs backdrop-blur-sm transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="ops-canvas-turntable-reset-angle"
             data-voice-risk="confirm"
             onClick={() => {
@@ -260,7 +257,7 @@ export default function CanvasTurntableStage({
             }}
             type="button"
           >
-            <Icon icon={Rotate360Icon} size={12} />
+            <Icon icon={Rotate360Icon} size={11} />
             <span>
               {userRotated ? t(m.turntableResetAngle) : t(m.turntableDragHint)}
             </span>

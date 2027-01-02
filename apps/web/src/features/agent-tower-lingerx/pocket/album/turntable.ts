@@ -74,26 +74,72 @@ function createGpuRig(
       light.position.set(x, y, z);
       scene.add(light);
     }
-    const map = texture(128, 128, (c) => {
+    // Precision miniature display pedestal + dual-layer soft contact shadows
+    // (tight grounded shadow on plinth + wide ambient drop shadow beneath).
+    const pedestal = new T.Mesh(
+      new T.CylinderGeometry(0.64, 0.7, 0.072, 64),
+      new T.MeshStandardMaterial({
+        color: "#2c3342",
+        metalness: 0.24,
+        roughness: 0.56,
+      }),
+    );
+    pedestal.position.y = -0.038;
+    scene.add(pedestal);
+
+    const rim = new T.Mesh(
+      new T.TorusGeometry(0.642, 0.011, 10, 64),
+      new T.MeshStandardMaterial({
+        color: "#d8b478",
+        metalness: 0.64,
+        roughness: 0.32,
+      }),
+    );
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = -0.003;
+    scene.add(rim);
+
+    const contactMap = texture(128, 128, (c) => {
       const shadow = c.createRadialGradient(64, 64, 0, 64, 64, 64);
-      shadow.addColorStop(0, "#25162a99");
-      shadow.addColorStop(0.48, "#25162a40");
-      shadow.addColorStop(1, "#25162a00");
+      shadow.addColorStop(0, "#14101a99");
+      shadow.addColorStop(0.55, "#14101a44");
+      shadow.addColorStop(1, "#14101a00");
       c.fillStyle = shadow;
       c.fillRect(0, 0, 128, 128);
     });
-    const ground = new T.Mesh(
-      new T.PlaneGeometry(1.8, 1.5),
+    const topContact = new T.Mesh(
+      new T.PlaneGeometry(1.12, 1.04),
       new T.MeshBasicMaterial({
-        map,
+        map: contactMap,
         transparent: true,
         depthWrite: false,
         toneMapped: false,
       }),
     );
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.002;
-    scene.add(ground);
+    topContact.rotation.x = -Math.PI / 2;
+    topContact.position.y = 0.001;
+    scene.add(topContact);
+
+    const floorMap = texture(128, 128, (c) => {
+      const shadow = c.createRadialGradient(64, 64, 0, 64, 64, 64);
+      shadow.addColorStop(0, "#120d1a88");
+      shadow.addColorStop(0.52, "#120d1a33");
+      shadow.addColorStop(1, "#120d1a00");
+      c.fillStyle = shadow;
+      c.fillRect(0, 0, 128, 128);
+    });
+    const floorShadow = new T.Mesh(
+      new T.PlaneGeometry(2.1, 1.9),
+      new T.MeshBasicMaterial({
+        map: floorMap,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    floorShadow.rotation.x = -Math.PI / 2;
+    floorShadow.position.y = -0.075;
+    scene.add(floorShadow);
   } catch (error) {
     disposeTree(scene);
     lightMap?.dispose();
@@ -299,10 +345,12 @@ export function createTurntable(
         : (target as HTMLCanvasElement);
       if (isHostContainer) {
         canvas.className = "pointer-events-none block size-full";
+      }
+      rig = createGpuRig(canvas, isHostContainer);
+      if (isHostContainer) {
         target.append(canvas);
         hostEl = target;
       }
-      rig = createGpuRig(canvas, isHostContainer);
     }
 
     const activeRig = rig;
@@ -321,14 +369,14 @@ export function createTurntable(
         }
         activeRig.camera.aspect = w / h;
         activeRig.camera.updateProjectionMatrix();
-        const distance = 3.96 / Math.min(1, activeRig.camera.aspect);
+        const distance = 4.24 / Math.min(1, activeRig.camera.aspect);
         activeRig.camera.position.setFromSphericalCoords(
           distance,
-          Math.PI / 2 - 0.175,
+          Math.PI / 2 - 0.19,
           T.MathUtils.degToRad(angle),
         );
-        activeRig.camera.position.y += 0.8;
-        activeRig.camera.lookAt(0, 0.8, 0);
+        activeRig.camera.position.y += 0.72;
+        activeRig.camera.lookAt(0, 0.72, 0);
         activeRig.renderer.render(activeRig.scene, activeRig.camera);
       } catch {
         handleContextLost();

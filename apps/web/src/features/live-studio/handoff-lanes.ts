@@ -340,6 +340,11 @@ export function computeHandoffLaneGeometry(
   };
 }
 
+export {
+  routeHandoffLaneAroundCards,
+  type HandoffObstacleRect,
+} from "./handoff-lane-routing";
+
 /** Evaluates a point on a quadratic Bézier curve at `t in [0, 1]`. */
 export function evalQuadBezier(
   p0: HandoffPoint,
