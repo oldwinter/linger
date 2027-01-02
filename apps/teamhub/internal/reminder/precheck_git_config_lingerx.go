@@ -661,6 +661,8 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 	if inv.subcommand != "log" {
 		return false, nil, "", false
 	}
+	sawFollow := false
+	sawNoFollow := false
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
@@ -680,13 +682,21 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 			skipNext = true
 			continue
 		}
-		name, _, hasEq := strings.Cut(arg, "=")
+		name, _, _ := strings.Cut(arg, "=")
 		followFlag := "--follow"
-		if !hasEq && len(name) >= 5 && strings.HasPrefix(followFlag, name) {
-			hasFollow = true
+		noFollowFlag := "--no-follow"
+		if len(name) >= 5 && strings.HasPrefix(followFlag, name) {
+			sawFollow = true
+		} else if len(name) >= 7 && strings.HasPrefix(noFollowFlag, name) {
+			sawNoFollow = true
 		}
 	}
-	if !hasFollow {
+	// Reject mixing --follow and --no-follow fail-closed so option precedence
+	// can never desync rename-lineage auditing from protected exclude pathspecs.
+	if sawFollow && sawNoFollow {
+		return true, nil, "", false
+	}
+	if !sawFollow {
 		return false, nil, "", false
 	}
 	if inv.hasDoubleDash {
