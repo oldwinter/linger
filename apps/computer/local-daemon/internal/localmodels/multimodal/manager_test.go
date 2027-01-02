@@ -62,6 +62,7 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           stateDir,
 		HomeDirectory:            homeDir,
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 	})
@@ -353,6 +354,7 @@ func TestManagerRecordsNetworkActivityOnDownloadCompletion(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -450,6 +452,7 @@ func TestManagerMidFlightAirgapCancelsDownloadAndStopsWeightFetch(t *testing.T) 
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -547,6 +550,7 @@ func TestManagerRecordsFailedNetworkActivityOnTruncatedDownload(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -674,6 +678,7 @@ func TestManagerAirgapDuringPythonResolverBlocksWithoutSpawning(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -794,6 +799,7 @@ func TestManagerMidFlightAirgapRecordsReceivedBytesAndCleansPartFiles(t *testing
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           stateDir,
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -1033,6 +1039,7 @@ func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           stateDir,
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 	})

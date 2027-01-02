@@ -102,6 +102,7 @@ func TestCustomModelsProbeRemoteLocalImportAndAirgap(t *testing.T) {
 		StateDirectory:           stateDir,
 		BaseDirectory:            baseDir,
 		ToolsDirectory:           toolsDir,
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               repoSrv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -251,6 +252,7 @@ func TestCustomModelCancelAfterInstallPreservesWeightsAndRejectsInvalidMode(t *t
 		StateDirectory:           stateDir,
 		BaseDirectory:            baseDir,
 		ToolsDirectory:           toolsDir,
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               repoSrv.URL,
 		AllowUnsupportedPlatform: true,
 		OnAsyncActionSettled: func(_ ManagerActionRequest, err error) {
@@ -364,6 +366,7 @@ func TestProbeCustomModelMidFlightAirgapRecordsReceivedBytes(t *testing.T) {
 		StateDirectory:           stateDir,
 		BaseDirectory:            filepath.Join(stateDir, "models"),
 		ToolsDirectory:           filepath.Join(stateDir, "tools"),
+		PythonPath:               resolveArbiterTestPython3(t),
 		HFEndpoint:               srv.URL,
 		AllowUnsupportedPlatform: true,
 		ActivityLedger:           ledger,
@@ -496,9 +499,7 @@ func TestResidentMemoryZeroWhenWorkersEmptyAndArbiterActiveModality(t *testing.T
 
 func TestProbeCustomModelValidChunkedMetadataInvariance(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not installed")
-	}
+	pyBin := resolveArbiterTestPython3(t)
 
 	buildManifest := func(jsonFileCount int, padLen int) []byte {
 		type entry struct {
@@ -576,6 +577,7 @@ func TestProbeCustomModelValidChunkedMetadataInvariance(t *testing.T) {
 					StateDirectory:           stateDir,
 					BaseDirectory:            filepath.Join(stateDir, "models"),
 					ToolsDirectory:           filepath.Join(stateDir, "tools"),
+					PythonPath:               pyBin,
 					HFEndpoint:               srv.URL,
 					AllowUnsupportedPlatform: true,
 					ActivityLedger:           ledger,

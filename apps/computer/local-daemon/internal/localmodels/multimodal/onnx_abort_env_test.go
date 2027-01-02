@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -28,13 +27,7 @@ func TestONNXForwardedSetting(t *testing.T) {
 }
 
 func TestONNXAdapterForwardsEmbedMicroBatchEnvAndStripsSecrets(t *testing.T) {
-	pyBin, err := exec.LookPath("python3")
-	if err != nil {
-		pyBin, err = exec.LookPath("python")
-		if err != nil {
-			t.Skip("python interpreter not available on PATH")
-		}
-	}
+	pyBin := resolveArbiterTestPython3(t)
 
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
