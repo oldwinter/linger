@@ -321,18 +321,42 @@ export function normalizeVerdictCardForRoom(
   };
 }
 
+const VALID_VERDICT_LABELS: ReadonlySet<string> = new Set<JuryVerdictLabel>([
+  "consensus",
+  "split",
+  "caution",
+]);
+
+function isValidStrictJuror(raw: unknown): boolean {
+  if (!isRecord(raw)) return false;
+  return (
+    typeof raw.persona_id === "string" &&
+    sanitizeSingleLine(raw.persona_id, 80).length > 0 &&
+    typeof raw.name === "string" &&
+    sanitizeSingleLine(raw.name, 120).length > 0 &&
+    typeof raw.role_label === "string" &&
+    sanitizeSingleLine(raw.role_label, 120).length > 0 &&
+    typeof raw.model_id === "string" &&
+    sanitizeSingleLine(raw.model_id, 200).length > 0 &&
+    typeof raw.headline === "string" &&
+    sanitizeMultiline(raw.headline, MAX_JURY_HEADLINE_RUNES).length > 0
+  );
+}
+
 /**
  * Strict boundary parser for live `/v0/local-arena/debates*` `verdict_card`
- * payloads: requires a plain object with non-empty string `verdict_label`,
- * `topic`, and `summary` plus an array `jurors` before normalizing so
- * non-objects (`true`, `"error"`, `[]`, `null`) and `{}` fail closed instead
- * of fabricating a publishable fallback verdict card.
+ * payloads: requires a plain object matching the OpenAPI/TeamHub contract
+ * (`verdict_label` in `"consensus" | "split" | "caution"`, non-empty `topic`
+ * and `summary`, and `1..8` valid juror entries) before normalizing so
+ * non-objects (`true`, `"error"`, `[]`, `null`), `{}`, unknown labels, and
+ * empty/malformed `jurors` fail closed instead of fabricating a publishable
+ * fallback verdict card.
  */
 export function parseStrictVerdictCard(raw: unknown): JuryVerdictCard | null {
   if (!isRecord(raw)) return null;
   if (
     typeof raw.verdict_label !== "string" ||
-    sanitizeSingleLine(raw.verdict_label, 64).length === 0
+    !VALID_VERDICT_LABELS.has(raw.verdict_label)
   ) {
     return null;
   }
@@ -348,7 +372,12 @@ export function parseStrictVerdictCard(raw: unknown): JuryVerdictCard | null {
   ) {
     return null;
   }
-  if (!Array.isArray(raw.jurors)) {
+  if (
+    !Array.isArray(raw.jurors) ||
+    raw.jurors.length < 1 ||
+    raw.jurors.length > MAX_JURY_JURORS ||
+    !raw.jurors.every(isValidStrictJuror)
+  ) {
     return null;
   }
   return normalizeVerdictCardForRoom(raw as unknown as JuryVerdictCard);

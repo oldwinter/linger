@@ -307,8 +307,27 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
     ).toBeVisible();
   });
 
-  it("P1-2: rejects non-object and empty {} verdict_card across runDebate, non-SSE JSON, SSE result, and JuryComposerDialog without fabricating a publishable card", async () => {
-    // 1. Direct parser checks
+  it("P1-2: rejects non-object, empty {}, bogus verdict_label, and empty/over-cap/malformed jurors across runDebate, non-SSE JSON, SSE result, and JuryComposerDialog without fabricating a publishable card", async () => {
+    const makeValidJuror = (index = 1) => ({
+      headline: `Juror ${String(index)} assessment.`,
+      latency_ms: 120,
+      light: "green" as const,
+      model_id: "qwen3-8b",
+      name: `Juror ${String(index)}`,
+      persona_id: `persona_${String(index)}`,
+      provider: "local" as const,
+      role_label: "Reviewer",
+      stance: "support" as const,
+    });
+    const validJuror = makeValidJuror(1);
+    const eightJurors = Array.from({ length: 8 }, (_, idx) =>
+      makeValidJuror(idx + 1),
+    );
+    const nineJurors = Array.from({ length: 9 }, (_, idx) =>
+      makeValidJuror(idx + 1),
+    );
+
+    // 1. Direct parser checks: reject invalid payloads and accept contract-valid labels & 1..8 jurors
     for (const invalid of [
       true,
       false,
@@ -317,9 +336,53 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
       null,
       123,
       {},
-      { jurors: [], summary: "S", topic: "T", verdict_label: "" },
-      { jurors: [], summary: "S", topic: "", verdict_label: "consensus" },
-      { jurors: [], summary: "", topic: "T", verdict_label: "consensus" },
+      { jurors: [validJuror], summary: "S", topic: "T", verdict_label: "" },
+      {
+        jurors: [validJuror],
+        summary: "S",
+        topic: "T",
+        verdict_label: "bogus",
+      },
+      {
+        jurors: [validJuror],
+        summary: "S",
+        topic: "T",
+        verdict_label: " consensus ",
+      },
+      { jurors: [], summary: "S", topic: "T", verdict_label: "consensus" },
+      { jurors: [], summary: "S", topic: "T", verdict_label: "bogus" },
+      {
+        jurors: nineJurors,
+        summary: "S",
+        topic: "T",
+        verdict_label: "consensus",
+      },
+      { jurors: [null], summary: "S", topic: "T", verdict_label: "consensus" },
+      { jurors: [{}], summary: "S", topic: "T", verdict_label: "consensus" },
+      {
+        jurors: [validJuror, {}],
+        summary: "S",
+        topic: "T",
+        verdict_label: "consensus",
+      },
+      {
+        jurors: [validJuror, null],
+        summary: "S",
+        topic: "T",
+        verdict_label: "consensus",
+      },
+      {
+        jurors: [validJuror],
+        summary: "S",
+        topic: "",
+        verdict_label: "consensus",
+      },
+      {
+        jurors: [validJuror],
+        summary: "",
+        topic: "T",
+        verdict_label: "consensus",
+      },
       {
         jurors: null,
         summary: "S",
@@ -327,13 +390,35 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
         verdict_label: "consensus",
       },
       {
-        jurors: [],
+        jurors: [validJuror],
         summary: "S",
         topic: "T",
         verdict_label: { toString: null },
       },
     ]) {
       expect(parseStrictVerdictCard(invalid)).toBeNull();
+    }
+
+    for (const validLabel of ["consensus", "split", "caution"] as const) {
+      const single = parseStrictVerdictCard({
+        jurors: [validJuror],
+        summary: "Synthesized verdict.",
+        topic: "Rollout check",
+        verdict_label: validLabel,
+      });
+      expect(single).not.toBeNull();
+      expect(single?.verdict_label).toBe(validLabel);
+      expect(single?.jurors).toHaveLength(1);
+
+      const maxJurors = parseStrictVerdictCard({
+        jurors: eightJurors,
+        summary: "Synthesized verdict.",
+        topic: "Rollout check",
+        verdict_label: validLabel,
+      });
+      expect(maxJurors).not.toBeNull();
+      expect(maxJurors?.verdict_label).toBe(validLabel);
+      expect(maxJurors?.jurors).toHaveLength(8);
     }
 
     const debateReq = {
@@ -354,7 +439,28 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
     };
 
     // 2. Direct client checks for runDebate, streamDebate non-SSE JSON, and streamDebate SSE event: result
-    const invalidPayloads: unknown[] = [true, "error", [], null, {}];
+    const invalidPayloads: unknown[] = [
+      true,
+      "error",
+      [],
+      null,
+      {},
+      {
+        jurors: [validJuror],
+        summary: "S",
+        topic: "T",
+        verdict_label: "bogus",
+      },
+      { jurors: [], summary: "S", topic: "T", verdict_label: "consensus" },
+      {
+        jurors: nineJurors,
+        summary: "S",
+        topic: "T",
+        verdict_label: "consensus",
+      },
+      { jurors: [null], summary: "S", topic: "T", verdict_label: "consensus" },
+      { jurors: [{}], summary: "S", topic: "T", verdict_label: "consensus" },
+    ];
     for (const badCard of invalidPayloads) {
       const jsonFetch = vi.fn<typeof fetch>().mockImplementation(
         async () =>
@@ -401,7 +507,7 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
       });
     }
 
-    // 3. UI check: JuryComposerDialog with SSE verdict_card: {} shows alert, 0 verdict card, 0 Post button
+    // 3. UI check: JuryComposerDialog rejects non-SSE true, SSE {}, and SSE { verdict_label: "bogus", jurors: [] }
     let streamCount = 0;
     const dialogFetch = vi
       .fn<typeof fetch>()
@@ -429,11 +535,26 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
             { headers: { "Content-Type": "application/json" }, status: 200 },
           );
         }
+        if (streamCount === 2) {
+          return new Response(
+            `event: result\ndata: ${JSON.stringify({
+              debateId: "deb-bad-2",
+              topic: "Rollout check",
+              verdict_card: {},
+            })}\n\n`,
+            { headers: { "Content-Type": "text/event-stream" }, status: 200 },
+          );
+        }
         return new Response(
           `event: result\ndata: ${JSON.stringify({
-            debateId: "deb-bad-2",
+            debateId: "deb-bad-3",
             topic: "Rollout check",
-            verdict_card: {},
+            verdict_card: {
+              jurors: [],
+              summary: "S",
+              topic: "T",
+              verdict_label: "bogus",
+            },
           })}\n\n`,
           { headers: { "Content-Type": "text/event-stream" }, status: 200 },
         );
@@ -476,16 +597,33 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
     expect(
       screen.queryByRole("button", { name: /Post single card to room/i }),
     ).toBeNull();
+
+    // SSE event: result { verdict_label: "bogus", topic: "T", summary: "S", jurors: [] }
+    fireEvent.click(runBtn);
+    await waitFor(() => expect(streamCount).toBe(3));
+    const alertBogus = await screen.findByRole("alert");
+    assertSanitized(alertBogus.textContent ?? "");
+    expect(
+      document.querySelector('[data-jury-verdict-card="true"]'),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Post single card to room/i }),
+    ).toBeNull();
     cleanup();
 
-    // 4. Direct injected client returning verdict_card: {} is also blocked in JuryComposerDialog
+    // 4. Direct injected client returning { verdict_label: "bogus", topic: "T", summary: "S", jurors: [] } is also blocked in JuryComposerDialog
     const injectedBadClient: LocalJuryClient = {
       getGuardStatus: vi.fn().mockResolvedValue(GUARD_FIXTURE),
       postRoomVerdict: vi.fn(),
       runDebate: vi.fn().mockResolvedValue({
         debateId: "deb-injected",
         topic: "Rollout check",
-        verdict_card: {} as unknown as JuryVerdictCard,
+        verdict_card: {
+          jurors: [],
+          summary: "S",
+          topic: "T",
+          verdict_label: "bogus",
+        } as unknown as JuryVerdictCard,
       }),
     };
     render(
@@ -505,6 +643,9 @@ describe("strict glossary, jury verdict, and context-compaction write guards", (
     assertSanitized(injectedAlert.textContent ?? "");
     expect(
       document.querySelector('[data-jury-verdict-card="true"]'),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Post single card to room/i }),
     ).toBeNull();
     cleanup();
 

@@ -179,7 +179,19 @@ describe("Local Jury null-safety & double-post lock (#1280)", () => {
       summary: "Proceed with staged canary.",
       verdict_label: "consensus",
       tallies: { support: 2, caution: 0, oppose: 0, abstain: 0 },
-      jurors: null as unknown as JuryVerdictCard["jurors"],
+      jurors: [
+        {
+          persona_id: "pragmatic_architect",
+          name: "Pragmatic Architect",
+          role_label: "Architecture",
+          model_id: "qwen3-8b",
+          provider: "local",
+          stance: "support",
+          light: "green",
+          headline: "Proceed with staged canary.",
+          latency_ms: 140,
+        },
+      ],
       consensus: null as unknown as JuryVerdictCard["consensus"],
       divergences: null as unknown as JuryVerdictCard["divergences"],
       recommended_next_steps:
