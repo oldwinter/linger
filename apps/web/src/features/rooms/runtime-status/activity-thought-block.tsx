@@ -1,6 +1,7 @@
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { CollapsibleSpoiler } from "@/components/ui/collapsible-spoiler";
+import { CalmProgressRing } from "../chat/reading-flow-lingerx/collapsible-user-prompt";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -25,12 +26,19 @@ export function ActivityThoughtBlock({
   return (
     <li
       className={cn(
-        "flex min-h-8 items-start gap-2 py-1.5 text-xs leading-5 text-app-activity-muted",
+        "flex min-h-7 items-start gap-2 py-1 text-xs leading-5 text-app-activity-muted",
         className,
       )}
       data-phase={phase}
+      data-timeline-node="thought"
     >
-      <Icon className="mt-0.5 shrink-0" icon={SparklesIcon} size={14} />
+      <span
+        aria-hidden="true"
+        className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center text-app-muted"
+        data-timeline-node-icon="true"
+      >
+        {active ? <CalmProgressRing /> : <Icon icon={SparklesIcon} size={14} />}
+      </span>
       <CollapsibleSpoiler
         className="flex min-w-0 flex-1 flex-col items-start"
         contentClassName="order-first w-full overflow-hidden"

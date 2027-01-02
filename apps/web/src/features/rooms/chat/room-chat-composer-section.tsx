@@ -104,6 +104,11 @@ import {
   subscribePendingVerificationFollowUp,
 } from "../verification-rollup-lingerx/verification-rollup-followup-store";
 import {
+  DockedApprovalSlot,
+  hasPendingCardCandidate,
+  useDockedApprovalEaveAvailability,
+} from "../cards/approval-ux-lingerx/approval-keyboard-host";
+import {
   arbitrateRoomComposerEave,
   buildComposerActiveChipsNode,
   ComposerEaveHost,
@@ -781,6 +786,8 @@ export function RoomChatComposerSection({
     useState<ComposerPrivacyShieldStatus>(INITIAL_PRIVACY_SHIELD_STATUS);
   const modelRecoveryVisibility =
     useModelRecoveryEaveVisibility(localQueueScopeKey);
+  const dockedApprovalAvailability =
+    useDockedApprovalEaveAvailability(localQueueScopeKey);
   const eaveControls = useComposerEaveControls(localQueueScopeKey);
   const [airlockOverview, setAirlockOverview] = useState<
     PrivacyRouterOverview | undefined
@@ -1619,6 +1626,14 @@ export function RoomChatComposerSection({
   );
   const agentDirErrorDismissed =
     dismissedAgentDirErrorKey === agentDirectory.errorUpdatedAt;
+  const canHaveDockedApproval = Boolean(
+    state.timeline &&
+    !state.timeline.awayFromLatest &&
+    hasPendingCardCandidate(orderedMessages),
+  );
+  const dockedApprovalActive = Boolean(
+    canHaveDockedApproval && dockedApprovalAvailability.reported?.active,
+  );
 
   const eaveArbitration = arbitrateRoomComposerEave({
     activeGoalError: activeGoalState.errorNotice,
@@ -1633,6 +1648,10 @@ export function RoomChatComposerSection({
     cycleOffset: eaveControls.cycleOffset,
     deferredDraftBody,
     dismissedTokens: eaveControls.dismissedTokens,
+    dockedApprovalActive,
+    dockedApprovalDecisionKey: dockedApprovalActive
+      ? dockedApprovalAvailability.reported?.decisionKey
+      : null,
     expiredQuoteId: delivery.expiredQuoteId,
     hasActiveGoal: showActiveGoalBar,
     hasAirlockDecision,
@@ -1736,6 +1755,7 @@ export function RoomChatComposerSection({
           }}
           airlockOverview={airlockOverview}
           busy={busy}
+          canCycleEave={eaveArbitration.canCycle}
           client={client}
           computerNotice={computer.notice}
           currentActorId={currentActorId}
@@ -1828,6 +1848,22 @@ export function RoomChatComposerSection({
           queuedMessages={queuedMessages}
           recoveredEditBanner={recoveredEditBanner}
           renderCrewProactiveCard={mode?.renderCrewProactiveCard}
+          renderDockedApproval={
+            canHaveDockedApproval
+              ? (controls) => (
+                  <DockedApprovalSlot
+                    actions={actions}
+                    data={data}
+                    eaveControls={controls}
+                    onAvailabilityChange={
+                      dockedApprovalAvailability.onAvailabilityChange
+                    }
+                    state={state}
+                    visible={activeEave?.kind === "docked_approval"}
+                  />
+                )
+              : undefined
+          }
           roomId={roomId}
           roomSharingText={
             liveDraftBody.trim() ||

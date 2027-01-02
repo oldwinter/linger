@@ -78,6 +78,7 @@ describe("arbitrateComposerEave", () => {
     ]);
     expect(result).toEqual({
       activeEave: null,
+      canCycle: false,
       queuedEaves: [],
       queuedCount: 0,
     });
@@ -156,13 +157,14 @@ describe("arbitrateComposerEave", () => {
     expect(fifth.queuedCount).toBe(0);
   });
 
-  it("never allows deferring or cycling past non-deferrable blocking privacy guards", () => {
+  it("never allows deferring or cycling past non-deferrable blocking privacy guards and docked approvals", () => {
     const blockingKinds: ComposerEaveKind[] = [
       "high_risk_send_guard",
       "airlock_manual_continue",
       "airlock_decision",
       "outbox_review",
       "privacy_hold",
+      "docked_approval",
     ];
     for (const kind of blockingKinds) {
       expect(COMPOSER_EAVE_CATALOG[kind].deferrable).toBe(false);
@@ -176,6 +178,104 @@ describe("arbitrateComposerEave", () => {
       );
       expect(result.activeEave?.kind).toBe(kind);
     }
+  });
+
+  it("ranks docked_approval behind Tier-1 privacy/airlock safety gates and ahead of Tier 2-5 eaves", () => {
+    const behindSafety = arbitrateComposerEave([
+      { kind: "outbox_review", active: true, token: "client-1" },
+      { kind: "docked_approval", active: true, token: "dec-1:1" },
+      { kind: "queued_messages", active: true, token: "q-1" },
+    ]);
+    expect(behindSafety.activeEave?.kind).toBe("outbox_review");
+    expect(behindSafety.queuedCount).toBe(2);
+    expect(behindSafety.queuedEaves.map((item) => item.kind)).toEqual([
+      "docked_approval",
+      "queued_messages",
+    ]);
+
+    const behindLiveAirlock = arbitrateComposerEave([
+      { kind: "live_airlock_bar", active: true, token: "live-1" },
+      { kind: "docked_approval", active: true, token: "dec-1:1" },
+      { kind: "active_goal", active: true, token: "goal-1" },
+    ]);
+    expect(behindLiveAirlock.activeEave?.kind).toBe("live_airlock_bar");
+    expect(behindLiveAirlock.canCycle).toBe(false);
+    expect(behindLiveAirlock.queuedCount).toBe(2);
+
+    const approvalWins = arbitrateComposerEave([
+      { kind: "docked_approval", active: true, token: "dec-1:1" },
+      { kind: "queued_messages", active: true, token: "q-1" },
+      { kind: "active_goal", active: true, token: "goal-1" },
+      { kind: "model_recovery", active: true, token: "rec-1" },
+      { kind: "meeting_routine", active: true, token: "m-1" },
+    ]);
+    expect(approvalWins.activeEave?.kind).toBe("docked_approval");
+    expect(approvalWins.canCycle).toBe(false);
+    expect(approvalWins.activeEave?.tier).toBe("approval");
+    expect(approvalWins.activeEave?.deferrable).toBe(false);
+    expect(approvalWins.queuedCount).toBe(4);
+    expect(approvalWins.queuedEaves.map((item) => item.kind)).toEqual([
+      "queued_messages",
+      "active_goal",
+      "model_recovery",
+      "meeting_routine",
+    ]);
+  });
+
+  it("never rotates onto or past non-deferrable docked_approval when deferrable Tier-1 eaves precede it", () => {
+    const singlePrefix: ComposerEaveCandidate[] = [
+      { kind: "live_airlock_bar", active: true, token: "live-1" },
+      { kind: "docked_approval", active: true, token: "dec-1:1" },
+      { kind: "queued_messages", active: true, token: "q-1" },
+    ];
+    for (const cycleOffset of [0, 1, 2]) {
+      const result = arbitrateComposerEave(singlePrefix, { cycleOffset });
+      expect(result.activeEave?.kind).toBe("live_airlock_bar");
+      expect(result.canCycle).toBe(false);
+      expect(result.queuedEaves.map((item) => item.kind)).toEqual([
+        "docked_approval",
+        "queued_messages",
+      ]);
+    }
+
+    const multiPrefix: ComposerEaveCandidate[] = [
+      { kind: "live_airlock_bar", active: true, token: "live-1" },
+      { kind: "high_risk_send_notice", active: true, token: "warn-1" },
+      { kind: "docked_approval", active: true, token: "dec-1:1" },
+      { kind: "queued_messages", active: true, token: "q-1" },
+    ];
+    const expectedOrder = [
+      ["live_airlock_bar", "high_risk_send_notice"],
+      ["high_risk_send_notice", "live_airlock_bar"],
+      ["live_airlock_bar", "high_risk_send_notice"],
+      ["high_risk_send_notice", "live_airlock_bar"],
+    ] as const;
+    expectedOrder.forEach(([expectedActive, expectedSecond], cycleOffset) => {
+      const result = arbitrateComposerEave(multiPrefix, { cycleOffset });
+      expect(result.canCycle).toBe(true);
+      expect(result.activeEave?.kind).toBe(expectedActive);
+      expect(result.queuedEaves.map((item) => item.kind)).toEqual([
+        expectedSecond,
+        "docked_approval",
+        "queued_messages",
+      ]);
+    });
+
+    // Dismissing live_airlock_bar reveals docked_approval cleanly.
+    const liveToken = composerEaveToken({
+      kind: "live_airlock_bar",
+      token: "live-1",
+    });
+    const afterDismiss = arbitrateComposerEave(
+      [
+        { kind: "live_airlock_bar", active: true, token: "live-1" },
+        { kind: "docked_approval", active: true, token: "dec-1:1" },
+      ],
+      { cycleOffset: 2, dismissedTokens: new Set([liveToken]) },
+    );
+    expect(afterDismiss.activeEave?.kind).toBe("docked_approval");
+    expect(afterDismiss.canCycle).toBe(false);
+    expect(afterDismiss.queuedCount).toBe(0);
   });
 
   it("surfaces airlock_manual_continue immediately ahead of stale airlock_decision and promotes outbox_review independently of privacy_hold", () => {

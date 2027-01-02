@@ -7,6 +7,8 @@
  *   Tier 1 (High-risk Privacy / Airlock):
  *     high_risk_send_guard > airlock_manual_continue > airlock_decision
  *     > outbox_review > privacy_hold > live_airlock_bar > high_risk_send_notice
+ *   Tier 1b (Docked Approval Card):
+ *     docked_approval (non-deferrable offscreen pending approval)
  *   Tier 2 (Queued Messages):
  *     queued_messages
  *   Tier 3 (Active Goal):
@@ -21,6 +23,7 @@
 
 export type ComposerEaveTier =
   | "privacy_airlock"
+  | "approval"
   | "queued_messages"
   | "active_goal"
   | "recovery"
@@ -34,6 +37,7 @@ export type ComposerEaveKind =
   | "privacy_hold"
   | "live_airlock_bar"
   | "high_risk_send_notice"
+  | "docked_approval"
   | "queued_messages"
   | "active_goal"
   | "recovered_edit_draft"
@@ -102,6 +106,14 @@ export const COMPOSER_EAVE_CATALOG: Readonly<
     priority: 140,
     tier: "privacy_airlock",
     deferrable: true,
+  },
+
+  // Tier 1b: Non-deferrable offscreen pending approval card
+  docked_approval: {
+    kind: "docked_approval",
+    priority: 150,
+    tier: "approval",
+    deferrable: false,
   },
 
   // Tier 2: Queued Messages
@@ -221,6 +233,8 @@ export interface ComposerEaveWinner {
 export interface ComposerEaveArbitrationResult {
   /** Strictly at most 1 notice wins the visible eave slot. */
   readonly activeEave: ComposerEaveWinner | null;
+  /** Whether cycling (`+N more ->`) is safe without stepping onto or past a non-deferrable item. */
+  readonly canCycle: boolean;
   /** Remaining active non-dismissed notices queued behind the winner, in priority order. */
   readonly queuedEaves: readonly ComposerEaveWinner[];
   /** Count of additional notices waiting behind `activeEave`. */
@@ -262,7 +276,12 @@ export function arbitrateComposerEave(
   }
 
   if (deduped.size === 0) {
-    return { activeEave: null, queuedEaves: [], queuedCount: 0 };
+    return {
+      activeEave: null,
+      canCycle: false,
+      queuedEaves: [],
+      queuedCount: 0,
+    };
   }
 
   const ordered = [...deduped.values()].sort(
@@ -270,17 +289,22 @@ export function arbitrateComposerEave(
       COMPOSER_EAVE_CATALOG[left.kind].priority -
       COMPOSER_EAVE_CATALOG[right.kind].priority,
   );
+  const firstBlockingIndex = ordered.findIndex((item) => !item.deferrable);
+  const cyclableCount =
+    firstBlockingIndex === -1 ? ordered.length : firstBlockingIndex;
+  const canCycle = cyclableCount > 1;
   const rawOffset = options?.cycleOffset ?? 0;
-  const top = ordered[0];
-  if (top && top.deferrable && ordered.length > 1 && rawOffset > 0) {
-    const startIndex = rawOffset % ordered.length;
+  if (canCycle && rawOffset > 0) {
+    const startIndex = rawOffset % cyclableCount;
     const rotated = [
-      ...ordered.slice(startIndex),
+      ...ordered.slice(startIndex, cyclableCount),
       ...ordered.slice(0, startIndex),
+      ...ordered.slice(cyclableCount),
     ];
     const [activeEave, ...queuedEaves] = rotated;
     return {
       activeEave: activeEave ?? null,
+      canCycle,
       queuedEaves,
       queuedCount: queuedEaves.length,
     };
@@ -289,6 +313,7 @@ export function arbitrateComposerEave(
 
   return {
     activeEave: activeEave ?? null,
+    canCycle,
     queuedEaves,
     queuedCount: queuedEaves.length,
   };

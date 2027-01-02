@@ -61,6 +61,7 @@ import {
 } from "./composer-eave-arbiter";
 import {
   ComposerEaveQueueControls,
+  composerEaveRegionProps,
   ComposerEaveStrip,
 } from "./composer-eave-strip";
 
@@ -143,6 +144,8 @@ export function arbitrateRoomComposerEave(input: {
   readonly cycleOffset: number;
   readonly deferredDraftBody: string;
   readonly dismissedTokens: ReadonlySet<string>;
+  readonly dockedApprovalActive?: boolean;
+  readonly dockedApprovalDecisionKey?: string | null;
   readonly expiredQuoteId?: string;
   readonly hasActiveGoal: boolean;
   readonly hasAirlockDecision: boolean;
@@ -200,6 +203,11 @@ export function arbitrateRoomComposerEave(input: {
         kind: "high_risk_send_notice",
         active: input.highRiskSendNoticeActive,
         token: input.highRiskSendMessage ?? "",
+      },
+      {
+        kind: "docked_approval",
+        active: Boolean(input.dockedApprovalActive),
+        token: input.dockedApprovalDecisionKey ?? "",
       },
       {
         kind: "queued_messages",
@@ -572,6 +580,7 @@ export interface ComposerEaveHostProps {
   };
   readonly airlockOverview: PrivacyRouterOverview | undefined;
   readonly busy: boolean;
+  readonly canCycleEave?: boolean;
   readonly client: TeamHubClient;
   readonly computerNotice: ReactNode;
   readonly currentActorId?: string;
@@ -644,6 +653,7 @@ export interface ComposerEaveHostProps {
   };
   readonly recoveredEditBanner: ReactNode;
   readonly renderCrewProactiveCard?: (busy: boolean) => ReactNode;
+  readonly renderDockedApproval?: (controls: ReactNode) => ReactNode;
   readonly roomId: string;
   readonly roomSharingText: string;
   readonly runtimeSlash: {
@@ -670,13 +680,14 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
   const t = useT();
   const { activeEave, queuedCount } = props;
   const isModelRecoveryActive = activeEave?.kind === "model_recovery";
+  const isDockedApprovalActive = activeEave?.kind === "docked_approval";
   const showDualPrivacyQueueReview =
     activeEave?.kind === "privacy_hold" && props.modelRecoveryHasPrivacyReview;
   const recoverySlotVisible =
     isModelRecoveryActive || showDualPrivacyQueueReview;
 
   let stripContent: ReactNode = null;
-  if (activeEave && !isModelRecoveryActive) {
+  if (activeEave && !isModelRecoveryActive && !isDockedApprovalActive) {
     switch (activeEave.kind) {
       case "high_risk_send_guard":
         stripContent = props.pendingHighRiskSend ? (
@@ -858,34 +869,21 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
     }
   }
 
+  const regionLabel = t(composerArbiterMessages.eaveRegionLabel);
+
   return (
     <>
       {props.shouldMountRecovery ? (
         <div
-          aria-hidden={recoverySlotVisible ? undefined : true}
-          aria-label={
-            isModelRecoveryActive
-              ? t(composerArbiterMessages.eaveRegionLabel)
-              : undefined
-          }
+          {...(isModelRecoveryActive && activeEave
+            ? composerEaveRegionProps(activeEave, queuedCount, regionLabel)
+            : { "aria-hidden": recoverySlotVisible ? undefined : true })}
           className={
             recoverySlotVisible
               ? isModelRecoveryActive
                 ? "room-readable relative mb-1.5 transition-opacity duration-150 motion-reduce:transition-none"
                 : "mb-1.5"
               : "hidden"
-          }
-          data-composer-eave-kind={
-            isModelRecoveryActive ? "model_recovery" : undefined
-          }
-          data-composer-eave-queued-count={
-            isModelRecoveryActive ? queuedCount : undefined
-          }
-          data-composer-eave-tier={
-            isModelRecoveryActive ? "recovery" : undefined
-          }
-          data-testid={
-            isModelRecoveryActive ? "composer-eave-strip" : undefined
           }
         >
           <div
@@ -906,6 +904,7 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
               {isModelRecoveryActive && activeEave ? (
                 <ComposerEaveQueueControls
                   activeEave={activeEave}
+                  canCycle={props.canCycleEave}
                   onCycleNext={props.onCycleNextEave}
                   onDeferCurrent={props.onDeferCurrentEave}
                   queuedCount={queuedCount}
@@ -916,10 +915,31 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
         </div>
       ) : null}
 
-      {activeEave && !isModelRecoveryActive && stripContent ? (
+      {props.renderDockedApproval ? (
+        <div
+          {...(isDockedApprovalActive && activeEave
+            ? composerEaveRegionProps(activeEave, queuedCount, regionLabel)
+            : { "aria-hidden": true, className: "hidden" })}
+        >
+          {props.renderDockedApproval(
+            isDockedApprovalActive && activeEave ? (
+              <ComposerEaveQueueControls
+                activeEave={activeEave}
+                queuedCount={queuedCount}
+              />
+            ) : null,
+          )}
+        </div>
+      ) : null}
+
+      {activeEave &&
+      !isModelRecoveryActive &&
+      !isDockedApprovalActive &&
+      stripContent ? (
         <Suspense fallback={null}>
           <ComposerEaveStrip
             activeEave={activeEave}
+            canCycle={props.canCycleEave}
             onCycleNext={props.onCycleNextEave}
             onDeferCurrent={props.onDeferCurrentEave}
             queuedCount={queuedCount}
