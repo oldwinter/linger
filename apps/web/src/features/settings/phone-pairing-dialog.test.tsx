@@ -253,6 +253,44 @@ describe("PhonePairingDialog resilience (#2525)", () => {
     expect(alert.textContent).not.toMatch(/TypeError|relay_url/i);
     fireEvent.click(screen.getByRole("button", { name: "New code" }));
     expect(await screen.findByTestId("copy-pairing-uri-button")).toBeVisible();
+    expect(screen.queryByText(/Pairs with/i)).toBeNull();
     expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("omits dangling 'Pairs with' text when computer_name is malformed or blank and renders it when valid (#3688 P1-6)", async () => {
+    renderDialog((runtime) => {
+      runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+      runtime.server.on("POST", "/v0/me/phone-pairings", () =>
+        makePairingCode({
+          computer_name: { toString: null } as unknown as string,
+        }),
+      );
+    });
+
+    expect(await screen.findByTestId("copy-pairing-uri-button")).toBeVisible();
+    expect(screen.queryByText(/Pairs with/i)).toBeNull();
+
+    cleanup();
+
+    renderDialog((runtime) => {
+      runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+      runtime.server.on("POST", "/v0/me/phone-pairings", () =>
+        makePairingCode({ computer_name: "   " }),
+      );
+    });
+
+    expect(await screen.findByTestId("copy-pairing-uri-button")).toBeVisible();
+    expect(screen.queryByText(/Pairs with/i)).toBeNull();
+
+    cleanup();
+
+    renderDialog((runtime) => {
+      runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+      runtime.server.on("POST", "/v0/me/phone-pairings", () =>
+        makePairingCode({ computer_name: "Studio Mac" }),
+      );
+    });
+
+    expect(await screen.findByText("Pairs with Studio Mac")).toBeVisible();
   });
 });

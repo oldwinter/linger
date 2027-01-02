@@ -110,6 +110,7 @@ export function PhonePairingDialog({
   const [copyError, setCopyError] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const pairingUri = code.data?.pairing_uri ?? "";
+  const computerName = safeString(code.data?.computer_name).trim();
 
   useEffect(() => {
     setCopiedUri(false);
@@ -256,9 +257,11 @@ export function PhonePairingDialog({
                 ) : null}
               </>
             )}
-            <p className="text-center text-foreground">
-              {t(m.computer, { name: safeString(code.data.computer_name) })}
-            </p>
+            {computerName.length > 0 ? (
+              <p className="text-center text-foreground">
+                {t(m.computer, { name: computerName })}
+              </p>
+            ) : null}
             <p className="text-center text-muted-foreground">{t(m.scanHint)}</p>
             {code.data.relay_url ? null : (
               <div className="w-full">

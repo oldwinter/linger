@@ -1134,6 +1134,16 @@ function ActionBarBlockBody({
   const [prompt, setPrompt] = useState("");
 
   const actions = filterObjects<LivePanelAction>(block.actions);
+  const pendingApprovalAction = pendingApproval
+    ? actions.find((a) => a.id === pendingApproval.actionId)
+    : undefined;
+  const approvalTargetSummary = pendingApproval
+    ? safeText(pendingApproval.preview?.target_summary).trim() ||
+      safeText(pendingApprovalAction?.label).trim()
+    : "";
+  const approvalPayloadPreview = pendingApproval
+    ? safeText(pendingApproval.preview?.payload_preview).trim()
+    : "";
 
   function handleSaveAction() {
     const trimmedLabel = label.trim();
@@ -1258,30 +1268,36 @@ function ActionBarBlockBody({
             <span>{t(m.approvalGuardrailTitle)}</span>
           </div>
           <p className="text-[11px] opacity-90">{t(m.approvalGuardrailHint)}</p>
-          <div className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground">
-            <div>
-              <span className="font-medium">{t(m.approvalTargetLabel)}: </span>
-              <span>{safeText(pendingApproval.preview.target_summary)}</span>
+          {approvalTargetSummary || approvalPayloadPreview ? (
+            <div
+              className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground"
+              data-testid={`live-panel-approval-preview-${pendingApproval.actionId}`}
+            >
+              {approvalTargetSummary ? (
+                <div>
+                  <span className="font-medium">
+                    {t(m.approvalTargetLabel)}:{" "}
+                  </span>
+                  <span>{approvalTargetSummary}</span>
+                </div>
+              ) : null}
+              {approvalPayloadPreview ? (
+                <div className="[overflow-wrap:anywhere]">
+                  <span className="font-medium">
+                    {t(m.approvalPreviewLabel)}:{" "}
+                  </span>
+                  <span>{approvalPayloadPreview}</span>
+                </div>
+              ) : null}
             </div>
-            {safeText(pendingApproval.preview.payload_preview) ? (
-              <div className="[overflow-wrap:anywhere]">
-                <span className="font-medium">
-                  {t(m.approvalPreviewLabel)}:{" "}
-                </span>
-                <span>{safeText(pendingApproval.preview.payload_preview)}</span>
-              </div>
-            ) : null}
-          </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               data-voice-risk="confirm"
               disabled={actionBusyId === pendingApproval.actionId}
               onClick={() => {
-                const targetAction = actions.find(
-                  (a) => a.id === pendingApproval.actionId,
-                );
-                if (targetAction && onRunAction) {
-                  void onRunAction(block.id, targetAction, true);
+                if (pendingApprovalAction && onRunAction) {
+                  void onRunAction(block.id, pendingApprovalAction, true);
                 }
               }}
               size="compact"

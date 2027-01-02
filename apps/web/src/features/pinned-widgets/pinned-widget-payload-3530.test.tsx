@@ -1,6 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -882,9 +888,82 @@ describe("pinned widget malformed payloads (#3530)", () => {
     expect(document.body.textContent).not.toContain("[object Object]");
 
     fireEvent.click(runButtons[1]!);
+    const guardrail = await screen.findByTestId(
+      "live-panel-approval-guardrail-act-approve",
+    );
+    expect(guardrail).toBeTruthy();
+    expect(guardrail).toHaveTextContent("Target: Run approval action");
+    expect(guardrail).not.toHaveTextContent("Preview:");
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("hides empty approval preview container when target_summary, action label, and payload_preview are all empty or malformed (#3688 P1-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const widget = makeLiveWidget({
+      id: "lp-actions-empty-preview",
+      panel_spec: {
+        blocks: [
+          {
+            actions: [
+              {
+                action_kind: "send_prompt",
+                id: "act-empty-preview",
+                label: "",
+                safety_level: "requires_approval",
+              },
+            ],
+            id: "blk-actions-empty",
+            kind: "action_bar",
+            title: "Quick Actions",
+          },
+        ],
+        template_kind: "quick_actions",
+        version: 1,
+      },
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute",
+      () => ({
+        action_id: "act-empty-preview",
+        preview: {
+          action_kind: "send_prompt",
+          payload_preview: { bad: 2 },
+          safety_level: "requires_approval",
+          target_summary: { bad: 1 },
+        },
+        status: "approval_required",
+        widget,
+      }),
+    );
+
+    render(
+      providers(
+        runtime,
+        <LivePanelCard
+          rooms={[]}
+          routines={[]}
+          skills={[]}
+          tenantId="tenant-1"
+          widget={widget}
+        />,
+      ),
+    );
+
+    const actionCard = screen.getByTestId(
+      "live-panel-action-act-empty-preview",
+    );
+    fireEvent.click(within(actionCard).getByRole("button", { name: /Run/i }));
+    const guardrail = await screen.findByTestId(
+      "live-panel-approval-guardrail-act-empty-preview",
+    );
+    expect(guardrail).toBeTruthy();
     expect(
-      await screen.findByTestId("live-panel-approval-guardrail-act-approve"),
-    ).toBeTruthy();
+      screen.queryByTestId("live-panel-approval-preview-act-empty-preview"),
+    ).toBeNull();
+    expect(guardrail).not.toHaveTextContent(/Target:/i);
+    expect(guardrail).not.toHaveTextContent(/Preview:/i);
     expect(document.body.textContent).not.toContain("[object Object]");
   });
 
