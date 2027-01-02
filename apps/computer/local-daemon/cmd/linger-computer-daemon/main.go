@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -575,17 +573,26 @@ func run(args []string) (resultErr error) {
 		if err != nil {
 			return err
 		}
-		rawDiscovered = applyStartupAntigravityLKGCache(rawDiscovered, providerEnvironment, antigravityLKGCache)
 	}
-	discovered := shapeDiscovered(rawDiscovered, localPlugins.StartupSnapshot(context.Background()))
-	if !standaloneGateway {
-		discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
-	}
-	logRuntimeDiagnostics(discovered.Diagnostics)
-	diagnostics, err := provider.DiagnosticsJSON(provider.GatewayDiagnostics(discovered.Diagnostics))
+	startupSnapshot, err := finalizeStartupDiscovery(
+		context.Background(),
+		rawDiscovered,
+		shapeDiscovered,
+		localPlugins.StartupSnapshot(context.Background()),
+		providerEnvironment,
+		localModelsStateDir,
+		localPlugins,
+		antigravityLKGCache,
+		standaloneGateway,
+		nil,
+	)
 	if err != nil {
 		return err
 	}
+	rawDiscovered = startupSnapshot.rawDiscovered
+	discovered := startupSnapshot.discovered
+	logRuntimeDiagnostics(discovered.Diagnostics)
+	diagnostics := startupSnapshot.diagnosticsJSON
 	registrationStore := registration.NewMemoryStore()
 	// Revisions order this Computer's Runtime observations at the Gateway;
 	// starting from the clock keeps them increasing across Daemon restarts.
@@ -632,7 +639,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	initialRoots := managedPiRoots.Refresh(providerEnvironment)
-	providers, runtimes := providerInstallations(discovered, providerEnvironment, localModelsStateDir, localPlugins)
+	providers, runtimes := startupSnapshot.providers, startupSnapshot.runtimes
 	syncManagedPiCompactionThresholds(providerEnvironment, providers["pi"].ContextWindows, initialRoots, withPiSettingsSync)
 	providerCatalog := lingercontext.NewProviderCatalog(providers)
 	workspaceGrants := make(map[string]lingercontext.WorkspaceGrant)
@@ -838,11 +845,12 @@ func run(args []string) (resultErr error) {
 	rejectedModels.SetCheckedFingerprint("antigravity", func() (string, bool) {
 		return localworkspace.AntigravityAccountIdentityFingerprintChecked(currentProviderEnvironment())
 	})
-	inventory, err := newRuntimeInventory(
+	inventory, err := newStartupRuntimeInventory(
 		computer,
 		rejectedModels,
-		runtimes,
-		discovered,
+		antigravityLKGCache,
+		providerCatalog,
+		startupSnapshot,
 		runtimeObservationRevision,
 	)
 	if err != nil {
@@ -853,6 +861,9 @@ func run(args []string) (resultErr error) {
 		case runtimeRefreshTarget <- runtimeType:
 		default:
 		}
+	}
+	if startupSnapshot.needsAntigravityRecheck {
+		inventory.onRejected("antigravity")
 	}
 	var warmupMCPServers func(context.Context) (json.RawMessage, func(), error)
 	if toolManager != nil && resolver.ToolGuide != "" {
@@ -971,9 +982,12 @@ func run(args []string) (resultErr error) {
 		activeDaemon.Load().InvalidateRoomPrefixWarmups()
 		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
+		sourceOwnerGen := inventory.CurrentAntigravityOwnerGen()
 		probeStarted := time.Now()
 		if next, discoverErr := discover(applyCtx, currentDiscoveryOptions()); discoverErr == nil {
-			inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
+			next.AntigravitySourceOwnerGen = sourceOwnerGen
+			next.HasAntigravitySourceOwnerGen = true
+			inventory.reconcileDiscoveryWithOwnerGen(probeStarted, next.Diagnostics, sourceOwnerGen, true)
 			if pubErr := applyDiscovered(applyCtx, next); pubErr != nil {
 				slog.Warn("model_source.runtime_publish_failed", "error", pubErr)
 			}
@@ -1032,9 +1046,12 @@ func run(args []string) (resultErr error) {
 		return nil
 	}
 	refreshDiagnostics := func(refreshCtx context.Context) {
+		sourceOwnerGen := inventory.CurrentAntigravityOwnerGen()
 		probeStarted := time.Now()
 		if next, discoverErr := discover(refreshCtx, currentDiscoveryOptions()); discoverErr == nil {
-			inventory.reconcileDiscovery(probeStarted, next.Diagnostics)
+			next.AntigravitySourceOwnerGen = sourceOwnerGen
+			next.HasAntigravitySourceOwnerGen = true
+			inventory.reconcileDiscoveryWithOwnerGen(probeStarted, next.Diagnostics, sourceOwnerGen, true)
 			if pubErr := applyDiscovered(refreshCtx, next); pubErr != nil {
 				slog.Warn("runtime_setup.runtime_publish_failed", "error", pubErr)
 			}
@@ -1334,6 +1351,7 @@ func run(args []string) (resultErr error) {
 			slog.Warn("runtime_health.publish_failed", "error", publishErr)
 		}
 	}
+	inventory.setController(controller)
 	go controller.monitorHealth(ctx, selectionChanged)
 	controller.queueHealth()
 	unifiedGateway, unifiedGatewayHandler := newDaemonUnifiedGateway(
@@ -1467,6 +1485,7 @@ func run(args []string) (resultErr error) {
 				QuotaCooldown:  localDaemon.QuotaCooldown(),
 				HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
 				CatalogLKGCache:               antigravityLKGCache,
+				AntigravityOwner:              inventory,
 				Refresh:                       runtimeRefresh,
 				Reshape:                       pluginChanges,
 				RefreshRuntime:                runtimeRefreshTarget,
@@ -2456,13 +2475,15 @@ func applyRuntimeDiscovery(
 		next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
 	}
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir, acpManagers...)
-	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
-	providerCatalog.Replace(nextProviders)
-	inventory.confirmAntigravityAfterCatalog(next.Diagnostics)
-	if controller != nil {
-		controller.UpdateDiagnostics(next.Diagnostics)
-	}
-	previousDiagnostics, published, pubErr := inventory.publishIfChangedWithPrevious(publishCtx, nextRuntimes, next)
+	previousDiagnostics, published, pubErr := inventory.commitAndPublish(
+		publishCtx,
+		nextProviders,
+		nextRuntimes,
+		next,
+		providerCatalog,
+		controller,
+		true,
+	)
 	if published && pubErr == nil {
 		logChangedRuntimeDiagnostics(previousDiagnostics, next.Diagnostics)
 	}
@@ -2534,13 +2555,21 @@ func enrichMissingRuntimeHealth(ctx context.Context, diagnostics []provider.Runt
 }
 
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
-// the models their current login refused.
+// the models their current login refused, and owns the single authoritative
+// Antigravity ownerGen state machine under the strict lock order
+// publishMu -> mu -> {lkgCache.mu, rejected.mu, providerCatalog.mu, controller.mu}.
 type runtimeInventory struct {
-	mu                          sync.Mutex
+	publishMu sync.Mutex
+	mu        sync.Mutex
+
 	daemon                      *daemon.Daemon
 	ctx                         context.Context
 	computer                    computerconfig.Config
 	rejected                    *provider.RejectedModels
+	lkgCache                    *provider.AntigravityLKGCache
+	providerCatalog             *lingercontext.ProviderCatalog
+	controller                  *controlController
+	providers                   map[string]lingercontext.ProviderInstallation
 	onRejected                  func(runtimeType string)
 	runtimes                    []string
 	diagnostics                 []provider.RuntimeDiagnostic
@@ -2553,20 +2582,36 @@ type runtimeInventory struct {
 	publishedAntigravityKeyHash string
 	plugins                     *wire.PluginInventory
 	publishedPlugins            *wire.PluginInventory
+
+	antigravityOwnerGen    uint64
+	publishGen             uint64
+	antigravityCredFP      string
+	hasAntigravityCredFP   bool
+	antigravityExecInfo    localworkspace.AntigravityExecutableInspection
+	hasAntigravityExecInfo bool
+	antigravityWithdrawn   bool
+
+	testBeforePublishSend func(ownerGen, publishGen uint64)
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, initial provider.DiscoveryResult, revision uint64) (*runtimeInventory, error) {
 	diagnostics := initial.Diagnostics
 	inventory := &runtimeInventory{
-		computer:         computer,
-		rejected:         rejected,
-		runtimes:         slices.Clone(runtimes),
-		diagnostics:      slices.Clone(diagnostics),
-		plugins:          initial.PluginInventory,
-		publishedPlugins: initial.PluginInventory,
-		revision:         revision,
+		computer:            computer,
+		rejected:            rejected,
+		runtimes:            slices.Clone(runtimes),
+		diagnostics:         slices.Clone(diagnostics),
+		plugins:             initial.PluginInventory,
+		publishedPlugins:    initial.PluginInventory,
+		revision:            revision,
+		antigravityOwnerGen: 1,
 	}
-	payload, err := inventory.gatewayPayloadLocked(diagnostics)
+	var observedFPs map[string]provider.ObservedRuntimeFingerprint
+	if rejected != nil {
+		observedFPs = rejected.ObserveFingerprintsUnlocked(collectDiagnosticRuntimeTypes(diagnostics), false)
+	}
+	visible := inventory.visibleDiagnosticsWithSnapshotLocked(diagnostics, observedFPs)
+	payload, err := gatewayDiagnosticsPayload(visible)
 	if err != nil {
 		return nil, err
 	}
@@ -2592,91 +2637,16 @@ func (i *runtimeInventory) start(ctx context.Context, localDaemon *daemon.Daemon
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if i.rejected.Expire() {
-					i.republish()
-				}
+				i.expireAndRepublish()
 			}
 		}
 	}()
-}
-
-func (i *runtimeInventory) publishHealth(ctx context.Context, diagnostics []provider.RuntimeDiagnostic) ([]provider.RuntimeDiagnostic, bool, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	merged := slices.Clone(i.diagnostics)
-	changed := false
-	for _, incoming := range diagnostics {
-		if incoming.Health == nil {
-			continue
-		}
-		key := diagnosticIdentity(incoming)
-		for index := range merged {
-			if diagnosticIdentity(merged[index]) != key {
-				continue
-			}
-			health := *incoming.Health
-			if merged[index].Health == nil || *merged[index].Health != health {
-				merged[index].Health = &health
-				changed = true
-			}
-			break
-		}
-	}
-	if !changed {
-		return nil, false, nil
-	}
-	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
-	i.diagnostics = merged
-	if err := i.publishLocked(ctx, !antigravityObservationCached(merged)); err != nil {
-		return nil, false, err
-	}
-	return previousDiagnostics, true, nil
 }
 
 func (i *runtimeInventory) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	return slices.Clone(i.diagnostics)
-}
-
-func (i *runtimeInventory) publishIfChanged(ctx context.Context, runtimes []string, next provider.DiscoveryResult) (bool, error) {
-	_, published, err := i.publishIfChangedWithPrevious(ctx, runtimes, next)
-	return published, err
-}
-
-func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, runtimes []string, next provider.DiscoveryResult) ([]provider.RuntimeDiagnostic, bool, error) {
-	diagnostics := next.Diagnostics
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	nextGateway, err := i.gatewayPayloadLocked(diagnostics)
-	if err != nil {
-		return nil, false, err
-	}
-	clonedRuntimes := slices.Clone(runtimes)
-	clonedDiagnostics := slices.Clone(diagnostics)
-	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) && reflect.DeepEqual(i.publishedPlugins, next.PluginInventory) {
-		i.plugins = next.PluginInventory
-		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
-		return nil, false, nil
-	}
-	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
-	i.runtimes, i.diagnostics, i.plugins = clonedRuntimes, clonedDiagnostics, next.PluginInventory
-	if err := i.publishLocked(ctx, !antigravityObservationCached(clonedDiagnostics)); err != nil {
-		return nil, false, err
-	}
-	return previousDiagnostics, true, nil
-}
-
-func (i *runtimeInventory) visibleDiagnosticsLocked(diagnostics []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
-	gateway := provider.GatewayDiagnostics(diagnostics)
-	if i.rejected == nil {
-		return gateway
-	}
-	return i.rejected.Filter(gateway)
-}
-
-func (i *runtimeInventory) gatewayPayloadLocked(diagnostics []provider.RuntimeDiagnostic) ([]byte, error) {
-	return gatewayDiagnosticsPayload(i.visibleDiagnosticsLocked(diagnostics))
 }
 
 func gatewayDiagnosticsPayload(visible []provider.RuntimeDiagnostic) ([]byte, error) {
@@ -2686,34 +2656,6 @@ func gatewayDiagnosticsPayload(visible []provider.RuntimeDiagnostic) ([]byte, er
 		normalized[index].CheckedAt = time.Time{}
 	}
 	return provider.DiagnosticsJSON(normalized)
-}
-
-func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh bool) error {
-	visible := i.visibleDiagnosticsLocked(i.diagnostics)
-	gatewayPayload, err := gatewayDiagnosticsPayload(visible)
-	if err != nil {
-		return err
-	}
-	nextAntigravityKeyHash := antigravityAccountKeyHashFromDiagnostics(i.diagnostics)
-	if i.daemon != nil {
-		encoded, err := provider.DiagnosticsJSON(visible)
-		if err != nil {
-			return err
-		}
-		i.revision++
-		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh, i.plugins); err != nil {
-			i.hasDirtyDaemonInventory = true
-			return err
-		}
-	}
-	i.hasDirtyDaemonInventory = false
-	i.hasPublished = true
-	i.publishedRuntimes = slices.Clone(i.runtimes)
-	i.publishedGateway = gatewayPayload
-	i.publishedDiagnostics = slices.Clone(i.diagnostics)
-	i.publishedAntigravityKeyHash = nextAntigravityKeyHash
-	i.publishedPlugins = i.plugins
-	return nil
 }
 
 // runtimeCredentialFiles names the login files that identify each Runtime's
@@ -2750,7 +2692,7 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 // A Skill or connector alone must never register a disabled ACP runtime.
 func withPluginInventory(result provider.DiscoveryResult, snapshot plugins.Snapshot, acpEnabled bool) provider.DiscoveryResult {
 	if acpEnabled && (len(result.Diagnostics) == 0 || snapshot.HasRuntime) {
-		result = provider.MergeRuntimeDiagnostics(result.Diagnostics, []provider.RuntimeDiagnostic{snapshot.RuntimeDiagnostic})
+		result = provider.MergeDiscoveryResult(result, []provider.RuntimeDiagnostic{snapshot.RuntimeDiagnostic})
 	}
 	result.PluginInventory = snapshot.PluginInventory
 	return result
@@ -3053,28 +2995,6 @@ func runDeferredStartupMaintenance(ctx context.Context, operationTempBase, runti
 	views.RunStartupMaintenance(ctx)
 }
 
-func applyStartupAntigravityLKGCache(discovered provider.DiscoveryResult, env map[string]string, cache *provider.AntigravityLKGCache) provider.DiscoveryResult {
-	if cache == nil {
-		return discovered
-	}
-	idx := slices.IndexFunc(discovered.Diagnostics, func(d provider.RuntimeDiagnostic) bool {
-		return d.Type == "antigravity"
-	})
-	if idx < 0 {
-		return discovered
-	}
-	updated, applied := cache.ReconcileAntigravityDiagnostic(discovered.Diagnostics[idx], env, "")
-	if !applied {
-		return discovered
-	}
-	diagnostics := slices.Clone(discovered.Diagnostics)
-	diagnostics[idx] = updated
-	return provider.DiscoveryResult{
-		Diagnostics:   diagnostics,
-		Installations: provider.InstallationsFromDiagnostics(diagnostics),
-	}
-}
-
 func runtimeProviderEnvironment(source map[string]string, gatewayToken, codexAuthFile string) map[string]string {
 	result := computerconfig.RuntimeEnvironment(source, gatewayToken)
 	if codexAuthFile != "" {
@@ -3277,10 +3197,7 @@ func shapeDiscoveredResultWithEnv(
 	source := localmodels.ReadOverlay(localModelsStateDir)
 	managedProbe := localmodels.GatewayRuntime(effectiveEnvironment, localModelsStateDir, "pi")
 	diagnostics := piCatalog.MergeWithContext(result.Diagnostics, source, localmodels.EndpointCapabilities(localModelsStateDir), snapshot, localModelsStateDir, baseEnvironment, managedProbe)
-	return provider.DiscoveryResult{
-		Diagnostics:   diagnostics,
-		Installations: provider.InstallationsFromDiagnostics(diagnostics),
-	}
+	return result.WithDiagnostics(diagnostics)
 }
 
 func baseNonManagedPiDir(baseEnvironment map[string]string, localModelsStateDir string) string {

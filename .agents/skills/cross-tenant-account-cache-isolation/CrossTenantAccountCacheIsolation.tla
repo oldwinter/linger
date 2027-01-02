@@ -255,7 +255,7 @@ Init ==
 
 (* ---- 1. In-Flight Operation Start & Deferred Generation-Fenced Completions ---- *)
 
-(* Captures pinnedOperationIdentity.quotaGeneration at operation start (antigravity_identity.go:275,326). *)
+(* Captures pinnedOperationIdentity.quotaGeneration at operation start (antigravity_identity.go:302,348). *)
 OpStartFor(k) ==
   /\ opCount < MaxOps /\ ~opActive /\ k \in CooldownKeys
   /\ opActive' = TRUE /\ opKey' = k /\ opGen' = gen
@@ -308,7 +308,7 @@ OpFinishClear ==
   /\ UNCHANGED <<trackerGenVars, obsVars, linVars, refreshMode, refreshReads, refreshGen, lkgVars, lkgFbVars, opCount>>
 
 (* Deferred observed-identity adoption without 429 on BOTH legacy & login operations
-   (antigravity_identity.go:599-600,632-644; quota_cooldown.go:720-750). *)
+   (antigravity_identity.go:576-588,606-618; quota_cooldown.go:720-750). *)
 OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded) ==
   /\ opCount < MaxOps /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
   /\ wrapper \in BOOLEAN /\ superseded \in (DiscHashes \ {KeyAcct(opKey)})
@@ -340,8 +340,8 @@ OpFinishAdoptOnly ==
        OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded)
 
 (* Deferred observed-identity adoption + 429 record on BOTH legacy & login operations
-   (antigravity_identity.go:658-678; quota_cooldown.go:764-805).
-   Note: shouldAdoptObserved == true forces event.antigravitySubject = "" (antigravity_identity.go:658). *)
+   (antigravity_identity.go:642-658; quota_cooldown.go:764-805).
+   Note: shouldAdoptObserved == true forces event.antigravitySubject = "" (antigravity_identity.go:642). *)
 OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, superseded) ==
   /\ opCount < MaxOps /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
   /\ wrapper \in BOOLEAN /\ superseded \in (DiscHashes \ {KeyAcct(opKey)})

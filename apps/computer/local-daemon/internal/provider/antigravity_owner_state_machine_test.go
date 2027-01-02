@@ -1,0 +1,836 @@
+package provider
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+const (
+	testAgySlice2BHelperEnv    = "LINGER_TEST_AGY_SLICE2B_HELPER"
+	testAgySlice2BStateFileEnv = "LINGER_TEST_AGY_SLICE2B_STATE_FILE"
+)
+
+type testSlice2BWrapperState struct {
+	Token        string `json:"token"`
+	EmptyCatalog bool   `json:"emptyCatalog"`
+	ModelID      string `json:"modelId"`
+	ModelName    string `json:"modelName"`
+}
+
+func init() {
+	mode := os.Getenv(testAgySlice2BHelperEnv)
+	if mode == "" {
+		return
+	}
+	os.Exit(runSlice2BAgyHelper(mode, os.Args[1:]))
+}
+
+func runSlice2BAgyHelper(mode string, args []string) int {
+	if len(args) == 1 && args[0] == "--version" {
+		fmt.Println("agy 1.6.4")
+		return 0
+	}
+	if len(args) == 0 || args[0] != "acp" {
+		return 2
+	}
+	var geminiDir, logFile string
+	for i := 1; i+1 < len(args); i += 2 {
+		switch args[i] {
+		case "--gemini-dir":
+			geminiDir = args[i+1]
+		case "--log-file":
+			logFile = args[i+1]
+		}
+	}
+	if logFile != "" {
+		_ = os.WriteFile(logFile, []byte("init\n"), 0o600)
+	}
+
+	var state testSlice2BWrapperState
+	if statePath := os.Getenv(testAgySlice2BStateFileEnv); statePath != "" {
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			return 6
+		}
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return 7
+		}
+	}
+	if mode == "wrapper-state" && state.Token != "" && geminiDir != "" {
+		appDataDir := filepath.Join(geminiDir, "antigravity-cli")
+		_ = os.MkdirAll(appDataDir, 0o700)
+		_ = os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(state.Token), 0o600)
+	}
+
+	decoder := json.NewDecoder(os.Stdin)
+	apiKeyAuthed := false
+	sessionSeq := 0
+	for {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params map[string]any  `json:"params"`
+		}
+		err := decoder.Decode(&req)
+		if errors.Is(err, io.EOF) {
+			return 0
+		}
+		if err != nil {
+			return 4
+		}
+		switch req.Method {
+		case "initialize":
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": 1},
+			})
+			fmt.Println(string(resp))
+		case "authenticate":
+			methodID, _ := req.Params["methodId"].(string)
+			if mode == "reject-oauth-apikey-empty" && methodID == "gemini-api-key" {
+				apiKeyAuthed = true
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{},
+				})
+				fmt.Println(string(resp))
+				continue
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32000, "message": "Authentication required"},
+			})
+			fmt.Println(string(resp))
+		case "session/new":
+			if mode == "reject-oauth-apikey-empty" && !apiKeyAuthed {
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "Authentication required"},
+				})
+				fmt.Println(string(resp))
+				continue
+			}
+			sessionSeq++
+			sessionID := fmt.Sprintf("slice2b-session-%d", sessionSeq)
+			if mode == "reject-oauth-apikey-empty" || state.EmptyCatalog {
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId":     sessionID,
+						"configOptions": []any{},
+					},
+				})
+				fmt.Println(string(resp))
+				continue
+			}
+			modelID := state.ModelID
+			if modelID == "" {
+				modelID = "gemini-pro"
+			}
+			modelName := state.ModelName
+			if modelName == "" {
+				modelName = "Gemini Pro"
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"sessionId": sessionID,
+					"configOptions": []any{
+						map[string]any{
+							"id":           "model",
+							"category":     "model",
+							"currentValue": modelID,
+							"options": []any{
+								map[string]any{"value": modelID, "name": modelName},
+							},
+						},
+					},
+				},
+			})
+			fmt.Println(string(resp))
+		default:
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			})
+			fmt.Println(string(resp))
+		}
+	}
+}
+
+func makeSlice2BOAuthToken(t *testing.T, sub, email string) (string, localworkspace.AntigravityPublicIdentity) {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claims := fmt.Sprintf(`{"sub":%q,"email":%q}`, sub, email)
+	payload := base64.RawURLEncoding.EncodeToString([]byte(claims))
+	raw := fmt.Sprintf(`{"access_token":"ya29.%s","refresh_token":"1//%s","id_token":"%s.%s.sig","token_type":"Bearer"}`, sub, sub, header, payload)
+	identity, ok := localworkspace.ParseAntigravityPublicIdentity([]byte(raw))
+	if !ok || identity.AccountKeyHash == "" {
+		t.Fatalf("failed to parse test oauth identity for %s", email)
+	}
+	return raw, identity
+}
+
+func writeSlice2BWrapperState(t *testing.T, path string, state testSlice2BWrapperState) {
+	t.Helper()
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSlice2BCustomWrapperLoginSwitchToBWithEmptyCatalogFailsClosed proves R2 P1 #1:
+// When a custom wrapper script and host credentials stay unchanged, its independent
+// file login switches from Account A to Account B, and B returns an empty catalog,
+// Account A's metadata is never reused as confirmation, Account A's LKG cache is
+// purged from memory and disk, and Account B never receives Account A's cached models.
+func TestSlice2BCustomWrapperLoginSwitchToBWithEmptyCatalogFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell wrapper script test")
+	}
+	selfBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	tempBase := filepath.Join(root, "operation-tmp")
+	stateFile := filepath.Join(root, "wrapper-state.json")
+	wrapperPath := filepath.Join(root, "custom-agy-wrapper")
+	cachePath := filepath.Join(root, "runtime-catalog-lkg.json")
+
+	tokenHost, _ := makeSlice2BOAuthToken(t, "sub-host", "host@example.com")
+	tokenA, idA := makeSlice2BOAuthToken(t, "sub-wrapper-a", "acct-a@example.com")
+	tokenB, idB := makeSlice2BOAuthToken(t, "sub-wrapper-b", "acct-b@example.com")
+
+	env := map[string]string{
+		"HOME":                     home,
+		"XDG_CONFIG_HOME":          filepath.Join(home, ".config"),
+		"APPDATA":                  filepath.Join(home, "AppData", "Roaming"),
+		"PATH":                     "/usr/bin:/bin",
+		testAgySlice2BHelperEnv:    "wrapper-state",
+		testAgySlice2BStateFileEnv: stateFile,
+	}
+	hostDir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(tokenHost), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapperScript := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", selfBin)
+	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSlice2BWrapperState(t, stateFile, testSlice2BWrapperState{
+		Token:     tokenA,
+		ModelID:   "account-a-only-model",
+		ModelName: "Account A Only Model",
+	})
+
+	discOpts := DiscoveryOptions{
+		Runtimes:              []string{"antigravity"},
+		ConfiguredPaths:       map[string]string{"antigravity": wrapperPath},
+		ConfiguredPathSources: map[string]string{"antigravity": "env"},
+		TempBase:              tempBase,
+		Environment:           env,
+		Timeout:               10 * time.Second,
+	}
+
+	initial, err := Discover(context.Background(), discOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(initial.Diagnostics) != 1 || initial.Diagnostics[0].Status != "ready" {
+		t.Fatalf("initial Discover = %+v, want ready antigravity", initial.Diagnostics)
+	}
+	initDiag := initial.Diagnostics[0]
+	if initDiag.AccountKeyHash != idA.AccountKeyHash || initDiag.AccountEmail != "acct-a@example.com" {
+		t.Fatalf("initial identity = (%q, %q), want (%q, acct-a@example.com)", initDiag.AccountKeyHash, initDiag.AccountEmail, idA.AccountKeyHash)
+	}
+	if len(initDiag.Models) != 1 || initDiag.Models[0].ID != "account-a-only-model" {
+		t.Fatalf("initial models = %+v, want account-a-only-model", initDiag.Models)
+	}
+
+	cache := NewAntigravityLKGCache(cachePath)
+	if !cache.SaveFromDiagnostic(initDiag) {
+		t.Fatal("SaveFromDiagnostic(Account A) = false, want true")
+	}
+	if _, ok := cache.Snapshot("antigravity"); !ok {
+		t.Fatal("expected Account A LKG snapshot before switch")
+	}
+
+	// Switch ONLY the wrapper's independent file login to Account B with an empty
+	// catalog. Wrapper script path/bytes and host credentials remain untouched.
+	writeSlice2BWrapperState(t, stateFile, testSlice2BWrapperState{
+		Token:        tokenB,
+		EmptyCatalog: true,
+	})
+
+	owner := NewLocalAntigravityOwnerCoordinator(cache, initial.Diagnostics)
+	refreshCh := make(chan string, 1)
+	refreshCh <- "antigravity"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var (
+		mu       sync.Mutex
+		observed []DiscoveryResult
+	)
+	monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+		Initial:               initial,
+		Discovery:             discOpts,
+		RefreshInterval:       time.Hour,
+		FullRefreshEveryTicks: 1,
+		ReadyRefreshInterval:  time.Hour,
+		RefreshRuntime:        refreshCh,
+		CatalogLKGCache:       cache,
+		AntigravityOwner:      owner,
+		OnChanged: func(next DiscoveryResult) error {
+			mu.Lock()
+			observed = append(observed, next)
+			mu.Unlock()
+			cancel()
+			return nil
+		},
+	})
+	if !errors.Is(monErr, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) == 0 {
+		t.Fatal("expected monitor to emit fail-closed update on custom wrapper A -> B empty catalog switch")
+	}
+	last := observed[len(observed)-1]
+	if len(last.Diagnostics) != 1 {
+		t.Fatalf("last diagnostics = %+v, want 1 entry", last.Diagnostics)
+	}
+	diagB := last.Diagnostics[0]
+	if diagB.Status != "error" {
+		t.Fatalf("wrapper switch B empty catalog status = %q, want error (must fail closed without reusing A): %+v", diagB.Status, diagB)
+	}
+	if len(diagB.Models) != 0 {
+		t.Fatalf("wrapper switch B leaked models = %+v, want 0", diagB.Models)
+	}
+	if diagB.AccountKeyHash != idB.AccountKeyHash || !diagB.AccountIdentityKnown || diagB.AccountEmail != "" {
+		t.Fatalf("wrapper switch B identity = (hash=%q, known=%v, email=%q), want (hash=%q, known=true, cleared wire email)",
+			diagB.AccountKeyHash, diagB.AccountIdentityKnown, diagB.AccountEmail, idB.AccountKeyHash)
+	}
+	if _, ok := cache.Snapshot("antigravity"); ok {
+		t.Fatal("expected Account A LKG cache entry to be purged in memory after wrapper switch to B")
+	}
+	reloaded := NewAntigravityLKGCache(cachePath)
+	if _, ok := reloaded.Snapshot("antigravity"); ok {
+		t.Fatal("expected Account A LKG cache entry to be purged on disk after wrapper switch to B")
+	}
+}
+
+// TestSlice2BColdStartupRejectedOAuthToAPIKeyEmptyCatalogFailsClosed proves R2 P1 #2:
+// On cold startup with persisted Account A in LKG and a still-readable OAuth A file
+// on disk, when ACP rejects OAuth and selects gemini-api-key with an empty catalog,
+// discovery preserves API-key provenance and fails closed while purging persisted A.
+func TestSlice2BColdStartupRejectedOAuthToAPIKeyEmptyCatalogFailsClosed(t *testing.T) {
+	selfBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalSelf, err := canonicalExecutable(selfBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	tempBase := filepath.Join(root, "operation-tmp")
+	cachePath := filepath.Join(root, "runtime-catalog-lkg.json")
+
+	tokenA, idA := makeSlice2BOAuthToken(t, "sub-cold-a", "cold-a@example.com")
+	env := map[string]string{
+		"HOME":                  home,
+		"XDG_CONFIG_HOME":       filepath.Join(home, ".config"),
+		"APPDATA":               filepath.Join(home, "AppData", "Roaming"),
+		"PATH":                  filepath.Dir(selfBin),
+		"GEMINI_API_KEY":        "test-slice2b-api-key",
+		testAgySlice2BHelperEnv: "reject-oauth-apikey-empty",
+	}
+	hostDir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(tokenA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate persisted LKG on disk for Account A.
+	seedCache := NewAntigravityLKGCache(cachePath)
+	if !seedCache.SaveFromDiagnostic(RuntimeDiagnostic{
+		Type:                   "antigravity",
+		Status:                 "ready",
+		Version:                "1.6.4",
+		ExecutablePath:         canonicalSelf,
+		EntryPath:              selfBin,
+		AccountKeyHash:         idA.AccountKeyHash,
+		AccountEmail:           "cold-a@example.com",
+		AccountIdentityKnown:   true,
+		AntigravityLoginSource: localworkspace.AntigravityStorageFileStore,
+		Models:                 []RuntimeModel{{ID: "persisted-a-model", Label: "Persisted A Model"}},
+	}) {
+		t.Fatal("seed SaveFromDiagnostic(Account A) = false, want true")
+	}
+
+	// Simulate cold daemon startup reloading persisted Account A from disk.
+	coldCache := NewAntigravityLKGCache(cachePath)
+	if _, ok := coldCache.Snapshot("antigravity"); !ok {
+		t.Fatal("cold startup cache failed to reload persisted Account A")
+	}
+
+	result, err := Discover(context.Background(), DiscoveryOptions{
+		Runtimes:        []string{"antigravity"},
+		ConfiguredPaths: map[string]string{"antigravity": selfBin},
+		TempBase:        tempBase,
+		Environment:     env,
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("Discover diagnostics = %+v, want 1 entry", result.Diagnostics)
+	}
+	diag := result.Diagnostics[0]
+	if diag.Status != "error" {
+		t.Fatalf("cold startup API-key empty catalog status = %q, want error: %+v", diag.Status, diag)
+	}
+	if diag.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
+		t.Fatalf("AntigravityLoginSource = %q, want %q", diag.AntigravityLoginSource, localworkspace.AntigravityStorageAPIKey)
+	}
+	if !diag.AccountIdentityKnown || diag.AccountKeyHash != "" || diag.AccountEmail != "" {
+		t.Fatalf("API-key empty catalog identity = (known=%v, hash=%q, email=%q), want (true, \"\", \"\")",
+			diag.AccountIdentityKnown, diag.AccountKeyHash, diag.AccountEmail)
+	}
+
+	reconciled, applied := coldCache.ReconcileAntigravityDiagnostic(diag, env, "")
+	if applied || reconciled.Status != "error" || len(reconciled.Models) != 0 {
+		t.Fatalf("ReconcileAntigravityDiagnostic = (applied=%v, status=%q, models=%+v), want fail-closed error with 0 models",
+			applied, reconciled.Status, reconciled.Models)
+	}
+	if _, ok := coldCache.Snapshot("antigravity"); ok {
+		t.Fatal("expected persisted Account A to be purged in memory after rejected OAuth -> API-key empty catalog")
+	}
+	reloaded := NewAntigravityLKGCache(cachePath)
+	if _, ok := reloaded.Snapshot("antigravity"); ok {
+		t.Fatal("expected persisted Account A to be purged on disk after rejected OAuth -> API-key empty catalog")
+	}
+}
+
+// TestSlice2BCachedObservationAndInconclusiveIdentityGuards proves R2 P2 #3:
+//  1. Cached ready with 0 models and cached timeout with stale identity are rejected
+//     by ApplyFallback and ReconcileAntigravityDiagnostic without serving fallback or
+//     mutating live LKG entries.
+//  2. PreserveInconclusiveIdentity never splices live Account B identity onto unbound
+//     or inconclusive Account A models.
+//  3. Blank-hash timeout across a host identity shift never serves cached A from LKG
+//     or retains host-following A.
+func TestSlice2BCachedObservationAndInconclusiveIdentityGuards(t *testing.T) {
+	root := t.TempDir()
+	agyBin := filepath.Join(root, "agy")
+	if err := os.WriteFile(agyBin, []byte("\x7fELF-fake-agy-binary\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalBin, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	hashB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	t.Run("cached_ready_zero_models_and_cached_timeout_stale_identity", func(t *testing.T) {
+		cache := NewAntigravityLKGCache(filepath.Join(t.TempDir(), "lkg.json"))
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			Version:        "1.6.4",
+			ExecutablePath: canonicalBin,
+			EntryPath:      agyBin,
+			AccountKeyHash: hashB,
+			Models:         []RuntimeModel{{ID: "model-b"}},
+		}) {
+			t.Fatal("SaveFromDiagnostic(B) failed")
+		}
+
+		cachedReadyZero := RuntimeDiagnostic{
+			Type:                     "antigravity",
+			Status:                   "ready",
+			Version:                  "1.6.4",
+			ExecutablePath:           canonicalBin,
+			EntryPath:                agyBin,
+			AccountKeyHash:           hashB,
+			AccountObservationCached: true,
+			Models:                   nil,
+		}
+		if out, applied := cache.ApplyFallback(cachedReadyZero, hashB); applied || len(out.Models) != 0 {
+			t.Fatalf("ApplyFallback(cached ready 0 models) = (applied=%v, models=%+v), want false/0", applied, out.Models)
+		}
+		if out, applied := cache.ReconcileAntigravityDiagnostic(cachedReadyZero, nil, hashB); applied || len(out.Models) != 0 {
+			t.Fatalf("Reconcile(cached ready 0 models) = (applied=%v, models=%+v), want false/0", applied, out.Models)
+		}
+
+		cachedTimeoutStaleA := RuntimeDiagnostic{
+			Type:                     "antigravity",
+			Status:                   "error",
+			Version:                  "1.6.4",
+			ExecutablePath:           canonicalBin,
+			EntryPath:                agyBin,
+			AccountKeyHash:           hashA,
+			AccountObservationCached: true,
+			authProbeTimedOut:        true,
+			Error:                    &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}
+		if out, applied := cache.ApplyFallback(cachedTimeoutStaleA, hashA); applied || out.Status != "error" {
+			t.Fatalf("ApplyFallback(cached timeout stale A) = (applied=%v, status=%q), want false/error", applied, out.Status)
+		}
+		if out, applied := cache.ReconcileAntigravityDiagnostic(cachedTimeoutStaleA, nil, hashB); applied || out.Status != "error" {
+			t.Fatalf("Reconcile(cached timeout stale A) = (applied=%v, status=%q), want false/error", applied, out.Status)
+		}
+		// Live Account B in LKG must NOT have been wiped by cached stale A diagnostics.
+		snap, ok := cache.Snapshot("antigravity")
+		if !ok || snap.Key.AccountKeyHash != hashB {
+			t.Fatalf("LKG snapshot after cached diagnostics = (%+v, %v), want preserved hashB", snap, ok)
+		}
+	})
+
+	t.Run("inconclusive_unbound_A_models_never_merged_with_live_B_identity", func(t *testing.T) {
+		prevUnboundA := RuntimeDiagnostic{
+			Type:                        "antigravity",
+			Status:                      "ready",
+			Version:                     "1.6.4",
+			ExecutablePath:              canonicalBin,
+			AccountIdentityKnown:        false,
+			AccountIdentityInconclusive: true,
+			Models:                      []RuntimeModel{{ID: "unbound-a-model"}},
+		}
+		currErrorB := RuntimeDiagnostic{
+			Type:                        "antigravity",
+			Status:                      "error",
+			Version:                     "1.6.4",
+			ExecutablePath:              canonicalBin,
+			AccountKeyHash:              hashB,
+			AccountEmail:                "b@example.com",
+			AccountIdentityInconclusive: true,
+			Error:                       &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}
+		currErrorB.PreserveInconclusiveIdentity(prevUnboundA)
+		if currErrorB.Status != "error" || len(currErrorB.Models) != 0 {
+			t.Fatalf("PreserveInconclusiveIdentity leaked unbound A models into live B error: %+v", currErrorB)
+		}
+
+		currReadyBNoModels := RuntimeDiagnostic{
+			Type:                        "antigravity",
+			Status:                      "ready",
+			Version:                     "1.6.4",
+			ExecutablePath:              canonicalBin,
+			AccountKeyHash:              hashB,
+			AccountEmail:                "b@example.com",
+			AccountIdentityInconclusive: true,
+		}
+		currReadyBNoModels.PreserveInconclusiveIdentity(prevUnboundA)
+		if len(currReadyBNoModels.Models) != 0 {
+			t.Fatalf("PreserveInconclusiveIdentity spliced unbound A models onto live B: %+v", currReadyBNoModels)
+		}
+	})
+
+	t.Run("blank_hash_timeout_across_host_identity_shift_fails_closed", func(t *testing.T) {
+		cache := NewAntigravityLKGCache(filepath.Join(t.TempDir(), "lkg-shift.json"))
+		initialDiag := RuntimeDiagnostic{
+			Type:                           "antigravity",
+			Status:                         "ready",
+			Version:                        "1.6.4",
+			ExecutablePath:                 canonicalBin,
+			EntryPath:                      agyBin,
+			AccountKeyHash:                 hashA,
+			AccountEmail:                   "a@example.com",
+			AccountIdentityKnown:           true,
+			AntigravityLoginSource:         localworkspace.AntigravityStorageFileStore,
+			AntigravityObservedFingerprint: "fp-host-a",
+			Models:                         []RuntimeModel{{ID: "model-a"}},
+		}
+		if !cache.SaveFromDiagnostic(initialDiag) {
+			t.Fatal("SaveFromDiagnostic(A) failed")
+		}
+		initial := DiscoveryResult{
+			Diagnostics:   []RuntimeDiagnostic{initialDiag},
+			Installations: map[string]RuntimeDiagnostic{"antigravity": initialDiag},
+		}
+
+		var currentFP atomic.Value
+		currentFP.Store("fp-host-a")
+		owner := NewLocalAntigravityOwnerCoordinator(cache, initial.Diagnostics)
+
+		refreshCh := make(chan string, 1)
+		refreshCh <- "antigravity"
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var got DiscoveryResult
+		monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+			RefreshInterval:       time.Hour,
+			FullRefreshEveryTicks: 1,
+			ReadyRefreshInterval:  time.Hour,
+			RefreshRuntime:        refreshCh,
+			CatalogLKGCache:       cache,
+			AntigravityOwner:      owner,
+			AntigravityCredentialFingerprint: func(map[string]string) string {
+				fp, _ := currentFP.Load().(string)
+				return fp
+			},
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				// Host identity shifts mid-probe while the probe returns a blank-hash timeout.
+				currentFP.Store("fp-host-b")
+				timeoutDiag := RuntimeDiagnostic{
+					Type:              "antigravity",
+					Status:            "error",
+					Version:           "1.6.4",
+					ExecutablePath:    canonicalBin,
+					EntryPath:         agyBin,
+					authProbeTimedOut: true,
+					Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "probe timed out"},
+				}
+				return DiscoveryResult{
+					Diagnostics:   []RuntimeDiagnostic{timeoutDiag},
+					Installations: map[string]RuntimeDiagnostic{},
+				}, nil
+			},
+			OnChanged: func(next DiscoveryResult) error {
+				got = next
+				cancel()
+				return nil
+			},
+		})
+		if !errors.Is(monErr, context.Canceled) {
+			t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+		}
+		if len(got.Diagnostics) != 1 || got.Diagnostics[0].Status != "error" || len(got.Diagnostics[0].Models) != 0 {
+			t.Fatalf("blank-hash timeout across host shift leaked cached A: %+v", got.Diagnostics)
+		}
+	})
+}
+
+// TestSlice2BPluginInventoryPreservedAcrossProviderPaths verifies PluginInventory
+// and AntigravitySourceOwnerGen survive every copy, filter, retention, LKG, and
+// monitor merge path without being dropped.
+func TestSlice2BPluginInventoryPreservedAcrossProviderPaths(t *testing.T) {
+	plugins := &wire.PluginInventory{
+		AllowUnverified: true,
+		Plugins:         []wire.PluginDiagnostic{{ID: "dsh", SignIn: "signed_in"}},
+	}
+	baseDiag := RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "ready",
+		Version:        "1.6.4",
+		ExecutablePath: "/bin/agy",
+		AccountEmail:   "a@example.com",
+		Models:         []RuntimeModel{{ID: "gemini-pro"}},
+	}
+	base := DiscoveryResult{
+		Diagnostics:                  []RuntimeDiagnostic{baseDiag},
+		Installations:                map[string]RuntimeDiagnostic{"antigravity": baseDiag},
+		PluginInventory:              plugins,
+		AntigravitySourceOwnerGen:    7,
+		HasAntigravitySourceOwnerGen: true,
+	}
+
+	if got := base.WithDiagnostics(base.Diagnostics); !reflect.DeepEqual(got.PluginInventory, plugins) || got.AntigravitySourceOwnerGen != 7 || !got.HasAntigravitySourceOwnerGen {
+		t.Fatalf("WithDiagnostics dropped metadata: %+v", got)
+	}
+	if got := withAntigravityObservationCached(base, true); !reflect.DeepEqual(got.PluginInventory, plugins) || got.AntigravitySourceOwnerGen != 7 {
+		t.Fatalf("withAntigravityObservationCached dropped metadata: %+v", got)
+	}
+	if got := withRuntimeDiagnostics(base, base.Diagnostics, []string{"antigravity"}); !reflect.DeepEqual(got.PluginInventory, plugins) || got.AntigravitySourceOwnerGen != 7 {
+		t.Fatalf("withRuntimeDiagnostics dropped metadata: %+v", got)
+	}
+
+	partial := DiscoveryResult{
+		Diagnostics: []RuntimeDiagnostic{{
+			Type:           "codex",
+			Status:         "ready",
+			ExecutablePath: "/bin/codex",
+		}},
+		Installations: map[string]RuntimeDiagnostic{"codex": {Type: "codex", Status: "ready", ExecutablePath: "/bin/codex"}},
+	}
+	merged := MergeDiscoveryResult(base, partial.Diagnostics)
+	if !reflect.DeepEqual(merged.PluginInventory, plugins) {
+		t.Fatalf("MergeDiscoveryResult dropped PluginInventory: %+v", merged.PluginInventory)
+	}
+
+	timeoutNext := DiscoveryResult{
+		Diagnostics: []RuntimeDiagnostic{{
+			Type:              "antigravity",
+			Status:            "error",
+			Version:           "1.6.4",
+			ExecutablePath:    "/bin/agy",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}},
+		PluginInventory: plugins,
+	}
+	if retained := retainReadyRuntimesDuringTransientFailures(base, base, timeoutNext, map[string]int{}, false); !reflect.DeepEqual(retained.PluginInventory, plugins) {
+		t.Fatalf("retainReadyRuntimesDuringTransientFailures dropped PluginInventory: %+v", retained.PluginInventory)
+	}
+
+	incNext := DiscoveryResult{
+		Diagnostics: []RuntimeDiagnostic{{
+			Type:                        "antigravity",
+			Status:                      "error",
+			Version:                     "1.6.4",
+			ExecutablePath:              "/bin/agy",
+			AccountIdentityInconclusive: true,
+		}},
+		PluginInventory: plugins,
+	}
+	if retained := retainReadyRuntimesDuringInconclusiveProbes(base, base, incNext); !reflect.DeepEqual(retained.PluginInventory, plugins) {
+		t.Fatalf("retainReadyRuntimesDuringInconclusiveProbes dropped PluginInventory: %+v", retained.PluginInventory)
+	}
+
+	// Verify monitor backfill preserves PluginInventory end-to-end.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var emitted DiscoveryResult
+	monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+		Initial:               base,
+		Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity", "codex"}},
+		RefreshInterval:       time.Hour,
+		FullRefreshEveryTicks: 1,
+		ReadyRefreshInterval:  time.Hour,
+		BackfillRuntimes:      []string{"codex"},
+		Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+			return partial, nil
+		},
+		OnChanged: func(next DiscoveryResult) error {
+			emitted = next
+			cancel()
+			return nil
+		},
+	})
+	if !errors.Is(monErr, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics backfill err = %v, want context.Canceled", monErr)
+	}
+	if !reflect.DeepEqual(emitted.PluginInventory, plugins) {
+		t.Fatalf("MonitorRuntimeDiagnostics backfill dropped PluginInventory: %+v", emitted.PluginInventory)
+	}
+}
+
+// TestSlice2BLocalAntigravityOwnerCoordinatorConcurrentRace exercises the
+// standalone single-owner state machine under -race with concurrent A -> B
+// transitions, stale A reconciliations, and delayed withdrawals.
+func TestSlice2BLocalAntigravityOwnerCoordinatorConcurrentRace(t *testing.T) {
+	root := t.TempDir()
+	agyBin := filepath.Join(root, "agy")
+	if err := os.WriteFile(agyBin, []byte("\x7fELF-fake-agy-binary\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalBin, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	hashB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	diagA := RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "ready",
+		Version:        "1.6.4",
+		ExecutablePath: canonicalBin,
+		EntryPath:      agyBin,
+		AccountKeyHash: hashA,
+		AccountEmail:   "a@example.com",
+		Models:         []RuntimeModel{{ID: "model-a"}},
+	}
+	diagB := RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "ready",
+		Version:        "1.6.4",
+		ExecutablePath: canonicalBin,
+		EntryPath:      agyBin,
+		AccountKeyHash: hashB,
+		AccountEmail:   "b@example.com",
+		Models:         []RuntimeModel{{ID: "model-b"}},
+	}
+
+	cache := NewAntigravityLKGCache(filepath.Join(t.TempDir(), "lkg-race.json"))
+	if !cache.SaveFromDiagnostic(diagA) {
+		t.Fatal("SaveFromDiagnostic(A) failed")
+	}
+	owner := NewLocalAntigravityOwnerCoordinator(cache, []RuntimeDiagnostic{diagA})
+
+	genA := owner.CurrentAntigravityOwnerGen()
+	// Transition to verified Account B.
+	outcome := owner.ObserveAntigravityIdentityTransition(genA, diagB, true)
+	if outcome.Stale || outcome.NextOwnerGen <= genA {
+		t.Fatalf("ObserveAntigravityIdentityTransition(A->B) = %+v, want non-stale gen > %d", outcome, genA)
+	}
+	if _, applied := owner.ReconcileAntigravityLKG(outcome.NextOwnerGen, diagA, true, diagB, nil, false); applied {
+		t.Fatal("fresh ready diagB unexpectedly applied fallback")
+	}
+
+	// Concurrent stale A withdrawals and stale A LKG reconciliations must NEVER
+	// clobber verified Account B in cache or advance ownerGen past B.
+	genB := owner.CurrentAntigravityOwnerGen()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			gotGen := owner.WithdrawAntigravityForCredentialChange(genA, "fp-a", "fp-b", true)
+			if gotGen < genB {
+				t.Errorf("stale withdrawal regressed ownerGen: got %d < %d", gotGen, genB)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, applied := owner.ReconcileAntigravityLKG(genA, diagA, true, diagA, nil, true)
+			if applied {
+				t.Errorf("stale A ReconcileAntigravityLKG unexpectedly applied fallback")
+			}
+		}()
+	}
+	wg.Wait()
+
+	if gotGen := owner.CurrentAntigravityOwnerGen(); gotGen != genB {
+		t.Fatalf("ownerGen drifted after stale A operations: got %d, want %d", gotGen, genB)
+	}
+	snap, ok := cache.Snapshot("antigravity")
+	if !ok || snap.Key.AccountKeyHash != hashB {
+		t.Fatalf("LKG snapshot after stale A race = (%+v, %v), want verified Account B", snap, ok)
+	}
+}

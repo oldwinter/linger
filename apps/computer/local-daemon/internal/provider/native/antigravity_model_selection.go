@@ -354,10 +354,14 @@ var antigravityAPIKeyEnv = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 // original challenge for a file probe or a cooling key.
 func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, deferKey func() bool, open func() (json.RawMessage, error)) (json.RawMessage, error) {
 	raw, err := open()
-	if acpNeedsAuth(err) && (deferKey == nil || !deferKey()) && conn.selectAntigravityAPIKey(ctx, env) {
+	if acpNeedsAuth(err) && (deferKey == nil || !deferKey()) && !conn.antigravityAPIKeySelected() && conn.selectAntigravityAPIKey(ctx, env) {
 		return open()
 	}
 	return raw, err
+}
+
+func (c *acpConn) antigravityAPIKeySelected() bool {
+	return c != nil && c.apiKeySelected.Load()
 }
 
 func (c *acpConn) selectAntigravityAPIKey(ctx context.Context, env map[string]string) bool {

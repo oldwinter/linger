@@ -135,7 +135,13 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			Message:                     message,
 			timedOut:                    timedOut,
 			failureKind:                 failureKind,
+			accountEmail:                probe.AccountEmail,
+			accountIdentityKnown:        probe.AccountIdentityKnown,
 			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
+			accountKeyHash:              probe.AccountKeyHash,
+			antigravityLoginSource:      probe.LoginSource,
+			antigravityFileRetry:        probe.FileRetry,
+			antigravityFileLogin:        probe.FileLogin,
 		}
 	}
 	if skipModelCatalog {
@@ -169,9 +175,17 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		}
 		slog.Warn("runner.runtime_auth.empty_catalog", fields...)
 		return runtimeProbeOutcome{
-			Status:  "error",
-			Code:    code,
-			Message: message,
+			Status:                      "error",
+			Code:                        code,
+			Message:                     message,
+			accountEmail:                probe.AccountEmail,
+			accountIdentityKnown:        probe.AccountIdentityKnown,
+			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
+			accountKeyHash:              probe.AccountKeyHash,
+			antigravityLoginSource:      probe.LoginSource,
+			antigravityFileRetry:        probe.FileRetry,
+			antigravityFileLogin:        probe.FileLogin,
+			availableCommands:           newRuntimeCommandList(probe.AvailableCommands),
 		}
 	}
 	return runtimeProbeOutcome{

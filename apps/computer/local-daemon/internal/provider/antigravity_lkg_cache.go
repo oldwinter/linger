@@ -575,7 +575,7 @@ func (c *AntigravityLKGCache) Snapshot(runtimeType string) (RuntimeCatalogLKGEnt
 // authentication_required, not_installed, incompatible, inconclusive, and
 // mismatched-account statuses fail closed.
 func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHash string) (RuntimeDiagnostic, bool) {
-	if c == nil || diag.Type != "antigravity" {
+	if c == nil || diag.Type != "antigravity" || diag.AccountObservationCached {
 		return diag, false
 	}
 	switch diag.Status {
@@ -667,7 +667,7 @@ func buildAntigravityLKGFallbackDiagnostic(diag RuntimeDiagnostic, entry Runtime
 // revoked/logged-out, or inconclusive identity signals. It never borrows host
 // OAuth identity from env or guesses an account from cache state.
 func (c *AntigravityLKGCache) ReconcileAntigravityDiagnostic(diag RuntimeDiagnostic, _ map[string]string, fallbackAccountKeyHash string) (RuntimeDiagnostic, bool) {
-	if c == nil || diag.Type != "antigravity" {
+	if c == nil || diag.Type != "antigravity" || diag.AccountObservationCached {
 		return diag, false
 	}
 	switch diag.Status {
