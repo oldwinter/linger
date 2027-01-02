@@ -571,6 +571,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		return
 	}
 	useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
+	useExternalGatewayCooldown := spec.ExternalGateway != nil && e.QuotaCooldown != nil
 	credChanged := isAntigravity && !apiKey && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
 	effectiveAccountKeyHash := pinned.accountKeyHash
 	shouldAdoptObserved := false
@@ -595,6 +596,10 @@ func applyCompletedOperationIdentityAndCooldown(
 		e.QuotaCooldown.confirmWrapperIdentity(spec.ExecutablePath, pinned, observed.AccountKeyHash, resolvedEmail)
 	}
 	if result.Status == "completed" {
+		if useExternalGatewayCooldown {
+			clearExternalGatewayQuotaCooldown(e, spec, pinned)
+			return
+		}
 		if useSingleAccountCooldown && !credChanged {
 			if shouldAdoptObserved {
 				e.QuotaCooldown.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
@@ -649,6 +654,10 @@ func applyCompletedOperationIdentityAndCooldown(
 	result.QuotaLimit = &event
 	if strings.TrimSpace(result.PublicDetail) == "" {
 		result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+	}
+	if useExternalGatewayCooldown {
+		recordExternalGatewayQuotaCooldown(e, spec, pinned, *result, event)
+		return
 	}
 	if useSingleAccountCooldown {
 		scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)

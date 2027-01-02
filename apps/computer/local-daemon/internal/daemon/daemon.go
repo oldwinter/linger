@@ -1039,6 +1039,11 @@ func New(options Options) (*Daemon, error) {
 				StateDir: d.stateDirectory,
 				Env:      options.DownloadSourceEnv,
 				Airlock:  d.localAiControl,
+				OnStateChanged: func(context.Context) {
+					if d.executor.QuotaCooldown != nil {
+						d.executor.QuotaCooldown.ClearExternalGatewayCooldowns()
+					}
+				},
 			})
 			d.localAiControl.SetExternalGateway(d.externalGateway)
 		}

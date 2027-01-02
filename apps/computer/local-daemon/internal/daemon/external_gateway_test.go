@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -448,5 +449,71 @@ func TestExternalGatewayServiceBindOperationLogsWarnOnCorruptState(t *testing.T)
 	logged := logBuf.String()
 	if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "external_gateway.state_read_failed") || !strings.Contains(logged, "bind_operation") {
 		t.Fatalf("expected WARN log for unreadable local-gateway state, got: %s", logged)
+	}
+}
+
+func TestExternalGatewayServiceStateChangeClearsExternalGatewayCooldowns(t *testing.T) {
+	t.Parallel()
+	fakeMagpie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/hello":
+			_, _ = w.Write([]byte(`{"name":"magpie","version":"0.9.1"}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.4","display_name":"GPT-5.4","owned_by":"openai","reasoning":true,"reasoning_levels":["low","high"],"context_window":200000,"modalities":["text"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeMagpie.Close()
+	_, portStr, _ := net.SplitHostPort(fakeMagpie.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	stateDir := t.TempDir()
+	hostHome := t.TempDir()
+	now := time.Date(2027, 1, 2, 6, 6, 8, 0, time.UTC)
+	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
+
+	svc := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir:      stateDir,
+		HostHome:      hostHome,
+		StopResidents: func() (int, error) { return 0, nil },
+		OnStateChanged: func(context.Context) {
+			tracker.ClearExternalGatewayCooldowns()
+		},
+	})
+	defer svc.Close()
+
+	// Seed an active external-gateway cooldown and an unrelated direct cooldown.
+	tracker.Record("codex:extgw:extgw-magpie:model:default", provider.QuotaLimitEvent{
+		Runtime:  "codex",
+		ResetsAt: now.Add(15 * time.Minute),
+	})
+	tracker.Record("codex", provider.QuotaLimitEvent{
+		Runtime:  "codex",
+		ResetsAt: now.Add(2 * time.Hour),
+	})
+
+	req := fmt.Sprintf(`{"port":%d,"runtimes":["codex"]}`, port)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(req)); err != nil {
+		t.Fatalf("TakeoverPayload: %v", err)
+	}
+	if _, active := tracker.Active("codex:extgw:extgw-magpie:model:default"); active {
+		t.Fatalf("expected TakeoverPayload OnStateChanged to clear external gateway cooldown")
+	}
+	if _, active := tracker.Active("codex"); !active {
+		t.Fatalf("expected direct single-account cooldown to remain intact")
+	}
+
+	// Re-seed and verify RestorePayload also clears external gateway cooldown.
+	tracker.Record("codex:extgw:extgw-magpie:model:default", provider.QuotaLimitEvent{
+		Runtime:  "codex",
+		ResetsAt: now.Add(15 * time.Minute),
+	})
+	if _, err := svc.RestorePayload(context.Background()); err != nil {
+		t.Fatalf("RestorePayload: %v", err)
+	}
+	if _, active := tracker.Active("codex:extgw:extgw-magpie:model:default"); active {
+		t.Fatalf("expected RestorePayload OnStateChanged to clear external gateway cooldown")
 	}
 }

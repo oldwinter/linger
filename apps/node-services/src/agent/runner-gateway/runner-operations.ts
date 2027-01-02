@@ -20,6 +20,10 @@ import {
   LocalComputerOfflineError,
   resolveOperationModel,
 } from "./local-computer-management.js";
+import {
+  buildOverloadModelSignal,
+  ProactiveRateLimitCooldownTracker,
+} from "./rate-limit-cooldown.js";
 import { runtimeRegistrationId } from "./local-computer-registry.js";
 import {
   resolveQueueEndpoint,
@@ -133,6 +137,7 @@ export class RunnerOperations {
   >();
 
   #capacitySignal = capacitySignal();
+  readonly #proactiveRateLimits = new ProactiveRateLimitCooldownTracker();
 
   constructor(
     private readonly context: RunnerGatewayContext,
@@ -231,6 +236,12 @@ export class RunnerOperations {
       // cleanly), then re-verify after waiting and re-enqueue if the resolved
       // endpoint changed while queued.
       let endpoint = this.#resolveInitialOperationEndpoint(target);
+      this.#proactiveRateLimits.assertStartReady(
+        target,
+        endpoint,
+        this.owners.preparation().runtimeModelsForComputer(target.runnerId),
+        this.context.now(),
+      );
       const maxSlotReacquires = 2;
       for (let slotAttempt = 0; ; slotAttempt += 1) {
         const lease = await this.owners.queue().acquire(
@@ -1097,12 +1108,23 @@ export class RunnerOperations {
   #releaseLease(operation: RunnerOperationState, outcome: string): void {
     const operationId = operation.start.operation_id;
     const usage = operation.usage;
-    const failureCode = operation.failureCode;
-    if (failureCode && OVERLOAD_FAILURES.has(failureCode))
-      this.owners.queue().observe(this.#operationEndpoint(operation), {
-        type: "overload",
-        reason: failureCode === "rate_limited" ? "rate_limit" : "transient",
-      });
+    const failure = operation.failure;
+    const nowMs = this.context.now();
+    if (failure && OVERLOAD_FAILURES.has(failure.code))
+      this.owners
+        .queue()
+        .observe(
+          this.#operationEndpoint(operation),
+          buildOverloadModelSignal(failure, nowMs),
+        );
+    this.#proactiveRateLimits.observeRelease(
+      operation,
+      outcome,
+      this.owners
+        .preparation()
+        .runtimeModelsForComputer(operation.start.runner_id),
+      nowMs,
+    );
     this.#leases.get(operationId)?.release({
       outcome,
       ...(usage ? { usage } : {}),

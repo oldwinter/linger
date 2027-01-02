@@ -700,10 +700,15 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 }
 
 func (e Executor) checkQuotaCooldown(ctx context.Context, spec OperationSpec, pinned pinnedOperationIdentity) *Execution {
+	if spec.OperationKind != "run.start" || e.QuotaCooldown == nil || !IsSubscriptionRuntime(spec.Provider) {
+		return nil
+	}
+	if spec.ExternalGateway != nil {
+		return checkExternalGatewayQuotaCooldown(e, spec)
+	}
 	// With a fallback key, either login could be active. Only the session
 	// handshake can resolve that ambiguity without sending a model prompt.
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
-		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
+	if spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "" {
 		login := pinned.connectionLogin(spec, false)
 		if scopeKey, active, cooling := e.checkLoginQuota(ctx, login, pinned); cooling {
 			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active)

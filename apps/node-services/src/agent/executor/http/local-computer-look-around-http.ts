@@ -441,6 +441,19 @@ export const handleLocalComputerLookAroundRun = async (
       final_response: result.finalResponse,
     });
   } catch (error) {
+    if (
+      error instanceof RuntimeExecutionError &&
+      QUOTA_ERROR_CODES.has(error.failure.code.toUpperCase()) &&
+      error.failure.quota_resets_at
+    ) {
+      const resetsAtMs = Date.parse(error.failure.quota_resets_at);
+      if (Number.isFinite(resetsAtMs) && resetsAtMs > Date.now()) {
+        context.header(
+          "retry-after",
+          String(Math.max(1, Math.ceil((resetsAtMs - Date.now()) / 1_000))),
+        );
+      }
+    }
     throw mapLookAroundSweepError(error, deps);
   }
 };

@@ -1046,20 +1046,19 @@ func activeQuotaCooldownForSpecWithIdentity(
 // structured diagnostics so a generic PublicDetail fallback never hides a
 // provider quota message carried in Error (or vice versa).
 func classifyQuotaFailure(runtime, profileID string, result Result, now time.Time) (QuotaLimitEvent, bool) {
-	primary := strings.TrimSpace(result.Error)
-	secondary := strings.TrimSpace(result.PublicDetail)
+	primary, secondary, diagnostics := strings.TrimSpace(result.Error), strings.TrimSpace(result.PublicDetail), effectiveQuotaDiagnostics(result)
 	if primary != "" {
-		if event, ok := ClassifyQuotaLimit(runtime, profileID, primary, result.Diagnostics, now); ok {
+		if event, ok := ClassifyQuotaLimit(runtime, profileID, primary, diagnostics, now); ok {
 			return event, true
 		}
 	}
 	if secondary != "" && secondary != primary {
-		if event, ok := ClassifyQuotaLimit(runtime, profileID, secondary, result.Diagnostics, now); ok {
+		if event, ok := ClassifyQuotaLimit(runtime, profileID, secondary, diagnostics, now); ok {
 			return event, true
 		}
 	}
 	if primary == "" && secondary == "" {
-		return ClassifyQuotaLimit(runtime, profileID, "", result.Diagnostics, now)
+		return ClassifyQuotaLimit(runtime, profileID, "", diagnostics, now)
 	}
 	return QuotaLimitEvent{}, false
 }

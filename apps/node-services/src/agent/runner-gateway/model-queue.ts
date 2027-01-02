@@ -30,6 +30,7 @@ import {
   endpointKey,
   isByokModelId,
 } from "./model-queue-health.js";
+import { resolveExplicitGateCooldownUntil } from "./rate-limit-cooldown.js";
 export { isByokModelId };
 import {
   findRuntimeModel,
@@ -1288,7 +1289,15 @@ export class ModelQueue {
       }
       delayMs = gate.backoffMs;
     }
-    gate.cooldownUntil = Math.max(gate.cooldownUntil, now + delayMs);
+    const explicitUntil = resolveExplicitGateCooldownUntil(
+      signal.cooldownUntilMs,
+      now,
+    );
+    gate.cooldownUntil = Math.max(
+      gate.cooldownUntil,
+      now + delayMs,
+      explicitUntil,
+    );
     gate.halfOpenPending = true;
     gate.halfOpenLeaseId = undefined;
     logAgentEvent("info", "model_queue.cooldown_activated", {
@@ -1296,6 +1305,12 @@ export class ModelQueue {
       runtime_type: endpoint.runtimeType,
       reason,
       cooldown_ms: Math.max(0, gate.cooldownUntil - now),
+      ...(signal.retryAfterSeconds !== undefined
+        ? { retry_after_seconds: signal.retryAfterSeconds }
+        : {}),
+      ...(explicitUntil > 0
+        ? { cooldown_until: new Date(gate.cooldownUntil).toISOString() }
+        : {}),
     });
     if (state && state.waiting.some((waiter) => !isWaiterAborted(waiter))) {
       this.#wakeAt(state, gate.cooldownUntil);

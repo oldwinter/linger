@@ -43,6 +43,10 @@ export type ModelSignal =
   | {
       readonly type: "overload";
       readonly reason?: OverloadReason;
+      /** Explicit upstream quota/cooldown reset timestamp (epoch ms). */
+      readonly cooldownUntilMs?: number;
+      /** Explicit upstream retry-after duration in seconds. */
+      readonly retryAfterSeconds?: number;
     };
 
 /** One completed comparable background batch observed under `batch_tps`. */

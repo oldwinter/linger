@@ -470,12 +470,21 @@ export class RunnerOperationState {
     return this.#yielded;
   }
 
+  /** The Runtime's structured failure payload, when the Operation failed with one. */
+  get failure():
+    | Extract<
+        OperationEnvelope,
+        { type: "operation.failed" }
+      >["error"]["failure"]
+    | undefined {
+    return this.#outcomeEnvelope?.type === "operation.failed"
+      ? this.#outcomeEnvelope.error.failure
+      : undefined;
+  }
+
   /** The Runtime's failure code, when the Operation failed with one. */
   get failureCode(): string | undefined {
-    const outcome = this.#outcomeEnvelope;
-    return outcome?.type === "operation.failed"
-      ? outcome.error.failure?.code
-      : undefined;
+    return this.failure?.code;
   }
 
   /** The Runtime turn the Operation started, once the Daemon reports it. */
