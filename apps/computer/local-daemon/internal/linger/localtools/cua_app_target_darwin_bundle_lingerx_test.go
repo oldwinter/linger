@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -740,15 +741,30 @@ func TestParseDarwinBinaryPlistLargeDictAndAdversarialInputs(t *testing.T) {
 func TestExplicitDarwinAppBundlePathValidation(t *testing.T) {
 	origHome := darwinUserHomeDir
 	t.Cleanup(func() { darwinUserHomeDir = origHome })
-	darwinUserHomeDir = func() string { return "/Users/tester" }
+
+	// explicitDarwinAppBundlePath and sanitizeMacAppBundlePath use host filepath
+	// semantics (POSIX on macOS, where Darwin bundle lookup runs). Keep literal
+	// macOS roots on POSIX and build equivalent host-absolute paths under a temp
+	// root on Windows so every acceptance and security-rejection branch runs
+	// without changing production path validation.
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = t.TempDir()
+	}
+	homeDir := filepath.Join(root, "Users", "tester")
+	safariPath := filepath.Join(root, "Applications", "Safari.app")
+	cryptexSafari := filepath.Join(root, "System", "Volumes", "Preboot", "Cryptexes", "App", "System", "Applications", "Safari.app")
+	homeFooLower := filepath.Join(homeDir, "Applications", "Foo.app")
+	homeFooUpper := filepath.Join(homeDir, "Applications", "Foo.APP")
+	darwinUserHomeDir = func() string { return homeDir }
 
 	valid := [][2]string{
-		{"/Applications/Safari.app", "/Applications/Safari.app"},
-		{"/Applications/Safari.app/", "/Applications/Safari.app"},
-		{`"/Applications/Safari.app"`, "/Applications/Safari.app"},
-		{"/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"},
-		{"~/Applications/Foo.app", "/Users/tester/Applications/Foo.app"},
-		{"~/Applications/Foo.APP/", "/Users/tester/Applications/Foo.APP"},
+		{safariPath, safariPath},
+		{safariPath + "/", safariPath},
+		{`"` + safariPath + `"`, safariPath},
+		{cryptexSafari, cryptexSafari},
+		{"~/Applications/Foo.app", homeFooLower},
+		{"~/Applications/Foo.APP/", homeFooUpper},
 	}
 	for _, tc := range valid {
 		if got := explicitDarwinAppBundlePath(tc[0]); got != tc[1] {
@@ -768,6 +784,18 @@ func TestExplicitDarwinAppBundlePathValidation(t *testing.T) {
 		"/Applications/Safari\x00.app",
 		"/Applications/Safari.app/Contents/MacOS/Safari",
 		"relative/Safari.app",
+	}
+	if runtime.GOOS == "windows" {
+		appsDir := filepath.Join(root, "Applications")
+		invalid = append(invalid,
+			filepath.Join(root, ".app"),
+			filepath.Join(appsDir, ".app"),
+			appsDir+"/../etc/Safari.app",
+			appsDir+`\..\etc\Safari.app`,
+			"-"+safariPath,
+			filepath.Join(appsDir, "Safari\x00.app"),
+			filepath.Join(safariPath, "Contents", "MacOS", "Safari"),
+		)
 	}
 	for _, raw := range invalid {
 		if got := explicitDarwinAppBundlePath(raw); got != "" {

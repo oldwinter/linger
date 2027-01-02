@@ -463,10 +463,18 @@ func TestProbeACPCatalogAndUnifiedStandardDialectLifecycle(t *testing.T) {
 	})
 
 	t.Run("resident_reuse_and_tuple_selection", func(t *testing.T) {
+		workDir := t.TempDir()
+		recordFile := filepath.Join(t.TempDir(), "run.jsonl")
+		pidFile := filepath.Join(t.TempDir(), "pid.txt")
+
 		table := newResidentTable[*acpProcess]("acp-test")
 		withResidentCap(t, table, DefaultResidentCap)
+		// Register resident shutdown after t.TempDir() so LIFO cleanup stops and
+		// reaps the parked child process before Go removes workDir on Windows.
 		t.Cleanup(func() {
-			_, _ = table.invalidateAll("test_cleanup", nil)
+			if _, err := table.invalidateAll("test_cleanup", nil); err != nil {
+				t.Errorf("invalidateAll: %v", err)
+			}
 		})
 
 		dialect := &acpDialect{
@@ -480,10 +488,6 @@ func TestProbeACPCatalogAndUnifiedStandardDialectLifecycle(t *testing.T) {
 				return []string{"--profile", "acp"}, nil, "", "", "", nil
 			},
 		}
-
-		workDir := t.TempDir()
-		recordFile := filepath.Join(t.TempDir(), "run.jsonl")
-		pidFile := filepath.Join(t.TempDir(), "pid.txt")
 		profile := Profile{
 			Program:    exe,
 			ContextKey: "ctx-std-acp",
@@ -791,8 +795,9 @@ func TestExternalACPPrestartStopsWhenRevokedDuringStartup(t *testing.T) {
 			return active
 		},
 	}
+	dir := t.TempDir()
 	t.Cleanup(func() { _, _ = StopParkedResidentsForContext(p.ContextKey) })
-	if _, err := newExternalACPRuntime(p).Start(t.Context(), "", RunSpec{Dir: t.TempDir(), PrepareOnly: true}); err == nil || !launched {
+	if _, err := newExternalACPRuntime(p).Start(t.Context(), "", RunSpec{Dir: dir, PrepareOnly: true}); err == nil || !launched {
 		t.Fatalf("prepared a revoked plugin: launched=%t err=%v", launched, err)
 	}
 	if ContextHasParkedResident(p.ContextKey) {
@@ -822,8 +827,9 @@ func TestExternalACPRevokedAsTurnParks(t *testing.T) {
 			return active
 		},
 	}
+	dir := t.TempDir()
 	t.Cleanup(func() { _, _ = StopParkedResidentsForContext(p.ContextKey) })
-	run, err := newExternalACPRuntime(p).Start(t.Context(), "hello", RunSpec{Dir: t.TempDir()})
+	run, err := newExternalACPRuntime(p).Start(t.Context(), "hello", RunSpec{Dir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}

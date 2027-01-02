@@ -162,6 +162,7 @@ func TestHardeningD1ManagerCloseRejectsAndInterruptsSyncAndDrainsReap(t *testing
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           stateDir,
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -227,6 +228,7 @@ func TestHardeningD1ManagerCloseRejectsAndInterruptsSyncAndDrainsReap(t *testing
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -292,6 +294,7 @@ func TestHardeningD2AsyncCtxCancelAndPostStdoutEOFKillabilityAndSyncLineageReap(
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           stateDir,
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -394,6 +397,7 @@ func TestHardeningD2AsyncCtxCancelAndPostStdoutEOFKillabilityAndSyncLineageReap(
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -465,6 +469,7 @@ func TestHardeningD2AsyncCtxCancelAndPostStdoutEOFKillabilityAndSyncLineageReap(
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -523,6 +528,7 @@ func TestHardeningD3InProcessDoubleStartRejectedAtomically(t *testing.T) {
 	modDir := writeHardeningMultimodalModule(t, script)
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		ModuleDirectory:          modDir,
 		AllowUnsupportedPlatform: true,
 	})
@@ -597,6 +603,7 @@ func TestHardeningD4FailClosedJSONOversizedJSONLAndStructuredSettledError(t *tes
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -657,6 +664,7 @@ func TestHardeningD4FailClosedJSONOversizedJSONLAndStructuredSettledError(t *tes
 		settledCh := make(chan error, 2)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 			ActivityLedger:           ledger,
@@ -724,6 +732,7 @@ func TestHardeningD5ConfigureCommandExplicitRegionOverridesHostEnv(t *testing.T)
 	modDir := writeHardeningMultimodalModule(t, script)
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		ModuleDirectory:          modDir,
 		Region:                   "global",
 		AllowUnsupportedPlatform: true,
@@ -756,6 +765,7 @@ func TestHardeningD7ResolveModuleDirRecoversFromTransientErrorAndDeletedExtracti
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           blockerFile,
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		AllowUnsupportedPlatform: true,
 	})
 	if err != nil {

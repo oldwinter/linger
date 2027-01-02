@@ -46,6 +46,7 @@ func TestHardeningCustomD1AndD2ProbeCloseAndRemoteCtxCancel(t *testing.T) {
 
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			HFEndpoint:               srv.URL,
 			AllowUnsupportedPlatform: true,
 		})
@@ -123,6 +124,7 @@ func TestHardeningCustomD1AndD2ProbeCloseAndRemoteCtxCancel(t *testing.T) {
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           stateDir,
 			BaseDirectory:            baseDir,
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -186,6 +188,7 @@ func TestHardeningCustomD3ConcurrentDistinctCustomMutationsSucceedAndSameModelDe
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
 			HomeDirectory:            t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			AllowUnsupportedPlatform: true,
 		})
 		if err != nil {
@@ -267,6 +270,7 @@ func TestHardeningCustomD3ConcurrentDistinctCustomMutationsSucceedAndSameModelDe
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -338,6 +342,7 @@ func TestHardeningCustomD4FailClosedCorruptJSONResponses(t *testing.T) {
 	modDir := writeHardeningMultimodalModule(t, script)
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		ModuleDirectory:          modDir,
 		AllowUnsupportedPlatform: true,
 	})
@@ -375,6 +380,7 @@ func TestHardeningCustomD5FlagInjectionAndInvalidUTF8Rejected(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
 		HomeDirectory:            t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		AllowUnsupportedPlatform: true,
 	})
 	if err != nil {
@@ -492,6 +498,7 @@ func TestHardeningCustomD6MemoryFitOverflowHugeProbeSizesAndHFEndpointValidation
 		modDir := writeHardeningMultimodalModule(t, script)
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:           t.TempDir(),
+			PythonPath:               resolveArbiterTestPython3(t),
 			ModuleDirectory:          modDir,
 			AllowUnsupportedPlatform: true,
 		})
@@ -642,6 +649,7 @@ func TestHardeningCustomDeriveModelIDMatchesPython(t *testing.T) {
 	t.Parallel()
 	mgr, err := NewManager(ManagerConfig{
 		StateDirectory:           t.TempDir(),
+		PythonPath:               resolveArbiterTestPython3(t),
 		AllowUnsupportedPlatform: true,
 	})
 	if err != nil {
