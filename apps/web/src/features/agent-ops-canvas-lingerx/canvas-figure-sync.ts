@@ -352,16 +352,9 @@ export function useCanvasFigureController(params: {
   );
   const hudTowerState = useMemo<StudioHistoryState>(
     () => ({
-      studioFlyIn: Boolean(
-        selectedStudioHandoff.actorId || selectedStudioHandoff.roomId,
-      ),
       studioGen: selectionStore?.currentGen() ?? 0,
     }),
-    [
-      selectedStudioHandoff.actorId,
-      selectedStudioHandoff.roomId,
-      selectionStore,
-    ],
+    [selectionStore],
   );
   const handleBeforeNavigateStudio = useCallback(() => {
     onCloseFigureInspector();
@@ -392,7 +385,6 @@ export function useCanvasFigureController(params: {
             ),
           ),
           towerState: {
-            studioFlyIn: true,
             studioGen: selectionStore?.currentGen() ?? 0,
           } satisfies StudioHistoryState,
         }

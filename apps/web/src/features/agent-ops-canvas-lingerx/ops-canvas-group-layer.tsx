@@ -27,6 +27,7 @@ import type {
 } from "./ops-canvas-types";
 import {
   clampFinite,
+  OPS_CANVAS_FRAME_HEADER_HEIGHT,
   OPS_CANVAS_GROUP_MAX_SIZE,
   OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
   OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
@@ -68,6 +69,7 @@ export interface OpsCanvasGroupResizeOverlayProps {
 
 interface OrdinaryGroupFrameProps {
   readonly group: OpsCanvasGroupGeometry;
+  readonly headerOffsetPx: number;
   readonly safeLabel: string;
   readonly memberCount: number;
   readonly isEditing: boolean;
@@ -90,6 +92,7 @@ function OpsCanvasOrdinaryGroupFrame({
   draftLabel,
   group,
   groupContextExtension,
+  headerOffsetPx,
   isEditing,
   memberCount,
   onCancelEdit,
@@ -128,6 +131,9 @@ function OpsCanvasOrdinaryGroupFrame({
           }
           onGroupPointerDown(group.id, event);
         }}
+        style={
+          headerOffsetPx > 0 ? { marginTop: `${headerOffsetPx}px` } : undefined
+        }
       >
         <div className="flex min-w-0 items-center gap-2">
           {isEditing ? (
@@ -515,6 +521,10 @@ export const OpsCanvasGroupLayer = memo(function OpsCanvasGroupLayer({
     setEditingGroupId(null);
   };
 
+  const activeZoneFrames = activeZonesById
+    ? validGroups.filter((g) => activeZonesById.has(g.id))
+    : [];
+
   return (
     <>
       {validGroups.map((group) => {
@@ -526,11 +536,31 @@ export const OpsCanvasGroupLayer = memo(function OpsCanvasGroupLayer({
         const zone = activeZonesById?.get(group.id) ?? null;
 
         if (!zone) {
+          // Pure visual header clearance below overlapping Project Zone
+          // headers without mutating persisted group coordinates or clipping
+          // member cards out of the frame.
+          let headerOffsetPx = 0;
+          for (const zf of activeZoneFrames) {
+            const horizOverlap =
+              group.x < zf.x + zf.width && group.x + group.width > zf.x;
+            const headerOverlap =
+              group.y >= zf.y - 16 &&
+              group.y < zf.y + OPS_CANVAS_FRAME_HEADER_HEIGHT;
+            if (horizOverlap && headerOverlap) {
+              const needed = zf.y + OPS_CANVAS_FRAME_HEADER_HEIGHT - group.y;
+              if (needed > headerOffsetPx) headerOffsetPx = needed;
+            }
+          }
+          const clampedOffset = Math.min(
+            headerOffsetPx,
+            Math.max(0, group.height - OPS_CANVAS_FRAME_HEADER_HEIGHT - 16),
+          );
           return (
             <OpsCanvasOrdinaryGroupFrame
               draftLabel={draftLabel}
               group={group}
               groupContextExtension={groupContextExtension}
+              headerOffsetPx={clampedOffset}
               isEditing={isEditing}
               key={group.id}
               memberCount={memberCount}

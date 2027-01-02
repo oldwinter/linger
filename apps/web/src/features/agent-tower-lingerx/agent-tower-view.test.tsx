@@ -201,11 +201,15 @@ it("binds a requester-less decision in a work room to the origin clone and recov
     expect(button("Nova'1 · Design")).toHaveAttribute("aria-pressed", "true");
     click("Handle now");
     expect(screen.getByRole("dialog")).toHaveTextContent("work · d");
-    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(
+      screen.queryByRole("navigation", { name: "Floors and rooms" }),
+    ).toBeNull();
     state.decision.card.status = "resolved";
     refresh();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByRole("navigation")).toBeVisible();
+    expect(
+      screen.getByRole("navigation", { name: "Floors and rooms" }),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Handle now" })).toBeNull();
     state.decision.card.status = "pending";
     state.decision.card.requester = { id: "other" };
@@ -220,7 +224,9 @@ it("binds a requester-less decision in a work room to the origin clone and recov
     click("Handle now");
     state.present = false;
     refresh();
-    expect(screen.getByRole("navigation")).toBeVisible();
+    expect(
+      screen.getByRole("navigation", { name: "Floors and rooms" }),
+    ).toBeVisible();
     state.present = true;
     refresh();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -234,10 +240,14 @@ it("keeps each popover clear of the directory and shares wardrobe changes across
     for (const name of ["Perks", "Theme", "Building"]) {
       click(name);
       expect(button(name)).toHaveAttribute("aria-expanded", "true");
-      expect(screen.queryByRole("navigation")).toBeNull();
+      expect(
+        screen.queryByRole("navigation", { name: "Floors and rooms" }),
+      ).toBeNull();
       fireEvent.keyDown(window, { key: "Escape" });
       expect(button(name)).toHaveAttribute("aria-expanded", "false");
-      expect(screen.getByRole("navigation")).toBeVisible();
+      expect(
+        screen.getByRole("navigation", { name: "Floors and rooms" }),
+      ).toBeVisible();
     }
     click("Loft");
     expect(button("Loft")).toHaveAttribute("aria-pressed", "true");
@@ -426,6 +436,14 @@ it("shows per-floor approval badges strictly for validated approvals, excludes w
       "heading",
     ).textContent;
     expect(thirdCard).toBe(firstCard);
+
+    // Unified top-left spatial switcher inside a <nav> landmark: [ 3D | Canvas | 2D ]
+    const towerSwitcher = screen.getByTestId("tower-view-switcher");
+    expect(towerSwitcher.tagName).toBe("NAV");
+    expect(
+      Array.from(towerSwitcher.children).map((el) => el.textContent?.trim()),
+    ).toEqual(["3D", "Canvas", "2D"]);
+    expect(towerSwitcher.children[0]).toHaveAttribute("aria-current", "page");
 
     // Canvas link remains plain #canvas (no unused actor/room query params)
     const canvasLink = screen.getByRole("link", { name: "Canvas" });

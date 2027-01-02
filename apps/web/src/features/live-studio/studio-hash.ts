@@ -13,7 +13,6 @@ export interface StudioHistoryState {
   studioGen?: number;
   studioCleared?: boolean;
   studioPreserveSelection?: boolean;
-  studioFlyIn?: boolean;
 }
 
 export type StudioViewHash = "" | "#tower" | "#canvas";
@@ -81,7 +80,6 @@ export function readStudioHistoryState(state: unknown): StudioHistoryState {
     ...(record.studioPreserveSelection === true
       ? { studioPreserveSelection: true }
       : {}),
-    ...(record.studioFlyIn === true ? { studioFlyIn: true } : {}),
   };
 }
 

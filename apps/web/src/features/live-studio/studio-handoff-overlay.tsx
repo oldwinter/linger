@@ -393,6 +393,7 @@ export function StudioHandoffOverlay({
         otherCardRects,
         safeWidth,
         safeHeight,
+        { parallelIndex },
       );
 
       // Stagger reciprocal pairs (A->B vs B->A) and crossing-diagonal lanes along

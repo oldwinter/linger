@@ -29,6 +29,9 @@ import type {
   OpsCanvasWorldRect,
 } from "./ops-canvas-types";
 import {
+  OPS_CANVAS_FRAME_HEADER_HEIGHT,
+  OPS_CANVAS_FRAME_HEADER_PAD_TOP,
+  OPS_CANVAS_FRAME_HEADER_PAD_X,
   OPS_CANVAS_RESIZE_HANDLE_INSET,
   OPS_CANVAS_RESIZE_HANDLE_SIZE,
 } from "./ops-canvas-viewport";
@@ -539,10 +542,10 @@ export const OpsCanvasHandoffWireLayer = memo(
         for (const group of groups) {
           if (!group || typeof group !== "object") continue;
           obstacleRects.push({
-            bottom: group.y + 48,
-            left: group.x - 4,
-            right: group.x + group.width + 4,
-            top: group.y - 6,
+            bottom: group.y + OPS_CANVAS_FRAME_HEADER_HEIGHT,
+            left: group.x - OPS_CANVAS_FRAME_HEADER_PAD_X,
+            right: group.x + group.width + OPS_CANVAS_FRAME_HEADER_PAD_X,
+            top: group.y - OPS_CANVAS_FRAME_HEADER_PAD_TOP,
           });
           if (!readOnly) {
             const handleLeft =

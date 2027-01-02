@@ -5,7 +5,7 @@ import {
   Cancel01Icon,
   Route01Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -152,64 +152,75 @@ function ConflictRadarSection({
   readonly onToggleExpanded: (next: boolean) => void;
 }) {
   const t = useT();
-  if (!expanded) {
-    return (
-      <button
-        aria-expanded="false"
-        aria-label={t(m.conflictRadarTitle, { count: conflicts.length })}
-        className="pointer-events-auto inline-flex items-center gap-2 self-start rounded-full border border-(--app-status-danger-border) bg-app-surface/95 px-3 py-1.5 text-xs font-semibold text-(--app-status-danger-text) shadow-md backdrop-blur-md transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        data-testid="ops-canvas-conflict-toggle"
-        data-voice-readonly=""
-        onClick={() => onToggleExpanded(true)}
-        type="button"
-      >
-        <CalmStatusDot size="sm" tone="error" />
-        <span className="tabular-nums">
-          {t(m.conflictRadarTitle, { count: conflicts.length })}
-        </span>
-        <Icon icon={ArrowUp01Icon} size={13} />
-      </button>
-    );
-  }
+  const panelId = useId();
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const title = t(m.conflictRadarTitle, { count: conflicts.length });
+
+  useEffect(() => {
+    if (!expanded) return;
+    const node = sectionRef.current;
+    if (!node) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      onToggleExpanded(false);
+      toggleRef.current?.focus();
+    };
+    node.addEventListener("keydown", onKeyDown);
+    return () => node.removeEventListener("keydown", onKeyDown);
+  }, [expanded, onToggleExpanded]);
+
   return (
     <section
-      aria-label={t(m.conflictRadarTitle, { count: conflicts.length })}
-      className="pointer-events-auto w-full max-w-lg self-start rounded-2xl border border-(--app-status-danger-border) bg-app-surface/95 p-3 shadow-lg backdrop-blur-md"
+      aria-label={title}
+      className={
+        expanded
+          ? "pointer-events-auto w-full max-w-lg self-start rounded-2xl border border-(--app-status-danger-border) bg-app-surface/95 p-3 shadow-lg backdrop-blur-md"
+          : "pointer-events-auto w-fit self-start rounded-full border border-(--app-status-danger-border) bg-app-surface/95 shadow-md backdrop-blur-md"
+      }
       data-testid="ops-canvas-conflict-radar"
+      ref={sectionRef}
     >
-      <div className="flex items-center justify-between gap-2 pb-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-(--app-status-danger-text)">
+      <button
+        aria-controls={panelId}
+        aria-expanded={expanded}
+        className={
+          expanded
+            ? "flex w-full items-center justify-between gap-2 rounded-lg text-left text-xs font-semibold text-(--app-status-danger-text) transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            : "inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold text-(--app-status-danger-text) transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        }
+        data-testid="ops-canvas-conflict-toggle"
+        data-voice-readonly=""
+        onClick={() => onToggleExpanded(!expanded)}
+        ref={toggleRef}
+        type="button"
+      >
+        <span className="flex items-center gap-2">
           <CalmStatusDot size="sm" tone="error" />
-          <span className="tabular-nums">
-            {t(m.conflictRadarTitle, { count: conflicts.length })}
-          </span>
-        </div>
-        <button
-          aria-expanded="true"
-          aria-label={t(m.dismissNotice)}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          data-testid="ops-canvas-conflict-toggle"
-          data-voice-close=""
-          onClick={() => onToggleExpanded(false)}
-          type="button"
+          <span className="tabular-nums">{title}</span>
+        </span>
+        <Icon icon={expanded ? ArrowDown01Icon : ArrowUp01Icon} size={13} />
+      </button>
+      {expanded ? (
+        <ul
+          className="mt-2 flex max-h-36 flex-col gap-1.5 overflow-y-auto"
+          id={panelId}
         >
-          <Icon icon={ArrowDown01Icon} size={13} />
-        </button>
-      </div>
-      <ul className="flex max-h-36 flex-col gap-1.5 overflow-y-auto">
-        {conflicts.map((conflict) => (
-          <ConflictRadarRow
-            conflict={conflict}
-            key={conflict.conflictId}
-            onFocusNode={onFocusNode}
-            onQueueAfter={onQueueAfter}
-            projectedById={projectedById}
-            queuingPairKey={queuingPairKey}
-            readOnly={readOnly}
-            simple={simple}
-          />
-        ))}
-      </ul>
+          {conflicts.map((conflict) => (
+            <ConflictRadarRow
+              conflict={conflict}
+              key={conflict.conflictId}
+              onFocusNode={onFocusNode}
+              onQueueAfter={onQueueAfter}
+              projectedById={projectedById}
+              queuingPairKey={queuingPairKey}
+              readOnly={readOnly}
+              simple={simple}
+            />
+          ))}
+        </ul>
+      ) : null}
     </section>
   );
 }

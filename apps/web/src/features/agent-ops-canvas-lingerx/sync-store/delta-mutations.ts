@@ -92,6 +92,7 @@ export abstract class SyncStoreDeltaMutations extends SyncStoreReconcileFields {
       };
     }
     this.nodePos.set(nodeId, { opId, x: xDelta, y: yDelta });
+    this.manuallyMovedNodeIds.add(nodeId);
     this.notify();
     return opId;
   }
@@ -452,6 +453,10 @@ export abstract class SyncStoreDeltaMutations extends SyncStoreReconcileFields {
       snapshot.conflicts,
       snapshot.layout?.nodes,
       effectiveLens,
+      {
+        pinnedNodeIds: this.manuallyMovedNodeIds,
+        preservePersisted: !options.includeSpeculative,
+      },
     );
     const merged = new Map(rawMerged);
 

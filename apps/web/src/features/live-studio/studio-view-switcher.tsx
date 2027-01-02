@@ -68,11 +68,14 @@ export function StudioViewSwitcher({
   towerHref,
   towerState,
   variant = "surface",
-  view2dLabel = "2D",
-  view3dLabel = "3D",
+  view2dLabel,
+  view3dLabel,
 }: StudioViewSwitcherProps) {
   const t = useT();
+  const resolvedAriaLabel = ariaLabel ?? t(cm.switchViewAria);
+  const resolvedView3dLabel = view3dLabel ?? t(cm.view3d);
   const resolvedCanvasLabel = canvasLabel ?? t(cm.canvasViewTab);
+  const resolvedView2dLabel = view2dLabel ?? t(cm.view2d);
 
   const pillBase = cn(
     "inline-flex shrink-0 items-center justify-center rounded-full text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -82,16 +85,15 @@ export function StudioViewSwitcher({
   const pillIdle = cn(pillBase, "text-app-ink hover:bg-app-hover");
 
   return (
-    <div
-      aria-label={ariaLabel}
+    <nav
+      aria-label={resolvedAriaLabel}
       className={cn(CONTAINER_CLASSES[variant], className)}
       data-active-view={activeView}
       data-testid={testId}
-      role="group"
     >
       {activeView === "tower" ? (
         <span aria-current="page" className={pillActive}>
-          {view3dLabel}
+          {resolvedView3dLabel}
         </span>
       ) : (
         <Link
@@ -101,7 +103,7 @@ export function StudioViewSwitcher({
           state={towerState}
           to={towerHref}
         >
-          {view3dLabel}
+          {resolvedView3dLabel}
         </Link>
       )}
 
@@ -123,7 +125,7 @@ export function StudioViewSwitcher({
 
       {activeView === "cards" ? (
         <span aria-current="page" className={pillActive}>
-          {view2dLabel}
+          {resolvedView2dLabel}
         </span>
       ) : (
         <Link
@@ -132,9 +134,9 @@ export function StudioViewSwitcher({
           onClick={onBeforeSelectCards}
           to={cardsHref}
         >
-          {view2dLabel}
+          {resolvedView2dLabel}
         </Link>
       )}
-    </div>
+    </nav>
   );
 }

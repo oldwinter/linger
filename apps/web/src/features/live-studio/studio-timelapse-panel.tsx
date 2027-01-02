@@ -182,6 +182,15 @@ export function StudioTimelapsePanel({
   );
   const tokensProcessed = effectiveData?.summary?.tokens_processed ?? 0;
   const localSavingsUsd = effectiveData?.summary?.local_savings_usd ?? 0;
+  const pillMetrics = useMemo(
+    () =>
+      metrics.filter(
+        (metric) =>
+          !(metric.id === "tokens_processed" && tokensProcessed > 0) &&
+          !(metric.id === "local_savings_usd" && localSavingsUsd > 0),
+      ),
+    [localSavingsUsd, metrics, tokensProcessed],
+  );
 
   const overflowCount = useMemo(
     () =>
@@ -692,10 +701,14 @@ export function StudioTimelapsePanel({
       ) : effectiveData ? (
         <div className="mt-4 space-y-4">
           {/* Adaptive Town Light / Town Dark timelapse frame viewport */}
-          <div className="flex justify-center rounded-2xl border border-border bg-app-surface-soft p-2.5 shadow-sm">
+          <div
+            className={`mx-auto flex w-full justify-center rounded-2xl border border-border bg-app-surface-soft p-2 shadow-sm ${
+              aspectRatio === "9:16" ? "max-w-md" : "max-w-4xl"
+            }`}
+          >
             <canvas
               aria-label={t(m.timelapseCanvasAria)}
-              className={`live-studio-timelapse-canvas block ${
+              className={`block rounded-xl border border-border shadow-sm ${
                 aspectRatio === "9:16"
                   ? "max-h-[480px] w-auto max-w-full"
                   : "h-auto w-full"
@@ -821,25 +834,18 @@ export function StudioTimelapsePanel({
           </div>
 
           {/* Zero-value-safe achievement pill bar (deduplicated against KPI cards above) */}
-          {(() => {
-            const pillMetrics = metrics.filter(
-              (metric) =>
-                !(metric.id === "tokens_processed" && tokensProcessed > 0) &&
-                !(metric.id === "local_savings_usd" && localSavingsUsd > 0),
-            );
-            return pillMetrics.length > 0 ? (
-              <div
-                className="flex flex-wrap items-center gap-2"
-                data-testid="timelapse-metrics-bar"
-              >
-                {pillMetrics.map((metric) => (
-                  <StatusPill key={metric.id} tone="neutral">
-                    <span className="tabular-nums">{metric.text}</span>
-                  </StatusPill>
-                ))}
-              </div>
-            ) : null;
-          })()}
+          {pillMetrics.length > 0 ? (
+            <div
+              className="flex flex-wrap items-center gap-2"
+              data-testid="timelapse-metrics-bar"
+            >
+              {pillMetrics.map((metric) => (
+                <StatusPill key={metric.id} tone="neutral">
+                  <span className="tabular-nums">{metric.text}</span>
+                </StatusPill>
+              ))}
+            </div>
+          ) : null}
 
           {/* Export toolbar with two-stage GIF progress & silent note */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">

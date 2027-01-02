@@ -2,6 +2,7 @@ import {
   countCodePoints,
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
+import { resolveAutoZoneHeaderGeometry } from "./ops-canvas-layout-clearance";
 import { safeIdString, truncateCodePoints } from "./ops-canvas-model";
 import type {
   OpsCanvasGroupGeometry,
@@ -59,7 +60,6 @@ const ZONE_FRAME_PAD_BOTTOM = 36;
 const ZONE_FRAME_MIN_WIDTH = 460;
 const ZONE_FRAME_MIN_HEIGHT = 320;
 const ZONE_FRAME_STAGGER = 28;
-const ZONE_HEADER_CLEARANCE = 44;
 
 const ZONE_COLOR_REGEX = /^(?:[1-6]|#[0-9A-Fa-f]{6})$/;
 
@@ -459,8 +459,12 @@ export function reconcileZoneCanvasFrames(
       continue;
     }
     if (group.id.startsWith("zone:") && zonesById.has(group.id.slice(5))) {
-      // Deduplicate legacy `zone:<zoneId>` shadow group so Project Zone and
-      // ordinary group headers never stack atop each other.
+      // Preserve legacy `zone:<zoneId>` frame geometry when no canonical
+      // `<zoneId>` entry exists, without duplicating it as an ordinary group.
+      const canonicalId = group.id.slice(5);
+      if (!savedById.has(canonicalId)) {
+        savedById.set(group.id, group);
+      }
       continue;
     }
     if (isProjectZoneGroupId(group.id)) {
@@ -523,27 +527,24 @@ export function reconcileZoneCanvasFrames(
         ZONE_FRAME_MIN_HEIGHT,
         maxY - minY + ZONE_FRAME_PAD_TOP + ZONE_FRAME_PAD_BOTTOM,
       );
-      let adjustedY = y;
-      let adjustedHeight = height;
-      for (const prev of zoneFrames) {
-        const horizOverlap = x < prev.x + prev.width && x + width > prev.x;
-        const headerOverlap =
-          Math.abs(adjustedY - prev.y) < ZONE_HEADER_CLEARANCE;
-        if (horizOverlap && headerOverlap) {
-          adjustedY = clampCoordinate(prev.y - ZONE_HEADER_CLEARANCE);
-          adjustedHeight += Math.max(0, y - adjustedY);
-        }
-      }
+      const resolved = resolveAutoZoneHeaderGeometry(
+        x,
+        y,
+        width,
+        height,
+        ZONE_FRAME_MIN_HEIGHT,
+        zoneFrames,
+      );
       zoneFrames.push(
         clampGroupGeometry({
           color,
-          height: adjustedHeight,
+          height: resolved.height,
           id: zone.zoneId,
           label: zone.title,
           nodeIds: memberNodeIds,
           width,
           x,
-          y: adjustedY,
+          y: resolved.y,
         }),
       );
       continue;
@@ -579,27 +580,7 @@ export function reconcileZoneCanvasFrames(
     );
   }
 
-  // Keep any ordinary group frame's header bar cleanly below overlapping
-  // Project Zone header bars so double-stacked top bars never collide.
-  const clearedOrdinaryGroups = ordinaryGroups.map((group) => {
-    let adjustedY = group.y;
-    for (const zoneFrame of zoneFrames) {
-      const horizOverlap =
-        group.x < zoneFrame.x + zoneFrame.width &&
-        group.x + group.width > zoneFrame.x;
-      const headerBandOverlap =
-        adjustedY >= zoneFrame.y - 16 &&
-        adjustedY < zoneFrame.y + ZONE_HEADER_CLEARANCE;
-      if (horizOverlap && headerBandOverlap) {
-        adjustedY = zoneFrame.y + ZONE_HEADER_CLEARANCE;
-      }
-    }
-    return adjustedY === group.y
-      ? group
-      : clampGroupGeometry({ ...group, y: adjustedY });
-  });
-
-  return [...clearedOrdinaryGroups, ...zoneFrames];
+  return [...ordinaryGroups, ...zoneFrames];
 }
 
 /**

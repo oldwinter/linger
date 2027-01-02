@@ -52,11 +52,13 @@ export type { StudioSelectionHandoff };
 
 function TowerLoadingFallback({
   pathname,
+  towerUrl,
   canvasUrl,
   title,
   canvasLabel,
 }: {
   pathname: string;
+  towerUrl: string;
   canvasUrl: string;
   title: string;
   canvasLabel: string;
@@ -77,7 +79,7 @@ function TowerLoadingFallback({
         cardsHref={pathname}
         className="absolute left-4 top-4"
         testId="tower-loading-view-switcher"
-        towerHref={pathname}
+        towerHref={towerUrl}
         variant="glass"
       />
 
@@ -111,11 +113,13 @@ function TowerLoadingFallback({
 
 function OpsCanvasLoadingFallback({
   pathname,
+  canvasUrl,
   towerUrl,
   title,
   canvasLabel,
 }: {
   pathname: string;
+  canvasUrl: string;
   towerUrl: string;
   title: string;
   canvasLabel: string;
@@ -130,7 +134,7 @@ function OpsCanvasLoadingFallback({
     >
       <StudioViewSwitcher
         activeView="canvas"
-        canvasHref={pathname}
+        canvasHref={canvasUrl}
         canvasLabel={canvasLabel}
         cardsAriaLabel={"2D · " + title}
         cardsHref={pathname}
@@ -374,6 +378,7 @@ export function LiveStudioPage() {
           fallback={
             <OpsCanvasLoadingFallback
               canvasLabel={t(cm.canvasViewTab)}
+              canvasUrl={buildStudioUrl(location, "#canvas")}
               pathname={buildStudioUrl(location, "")}
               title={t(m.pageTitle)}
               towerUrl={buildStudioUrl(location, "#tower")}
@@ -402,6 +407,7 @@ export function LiveStudioPage() {
               canvasUrl={buildStudioUrl(location, "#canvas")}
               pathname={buildStudioUrl(location, "")}
               title={t(m.pageTitle)}
+              towerUrl={buildStudioUrl(location, "#tower")}
             />
           }
         >

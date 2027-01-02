@@ -13,6 +13,7 @@ import { Link, useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { buildStudioUrl } from "@/features/live-studio/studio-hash";
 import { StudioViewSwitcher } from "@/features/live-studio/studio-view-switcher";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
@@ -775,17 +776,17 @@ export function OpsCanvasMobileOutline({
 
         <StudioViewSwitcher
           activeView="canvas"
-          ariaLabel={t(m.switchViewAria)}
-          canvasHref={location.pathname}
+          ariaLabel={t(cm.switchViewAria)}
+          canvasHref={buildStudioUrl(location, "#canvas")}
           canvasLabel={t(cm.canvasViewTab)}
-          cardsHref={location.pathname}
+          cardsHref={buildStudioUrl(location, "")}
           className="w-fit"
           compact
           testId="ops-canvas-mobile-view-switcher"
-          towerHref="#tower"
+          towerHref={buildStudioUrl(location, "#tower")}
           variant="surface"
-          view2dLabel={t(m.view2d)}
-          view3dLabel={t(m.view3d)}
+          view2dLabel={t(cm.view2d)}
+          view3dLabel={t(cm.view3d)}
         />
       </header>
 

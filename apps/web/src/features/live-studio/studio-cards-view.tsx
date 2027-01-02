@@ -233,7 +233,6 @@ export default function StudioCardsView({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <StudioViewSwitcher
               activeView="cards"
-              ariaLabel={t(m.pageTitle)}
               canvasAriaLabel={t(cm.canvasEntryAria)}
               canvasHref={buildStudioUrl(location, "#canvas")}
               canvasLabel={t(cm.canvasViewTab)}
@@ -254,7 +253,6 @@ export default function StudioCardsView({
               towerAriaLabel={"3D · " + t(m.pageTitle)}
               towerHref={buildStudioUrl(location, buildTowerHash(viewHandoff))}
               towerState={{
-                studioFlyIn: Boolean(viewHandoff.actorId || viewHandoff.roomId),
                 studioGen: selectionStore.currentGen(),
               }}
               variant="surface"

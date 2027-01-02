@@ -102,7 +102,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
         <div className="flex min-w-0 items-center gap-1.5 xl:gap-2">
           <StudioViewSwitcher
             activeView="canvas"
-            ariaLabel={t(m.switchViewAria)}
+            ariaLabel={t(cm.switchViewAria)}
             canvasHref={buildStudioUrl(location, "#canvas")}
             canvasLabel={t(cm.canvasViewTab)}
             cardsHref={listHref ?? buildStudioUrl(location, "")}
@@ -112,8 +112,8 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
             towerHref={towerHref ?? buildStudioUrl(location, "#tower")}
             towerState={towerState}
             variant="surface"
-            view2dLabel={t(m.view2d)}
-            view3dLabel={t(m.view3d)}
+            view2dLabel={t(cm.view2d)}
+            view3dLabel={t(cm.view3d)}
           />
 
           <div
