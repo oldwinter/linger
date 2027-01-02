@@ -80,6 +80,12 @@ async function sendChunked(
   }
 }
 
+async function flushMicrotasks(turns = 4): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
 describe("LocalASRProvider", () => {
   it("encodes valid 16 kHz mono PCM16 WAV headers", () => {
     const pcm = new Int16Array([0, 1000, -1000, 32767]);
@@ -98,20 +104,37 @@ describe("LocalASRProvider", () => {
   });
 
   it("opens immediately without blocking on a slow transcription backend", async () => {
+    let releaseSlowTranscribe!: () => void;
+    const stalledTranscribe = new Promise<void>((resolve) => {
+      releaseSlowTranscribe = resolve;
+    });
     const transcribe = vi.fn(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10_000));
-      return { text: "never called during open" };
+      await stalledTranscribe;
+      return { text: "never blocks open" };
     });
     const provider = new LocalASRProvider({
       mode: "chat_dictation",
       transcribe,
       createVad: async () => new ScriptedVad(),
     });
-    const started = Date.now();
     const stream = await provider.open(new AbortController().signal);
-    expect(Date.now() - started).toBeLessThan(1_000);
     expect(transcribe).not.toHaveBeenCalled();
     await stream.close();
+
+    // Even with warmUp enabled, open() settles before the deferred transcribe completes.
+    const warmProvider = new LocalASRProvider({
+      mode: "chat_dictation",
+      transcribe,
+      warmUp: true,
+      createVad: async () => new ScriptedVad(),
+    });
+    const warmStream = await warmProvider.open(new AbortController().signal);
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(warmProvider.engineLoading()).toBe(true);
+    releaseSlowTranscribe();
+    await warmProvider.engineSettled();
+    expect(warmProvider.engineLoading()).toBe(false);
+    await warmStream.close();
   });
 
   it("handles chat_dictation partials, VAD silence utterance_end, manual commit, and finish without dictation_unconfirmed", async () => {
@@ -189,7 +212,9 @@ describe("LocalASRProvider", () => {
     })();
 
     await sendChunked(dictation, makePcm(700, 8_000));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() =>
+      expect(events.some((event) => event.kind === "partial")).toBe(true),
+    );
     await dictation.finish();
     await reading;
     await dictation.close();
@@ -814,7 +839,7 @@ describe("LocalASRProvider", () => {
     const sending = (async () => {
       for (let i = 0; i < 40; i += 1) {
         await sendChunked(stream, makePcm(100, 8_000));
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await flushMicrotasks();
       }
     })().catch(() => undefined);
     await expect(reading).rejects.toMatchObject({
@@ -1068,19 +1093,22 @@ describe("LocalASRProvider", () => {
 
     // Single-worker order: the already-running partial settles before the queued final.
     releasePartial("live caption before close");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(
-      events.some(
-        (event) =>
-          event.kind === "partial" &&
-          event.text === "live caption before close",
-      ),
-    ).toBe(true);
+    await vi.waitFor(() =>
+      expect(
+        events.some(
+          (event) =>
+            event.kind === "partial" &&
+            event.text === "live caption before close",
+        ),
+      ).toBe(true),
+    );
 
     // Even when the subsequent final resolves empty, it must still confirm the
     // late-settled partial so DictationASRStream finishes without dictation_unconfirmed.
     releaseFinal("");
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.waitFor(() =>
+      expect(events.some((event) => event.kind === "final")).toBe(true),
+    );
     await dictation.finish();
     await reading;
     await dictation.close();
@@ -1196,40 +1224,47 @@ describe("LocalASRProvider", () => {
   });
 
   it("does not launch a partial during trailing silence on a short utterance", async () => {
-    const calls: Array<{ partial: boolean; bytes: number }> = [];
-    let workerBusy = false;
-    const provider = new LocalASRProvider({
-      mode: "chat_dictation",
-      createVad: async () => new RmsSpeechActivityDetector(),
-      transcribe: async (input) => {
-        // Simulate a single-worker backend that rejects concurrent overlap.
-        expect(workerBusy).toBe(false);
-        workerBusy = true;
-        calls.push({ partial: input.partial, bytes: input.wav.byteLength });
-        await new Promise((resolve) => setTimeout(resolve, 15));
-        workerBusy = false;
-        return { text: input.partial ? "partial" : "yes" };
-      },
-    });
+    vi.useFakeTimers();
+    try {
+      const calls: Array<{ partial: boolean; bytes: number }> = [];
+      let workerBusy = false;
+      const provider = new LocalASRProvider({
+        mode: "chat_dictation",
+        createVad: async () => new RmsSpeechActivityDetector(),
+        transcribe: async (input) => {
+          // Simulate a single-worker backend that rejects concurrent overlap.
+          expect(workerBusy).toBe(false);
+          workerBusy = true;
+          calls.push({ partial: input.partial, bytes: input.wav.byteLength });
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          workerBusy = false;
+          return { text: input.partial ? "partial" : "yes" };
+        },
+      });
 
-    const stream = await provider.open(new AbortController().signal);
-    const events: ASREvent[] = [];
-    const draining = (async () => {
-      for await (const event of stream.events()) events.push(event);
-    })();
+      const stream = await provider.open(new AbortController().signal);
+      const events: ASREvent[] = [];
+      const draining = (async () => {
+        for await (const event of stream.events()) events.push(event);
+      })();
 
-    // 240 ms short reply followed by 1200 ms trailing silence: crosses the
-    // 450 ms first-partial threshold during silence, then closes at ~640 ms.
-    await sendChunked(stream, makePcm(240, 8_000));
-    await sendChunked(stream, makePcm(1_200, 0));
-    await stream.finish();
-    await draining;
-    await stream.close();
+      // 240 ms short reply followed by 1200 ms trailing silence: crosses the
+      // 450 ms first-partial threshold during silence, then closes at ~640 ms.
+      await sendChunked(stream, makePcm(240, 8_000));
+      await sendChunked(stream, makePcm(1_200, 0));
+      const finishing = stream.finish();
+      await vi.advanceTimersByTimeAsync(20);
+      await finishing;
+      await draining;
+      await stream.close();
 
-    expect(calls.filter((call) => call.partial)).toHaveLength(0);
-    expect(calls.filter((call) => !call.partial)).toHaveLength(1);
-    expect(events.find((event) => event.kind === "final")?.text).toBe("yes");
-    expect(events.some((event) => event.kind === "utterance_end")).toBe(true);
+      expect(calls.filter((call) => call.partial)).toHaveLength(0);
+      expect(calls.filter((call) => !call.partial)).toHaveLength(1);
+      expect(events.find((event) => event.kind === "final")?.text).toBe("yes");
+      expect(events.some((event) => event.kind === "utterance_end")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fires the first partial early during continuous speech and resumes immediately after a brief pause", async () => {
@@ -1462,152 +1497,176 @@ describe("LocalASRProvider", () => {
   });
 
   it("enforces a per-request hard timeout on relay and direct HTTP transcription calls", async () => {
-    const relaySignals: AbortSignal[] = [];
-    const relayFetch = vi.fn(
-      (_url: URL | string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (signal) {
-            relaySignals.push(signal);
-            signal.addEventListener(
-              "abort",
-              () => reject(signal.reason ?? new Error("aborted")),
-              { once: true },
-            );
-          }
-        }),
-    );
+    vi.useFakeTimers();
+    try {
+      const relaySignals: AbortSignal[] = [];
+      const relayFetch = vi.fn(
+        (_url: URL | string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal) {
+              relaySignals.push(signal);
+              signal.addEventListener(
+                "abort",
+                () => reject(signal.reason ?? new Error("aborted")),
+                { once: true },
+              );
+            }
+          }),
+      );
 
-    const relayProvider = new LocalASRProvider({
-      mode: "hardware_control",
-      transcribeTimeoutMs: 40,
-      segmentCloseMs: 200,
-      relay: {
-        url: "http://127.0.0.1:4319",
-        token: "internal-tok",
-        tenantId: "tenant-1",
-        ownerActorId: "actor-1",
-        computerId: "computer-1",
-      },
-      fetchImpl: relayFetch as unknown as typeof fetch,
-      createVad: async () => new ScriptedVad(),
-    });
+      const relayProvider = new LocalASRProvider({
+        mode: "hardware_control",
+        transcribeTimeoutMs: 40,
+        segmentCloseMs: 200,
+        relay: {
+          url: "http://127.0.0.1:4319",
+          token: "internal-tok",
+          tenantId: "tenant-1",
+          ownerActorId: "actor-1",
+          computerId: "computer-1",
+        },
+        fetchImpl: relayFetch as unknown as typeof fetch,
+        createVad: async () => new ScriptedVad(),
+      });
 
-    const relayStream = await relayProvider.open(new AbortController().signal);
-    const relayReading = (async () => {
-      for await (const _event of relayStream.events()) {
-        // drain
-      }
-    })();
-    await sendChunked(relayStream, makePcm(300, 8_000));
-    await sendChunked(relayStream, makePcm(300, 0));
+      const relayStream = await relayProvider.open(
+        new AbortController().signal,
+      );
+      const relayReading = (async () => {
+        for await (const _event of relayStream.events()) {
+          // drain
+        }
+      })().catch((error: unknown) => error);
+      await sendChunked(relayStream, makePcm(300, 8_000));
+      await sendChunked(relayStream, makePcm(300, 0));
 
-    const relayError = await relayReading.catch((error: unknown) => error);
-    expect(relayError).toBeInstanceOf(VoiceFailure);
-    expect(relayError).toMatchObject({
-      code: "local_asr_timeout",
-      recoverable: true,
-    });
-    expect(isLocalModelFailure(relayError)).toBe(false);
-    expect(voiceTrackFailureCode(relayError)).toBe("local_asr_timeout");
-    expect(relaySignals).toHaveLength(1);
-    expect(relaySignals[0]!.aborted).toBe(true);
-    await relayStream.close();
+      await vi.advanceTimersByTimeAsync(39);
+      expect(relaySignals).toHaveLength(1);
+      expect(relaySignals[0]!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
 
-    const directSignals: AbortSignal[] = [];
-    const directFetch = vi.fn(
-      (_url: URL | string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (signal) {
-            directSignals.push(signal);
-            signal.addEventListener(
-              "abort",
-              () => reject(signal.reason ?? new Error("aborted")),
-              { once: true },
-            );
-          }
-        }),
-    );
+      const relayError = await relayReading;
+      expect(relayError).toBeInstanceOf(VoiceFailure);
+      expect(relayError).toMatchObject({
+        code: "local_asr_timeout",
+        recoverable: true,
+      });
+      expect(isLocalModelFailure(relayError)).toBe(false);
+      expect(voiceTrackFailureCode(relayError)).toBe("local_asr_timeout");
+      expect(relaySignals[0]!.aborted).toBe(true);
+      await relayStream.close();
 
-    const directProvider = new LocalASRProvider({
-      mode: "hardware_control",
-      transcribeTimeoutMs: 40,
-      segmentCloseMs: 200,
-      directUrl: "http://127.0.0.1:18771",
-      fetchImpl: directFetch as unknown as typeof fetch,
-      createVad: async () => new ScriptedVad(),
-    });
+      const directSignals: AbortSignal[] = [];
+      const directFetch = vi.fn(
+        (_url: URL | string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal) {
+              directSignals.push(signal);
+              signal.addEventListener(
+                "abort",
+                () => reject(signal.reason ?? new Error("aborted")),
+                { once: true },
+              );
+            }
+          }),
+      );
 
-    const directStream = await directProvider.open(
-      new AbortController().signal,
-    );
-    const directReading = (async () => {
-      for await (const _event of directStream.events()) {
-        // drain
-      }
-    })();
-    await sendChunked(directStream, makePcm(300, 8_000));
-    await sendChunked(directStream, makePcm(300, 0));
+      const directProvider = new LocalASRProvider({
+        mode: "hardware_control",
+        transcribeTimeoutMs: 40,
+        segmentCloseMs: 200,
+        directUrl: "http://127.0.0.1:18771",
+        fetchImpl: directFetch as unknown as typeof fetch,
+        createVad: async () => new ScriptedVad(),
+      });
 
-    const directError = await directReading.catch((error: unknown) => error);
-    expect(directError).toBeInstanceOf(VoiceFailure);
-    expect(directError).toMatchObject({
-      code: "local_asr_timeout",
-      recoverable: true,
-    });
-    expect(isLocalModelFailure(directError)).toBe(false);
-    expect(directSignals).toHaveLength(1);
-    expect(directSignals[0]!.aborted).toBe(true);
-    await directStream.close();
+      const directStream = await directProvider.open(
+        new AbortController().signal,
+      );
+      const directReading = (async () => {
+        for await (const _event of directStream.events()) {
+          // drain
+        }
+      })().catch((error: unknown) => error);
+      await sendChunked(directStream, makePcm(300, 8_000));
+      await sendChunked(directStream, makePcm(300, 0));
+
+      await vi.advanceTimersByTimeAsync(39);
+      expect(directSignals).toHaveLength(1);
+      expect(directSignals[0]!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      const directError = await directReading;
+      expect(directError).toBeInstanceOf(VoiceFailure);
+      expect(directError).toMatchObject({
+        code: "local_asr_timeout",
+        recoverable: true,
+      });
+      expect(isLocalModelFailure(directError)).toBe(false);
+      expect(directSignals[0]!.aborted).toBe(true);
+      await directStream.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("times out a hung transcribeFn during warm-up and final decode without poisoning the provider", async () => {
-    let warmUpCalls = 0;
-    const provider = new LocalASRProvider({
-      mode: "chat_dictation",
-      warmUp: true,
-      transcribeTimeoutMs: 40,
-      segmentCloseMs: 200,
-      createVad: async () => new ScriptedVad(),
-      transcribe: async (input) => {
-        if (input.partial) {
-          warmUpCalls += 1;
-          if (warmUpCalls === 1) {
-            // Simulate a hung backend that ignores input.signal.
-            return await new Promise<never>(() => undefined);
+    vi.useFakeTimers();
+    try {
+      let warmUpCalls = 0;
+      const provider = new LocalASRProvider({
+        mode: "chat_dictation",
+        warmUp: true,
+        transcribeTimeoutMs: 40,
+        segmentCloseMs: 200,
+        createVad: async () => new ScriptedVad(),
+        transcribe: async (input) => {
+          if (input.partial) {
+            warmUpCalls += 1;
+            if (warmUpCalls === 1) {
+              // Simulate a hung backend that ignores input.signal.
+              return await new Promise<never>(() => undefined);
+            }
+            return { text: "" };
           }
-          return { text: "" };
+          return await new Promise<never>(() => undefined);
+        },
+      });
+
+      const first = await provider.open(new AbortController().signal);
+      expect(provider.engineLoading()).toBe(true);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(provider.engineLoading()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await provider.engineSettled();
+      expect(provider.engineLoading()).toBe(false);
+
+      // Warm-up timeout must not poison the provider: next open warms cleanly.
+      const second = await provider.open(new AbortController().signal);
+      await provider.engineSettled();
+      expect(warmUpCalls).toBe(2);
+
+      // A hung final decode fails the stream promptly with recoverable local_asr_timeout.
+      const readingError = (async () => {
+        for await (const _event of second.events()) {
+          // drain
         }
-        return await new Promise<never>(() => undefined);
-      },
-    });
+      })().catch((error: unknown) => error);
+      await sendChunked(second, makePcm(300, 8_000));
+      await sendChunked(second, makePcm(300, 0));
+      await vi.advanceTimersByTimeAsync(40);
+      expect(await readingError).toMatchObject({
+        code: "local_asr_timeout",
+        recoverable: true,
+      });
 
-    const first = await provider.open(new AbortController().signal);
-    expect(provider.engineLoading()).toBe(true);
-    await provider.engineSettled();
-    expect(provider.engineLoading()).toBe(false);
-
-    // Warm-up timeout must not poison the provider: next open warms cleanly.
-    const second = await provider.open(new AbortController().signal);
-    await provider.engineSettled();
-    expect(warmUpCalls).toBe(2);
-
-    // A hung final decode fails the stream promptly with recoverable local_asr_timeout.
-    const reading = (async () => {
-      for await (const _event of second.events()) {
-        // drain
-      }
-    })();
-    await sendChunked(second, makePcm(300, 8_000));
-    await sendChunked(second, makePcm(300, 0));
-    await expect(reading).rejects.toMatchObject({
-      code: "local_asr_timeout",
-      recoverable: true,
-    });
-
-    await first.close();
-    await second.close();
+      await first.close();
+      await second.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("bounds pending final segment count and WAV bytes with recoverable local_asr_backlog", async () => {
@@ -1871,8 +1930,9 @@ describe("LocalASRProvider", () => {
 
     // Speak long enough for a partial, leaving the segment still open.
     await sendChunked(stream, makePcm(450, 8_000));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(events.some((e) => e.kind === "partial")).toBe(true);
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.kind === "partial")).toBe(true),
+    );
 
     // Caller commits the turn on the partial and discards pending local ASR audio.
     stream.discardPending?.();
@@ -2059,10 +2119,14 @@ describe("LocalASRProvider", () => {
 
     // Case 1: completed partial with 0 ms new speech -> promoted to final with no second decode.
     await sendChunked(stream, makePcm(352, 8_000));
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "partial")).toHaveLength(1),
+    );
     expect(partialCalls).toBe(1);
     await sendChunked(stream, makePcm(256, 0));
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "final")).toHaveLength(1),
+    );
     expect(finalCalls).toBe(0);
     expect(events.filter((e) => e.kind === "final").map((e) => e.text)).toEqual(
       ["Hello world"],
@@ -2070,10 +2134,14 @@ describe("LocalASRProvider", () => {
 
     // Case 2: > 64 ms new speech after partial -> runs a real final decode.
     await sendChunked(stream, makePcm(352, 8_000));
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "partial")).toHaveLength(2),
+    );
     await sendChunked(stream, makePcm(160, 8_000));
     await sendChunked(stream, makePcm(256, 0));
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "final")).toHaveLength(2),
+    );
     expect(finalCalls).toBe(1);
     expect(events.filter((e) => e.kind === "final").at(-1)?.text).toBe(
       "final-1",
@@ -2083,10 +2151,12 @@ describe("LocalASRProvider", () => {
     mode = "inflight_ok";
     await sendChunked(stream, makePcm(352, 8_000));
     await sendChunked(stream, makePcm(256, 0));
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     expect(finalCalls).toBe(1);
     releaseInFlightPartial!("In-flight caption");
-    await new Promise((r) => setTimeout(r, 15));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "final")).toHaveLength(3),
+    );
     expect(finalCalls).toBe(1);
     expect(events.filter((e) => e.kind === "final").at(-1)?.text).toBe(
       "In-flight caption",
@@ -2096,9 +2166,11 @@ describe("LocalASRProvider", () => {
     mode = "inflight_empty";
     await sendChunked(stream, makePcm(352, 8_000));
     await sendChunked(stream, makePcm(256, 0));
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     releaseInFlightPartial!("");
-    await new Promise((r) => setTimeout(r, 15));
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.kind === "final")).toHaveLength(4),
+    );
     expect(finalCalls).toBe(2);
     expect(events.filter((e) => e.kind === "final").at(-1)?.text).toBe(
       "final-2",

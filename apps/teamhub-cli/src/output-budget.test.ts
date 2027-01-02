@@ -959,9 +959,29 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       for (let i = 0; i < 2_000; i += 1) {
         siblings[`k_${i}`] = [1, 2];
       }
-      const startedAt = performance.now();
-      const siblingsOut = applyMaxTokens(siblings, 64);
-      const elapsedMs = performance.now() - startedAt;
+      // Operation-count contract: O(1) byte-delta tracking must avoid quadratic
+      // per-item root JSON.stringify calls across Pass 1, Pass 3, and Pass 4.
+      const origStringify = JSON.stringify;
+      let rootStringifyCount = 0;
+      const stringifySpy = vi.spyOn(JSON, "stringify").mockImplementation(((
+        value: unknown,
+        ...rest: unknown[]
+      ) => {
+        if (typeof value === "object" && value !== null) {
+          rootStringifyCount += 1;
+        }
+        return origStringify.call(
+          JSON,
+          value,
+          ...(rest as [undefined, undefined]),
+        );
+      }) as typeof JSON.stringify);
+      let siblingsOut: ReturnType<typeof applyMaxTokens>;
+      try {
+        siblingsOut = applyMaxTokens(siblings, 64);
+      } finally {
+        stringifySpy.mockRestore();
+      }
       const siblingsParsed = JSON.parse(siblingsOut.serialized) as Record<
         string,
         unknown
@@ -984,7 +1004,8 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       expect(siblingsParsed._budget.omitted_items).toBe(
         4_000 + (2_000 - survivingKeys),
       );
-      expect(elapsedMs).toBeLessThan(250);
+      expect(rootStringifyCount).toBeGreaterThan(0);
+      expect(rootStringifyCount).toBeLessThanOrEqual(40);
 
       // Lone UTF-16 surrogates normalize to U+FFFD while literal \ud800 text and valid emoji remain intact.
       const loneHighShort = applyMaxTokens({ text: "a\uD800b" }, 64);
@@ -1143,11 +1164,29 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
 
     it("scans long backslash runs before literal \\ud800 linearly without regex backtracking (Round 2 P2-3)", () => {
       const payload = { text: `${"\\".repeat(8_000)}x\\ud800` };
-      const startedAt = performance.now();
-      const serialized = formatJsonWithBudget(payload);
-      const elapsedMs = performance.now() - startedAt;
+      const withLoneSurrogate = { text: `${"\\".repeat(8_000)}\uD800` };
+      const regexExecSpy = vi.spyOn(RegExp.prototype, "exec");
+      const stringReplaceSpy = vi.spyOn(String.prototype, "replace");
+      let serialized: string;
+      let sanitized: string;
+      let regexExecCount: number;
+      let stringReplaceCount: number;
+      try {
+        serialized = formatJsonWithBudget(payload);
+        sanitized = formatJsonWithBudget(withLoneSurrogate);
+        regexExecCount = regexExecSpy.mock.calls.length;
+        stringReplaceCount = stringReplaceSpy.mock.calls.length;
+      } finally {
+        regexExecSpy.mockRestore();
+        stringReplaceSpy.mockRestore();
+      }
       expect(JSON.parse(serialized)).toEqual(payload);
-      expect(elapsedMs).toBeLessThan(100);
+      expect(JSON.parse(sanitized)).toEqual({
+        text: `${"\\".repeat(8_000)}\uFFFD`,
+      });
+      // Single-pass charCode scanner must not invoke RegExp backtracking.
+      expect(regexExecCount).toBe(0);
+      expect(stringReplaceCount).toBe(0);
     });
 
     it("preserves distinct lone-surrogate and replacement-char object keys without duplicate JSON keys (Round 2 P3)", () => {
@@ -1192,11 +1231,9 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       };
       cyclicRoot.self = cyclicRoot;
 
-      const t0 = performance.now();
       const rootOut = applyMaxTokens(cyclicRoot, 64);
-      const rootMs = performance.now() - t0;
+      expect(rootCalls).toBeGreaterThanOrEqual(1);
       expect(rootCalls).toBeLessThanOrEqual(2);
-      expect(rootMs).toBeLessThan(50);
       expect(JSON.parse(rootOut.serialized)).toEqual({
         id: "i",
         self: "[Circular]",
@@ -1213,11 +1250,9 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       };
       cyclicNested.self = cyclicNested;
 
-      const t1 = performance.now();
       const nestedOut = applyMaxTokens({ n: 1n, item: cyclicNested }, 64);
-      const nestedMs = performance.now() - t1;
+      expect(nestedCalls).toBeGreaterThanOrEqual(1);
       expect(nestedCalls).toBeLessThanOrEqual(2);
-      expect(nestedMs).toBeLessThan(50);
       expect(JSON.parse(nestedOut.serialized)).toEqual({
         n: "1",
         item: { id: "i", self: "[Circular]" },
