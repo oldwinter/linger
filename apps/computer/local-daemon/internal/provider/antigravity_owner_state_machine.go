@@ -3,13 +3,11 @@ package provider
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -122,10 +120,7 @@ func (c *LocalAntigravityOwnerCoordinator) ReconcileAntigravityLKG(
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if sourceOwnerGen != c.ownerGen {
-		return next, false
-	}
-	if next.AccountObservationCached {
+	if sourceOwnerGen != c.ownerGen || next.AccountObservationCached {
 		return next, false
 	}
 	if !execValid || next.AntigravityExecutableWithdrawn ||
@@ -133,21 +128,13 @@ func (c *LocalAntigravityOwnerCoordinator) ReconcileAntigravityLKG(
 			(previous.Version != "" && next.Version != "" && previous.Version != next.Version))) {
 		c.cache.Invalidate("antigravity")
 		if !execValid || next.AntigravityExecutableWithdrawn {
-			c.ownerGen++
-			c.ready = false
-			c.withdrawn = true
-			c.accountKeyHash = ""
-			c.accountEmail = ""
+			c.markWithdrawnLocked()
 			return QuarantinedAntigravityDiagnostic(next, true), false
 		}
 	} else if (next.Status == "ready" || isTransientAntigravityCatalogFailure(next)) &&
 		!FastVerifyAntigravityExecutableUnchanged(next, inspected) {
 		c.cache.Invalidate("antigravity")
-		c.ownerGen++
-		c.ready = false
-		c.withdrawn = true
-		c.accountKeyHash = ""
-		c.accountEmail = ""
+		c.markWithdrawnLocked()
 		return QuarantinedAntigravityDiagnostic(next, true), false
 	}
 
@@ -182,6 +169,14 @@ func (c *LocalAntigravityOwnerCoordinator) ReconcileAntigravityLKG(
 	return updated, true
 }
 
+func (c *LocalAntigravityOwnerCoordinator) markWithdrawnLocked() {
+	c.ownerGen++
+	c.ready = false
+	c.withdrawn = true
+	c.accountKeyHash = ""
+	c.accountEmail = ""
+}
+
 // WithdrawAntigravityForCredentialChange atomically purges LKG and advances
 // ownerGen under c.mu -> cache.mu unless a newer owner already matches
 // currentFP.
@@ -205,11 +200,7 @@ func (c *LocalAntigravityOwnerCoordinator) WithdrawAntigravityForCredentialChang
 	if c.cache != nil {
 		c.cache.Invalidate("antigravity")
 	}
-	c.ownerGen++
-	c.ready = false
-	c.withdrawn = true
-	c.accountKeyHash = ""
-	c.accountEmail = ""
+	c.markWithdrawnLocked()
 	if currFP != "" {
 		c.credFP = currFP
 		c.hasCredFP = true
@@ -338,7 +329,7 @@ func QuarantinedAntigravityDiagnostic(diag RuntimeDiagnostic, execWithdrawn bool
 	if execWithdrawn {
 		msg = "Antigravity executable changed; rechecking"
 	}
-	out := RuntimeDiagnostic{
+	return RuntimeDiagnostic{
 		Type:                           "antigravity",
 		Status:                         "error",
 		Protocol:                       diag.Protocol,
@@ -359,7 +350,16 @@ func QuarantinedAntigravityDiagnostic(diag RuntimeDiagnostic, execWithdrawn bool
 		candidatePaths:                 slices.Clone(diag.candidatePaths),
 		candidateInfos:                 slices.Clone(diag.candidateInfos),
 	}
-	return out
+}
+
+// AntigravityExecutableInfoForTest binds an os.FileInfo onto an Antigravity
+// diagnostic for deterministic executable-replacement tests across packages.
+func AntigravityExecutableInfoForTest(diag *RuntimeDiagnostic, info os.FileInfo, execFingerprint string) {
+	if diag == nil {
+		return
+	}
+	diag.executable = info
+	diag.AntigravityExecFingerprint = strings.TrimSpace(execFingerprint)
 }
 
 // applyNonReadyIdentity records authoritative local-only identity and store
@@ -396,59 +396,6 @@ func (d *RuntimeDiagnostic) applyNonReadyIdentity(outcome runtimeProbeOutcome) {
 	d.AccountIdentityKnown = outcome.accountIdentityKnown || d.AccountKeyHash != "" || strings.TrimSpace(outcome.accountEmail) != ""
 }
 
-// AntigravityIdentityConflictsWithPrevious reports whether next carries an
-// authoritative identity, auth-mode, or executable signal that conflicts with
-// previous, forbidding transient retention or model/metadata carry-over.
-func AntigravityIdentityConflictsWithPrevious(previous, next RuntimeDiagnostic) bool {
-	return antigravityIdentityConflictsWithPrevious(previous, next)
-}
-
-func antigravityIdentityConflictsWithPrevious(previous, next RuntimeDiagnostic) bool {
-	if next.Type != "antigravity" {
-		return false
-	}
-	if next.AntigravityExecutableWithdrawn {
-		return true
-	}
-	if sameRuntimeDiagnosticIdentity(previous, next) {
-		return false
-	}
-	if next.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey &&
-		previous.AntigravityLoginSource != localworkspace.AntigravityStorageAPIKey {
-		return true
-	}
-	if next.AntigravityLoginSource != "" && previous.AntigravityLoginSource != "" &&
-		next.AntigravityLoginSource != previous.AntigravityLoginSource {
-		return true
-	}
-	prevHash := strings.TrimSpace(previous.AccountKeyHash)
-	nextHash := strings.TrimSpace(next.AccountKeyHash)
-	prevFileHash := strings.TrimSpace(previous.AntigravityFileLogin.AccountKeyHash)
-	nextFileHash := strings.TrimSpace(next.AntigravityFileLogin.AccountKeyHash)
-	if nextHash != "" && prevHash != "" && nextHash != prevHash {
-		return true
-	}
-	if nextHash != "" && prevHash == "" {
-		return true
-	}
-	if next.AccountIdentityKnown && nextHash == "" && prevHash != "" {
-		return true
-	}
-	if nextFileHash != "" && nextFileHash != prevFileHash &&
-		((prevHash != "" && nextFileHash != prevHash) || prevFileHash != "" || prevHash == "") {
-		return true
-	}
-	prevEmail := strings.TrimSpace(previous.AccountEmail)
-	nextEmail := strings.TrimSpace(next.AccountEmail)
-	if nextEmail != "" && prevEmail != "" && !strings.EqualFold(nextEmail, prevEmail) {
-		return true
-	}
-	if nextEmail != "" && prevEmail == "" && prevHash == "" {
-		return true
-	}
-	return false
-}
-
 // AntigravityCarriedLacksContinuity reports whether a carried or cached ready
 // Antigravity diagnostic lacks continuity with live ready Antigravity state
 // (different account, store, route, version, executable, or digest).
@@ -473,311 +420,7 @@ func AntigravityCarriedLacksContinuity(live, carried RuntimeDiagnostic) bool {
 		live.AntigravityLoginSource != carried.AntigravityLoginSource {
 		return true
 	}
-	if live.AntigravityFileLogin.Route() != carried.AntigravityFileLogin.Route() {
-		return true
-	}
-	return false
-}
-
-func preserveInconclusiveAntigravityIdentity(d *RuntimeDiagnostic, previous RuntimeDiagnostic) {
-	if d == nil || !d.AccountIdentityInconclusive || previous.Status != "ready" ||
-		d.ExecutablePath != previous.ExecutablePath ||
-		(d.Version != "" && previous.Version != "" && d.Version != previous.Version) {
-		return
-	}
-	if d.Type == "antigravity" {
-		if antigravityWrapperChanged(previous) || antigravityIdentityConflictsWithPrevious(previous, *d) {
-			return
-		}
-		prevHash, nextHash := strings.TrimSpace(previous.AccountKeyHash), strings.TrimSpace(d.AccountKeyHash)
-		prevEmail, nextEmail := strings.TrimSpace(previous.AccountEmail), strings.TrimSpace(d.AccountEmail)
-		if (nextHash != "" && prevHash == "") || (nextEmail != "" && prevEmail == "") {
-			return
-		}
-	}
-	if d.Status == "error" {
-		*d = previous
-		d.Models = cloneRuntimeModels(previous.Models)
-		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
-		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
-		return
-	}
-	d.authProbeDegraded = true
-	if d.AntigravityLoginSource != "" && d.AntigravityLoginSource != previous.AntigravityLoginSource {
-		return
-	}
-	if d.Type == "antigravity" && d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
-		// Never splice previous's live identity onto unbound/inconclusive models
-		// from an unknown or earlier account; carry previous coherently as one
-		// cached snapshot instead.
-		*d = previous
-		d.Models = cloneRuntimeModels(previous.Models)
-		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
-		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
-		return
-	}
-	if d.AntigravityLoginSource == "" {
-		d.AntigravityFileLogin = previous.AntigravityFileLogin
-		d.AntigravityLoginSource, d.AntigravityFileRetry = previous.AntigravityLoginSource, previous.AntigravityFileRetry
-	}
-	if d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
-		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = previous.AccountEmail, previous.AccountKeyHash, previous.AccountIdentityKnown
-	}
-	if len(d.AvailableCommands) == 0 && len(previous.AvailableCommands) > 0 {
-		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
-	}
-}
-
-func stampAntigravityObservedFingerprint(diagnostics []RuntimeDiagnostic, fp string, fpInc bool) []RuntimeDiagnostic {
-	if fpInc || strings.TrimSpace(fp) == "" {
-		return diagnostics
-	}
-	idx := slices.IndexFunc(diagnostics, func(d RuntimeDiagnostic) bool {
-		return d.Type == "antigravity"
-	})
-	if idx < 0 {
-		return diagnostics
-	}
-	diag := diagnostics[idx]
-	if diag.Status != "ready" || diag.AccountObservationCached || diag.AccountIdentityInconclusive {
-		return diagnostics
-	}
-	if strings.TrimSpace(diag.AntigravityObservedFingerprint) != "" {
-		return diagnostics
-	}
-	out := slices.Clone(diagnostics)
-	out[idx].AntigravityObservedFingerprint = strings.TrimSpace(fp)
-	return out
-}
-
-func reconcileAntigravityWithOwner(
-	owner AntigravityOwnerCoordinator,
-	sourceOwnerGen uint64,
-	current, next DiscoveryResult,
-	env map[string]string,
-	fallbackAllowed bool,
-) DiscoveryResult {
-	if owner == nil {
-		return next
-	}
-	idx := slices.IndexFunc(next.Diagnostics, func(d RuntimeDiagnostic) bool {
-		return d.Type == "antigravity"
-	})
-	if idx < 0 {
-		return next
-	}
-	diag := next.Diagnostics[idx]
-	var (
-		prevDiag RuntimeDiagnostic
-		hasPrev  bool
-	)
-	if prev := findRuntimeDiagnostic(current.Diagnostics, "antigravity"); prev != nil {
-		prevDiag = *prev
-		hasPrev = true
-	}
-	updated, applied := owner.ReconcileAntigravityLKG(sourceOwnerGen, prevDiag, hasPrev, diag, env, fallbackAllowed)
-	if !applied && !(updated.AntigravityExecutableWithdrawn && !diag.AntigravityExecutableWithdrawn) {
-		return next
-	}
-	diagnostics := slices.Clone(next.Diagnostics)
-	diagnostics[idx] = updated
-	return next.WithDiagnostics(diagnostics)
-}
-
-func antigravityHostFallbackDecision(
-	preFP string, hasPre, preInc bool,
-	postFP string, hasPost, postInc bool,
-	accountCredChanged, retentionBlockedByCred bool,
-) (fallbackAllowed, retentionAllowed, hostShifted bool) {
-	hostShifted = hasPre && hasPost && preFP != postFP
-	fallbackAllowed = !accountCredChanged && !hostShifted && !preInc && !postInc
-	retentionAllowed = !retentionBlockedByCred && !hostShifted
-	return fallbackAllowed, retentionAllowed, hostShifted
-}
-
-func antigravityRetentionBlockedByCredentialChange(
-	accountCredChanged, antigravityCredChanged, hasLKG bool,
-	diagnostics []RuntimeDiagnostic,
-) bool {
-	if antigravityCredChanged {
-		return true
-	}
-	if !accountCredChanged {
-		return false
-	}
-	if hasLKG {
-		return true
-	}
-	diag := findRuntimeDiagnostic(diagnostics, "antigravity")
-	if diag == nil {
-		return false
-	}
-	return strings.TrimSpace(diag.AccountKeyHash) != "" ||
-		strings.TrimSpace(diag.AccountEmail) != "" ||
-		diag.AntigravityFileLogin.Independent
-}
-
-func shouldBlockAntigravityRetention(previous, next RuntimeDiagnostic, retentionAllowed bool) bool {
-	if next.Type != "antigravity" {
-		return false
-	}
-	if antigravityWrapperChanged(previous) || antigravityIdentityConflictsWithPrevious(previous, next) {
-		return true
-	}
-	if !retentionAllowed && (!isAntigravityCustomWrapperDiagnostic(previous) || previous.AntigravityFileLogin.FollowsHost) {
-		return true
-	}
-	return false
-}
-
-// canCarryPreviousModelsOnError reports whether an error diagnostic may keep
-// or copy previous.Models from the preceding tick. For Antigravity, any
-// identity conflict, API-key switch, executable withdrawal, blocked retention,
-// or account-hash divergence strictly forbids carrying previous models or
-// commands onto the error diagnostic.
-func canCarryPreviousModelsOnError(previous, next RuntimeDiagnostic, antigravityRetentionAllowed bool) bool {
-	if next.Type != "antigravity" {
-		return next.Error == nil || !isRuntimeCatalogSpecificErrorCode(next.Error.Code)
-	}
-	if next.Status != "error" || next.AntigravityExecutableWithdrawn ||
-		next.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey {
-		return false
-	}
-	if shouldBlockAntigravityRetention(previous, next, antigravityRetentionAllowed) {
-		return false
-	}
-	if strings.TrimSpace(next.AccountKeyHash) != strings.TrimSpace(previous.AccountKeyHash) {
-		return false
-	}
-	if strings.TrimSpace(next.AntigravityFileLogin.AccountKeyHash) != strings.TrimSpace(previous.AntigravityFileLogin.AccountKeyHash) {
-		return false
-	}
-	if next.AntigravityLoginSource != "" && next.AntigravityLoginSource != previous.AntigravityLoginSource {
-		return false
-	}
-	return true
-}
-
-func sameRuntimeModels(left, right []RuntimeModel) bool {
-	if len(left) == 0 && len(right) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(left, right)
-}
-
-func sameRuntimeCommands(left, right []RuntimeCommand) bool {
-	if len(left) == 0 && len(right) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(left, right)
-}
-
-func clearNonReadyAntigravityCarryOver(diag *RuntimeDiagnostic) {
-	if diag == nil || diag.Type != "antigravity" || diag.Status == "ready" {
-		return
-	}
-	diag.Models = []RuntimeModel{}
-	diag.AvailableCommands = nil
-	diag.ModelCatalogError = ""
-}
-
-func isUnidentifiedAntigravityError(diag RuntimeDiagnostic) bool {
-	if diag.Type != "antigravity" || diag.Status != "error" {
-		return false
-	}
-	if diag.AntigravityExecutableWithdrawn {
-		return false
-	}
-	return strings.TrimSpace(diag.AccountKeyHash) == "" &&
-		!diag.AccountIdentityKnown &&
-		diag.AntigravityLoginSource == "" &&
-		strings.TrimSpace(diag.AntigravityFileLogin.AccountKeyHash) == ""
-}
-
-// AntigravityExecutableInfoForTest binds an os.FileInfo onto an Antigravity
-// diagnostic for deterministic executable-replacement tests across packages.
-func AntigravityExecutableInfoForTest(diag *RuntimeDiagnostic, info os.FileInfo, execFingerprint string) {
-	if diag == nil {
-		return
-	}
-	diag.executable = info
-	diag.AntigravityExecFingerprint = strings.TrimSpace(execFingerprint)
-}
-
-func antigravityMonitorApplyPostProbe(
-	owner AntigravityOwnerCoordinator,
-	externalOwner bool,
-	sourceOwnerGen uint64,
-	next DiscoveryResult,
-	antigravityFresh bool,
-	credChanged bool,
-	hostShifted bool,
-	postFP string,
-	postInc bool,
-	tracker *antigravityMonitorTracker,
-	quotaCooldown *QuotaCooldownTracker,
-	onCredentialsChanged func(string),
-	hasExternalPending func() bool,
-) (updated DiscoveryResult, nextOwnerGen uint64, fresh bool, observedConflict bool, forceReconcile bool) {
-	updated = next
-	nextOwnerGen = sourceOwnerGen
-	fresh = antigravityFresh
-	if fresh && !hostShifted {
-		updated = updated.WithDiagnostics(stampAntigravityObservedFingerprint(updated.Diagnostics, postFP, postInc))
-	}
-	updated = withAntigravityObservationCached(updated, !fresh)
-	if agyDiag := findRuntimeDiagnostic(updated.Diagnostics, "antigravity"); agyDiag != nil && fresh {
-		observedConflict = antigravityObservedAccountConflicts(updated.Diagnostics, fresh, quotaCooldown)
-		prevFreshDiag := findRuntimeDiagnostic(tracker.previousFreshDiagnostics(), "antigravity")
-		identityConflict := prevFreshDiag != nil && antigravityIdentityConflictsWithPrevious(*prevFreshDiag, *agyDiag)
-		shouldNotify := !credChanged && !hostShifted && !tracker.awaitingHostObservation &&
-			(observedConflict || identityConflict ||
-				(antigravityDiagnosticAccountChanged(tracker.previousFreshDiagnostics(), updated.Diagnostics) &&
-					(quotaCooldown == nil || agyDiag.Status != "ready" || !quotaCooldown.MatchesObservedAccount("antigravity", agyDiag.AccountKeyHash))))
-		transition := owner.ObserveAntigravityIdentityTransition(nextOwnerGen, *agyDiag, shouldNotify)
-		nextOwnerGen = transition.NextOwnerGen
-		if transition.Stale {
-			fresh = false
-			updated = withAntigravityObservationCached(updated, true)
-		} else if transition.ForcePublish || identityConflict {
-			forceReconcile = true
-		}
-	}
-	onCredsForTracker := onCredentialsChanged
-	if externalOwner {
-		onCredsForTracker = nil
-	}
-	trackerConflict, trackerForce := tracker.reconcilePostProbe(
-		updated.Diagnostics,
-		credChanged || hostShifted,
-		fresh,
-		quotaCooldown,
-		onCredsForTracker,
-		hasExternalPending,
-	)
-	observedConflict = observedConflict || trackerConflict
-	forceReconcile = forceReconcile || trackerForce
-	return updated, nextOwnerGen, fresh, observedConflict, forceReconcile
-}
-
-func antigravityMonitorApplyCredentialWithdrawal(
-	owner AntigravityOwnerCoordinator,
-	externalOwner bool,
-	sourceOwnerGen uint64,
-	previousFP, currentFP string,
-	isSwitch bool,
-	tracker *antigravityMonitorTracker,
-	onCredentialsChanged func(string),
-	onCredentialSwitch func(previousFingerprint, currentFingerprint string),
-) uint64 {
-	nextOwnerGen := owner.WithdrawAntigravityForCredentialChange(sourceOwnerGen, previousFP, currentFP, isSwitch)
-	if !externalOwner {
-		tracker.notifyHostCredentialsChanged(onCredentialsChanged, onCredentialSwitch, previousFP, currentFP)
-	} else {
-		tracker.awaitingHostObservation = true
-		tracker.noteCredentialsNotified()
-	}
-	return nextOwnerGen
+	return live.AntigravityFileLogin.Route() != carried.AntigravityFileLogin.Route()
 }
 
 func antigravityResultConclusive(result DiscoveryResult) bool {

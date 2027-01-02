@@ -125,14 +125,12 @@ func newSlice2BDaemonHarness(t *testing.T, initialDiag provider.RuntimeDiagnosti
 	runCtx, cancelRun := context.WithCancel(t.Context())
 	runDone := make(chan error, 1)
 	go func() { runDone <- localDaemon.Run(runCtx) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for localDaemon.GatewayState() != "connected" {
-		if time.Now().After(deadline) {
-			cancelRun()
-			closeRelease()
-			t.Fatal("daemon did not reach connected state")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !waitForSlice2BCondition(5*time.Second, 10*time.Millisecond, func() bool {
+		return localDaemon.GatewayState() == "connected"
+	}) {
+		cancelRun()
+		closeRelease()
+		t.Fatal("daemon did not reach connected state")
 	}
 
 	rejected := provider.NewRejectedModels(nil)
@@ -173,6 +171,26 @@ func newSlice2BDaemonHarness(t *testing.T, initialDiag provider.RuntimeDiagnosti
 		<-h.runDone
 	})
 	return h
+}
+
+func waitForSlice2BCondition(timeout, interval time.Duration, cond func() bool) bool {
+	if cond() {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return cond()
+		case <-ticker.C:
+			if cond() {
+				return true
+			}
+		}
+	}
 }
 
 func makeSlice2BReadyDiag(canonicalBin, entryBin, email, keyHash, modelID string) provider.RuntimeDiagnostic {
@@ -250,13 +268,11 @@ func TestSlice2BOwnerGenCASFencingAndDelayedWithdrawalNeverClobbersVerifiedB(t *
 		}()
 
 		// Wait until Account B has committed under inventory.mu (ownerGen > withdrawnOwnerGen).
-		deadline := time.Now().Add(5 * time.Second)
-		for h.inventory.CurrentAntigravityOwnerGen() <= withdrawnOwnerGen {
-			if time.Now().After(deadline) {
-				close(releaseWithdraw)
-				t.Fatal("verified Account B did not commit under inventory.mu while withdrawal was paused")
-			}
-			time.Sleep(5 * time.Millisecond)
+		if !waitForSlice2BCondition(5*time.Second, 5*time.Millisecond, func() bool {
+			return h.inventory.CurrentAntigravityOwnerGen() > withdrawnOwnerGen
+		}) {
+			close(releaseWithdraw)
+			t.Fatal("verified Account B did not commit under inventory.mu while withdrawal was paused")
 		}
 
 		// Unblock delayed withdrawal: its CAS check under inventory.mu sees stale

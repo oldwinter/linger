@@ -174,11 +174,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return result
 		}
 		shaped := options.Shape(result)
-		if !shaped.HasAntigravitySourceOwnerGen && result.HasAntigravitySourceOwnerGen {
-			shaped.AntigravitySourceOwnerGen = result.AntigravitySourceOwnerGen
-			shaped.HasAntigravitySourceOwnerGen = true
-		}
-		return shaped
+		return withAntigravitySourceOwnerGen(shaped, !shaped.HasAntigravitySourceOwnerGen && result.HasAntigravitySourceOwnerGen, result.AntigravitySourceOwnerGen)
 	}
 	current := options.Initial
 	owner := options.AntigravityOwner
@@ -326,30 +322,13 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				requested = true
 			} else {
 				now := time.Now()
-				postBackfillFP, hasPostBackfillFP, postBackfillInc := observeAntigravityCred(found.Diagnostics, activeDiscovery)
-				backfillFallbackAllowed, _, backfillHostShifted := antigravityHostFallbackDecision(
-					preBackfillFP, hasPreBackfillFP, preBackfillInc,
-					postBackfillFP, hasPostBackfillFP, postBackfillInc,
-					false, false,
-				)
-				if backfillHostShifted {
-					sourceOwnerGen = owner.WithdrawAntigravityForCredentialChange(sourceOwnerGen, preBackfillFP, postBackfillFP, true)
-				}
 				updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow, hasLKG)
 				observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, options.BackfillRuntimes, probeStarted, false)
-				merged := MergeDiscoveryResult(current, found.Diagnostics)
-				if hasLKG && slices.Contains(options.BackfillRuntimes, "antigravity") {
-					merged = reconcileAntigravityWithOwner(owner, sourceOwnerGen, current, merged, activeDiscovery.Environment, backfillFallbackAllowed)
-				}
-				backfillFresh := antigravityObservationAccepted(found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes)
-				if backfillFresh && !backfillHostShifted {
-					merged = merged.WithDiagnostics(stampAntigravityObservedFingerprint(merged.Diagnostics, postBackfillFP, postBackfillInc))
-				}
-				merged = withAntigravityObservationCached(merged, !backfillFresh)
-				if options.AntigravityOwner != nil {
-					merged.AntigravitySourceOwnerGen = sourceOwnerGen
-					merged.HasAntigravitySourceOwnerGen = true
-				}
+				merged, backfillFresh := finalizeAntigravityBackfill(
+					owner, options.AntigravityOwner != nil, hasLKG, sourceOwnerGen,
+					preBackfillFP, hasPreBackfillFP, preBackfillInc,
+					current, found, options.BackfillRuntimes, activeDiscovery, observeAntigravityCred,
+				)
 				antigravityTracker.recordBackfill(backfillFresh, merged.Diagnostics)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
@@ -396,12 +375,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			if options.RefreshAllowed != nil && !options.RefreshAllowed() {
 				continue
 			}
-			reshapeInput := current
-			if options.AntigravityOwner != nil {
-				reshapeInput.AntigravitySourceOwnerGen = owner.CurrentAntigravityOwnerGen()
-				reshapeInput.HasAntigravitySourceOwnerGen = true
-			}
-			shaped := shape(reshapeInput)
+			shaped := shape(withAntigravitySourceOwnerGen(current, options.AntigravityOwner != nil, owner.CurrentAntigravityOwnerGen()))
 			if !sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) || !reflect.DeepEqual(published.PluginInventory, shaped.PluginInventory) {
 				if err := options.OnChanged(shaped); err != nil {
 					if options.OnError == nil {
@@ -519,29 +493,16 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			)
 			continue
 		}
-		preBatchFP, hasPreBatchFP, preBatchInc := nextAntigravityCred, hasNextAntigravityCred, antigravityCredInconclusive
-		postBatchFP, hasPostBatchFP, postBatchInc := preBatchFP, hasPreBatchFP, preBatchInc
-		hostShiftedDuringProbe := false
-		antigravityRetentionBlocked := antigravityRetentionBlockedByCredentialChange(accountCredentialChanged, antigravityCredChanged, hasLKG, current.Diagnostics)
-		checkPostBatchHost := func(diags []RuntimeDiagnostic) (fallbackAllowed, retentionAllowed bool) {
-			postBatchFP, hasPostBatchFP, postBatchInc = observeAntigravityCred(diags, activeDiscovery)
-			var shifted bool
-			fallbackAllowed, retentionAllowed, shifted = antigravityHostFallbackDecision(
-				preBatchFP, hasPreBatchFP, preBatchInc,
-				postBatchFP, hasPostBatchFP, postBatchInc,
-				accountCredentialChanged, antigravityRetentionBlocked,
-			)
-			if shifted {
-				hostShiftedDuringProbe = true
-				prevAntigravityCred, hasPrevAntigravityCred = postBatchFP, true
-				sourceOwnerGen = antigravityMonitorApplyCredentialWithdrawal(
-					owner, options.AntigravityOwner != nil, sourceOwnerGen,
-					preBatchFP, postBatchFP, true,
-					&antigravityTracker, options.OnCredentialsChanged, options.OnAntigravityCredentialSwitch,
-				)
-				requestedRuntimes["antigravity"] = true
-			}
-			return fallbackAllowed, retentionAllowed
+		agyBatch := antigravityMonitorBatch{
+			owner: owner, externalOwner: options.AntigravityOwner != nil, hasLKG: hasLKG, sourceOwnerGen: sourceOwnerGen,
+			preFP: nextAntigravityCred, hasPreFP: hasNextAntigravityCred, preInc: antigravityCredInconclusive,
+			postFP: nextAntigravityCred, hasPostFP: hasNextAntigravityCred, postInc: antigravityCredInconclusive,
+			accountCredChg:   accountCredentialChanged,
+			retentionBlocked: antigravityRetentionBlockedByCredentialChange(accountCredentialChanged, antigravityCredChanged, hasLKG, current.Diagnostics),
+			observeCred:      observeAntigravityCred,
+			onHostShift:      func(fp string) { prevAntigravityCred, hasPrevAntigravityCred = fp, true },
+			tracker:          &antigravityTracker, onCredChanged: options.OnCredentialsChanged, onCredSwitch: options.OnAntigravityCredentialSwitch,
+			requested: requestedRuntimes,
 		}
 		if (forceFull || scheduledFull) && fullAllowed {
 			if scheduledFull && !requested && options.BeforePeriodicRefresh != nil {
@@ -624,13 +585,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				if !antigravityProbed && findRuntimeDiagnostic(current.Diagnostics, "antigravity") != nil {
 					skippedAuthRefresh["antigravity"] = true
 				}
-				fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
-				if !skippedAuthRefresh["antigravity"] {
-					fallbackAllowed, retentionAllowed = checkPostBatchHost(next.Diagnostics)
-				}
-				if hasLKG && !skippedAuthRefresh["antigravity"] {
-					next = reconcileAntigravityWithOwner(owner, sourceOwnerGen, current, next, activeDiscovery.Environment, fallbackAllowed)
-				}
+				var retentionAllowed bool
+				next, retentionAllowed = agyBatch.reconcileBatch(current, published, next, activeDiscovery, !skippedAuthRefresh["antigravity"], false)
 				next = retainReadyRuntimesDuringTransientFailuresWithPolicy(current, published, next, transientFailures, envChanged, retentionAllowed, skippedAuthRefresh)
 				if transientFailures["antigravity"] > 0 {
 					antigravityConclusive = false
@@ -668,13 +624,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					antigravityProbed = slices.Contains(urgentFullTypes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
 					antigravityConclusive = antigravityResultConclusive(found)
 					merged := MergeDiscoveryResult(current, found.Diagnostics)
-					fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
-					if antigravityProbed {
-						fallbackAllowed, retentionAllowed = checkPostBatchHost(merged.Diagnostics)
-					}
-					if hasLKG && antigravityProbed {
-						merged = reconcileAntigravityWithOwner(owner, sourceOwnerGen, current, merged, activeDiscovery.Environment, fallbackAllowed)
-					}
+					var retentionAllowed bool
+					merged, retentionAllowed = agyBatch.reconcileBatch(current, published, merged, activeDiscovery, antigravityProbed, false)
 					baseResult = retainReadyRuntimesDuringTransientFailuresWithPolicy(current, published, merged, transientFailures, envChanged, retentionAllowed)
 					antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes)
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes, transientFailures, doneNow)
@@ -735,16 +686,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						if !antigravityProbed && findRuntimeDiagnostic(baseResult.Diagnostics, "antigravity") != nil {
 							skippedAuthRefresh["antigravity"] = true
 						}
-						fallbackAllowed, retentionAllowed := !accountCredentialChanged, !antigravityRetentionBlocked
-						if !skippedAuthRefresh["antigravity"] {
-							fallbackAllowed, retentionAllowed = checkPostBatchHost(next.Diagnostics)
-						}
-						if options.RuntimeBusy != nil && options.RuntimeBusy() {
-							next = retainReadyRuntimesDuringInconclusiveProbesWithPolicy(baseResult, published, next, retentionAllowed)
-						}
-						if hasLKG && !skippedAuthRefresh["antigravity"] {
-							next = reconcileAntigravityWithOwner(owner, sourceOwnerGen, baseResult, next, activeDiscovery.Environment, fallbackAllowed)
-						}
+						var retentionAllowed bool
+						next, retentionAllowed = agyBatch.reconcileBatch(baseResult, published, next, activeDiscovery, !skippedAuthRefresh["antigravity"], options.RuntimeBusy != nil && options.RuntimeBusy())
 						next = retainReadyRuntimesDuringTransientFailuresWithPolicy(baseResult, published, next, transientFailures, envChanged, retentionAllowed, skippedAuthRefresh)
 						if transientFailures["antigravity"] > 0 {
 							antigravityConclusive = false
@@ -776,11 +719,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						doneNow := time.Now()
 						updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow, hasLKG)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, changed, installStarted, catalogReconciled)
-						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
-						if hasLKG && slices.Contains(changed, "antigravity") {
-							fallbackAllowed, _ := checkPostBatchHost(next.Diagnostics)
-							next = reconcileAntigravityWithOwner(owner, sourceOwnerGen, current, next, activeDiscovery.Environment, fallbackAllowed)
-						}
+						next = agyBatch.reconcileSupplemental(current, withRuntimeDiagnostics(next, found.Diagnostics, changed), activeDiscovery, changed)
 						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, changed)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
@@ -809,11 +748,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 							antigravityProbed = true
 							antigravityConclusive = antigravityResultConclusive(found)
 						}
-						next = withRuntimeDiagnostics(next, found.Diagnostics, timedOut)
-						if hasLKG && slices.Contains(timedOut, "antigravity") {
-							fallbackAllowed, _ := checkPostBatchHost(next.Diagnostics)
-							next = reconcileAntigravityWithOwner(owner, sourceOwnerGen, current, next, activeDiscovery.Environment, fallbackAllowed)
-						}
+						next = agyBatch.reconcileSupplemental(current, withRuntimeDiagnostics(next, found.Diagnostics, timedOut), activeDiscovery, timedOut)
 						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, timedOut)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, timedOut, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, timedOut)
@@ -829,10 +764,10 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		var observedConflict, forceAntigravityReconcile bool
-		next, sourceOwnerGen, antigravityFresh, observedConflict, forceAntigravityReconcile = antigravityMonitorApplyPostProbe(
-			owner, options.AntigravityOwner != nil, sourceOwnerGen,
-			next, antigravityFresh, antigravityCredChanged, hostShiftedDuringProbe,
-			postBatchFP, postBatchInc, &antigravityTracker, options.QuotaCooldown,
+		next, agyBatch.sourceOwnerGen, antigravityFresh, observedConflict, forceAntigravityReconcile = antigravityMonitorApplyPostProbe(
+			owner, options.AntigravityOwner != nil, agyBatch.sourceOwnerGen,
+			next, antigravityFresh, antigravityCredChanged, agyBatch.hostShifted,
+			agyBatch.postFP, agyBatch.postInc, &antigravityTracker, options.QuotaCooldown,
 			options.OnCredentialsChanged, options.HasPendingAntigravityCredentialReconciliation,
 		)
 		suppressCachedExternalReconciliation := (!antigravityFresh || func() bool {
@@ -841,7 +776,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		}()) &&
 			!antigravityAuthFPChanged &&
 			!antigravityCredChanged &&
-			!hostShiftedDuringProbe &&
+			!agyBatch.hostShifted &&
 			options.HasPendingAntigravityCredentialReconciliation != nil &&
 			options.HasPendingAntigravityCredentialReconciliation()
 		if suppressCachedExternalReconciliation {
@@ -853,10 +788,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			current = next
 			continue
 		}
-		if options.AntigravityOwner != nil {
-			next.AntigravitySourceOwnerGen = sourceOwnerGen
-			next.HasAntigravitySourceOwnerGen = true
-		}
+		next = withAntigravitySourceOwnerGen(next, options.AntigravityOwner != nil, agyBatch.sourceOwnerGen)
 		shaped := shape(next)
 		if reflect.DeepEqual(published.PluginInventory, shaped.PluginInventory) &&
 			shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile, published.Diagnostics, shaped.Diagnostics) {
@@ -1934,6 +1866,20 @@ func sameRuntimeDiagnostics(left, right []RuntimeDiagnostic) bool {
 		}
 	}
 	return true
+}
+
+func sameRuntimeModels(left, right []RuntimeModel) bool {
+	if len(left) == 0 && len(right) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(left, right)
+}
+
+func sameRuntimeCommands(left, right []RuntimeCommand) bool {
+	if len(left) == 0 && len(right) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(left, right)
 }
 
 func sameDiagnosticError(left, right *DiagnosticError) bool {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -1441,34 +1442,38 @@ func TestSlice2BEmptyCatalogDedupAndImmediateCancel(t *testing.T) {
 		ExecutablePath: "/bin/agy",
 		Error:          &DiagnosticError{Code: RuntimeErrorCodeCatalogEmpty, Message: "empty"},
 	}
-	var discoverCalls atomic.Int32
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
-		Initial:               DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}},
-		Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
-		RefreshInterval:       2 * time.Millisecond,
-		FullRefreshEveryTicks: 1,
-		Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
-			if discoverCalls.Add(1) == 1 {
-				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}}, nil
-			}
-			return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{errDiag}}, nil
-		},
-		OnChanged: func(DiscoveryResult) error {
-			// Sleep well past RefreshInterval so ticker.C is guaranteed ready
-			// alongside ctx.Done() when returning to the monitor loop.
-			time.Sleep(15 * time.Millisecond)
-			cancel()
-			return nil
-		},
+	synctest.Test(t, func(t *testing.T) {
+		var discoverCalls atomic.Int32
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		monErr := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}},
+			Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+			RefreshInterval:       2 * time.Millisecond,
+			FullRefreshEveryTicks: 1,
+			Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+				if discoverCalls.Add(1) == 1 {
+					return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{ready}}, nil
+				}
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{errDiag}}, nil
+			},
+			OnChanged: func(DiscoveryResult) error {
+				// Advance virtual time well past RefreshInterval so ticker.C is
+				// guaranteed ready alongside ctx.Done() when returning to the loop.
+				timer := time.NewTimer(15 * time.Millisecond)
+				defer timer.Stop()
+				<-timer.C
+				cancel()
+				return nil
+			},
+		})
+		if !errors.Is(monErr, context.Canceled) {
+			t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
+		}
+		// Tick 1 returns ready, ticks 2-4 fail (transient threshold = 3) triggering
+		// OnChanged once on tick 4, and cancel() must prevent tick 5+.
+		if got := discoverCalls.Load(); got != 4 {
+			t.Fatalf("Discover calls after cancel in OnChanged = %d, want exactly 4 (no extra ticks after cancel)", got)
+		}
 	})
-	if !errors.Is(monErr, context.Canceled) {
-		t.Fatalf("MonitorRuntimeDiagnostics err = %v, want context.Canceled", monErr)
-	}
-	// Tick 1 returns ready, ticks 2-4 fail (transient threshold = 3) triggering
-	// OnChanged once on tick 4, and cancel() must prevent tick 5+.
-	if got := discoverCalls.Load(); got != 4 {
-		t.Fatalf("Discover calls after cancel in OnChanged = %d, want exactly 4 (no extra ticks after cancel)", got)
-	}
 }
