@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useTranslation } from "@/i18n/use-translation";
+import { useT } from "@/i18n/use-translation";
 
 import {
   computeFallbackRelayImpact,
@@ -20,6 +20,7 @@ export interface PendingRelayConfirm {
   readonly id: string;
   readonly impact?: RelayImpactPreview;
   readonly loadingImpact: boolean;
+  readonly previewUnavailable: boolean;
 }
 
 export function useRelayImpactConfirm({
@@ -80,24 +81,26 @@ export function useRelayImpactConfirm({
         id: entry.id,
         impact: fallbackNeedsWarning ? fallback : undefined,
         loadingImpact: Boolean(auditBridge),
+        previewUnavailable: !auditBridge,
       });
-    } else if (fallbackNeedsWarning) {
+    } else if (fallbackNeedsWarning || !auditBridge) {
       setPendingConfirm({
         action: "disable",
         id: entry.id,
-        impact: fallback,
+        impact: fallbackNeedsWarning ? fallback : undefined,
         loadingImpact: Boolean(auditBridge),
+        previewUnavailable: !auditBridge,
       });
     }
 
     if (!auditBridge) {
-      if (action === "disable" && !fallbackNeedsWarning) {
-        onDisableImmediate(entry.id);
-      }
       return;
     }
 
-    const settle = (resolved: RelayImpactPreview) => {
+    const settle = (
+      resolved: RelayImpactPreview,
+      previewUnavailable: boolean,
+    ) => {
       if (seqRef.current !== seq) return;
       const needsWarning =
         resolved.affectedCount > 0 || resolved.wouldLeaveNoEnabledRelays;
@@ -107,13 +110,15 @@ export function useRelayImpactConfirm({
           id: entry.id,
           impact: needsWarning ? resolved : undefined,
           loadingImpact: false,
+          previewUnavailable,
         });
-      } else if (needsWarning) {
+      } else if (needsWarning || previewUnavailable) {
         setPendingConfirm({
           action: "disable",
           id: entry.id,
-          impact: resolved,
+          impact: needsWarning ? resolved : undefined,
           loadingImpact: false,
+          previewUnavailable,
         });
       } else {
         setPendingConfirm(null);
@@ -123,8 +128,10 @@ export function useRelayImpactConfirm({
 
     void auditBridge
       .previewRelayImpact({ action, relayId: entry.id })
-      .then((res) => settle(res.ok ? res.preview : fallback))
-      .catch(() => settle(fallback));
+      .then((res) =>
+        res.ok ? settle(res.preview, false) : settle(fallback, true),
+      )
+      .catch(() => settle(fallback, true));
   }
 
   return { clearPendingConfirm, pendingConfirm, requestImpactConfirm };
@@ -132,11 +139,12 @@ export function useRelayImpactConfirm({
 
 function formatDeviceNames(
   devices: readonly { readonly deviceName: string }[],
-  language: string,
+  separator: string,
 ): string {
-  const names = devices.map((item) => item.deviceName).filter(Boolean);
-  if (names.length === 0) return "";
-  return language === "zh-CN" ? names.join("\u3001") : names.join(", ");
+  return devices
+    .map((item) => item.deviceName)
+    .filter(Boolean)
+    .join(separator);
 }
 
 export function RelayImpactWarningBanner({
@@ -147,6 +155,7 @@ export function RelayImpactWarningBanner({
   loadingImpact,
   onCancel,
   onConfirmDisable,
+  previewUnavailable,
   relayLabel,
   submittingDisable,
 }: {
@@ -157,22 +166,23 @@ export function RelayImpactWarningBanner({
   readonly loadingImpact: boolean;
   readonly onCancel?: () => void;
   readonly onConfirmDisable?: () => void;
+  readonly previewUnavailable?: boolean;
   readonly relayLabel: string;
   readonly submittingDisable?: boolean;
 }) {
-  const { language, t } = useTranslation();
+  const t = useT();
 
+  const hasImpactWarning = Boolean(
+    impact && (impact.affectedCount > 0 || impact.wouldLeaveNoEnabledRelays),
+  );
   const hasWarning =
-    loadingImpact ||
-    Boolean(
-      impact && (impact.affectedCount > 0 || impact.wouldLeaveNoEnabledRelays),
-    );
+    loadingImpact || hasImpactWarning || Boolean(previewUnavailable);
   if (!hasWarning) {
     return null;
   }
 
   const deviceList = impact
-    ? formatDeviceNames(impact.affectedDevices, language)
+    ? formatDeviceNames(impact.affectedDevices, t(m.deviceListSeparator))
     : "";
 
   let headline = "";
@@ -194,13 +204,24 @@ export function RelayImpactWarningBanner({
       action === "disable"
         ? t(m.impactDisableLastRelay)
         : t(m.impactRemoveLastRelay);
+  } else if (previewUnavailable) {
+    headline =
+      action === "disable"
+        ? t(m.impactDisableUnavailable)
+        : t(m.impactRemoveUnavailable);
   }
+
+  const showLastRelayNote = Boolean(
+    impact && impact.affectedCount > 0 && impact.wouldLeaveNoEnabledRelays,
+  );
 
   const showFailoverNote = Boolean(
     impact &&
     !impact.wouldLeaveNoEnabledRelays &&
     impact.connectedViaRelayCount > 0,
   );
+
+  const showUnavailableNote = Boolean(previewUnavailable && hasImpactWarning);
 
   return (
     <div
@@ -212,9 +233,21 @@ export function RelayImpactWarningBanner({
         <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
         <div className="min-w-0 flex-1 space-y-1">
           <p className="font-medium leading-5 tabular-nums">{headline}</p>
+          {showLastRelayNote ? (
+            <p className="text-[11px] leading-5 opacity-90">
+              {action === "disable"
+                ? t(m.impactDisableLastRelay)
+                : t(m.impactRemoveLastRelay)}
+            </p>
+          ) : null}
           {showFailoverNote ? (
             <p className="text-[11px] leading-5 opacity-90">
               {t(m.impactFailoverNote)}
+            </p>
+          ) : null}
+          {showUnavailableNote ? (
+            <p className="text-[11px] leading-5 opacity-90">
+              {t(m.impactUnavailableNote)}
             </p>
           ) : null}
         </div>

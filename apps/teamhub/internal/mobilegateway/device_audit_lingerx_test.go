@@ -2,8 +2,13 @@ package mobilegateway
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,11 +44,20 @@ func TestDeviceAuditNegativePrivacyAndUnknownFieldsRejected(t *testing.T) {
 		}
 	}
 
-	// 2. AppendStrict rejects sensitive paths, URLs, tokens, shell commands, control chars, and >80 rune labels.
+	// 2. AppendStrict rejects absolute & relative paths, URLs, tokens, shell commands,
+	// credential keywords, free-form sentences, CJK prose, control chars, and >32 rune labels.
 	badLabels := []string{
 		"/Users/alice/Documents/secret.md",
 		`C:\Users\bob\secrets.env`,
 		`\\fileserver\share\private`,
+		"../.ssh/id_ed25519",
+		"Users/alice/secret.txt",
+		"docs/taxes/2026.pdf",
+		`foo\bar\secret.key`,
+		"Please transfer five thousand dollars tomorrow",
+		"Hello Alice please check my bank account",
+		"\u8bf7\u5e2e\u6211\u628a\u6628\u5929\u548c\u5f20\u4e09\u7684\u804a\u5929\u8bb0\u5f55\u53d1\u5230\u90ae\u7bb1",
+		strings.Join([]string{"sk", "live", "abcdefghijklmnopqrstuvwx"}, "_"),
 		"Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
 		"sk-proj-1234567890abcdef",
 		"ghp_1234567890abcdef123456",
@@ -51,6 +65,15 @@ func TestDeviceAuditNegativePrivacyAndUnknownFieldsRejected(t *testing.T) {
 		"wss://relay.example.com",
 		"phone && rm -rf /tmp/x",
 		"Device\nInjectedLine",
+		"a.b.c",
+		".env",
+		"my secret password",
+		"Send money to Bob right now",
+		"alice@example.com",
+		"hello, world!",
+		"sudo rm rf tmp",
+		"   ",
+		"---",
 		strings.Repeat("a", DeviceAuditMaxLabelRunes+1),
 	}
 	for _, bad := range badLabels {
@@ -71,30 +94,59 @@ func TestDeviceAuditNegativePrivacyAndUnknownFieldsRejected(t *testing.T) {
 		}
 	}
 
+	// Legitimate short bilingual display labels pass CheckAuditLabelSafety cleanly.
+	goodLabels := []string{
+		"iPhone 16 Pro",
+		"iPad mini (\u5bb6\u91cc)",
+		"\u5bb6\u91cc\u4e3b\u8282\u70b9",
+		"Office Relay 1",
+		"\u5ba2\u5385\u7684\u4e3b\u7528 iPad",
+		"\u5de5\u4f5c MacBook Air",
+	}
+	for _, good := range goodLabels {
+		if err := CheckAuditLabelSafety(good); err != nil {
+			t.Fatalf("expected valid display label %q to pass, got %v", good, err)
+		}
+	}
+
 	// Nothing was persisted to disk for rejected entries.
 	if _, err := os.Stat(auditPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected entries must never create or write audit file, stat err=%v", err)
 	}
 
-	// 3. RecordSafe sanitizes unsafe system labels into safe fallback labels without leaking secrets.
+	// 3. RecordSafe blanks unsafe labels ("") instead of storing sensitive text
+	// or dropping critical security events.
 	recorded, err := store.RecordSafe(DeviceAuditEntry{
 		DeviceID:   "phone_1",
-		DeviceName: "/Users/alice/Desktop/my-phone",
-		EventType:  DeviceAuditEventConnected,
-		Outcome:    DeviceAuditOutcomeOK,
-		RelayLabel: "https://relay.example.com?token=supersecret",
+		DeviceName: "../.ssh/id_ed25519",
+		EventType:  DeviceAuditEventRevokedInactive90d,
+		Outcome:    DeviceAuditOutcomeWarning,
+		RelayLabel: "Please transfer five thousand dollars tomorrow",
 	})
 	if err != nil {
 		t.Fatalf("RecordSafe failed: %v", err)
 	}
-	if recorded.DeviceName != "Paired Device" || recorded.RelayLabel != "Relay" {
-		t.Fatalf("expected sanitized fallbacks, got %+v", recorded)
+	if recorded.DeviceName != "" || recorded.RelayLabel != "" {
+		t.Fatalf("expected unsafe labels to be blanked out, got %+v", recorded)
+	}
+	recordedCJK, err := store.RecordSafe(DeviceAuditEntry{
+		DeviceID:   "phone_2",
+		DeviceName: "\u8bf7\u5e2e\u6211\u628a\u6628\u5929\u548c\u5f20\u4e09\u7684\u804a\u5929\u8bb0\u5f55\u53d1\u5230\u90ae\u7bb1",
+		EventType:  DeviceAuditEventConnected,
+		Outcome:    DeviceAuditOutcomeOK,
+		RelayLabel: strings.Join([]string{"sk", "live", "abcdefghijklmnopqrstuvwx"}, "_"),
+	})
+	if err != nil {
+		t.Fatalf("RecordSafe CJK/token failed: %v", err)
+	}
+	if recordedCJK.DeviceName != "" || recordedCJK.RelayLabel != "" {
+		t.Fatalf("expected unsafe CJK prose and secret token to be blanked out, got %+v", recordedCJK)
 	}
 	rawDisk, err := os.ReadFile(auditPath)
 	if err != nil {
 		t.Fatalf("read audit file: %v", err)
 	}
-	for _, leaked := range []string{"/Users/alice", "supersecret", "https://", "token="} {
+	for _, leaked := range []string{"id_ed25519", ".ssh", "five thousand", "abcdefghijklmnopqrstuvwx", "\u804a\u5929\u8bb0\u5f55"} {
 		if strings.Contains(string(rawDisk), leaked) {
 			t.Fatalf("disk JSONL leaked forbidden string %q: %s", leaked, string(rawDisk))
 		}
@@ -291,5 +343,195 @@ func TestComputeRelayImpactAndConcurrency(t *testing.T) {
 	wg.Wait()
 	if got := len(store.Entries()); got != 90 {
 		t.Fatalf("expected 90 recorded entries after concurrent writes, got %d", got)
+	}
+}
+
+func TestDeviceAuditOverCapTailReadAndAppendPreservesNewest(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "mobile-device-audit-lingerx.jsonl")
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// Pre-seed a valid JSONL file strictly larger than 256 KiB (~340 KiB).
+	const seededCount = 2200
+	var raw bytes.Buffer
+	for i := range seededCount {
+		ts := now.Add(-time.Duration(seededCount-i) * time.Minute).Format(time.RFC3339)
+		fmt.Fprintf(
+			&raw,
+			`{"id":"over_%04d","occurred_at":"%s","device_id":"phone_tail","device_name":"Studio Phone","event_type":"device_connected","outcome":"ok","relay_label":"Home Primary"}`+"\n",
+			i,
+			ts,
+		)
+	}
+	if raw.Len() <= DeviceAuditMaxFileBytes {
+		t.Fatalf("expected seeded JSONL > %d bytes, got %d", DeviceAuditMaxFileBytes, raw.Len())
+	}
+	if err := os.WriteFile(auditPath, raw.Bytes(), 0o600); err != nil {
+		t.Fatalf("write oversized audit file: %v", err)
+	}
+
+	// Reading from a fresh store must keep the newest tail entries (never oldest byte 0)
+	// without modifying disk.
+	store := NewDeviceAuditStore(auditPath, func() time.Time { return now })
+	entries := store.Entries()
+	if len(entries) != DeviceAuditMaxEntries {
+		t.Fatalf("expected %d newest entries, got %d", DeviceAuditMaxEntries, len(entries))
+	}
+	if entries[0].ID != "over_2199" || entries[len(entries)-1].ID != "over_1700" {
+		t.Fatalf("expected newest tail [over_2199..over_1700], got first=%s last=%s", entries[0].ID, entries[len(entries)-1].ID)
+	}
+	if st, err := os.Stat(auditPath); err != nil || int(st.Size()) != raw.Len() {
+		t.Fatalf("read-only Entries() mutated oversized file: size=%d want=%d err=%v", st.Size(), raw.Len(), err)
+	}
+
+	// Appending one more entry preserves both newest pre-seeded tail entries and
+	// the new entry while compacting on-disk size to <= 256 KiB.
+	if _, err := store.AppendStrict(DeviceAuditEntry{
+		ID:         "over_new_tail",
+		OccurredAt: now.Format(time.RFC3339),
+		DeviceID:   "phone_tail",
+		DeviceName: "Studio Phone",
+		EventType:  DeviceAuditEventDisconnected,
+		Outcome:    DeviceAuditOutcomeOK,
+		RelayLabel: "Home Primary",
+	}); err != nil {
+		t.Fatalf("AppendStrict over cap: %v", err)
+	}
+
+	after := store.Entries()
+	if len(after) != DeviceAuditMaxEntries {
+		t.Fatalf("expected %d entries after append, got %d", DeviceAuditMaxEntries, len(after))
+	}
+	if after[0].ID != "over_new_tail" || after[1].ID != "over_2199" || after[len(after)-1].ID != "over_1701" {
+		t.Fatalf("unexpected entries after append: first=%s second=%s last=%s", after[0].ID, after[1].ID, after[len(after)-1].ID)
+	}
+	st, err := os.Stat(auditPath)
+	if err != nil {
+		t.Fatalf("stat compacted audit file: %v", err)
+	}
+	if st.Size() > DeviceAuditMaxFileBytes {
+		t.Fatalf("compacted audit file exceeded 256 KiB: %d bytes", st.Size())
+	}
+}
+
+func TestDeviceAuditConnectAndDisconnectLifecycleOnce(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	key, err := NewStaticKey([]byte("fedcba9876543210fedcba9876543210"))
+	if err != nil {
+		t.Fatalf("static key: %v", err)
+	}
+	phoneStatic, err := cipherSuite.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatalf("phone keypair: %v", err)
+	}
+	phones := &fakePhones{
+		known: map[string]Phone{
+			string(phoneStatic.Public): {ID: "phone_1", SessionDigest: []byte("digest-1")},
+		},
+		invites: map[string]bool{},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gw := New(Config{
+		Key:                    key,
+		RelayChainSettingsPath: filepath.Join(dir, "mobile-relay-chain.json"),
+	}, http.NotFoundHandler(), phones, logger)
+	store := NewDeviceAuditStore(filepath.Join(dir, "mobile-device-audit-lingerx.jsonl"), nil)
+	gw.ConfigureDeviceAudit(store)
+	gw.AttachPhoneInactivityGuard(nil)
+	gw.RememberAuditDeviceName("phone_1", "iPhone 16 Pro")
+	if _, err := gw.AddRelayChainEntry(RelayChainEntry{
+		ID:      "relay_home",
+		Label:   "Home Primary",
+		URL:     "wss://home.example.com",
+		Enabled: true,
+	}, ""); err != nil {
+		t.Fatalf("add relay: %v", err)
+	}
+
+	// 1. Relay-backed connect + disconnect records both device_connected and exactly one device_disconnected.
+	serverPipe, clientPipe := newPipe()
+	wrapped := gw.wrapRelayWire(serverPipe, &relayLink{url: "wss://home.example.com"})
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		gw.serve(context.Background(), wrapped, "relay")
+	}()
+
+	phone := dialPhone(t, clientPipe, gw.PublicKey(), phoneStatic, helloPayload{Type: "resume"})
+	if phone.hello.Type != "welcome" {
+		t.Fatalf("expected welcome, got %+v", phone.hello)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !gw.Connected()["phone_1"] && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !gw.Connected()["phone_1"] {
+		t.Fatal("expected phone_1 to be tracked as connected")
+	}
+
+	// Trigger concurrent duplicate Close() calls and peer close to verify sync.Once deduplication under -race.
+	var closeWG sync.WaitGroup
+	for range 4 {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			wrapped.Close(closeNormal, "")
+		}()
+	}
+	clientPipe.Close(closeNormal, "")
+	closeWG.Wait()
+	<-serveDone
+
+	entries := store.Entries()
+	var connectedCount, disconnectedCount int
+	var disconnectEntry DeviceAuditEntry
+	for _, e := range entries {
+		switch e.EventType {
+		case DeviceAuditEventConnected:
+			connectedCount++
+		case DeviceAuditEventDisconnected:
+			disconnectedCount++
+			disconnectEntry = e
+		}
+	}
+	if connectedCount != 1 || disconnectedCount != 1 {
+		t.Fatalf("expected 1 connected and 1 disconnected entry, got connected=%d disconnected=%d entries=%+v", connectedCount, disconnectedCount, entries)
+	}
+	if disconnectEntry.DeviceID != "phone_1" ||
+		disconnectEntry.DeviceName != "iPhone 16 Pro" ||
+		disconnectEntry.RelayLabel != "Home Primary" ||
+		disconnectEntry.Outcome != DeviceAuditOutcomeOK {
+		t.Fatalf("unexpected disconnect audit entry: %+v", disconnectEntry)
+	}
+
+	// 2. Unauthenticated handshake close must never record device_disconnected.
+	unknownStatic, err := cipherSuite.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatalf("unknown keypair: %v", err)
+	}
+	badServerPipe, badClientPipe := newPipe()
+	badWrapped := gw.wrapSessionWire(badServerPipe, nil)
+	badDone := make(chan struct{})
+	go func() {
+		defer close(badDone)
+		gw.serve(context.Background(), badWrapped, "lan")
+	}()
+	badPhone := dialPhone(t, badClientPipe, gw.PublicKey(), unknownStatic, helloPayload{Type: "resume"})
+	if badPhone.hello.Type != "error" {
+		t.Fatalf("expected error welcome for unknown phone, got %+v", badPhone.hello)
+	}
+	badClientPipe.Close(closeNormal, "")
+	<-badDone
+
+	disconnectedAfterRefused := 0
+	for _, e := range store.Entries() {
+		if e.EventType == DeviceAuditEventDisconnected {
+			disconnectedAfterRefused++
+		}
+	}
+	if disconnectedAfterRefused != 1 {
+		t.Fatalf("unauthenticated close must not add device_disconnected, got %d", disconnectedAfterRefused)
 	}
 }

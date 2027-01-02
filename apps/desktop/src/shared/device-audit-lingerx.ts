@@ -1,6 +1,7 @@
 export const DEVICE_AUDIT_RETENTION_DAYS = 30;
 export const DEVICE_AUDIT_MAX_ENTRIES = 500;
-export const DEVICE_AUDIT_MAX_LABEL_CHARS = 80;
+export const DEVICE_AUDIT_MAX_LABEL_CHARS = 32;
+export const DEVICE_AUDIT_MAX_LABEL_TOKENS = 4;
 export const DEVICE_INACTIVITY_AUTO_REVOKE_DAYS = 90;
 export const DEVICE_INACTIVITY_WARNING_LEAD_DAYS = 7;
 
@@ -112,31 +113,142 @@ export interface DeviceAuditPreloadInvoker {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
 }
 
+const DEVICE_AUDIT_MAX_ASCII_TOKEN_RUN = 19;
+const DEVICE_AUDIT_MAX_CJK_RUN = 12;
+const DEVICE_AUDIT_MAX_TOTAL_CJK = 14;
+
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\x00-\x1f\x7f]/u;
-const WINDOWS_PATH_RE =
-  /(?:^|[\s"'([])(?:[a-zA-Z]:[\\/]|\\\\[a-zA-Z0-9._-]+\\)/u;
-const POSIX_ABS_PATH_RE =
-  /(?:^|[\s"'([])(?:\/(?:Users|home|etc|var|tmp|root|opt|private|usr|bin|sbin|System|Library|Volumes|proc|sys|dev)(?:\/|$)|~\/\S+)/u;
-const URL_SCHEME_RE = /\b(?:https?|wss?|file|ssh|ftp):\/\//iu;
-const SECRET_TOKEN_RE =
-  /(?:\bbearer\s+\S+|\bbasic\s+\S+|\bauthorization\s*:|\b(?:token|secret|password|passwd|api_?key|access_key)\s*[=:]\s*\S+|\bsk-[a-z0-9_-]{8,}|\bgh[po]_[a-z0-9]{8,}|\bgithub_pat_[a-z0-9_]{8,}|\bxox[baprs]-[a-z0-9-]{8,}|\beyJ[a-zA-Z0-9_-]{6,}\.[a-zA-Z0-9_-]{6,})/iu;
-const SHELL_SNIPPET_RE =
-  /(?:&&|\|\||;\s*\S|\$\(|`|(?:^|\s)(?:curl|wget|bash|sh|zsh|powershell|cmd\.exe|rm\s+-rf|sudo)\s+)/u;
+const ALPHANUM_CHAR_RE = /^[\p{L}\p{N}]$/u;
+const SUB_SEP_CHAR_RE = /^[-_()\uFF08\uFF09]$/u;
+const ASCII_TOKEN_CHAR_RE = /^[A-Za-z0-9_-]$/;
+const CJK_CHAR_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const SECRET_PREFIX_RE =
+  /\b(?:sk[-_][a-z0-9_-]{6,}|(?:pk|rk)_(?:live|test)_[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|eyj[a-z0-9_-]{6,}|akia[a-z0-9]{12,})/iu;
+const FORBIDDEN_LABEL_COMPOUNDS = new Set([
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "api_key",
+  "access_key",
+  "secret_key",
+  "private_key",
+  "auth_token",
+  "session_token",
+  "refresh_token",
+  "ssh_key",
+  "authorized_keys",
+]);
+const FORBIDDEN_LABEL_KEYWORDS = new Set([
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "bearer",
+  "apikey",
+  "ssh",
+  "shadow",
+  "credential",
+  "credentials",
+  "privatekey",
+  "authorization",
+  "cookie",
+  "jwt",
+  "oauth",
+  "ed25519",
+]);
+const FORBIDDEN_LABEL_LEAD_COMMANDS = new Set([
+  "curl",
+  "wget",
+  "bash",
+  "sh",
+  "zsh",
+  "powershell",
+  "sudo",
+  "rm",
+]);
 
 export function isSafeDeviceAuditLabel(raw: string): boolean {
   if (raw === "") return true;
   if (CTRL_RE.test(raw)) return false;
-  const trimmed = raw.trim();
-  if ([...trimmed].length > DEVICE_AUDIT_MAX_LABEL_CHARS) return false;
-  if (trimmed.startsWith("/") || /[?#]/u.test(trimmed)) return false;
-  return !(
-    WINDOWS_PATH_RE.test(trimmed) ||
-    POSIX_ABS_PATH_RE.test(trimmed) ||
-    URL_SCHEME_RE.test(trimmed) ||
-    SECRET_TOKEN_RE.test(trimmed) ||
-    SHELL_SNIPPET_RE.test(trimmed)
-  );
+  const trimmed = raw.replace(/^ +| +$/gu, "");
+  if (trimmed === "") return false;
+  const chars = [...trimmed];
+  if (chars.length > DEVICE_AUDIT_MAX_LABEL_CHARS) return false;
+
+  let hasAlphaNum = false;
+  let prevSpace = false;
+  let asciiRun = 0;
+  let cjkRun = 0;
+  let totalCJK = 0;
+
+  for (const ch of chars) {
+    if (ch === " ") {
+      if (prevSpace) return false;
+      prevSpace = true;
+      asciiRun = 0;
+      cjkRun = 0;
+      continue;
+    }
+    prevSpace = false;
+    const isAlphaNum = ALPHANUM_CHAR_RE.test(ch);
+    if (!isAlphaNum && !SUB_SEP_CHAR_RE.test(ch)) {
+      return false;
+    }
+    if (isAlphaNum) hasAlphaNum = true;
+
+    if (ASCII_TOKEN_CHAR_RE.test(ch)) {
+      asciiRun += 1;
+      if (asciiRun > DEVICE_AUDIT_MAX_ASCII_TOKEN_RUN) return false;
+    } else {
+      asciiRun = 0;
+    }
+    if (CJK_CHAR_RE.test(ch)) {
+      cjkRun += 1;
+      totalCJK += 1;
+      if (
+        cjkRun > DEVICE_AUDIT_MAX_CJK_RUN ||
+        totalCJK > DEVICE_AUDIT_MAX_TOTAL_CJK
+      ) {
+        return false;
+      }
+    } else {
+      cjkRun = 0;
+    }
+  }
+  if (!hasAlphaNum) return false;
+
+  const tokens = trimmed.split(" ");
+  if (tokens.length > DEVICE_AUDIT_MAX_LABEL_TOKENS) return false;
+  if (SECRET_PREFIX_RE.test(trimmed)) return false;
+
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx] ?? "";
+    const stripped = tok.replace(/^[()\uFF08\uFF09]+|[()\uFF08\uFF09]+$/gu, "");
+    const compound = stripped.toLowerCase().replaceAll("-", "_");
+    if (FORBIDDEN_LABEL_COMPOUNDS.has(compound)) return false;
+
+    const subs = tok.split(/[-_()\uFF08\uFF09]+/u).filter(Boolean);
+    for (let i = 0; i < subs.length; i += 1) {
+      const sub = (subs[i] ?? "").toLowerCase();
+      if (FORBIDDEN_LABEL_KEYWORDS.has(sub)) return false;
+      if (
+        idx === 0 &&
+        tokens.length >= 2 &&
+        i === 0 &&
+        FORBIDDEN_LABEL_LEAD_COMMANDS.has(sub)
+      ) {
+        return false;
+      }
+      if (i + 1 < subs.length) {
+        const pair = `${sub}_${(subs[i + 1] ?? "").toLowerCase()}`;
+        if (FORBIDDEN_LABEL_COMPOUNDS.has(pair)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function createDeviceAuditPreloadApi(

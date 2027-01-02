@@ -622,6 +622,7 @@ export function RelayChainCard({
                           })}
                           checked={entry.enabled}
                           className="agent-connector-switch mx-1 shrink-0"
+                          data-voice-risk="never"
                           disabled={disableEnable}
                           onChange={(e) => {
                             setNotice(undefined);
@@ -711,6 +712,9 @@ export function RelayChainCard({
                             enabled: false,
                           });
                         }}
+                        previewUnavailable={
+                          rowPendingConfirm.previewUnavailable
+                        }
                         relayLabel={entry.label}
                         submittingDisable={toggleMutation.isPending}
                       />

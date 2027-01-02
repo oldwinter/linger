@@ -56,10 +56,17 @@ export const deviceAuditLingerxMessages = defineMessages("deviceAuditLingerx", {
     "Disabling this leaves no enabled self-hosted relays, so remote devices will be unable to connect through self-hosted relays.",
   impactRemoveLastRelay:
     "Removing this leaves no enabled self-hosted relays, so remote devices will be unable to connect through self-hosted relays.",
+  impactDisableUnavailable:
+    "Unable to check online device impact right now. Disabling this relay may disconnect remote devices currently in use. Continue disabling?",
+  impactRemoveUnavailable:
+    "Unable to check online device impact right now. Removing this relay may disconnect remote devices currently in use.",
+  impactUnavailableNote:
+    "Live device connection status could not be checked; shown impact is estimated from local records.",
   impactFailoverNote:
     "Connected devices may briefly reconnect before switching to another enabled relay.",
   confirmDisableAction: "Confirm disable",
   confirmRemoveAction: "Confirm remove",
   cancelAction: "Cancel",
+  deviceListSeparator: ", ",
   loadingImpact: "Checking affected paired devices...",
 });

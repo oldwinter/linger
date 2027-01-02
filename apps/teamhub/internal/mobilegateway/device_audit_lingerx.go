@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -38,7 +39,14 @@ const (
 	// DeviceAuditMaxFileBytes caps the serialized on-disk JSONL sidecar size.
 	DeviceAuditMaxFileBytes = 256 * 1024
 	// DeviceAuditMaxLabelRunes caps sanitized device and relay display labels.
-	DeviceAuditMaxLabelRunes = 80
+	DeviceAuditMaxLabelRunes = 32
+	// DeviceAuditMaxLabelTokens caps whitespace-separated words in a display label.
+	DeviceAuditMaxLabelTokens = 4
+
+	deviceAuditMaxASCIITokenRun = 19
+	deviceAuditMaxCJKRun        = 12
+	deviceAuditMaxTotalCJK      = 14
+	deviceAuditMaxCachedNames   = 256
 )
 
 // DeviceAuditEventType is the closed enum of behavioral audit events permitted
@@ -75,12 +83,26 @@ var (
 	// content such as file paths, URLs, credentials, or shell commands.
 	ErrDeviceAuditPrivacyViolation = errors.New("device audit entry violates zero-privacy guard")
 
-	auditIDPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-	windowsPathPattern    = regexp.MustCompile(`(?i)(?:^|[\s"'(\[])(?:[a-z]:[\\/]|\\\\[a-z0-9._-]+\\)`)
-	posixAbsPathPattern   = regexp.MustCompile(`(?:^|[\s"'(\[])(?:/(?:Users|home|etc|var|tmp|root|opt|private|usr|bin|sbin|System|Library|Volumes|proc|sys|dev)(?:/|$)|~/[^\s]+)`)
-	urlSchemePattern      = regexp.MustCompile(`(?i)\b(?:https?|wss?|file|ssh|ftp)://`)
-	secretTokenPattern    = regexp.MustCompile(`(?i)(?:\bbearer\s+\S+|\bbasic\s+\S+|\bauthorization\s*:|\b(?:token|secret|password|passwd|api_?key|access_key)\s*[=:]\s*\S+|\bsk-[a-z0-9_-]{8,}|\bgh[po]_[a-z0-9]{8,}|\bgithub_pat_[a-z0-9_]{8,}|\bxox[baprs]-[a-z0-9-]{8,}|\beyJ[a-zA-Z0-9_-]{6,}\.[a-zA-Z0-9_-]{6,})`)
-	shellInjectionPattern = regexp.MustCompile(`(?:&&|\|\||;\s*\S|\$\(|` + "`" + `|(?:\s|^)(?:curl|wget|bash|sh|zsh|powershell|cmd\.exe|rm\s+-rf|sudo)\s+)`)
+	auditIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	secretPrefixPattern = regexp.MustCompile(`(?i)\b(?:sk[-_][a-z0-9_-]{6,}|(?:pk|rk)_(?:live|test)_[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|eyj[a-z0-9_-]{6,}|akia[a-z0-9]{12,})`)
+
+	forbiddenLabelCompounds = map[string]struct{}{
+		"id_rsa": {}, "id_ed25519": {}, "id_ecdsa": {}, "id_dsa": {},
+		"api_key": {}, "access_key": {}, "secret_key": {}, "private_key": {},
+		"auth_token": {}, "session_token": {}, "refresh_token": {},
+		"ssh_key": {}, "authorized_keys": {},
+	}
+	forbiddenLabelKeywords = map[string]struct{}{
+		"password": {}, "passwd": {}, "secret": {}, "token": {},
+		"bearer": {}, "apikey": {}, "ssh": {}, "shadow": {},
+		"credential": {}, "credentials": {}, "privatekey": {},
+		"authorization": {}, "cookie": {}, "jwt": {}, "oauth": {},
+		"ed25519": {},
+	}
+	forbiddenLabelLeadCommands = map[string]struct{}{
+		"curl": {}, "wget": {}, "bash": {}, "sh": {},
+		"zsh": {}, "powershell": {}, "sudo": {}, "rm": {},
+	}
 )
 
 // DeviceAuditEntry is one strictly allowlisted behavioral audit record.
@@ -138,32 +160,35 @@ type RelayImpactPreview struct {
 
 func isValidAuditEventType(et DeviceAuditEventType) bool {
 	switch et {
-	case DeviceAuditEventPaired,
-		DeviceAuditEventConnected,
-		DeviceAuditEventDisconnected,
-		DeviceAuditEventRevokedManual,
-		DeviceAuditEventRevokedInactive90d,
-		DeviceAuditEventRelaySwitched,
-		DeviceAuditEventRelayDisabled,
-		DeviceAuditEventRelayRemoved:
+	case DeviceAuditEventPaired, DeviceAuditEventConnected, DeviceAuditEventDisconnected,
+		DeviceAuditEventRevokedManual, DeviceAuditEventRevokedInactive90d,
+		DeviceAuditEventRelaySwitched, DeviceAuditEventRelayDisabled, DeviceAuditEventRelayRemoved:
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
 func isValidAuditOutcome(o DeviceAuditOutcome) bool {
-	switch o {
-	case DeviceAuditOutcomeOK, DeviceAuditOutcomeBlocked, DeviceAuditOutcomeWarning:
-		return true
-	default:
-		return false
-	}
+	return o == DeviceAuditOutcomeOK || o == DeviceAuditOutcomeBlocked || o == DeviceAuditOutcomeWarning
 }
 
-// CheckAuditLabelSafety verifies that a short display label contains no control
-// characters, absolute file paths, URLs, credentials/tokens, or shell snippets
-// and stays within DeviceAuditMaxLabelRunes (80).
+func isAuditCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+func isAuditASCIITokenRune(r rune) bool {
+	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+}
+
+func isAuditLabelSubSep(r rune) bool {
+	return r == '-' || r == '_' || r == '(' || r == ')' || r == '\uFF08' || r == '\uFF09'
+}
+
+// CheckAuditLabelSafety enforces a strict structural allowlist on short device
+// and relay display labels, blocking control chars, absolute/relative paths,
+// punctuation/URLs/shell snippets, opaque tokens, credential keywords, and
+// free-form prose sentences.
 func CheckAuditLabelSafety(raw string) error {
 	if raw == "" {
 		return nil
@@ -173,59 +198,93 @@ func CheckAuditLabelSafety(raw string) error {
 			return ErrDeviceAuditPrivacyViolation
 		}
 	}
-	trimmed := strings.TrimSpace(raw)
-	if utf8.RuneCountInString(trimmed) > DeviceAuditMaxLabelRunes {
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > DeviceAuditMaxLabelRunes {
 		return ErrDeviceAuditPrivacyViolation
 	}
-	if posixAbsPathPattern.MatchString(trimmed) ||
-		windowsPathPattern.MatchString(trimmed) ||
-		urlSchemePattern.MatchString(trimmed) ||
-		secretTokenPattern.MatchString(trimmed) ||
-		shellInjectionPattern.MatchString(trimmed) {
+
+	var hasAlphaNum, prevSpace bool
+	var asciiRun, cjkRun, totalCJK int
+	for _, r := range trimmed {
+		if r == ' ' {
+			if prevSpace {
+				return ErrDeviceAuditPrivacyViolation
+			}
+			prevSpace, asciiRun, cjkRun = true, 0, 0
+			continue
+		}
+		prevSpace = false
+		isAlphaNum := unicode.IsLetter(r) || unicode.IsNumber(r)
+		if !isAlphaNum && !isAuditLabelSubSep(r) {
+			return ErrDeviceAuditPrivacyViolation
+		}
+		hasAlphaNum = hasAlphaNum || isAlphaNum
+		if isAuditASCIITokenRune(r) {
+			if asciiRun++; asciiRun > deviceAuditMaxASCIITokenRun {
+				return ErrDeviceAuditPrivacyViolation
+			}
+		} else {
+			asciiRun = 0
+		}
+		if isAuditCJK(r) {
+			cjkRun++
+			totalCJK++
+			if cjkRun > deviceAuditMaxCJKRun || totalCJK > deviceAuditMaxTotalCJK {
+				return ErrDeviceAuditPrivacyViolation
+			}
+		} else {
+			cjkRun = 0
+		}
+	}
+	if !hasAlphaNum {
 		return ErrDeviceAuditPrivacyViolation
 	}
-	// Reject bare slash-prefixed paths like "/secret/file" or query strings.
-	if strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "?#") {
+	tokens := strings.Split(trimmed, " ")
+	if len(tokens) > DeviceAuditMaxLabelTokens || secretPrefixPattern.MatchString(trimmed) {
 		return ErrDeviceAuditPrivacyViolation
+	}
+	for idx, tok := range tokens {
+		compound := strings.ReplaceAll(strings.ToLower(strings.Trim(tok, "()\uFF08\uFF09")), "-", "_")
+		if _, bad := forbiddenLabelCompounds[compound]; bad {
+			return ErrDeviceAuditPrivacyViolation
+		}
+		subs := strings.FieldsFunc(tok, isAuditLabelSubSep)
+		for i, rawSub := range subs {
+			sub := strings.ToLower(rawSub)
+			if _, bad := forbiddenLabelKeywords[sub]; bad {
+				return ErrDeviceAuditPrivacyViolation
+			}
+			if idx == 0 && len(tokens) >= 2 && i == 0 {
+				if _, bad := forbiddenLabelLeadCommands[sub]; bad {
+					return ErrDeviceAuditPrivacyViolation
+				}
+			}
+			if i+1 < len(subs) {
+				if _, bad := forbiddenLabelCompounds[sub+"_"+strings.ToLower(subs[i+1])]; bad {
+					return ErrDeviceAuditPrivacyViolation
+				}
+			}
+		}
 	}
 	return nil
 }
 
-// SanitizeAuditLabel produces a guaranteed privacy-safe short label (<= 80 runes)
-// for internal system audit hooks, substituting fallback if unsafe patterns appear.
+// SanitizeAuditLabel returns raw trimmed if and only if it passes the strict
+// CheckAuditLabelSafety allowlist; otherwise it substitutes fallback without
+// truncating or leaking any part of an unsafe string.
 func SanitizeAuditLabel(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	cleaned := strings.Join(strings.Fields(b.String()), " ")
-	if cleaned == "" {
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" || CheckAuditLabelSafety(raw) != nil {
 		return fallback
 	}
-	if utf8.RuneCountInString(cleaned) > DeviceAuditMaxLabelRunes {
-		runes := []rune(cleaned)
-		cleaned = strings.TrimSpace(string(runes[:DeviceAuditMaxLabelRunes]))
-	}
-	if CheckAuditLabelSafety(cleaned) != nil {
-		return fallback
-	}
-	return cleaned
+	return trimmed
 }
 
 // ValidateDeviceAuditEntry enforces every schema and zero-privacy invariant on
 // one DeviceAuditEntry before persistence or response encoding.
 func ValidateDeviceAuditEntry(entry DeviceAuditEntry, now time.Time) (DeviceAuditEntry, error) {
-	if !isValidAuditEventType(entry.EventType) {
-		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
-	}
-	if !isValidAuditOutcome(entry.Outcome) {
-		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
-	}
-	if entry.InactiveDays < 0 || entry.InactiveDays > 36500 {
+	if !isValidAuditEventType(entry.EventType) || !isValidAuditOutcome(entry.Outcome) ||
+		entry.InactiveDays < 0 || entry.InactiveDays > 36500 {
 		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
 	}
 	if now.IsZero() {
@@ -234,15 +293,10 @@ func ValidateDeviceAuditEntry(entry DeviceAuditEntry, now time.Time) (DeviceAudi
 	occurredStr := strings.TrimSpace(entry.OccurredAt)
 	if occurredStr == "" {
 		occurredStr = now.UTC().Format(time.RFC3339)
+	} else if parsed, ok := parseAuditLineTime(occurredStr); ok {
+		occurredStr = parsed.Format(time.RFC3339)
 	} else {
-		parsed, err := time.Parse(time.RFC3339, occurredStr)
-		if err != nil {
-			parsed, err = time.Parse(time.RFC3339Nano, occurredStr)
-			if err != nil {
-				return DeviceAuditEntry{}, ErrDeviceAuditInvalid
-			}
-		}
-		occurredStr = parsed.UTC().Format(time.RFC3339)
+		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
 	}
 
 	id := strings.TrimSpace(entry.ID)
@@ -251,27 +305,20 @@ func ValidateDeviceAuditEntry(entry DeviceAuditEntry, now time.Time) (DeviceAudi
 	} else if !auditIDPattern.MatchString(id) {
 		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
 	}
-
 	deviceID := strings.TrimSpace(entry.DeviceID)
 	if deviceID != "" && !auditIDPattern.MatchString(deviceID) {
 		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
 	}
-
 	if err := CheckAuditLabelSafety(entry.DeviceName); err != nil {
 		return DeviceAuditEntry{}, err
 	}
 	if err := CheckAuditLabelSafety(entry.RelayLabel); err != nil {
 		return DeviceAuditEntry{}, err
 	}
-
 	return DeviceAuditEntry{
-		ID:           id,
-		OccurredAt:   occurredStr,
-		DeviceID:     deviceID,
-		DeviceName:   strings.TrimSpace(entry.DeviceName),
-		EventType:    entry.EventType,
-		Outcome:      entry.Outcome,
-		RelayLabel:   strings.TrimSpace(entry.RelayLabel),
+		ID: id, OccurredAt: occurredStr, DeviceID: deviceID,
+		DeviceName: strings.Trim(entry.DeviceName, " "), EventType: entry.EventType,
+		Outcome: entry.Outcome, RelayLabel: strings.Trim(entry.RelayLabel, " "),
 		InactiveDays: entry.InactiveDays,
 	}, nil
 }
@@ -283,10 +330,7 @@ func DecodeDeviceAuditEntry(r io.Reader, now time.Time) (DeviceAuditEntry, error
 	var raw DeviceAuditEntry
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
-	}
-	if dec.Decode(new(any)) != io.EOF {
+	if err := dec.Decode(&raw); err != nil || dec.Decode(new(any)) != io.EOF {
 		return DeviceAuditEntry{}, ErrDeviceAuditInvalid
 	}
 	return ValidateDeviceAuditEntry(raw, now)
@@ -296,11 +340,12 @@ func DecodeDeviceAuditEntry(r io.Reader, now time.Time) (DeviceAuditEntry, error
 // entries in an atomic 0o600 JSONL sidecar with hard 30-day, 500-entry, and
 // 256 KiB retention ceilings.
 type DeviceAuditStore struct {
-	mu      sync.Mutex
-	path    string
-	now     func() time.Time
-	loaded  bool
-	entries []DeviceAuditEntry // chronological oldest -> newest
+	mu          sync.Mutex
+	path        string
+	now         func() time.Time
+	loaded      bool
+	entries     []DeviceAuditEntry // chronological oldest -> newest
+	deviceNames map[string]string  // bounded sanitized device_id -> device_name cache
 }
 
 // NewDeviceAuditStore builds a behavioral audit store backed by path (or purely
@@ -310,9 +355,10 @@ func NewDeviceAuditStore(path string, now func() time.Time) *DeviceAuditStore {
 		now = time.Now
 	}
 	return &DeviceAuditStore{
-		path:    strings.TrimSpace(path),
-		now:     now,
-		entries: []DeviceAuditEntry{},
+		path:        strings.TrimSpace(path),
+		now:         now,
+		entries:     []DeviceAuditEntry{},
+		deviceNames: make(map[string]string),
 	}
 }
 
@@ -379,9 +425,30 @@ func readDeviceAuditFile(path string, now time.Time) ([]DeviceAuditEntry, error)
 	}
 	defer file.Close()
 
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	var offset int64
+	if info.Size() > DeviceAuditMaxFileBytes {
+		offset = info.Size() - DeviceAuditMaxFileBytes
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+
 	data, err := io.ReadAll(io.LimitReader(file, DeviceAuditMaxFileBytes))
 	if err != nil {
 		return nil, err
+	}
+	if offset > 0 {
+		// Seeking into an over-cap JSONL file may start mid-line; discard the
+		// leading partial line so only complete newest tail records are parsed.
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+			data = data[idx+1:]
+		} else {
+			data = nil
+		}
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 4096), DeviceAuditMaxFileBytes)
@@ -443,7 +510,6 @@ func writeDeviceAuditFileAtomic(path string, payload []byte) error {
 	}
 	tempPath := file.Name()
 	defer os.Remove(tempPath)
-
 	if err = file.Chmod(0o600); err != nil {
 		_ = file.Close()
 		return err
@@ -451,11 +517,9 @@ func writeDeviceAuditFileAtomic(path string, payload []byte) error {
 	if _, err = file.Write(payload); err == nil {
 		err = file.Sync()
 	}
-	closeErr := file.Close()
-	if err != nil {
+	if closeErr := file.Close(); err != nil {
 		return err
-	}
-	if closeErr != nil {
+	} else if closeErr != nil {
 		return closeErr
 	}
 	return os.Rename(tempPath, path)
@@ -495,16 +559,51 @@ func (s *DeviceAuditStore) AppendStrict(entry DeviceAuditEntry) (DeviceAuditEntr
 	return validated, nil
 }
 
-// RecordSafe sanitizes short display labels for internal lifecycle hooks and
-// persists via AppendStrict so privacy invariants remain enforced end-to-end.
+// RecordSafe blanks any unsafe display label rather than storing sensitive text
+// or dropping critical security audit events, then persists via AppendStrict.
 func (s *DeviceAuditStore) RecordSafe(entry DeviceAuditEntry) (DeviceAuditEntry, error) {
 	if entry.DeviceName != "" {
-		entry.DeviceName = SanitizeAuditLabel(entry.DeviceName, "Paired Device")
+		entry.DeviceName = SanitizeAuditLabel(entry.DeviceName, "")
 	}
 	if entry.RelayLabel != "" {
-		entry.RelayLabel = SanitizeAuditLabel(entry.RelayLabel, "Relay")
+		entry.RelayLabel = SanitizeAuditLabel(entry.RelayLabel, "")
+	}
+	if entry.DeviceID != "" && entry.DeviceName != "" {
+		s.RememberDeviceName(entry.DeviceID, entry.DeviceName)
 	}
 	return s.AppendStrict(entry)
+}
+
+// RememberDeviceName caches one strictly sanitized device name for low-overhead
+// connect/disconnect behavioral audit enrichment without extra DB lookups.
+func (s *DeviceAuditStore) RememberDeviceName(deviceID, rawName string) {
+	if s == nil || deviceID == "" {
+		return
+	}
+	safe := SanitizeAuditLabel(rawName, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deviceNames == nil {
+		s.deviceNames = make(map[string]string)
+	}
+	if safe == "" {
+		delete(s.deviceNames, deviceID)
+		return
+	}
+	if _, exists := s.deviceNames[deviceID]; !exists && len(s.deviceNames) >= deviceAuditMaxCachedNames {
+		clear(s.deviceNames)
+	}
+	s.deviceNames[deviceID] = safe
+}
+
+// CachedDeviceName returns the last sanitized display label known for deviceID.
+func (s *DeviceAuditStore) CachedDeviceName(deviceID string) string {
+	if s == nil || deviceID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deviceNames[deviceID]
 }
 
 // Entries returns a newest-first detached slice of retained behavioral audit
@@ -542,10 +641,9 @@ func newDeviceAuditStoreForChainPath(chainPath string) *DeviceAuditStore {
 // ConfigureDeviceAudit replaces the Gateway's behavioral audit store (used by
 // startup wiring or deterministic tests with custom sidecar paths/clocks).
 func (g *Gateway) ConfigureDeviceAudit(store *DeviceAuditStore) {
-	if g == nil || g.relayChain == nil || store == nil {
-		return
+	if g != nil && g.relayChain != nil && store != nil {
+		g.relayChain.deviceAudit.Store(store)
 	}
-	g.relayChain.deviceAudit.Store(store)
 }
 
 // DeviceAudit returns the Gateway's zero-privacy behavioral audit store.
@@ -559,11 +657,24 @@ func (g *Gateway) DeviceAudit() *DeviceAuditStore {
 // RecordDeviceAudit safely records one strictly allowlisted behavioral audit
 // entry onto the Gateway's sidecar store.
 func (g *Gateway) RecordDeviceAudit(entry DeviceAuditEntry) {
-	store := g.DeviceAudit()
-	if store == nil {
-		return
+	if store := g.DeviceAudit(); store != nil {
+		_, _ = store.RecordSafe(entry)
 	}
-	_, _ = store.RecordSafe(entry)
+}
+
+// RememberAuditDeviceName records a sanitized device display name in memory so
+// subsequent connect/disconnect events carry a privacy-safe label.
+func (g *Gateway) RememberAuditDeviceName(deviceID, rawName string) {
+	if store := g.DeviceAudit(); store != nil {
+		store.RememberDeviceName(deviceID, rawName)
+	}
+}
+
+func (g *Gateway) cachedAuditDeviceName(deviceID string) string {
+	if store := g.DeviceAudit(); store != nil {
+		return store.CachedDeviceName(deviceID)
+	}
+	return ""
 }
 
 type inactivityAuditingPhones struct {
@@ -581,9 +692,10 @@ func (p *inactivityAuditingPhones) Resume(ctx context.Context, publicKey []byte)
 	phone, err := p.inner.Resume(ctx, publicKey)
 	if err == nil && !phone.Pending && phone.ID != "" && !p.gateway.Connected()[phone.ID] {
 		p.gateway.RecordDeviceAudit(DeviceAuditEntry{
-			DeviceID:  phone.ID,
-			EventType: DeviceAuditEventConnected,
-			Outcome:   DeviceAuditOutcomeOK,
+			DeviceID:   phone.ID,
+			DeviceName: p.gateway.cachedAuditDeviceName(phone.ID),
+			EventType:  DeviceAuditEventConnected,
+			Outcome:    DeviceAuditOutcomeOK,
 		})
 	}
 	return phone, err
@@ -614,14 +726,75 @@ func (g *Gateway) AttachPhoneInactivityGuard(enforceBeforeResume func(context.Co
 
 type relayTaggedWire struct {
 	wire
-	relayURL string
+	gateway        *Gateway
+	relayURL       string
+	disconnectOnce sync.Once
 }
 
-func (g *Gateway) wrapRelayWire(w wire, link *relayLink) wire {
-	if w == nil || link == nil || link.url == "" {
-		return w
+func (g *Gateway) wrapSessionWire(w wire, link *relayLink) wire {
+	if w == nil {
+		return nil
 	}
-	return &relayTaggedWire{wire: w, relayURL: link.url}
+	var relayURL string
+	if link != nil {
+		relayURL = link.url
+	}
+	return &relayTaggedWire{wire: w, gateway: g, relayURL: relayURL}
+}
+
+func (g *Gateway) wrapRelayWire(w wire, link *relayLink) wire { return g.wrapSessionWire(w, link) }
+
+func (w *relayTaggedWire) Close(code int, reason string) {
+	w.disconnectOnce.Do(func() {
+		if w.gateway != nil {
+			w.gateway.recordWireDisconnectAudit(w)
+		}
+	})
+	w.wire.Close(code, reason)
+}
+
+func (g *Gateway) relayLabelByURL(relayURL string) string {
+	if g == nil || relayURL == "" {
+		return ""
+	}
+	for _, r := range g.RelayChain().Relays {
+		if r.URL == relayURL {
+			return SanitizeAuditLabel(r.Label, "")
+		}
+		if parsed, err := ParseRelayEndpointURL(r.URL, true); err == nil && parsed.DialWSURL == relayURL {
+			return SanitizeAuditLabel(r.Label, "")
+		}
+	}
+	for _, r := range g.Relays() {
+		if r.URL == relayURL {
+			return SanitizeAuditLabel(r.Label, "")
+		}
+	}
+	return ""
+}
+
+func (g *Gateway) recordWireDisconnectAudit(tw *relayTaggedWire) {
+	if g == nil || tw == nil {
+		return
+	}
+	var phone Phone
+	var found bool
+	g.mu.Lock()
+	for s := range g.sessions {
+		if s.wire == tw {
+			phone, found = s.currentPhone(), true
+			break
+		}
+	}
+	g.mu.Unlock()
+	if !found || phone.ID == "" || phone.Pending {
+		return
+	}
+	g.RecordDeviceAudit(DeviceAuditEntry{
+		DeviceID: phone.ID, DeviceName: g.cachedAuditDeviceName(phone.ID),
+		EventType: DeviceAuditEventDisconnected, Outcome: DeviceAuditOutcomeOK,
+		RelayLabel: g.relayLabelByURL(tw.relayURL),
+	})
 }
 
 // ConnectedSessions returns a snapshot of every live phone session with its
@@ -689,7 +862,7 @@ func (g *Gateway) RelayLabelByID(id string) string {
 	defer g.relayChain.mu.Unlock()
 	for _, entry := range g.relayChain.cfg.Relays {
 		if entry.ID == id {
-			return SanitizeAuditLabel(entry.Label, "Relay")
+			return SanitizeAuditLabel(entry.Label, "")
 		}
 	}
 	return ""
@@ -698,25 +871,16 @@ func (g *Gateway) RelayLabelByID(id string) string {
 // ComputeRelayImpact calculates which active paired devices would be affected if
 // relayID is disabled or removed, identifying both live relay connections and
 // remote-only devices placed at risk when zero enabled self-hosted relays remain.
-func ComputeRelayImpact(
-	status RelayChainStatus,
-	relayID string,
-	action string,
-	activeDevices []ActiveDeviceSummary,
-	sessions []ConnectedDeviceSession,
-) (RelayImpactPreview, error) {
+func ComputeRelayImpact(status RelayChainStatus, relayID, action string, activeDevices []ActiveDeviceSummary, sessions []ConnectedDeviceSession) (RelayImpactPreview, error) {
 	if action != "disable" && action != "remove" {
 		return RelayImpactPreview{}, ErrRelayChainInvalid
 	}
 	var target *RelayRuntimeStatus
 	remainingEnabled := 0
 	for i := range status.Relays {
-		entry := &status.Relays[i]
-		if entry.ID == relayID {
+		if entry := &status.Relays[i]; entry.ID == relayID {
 			target = entry
-			continue
-		}
-		if entry.Enabled {
+		} else if entry.Enabled {
 			remainingEnabled++
 		}
 	}
@@ -725,24 +889,15 @@ func ComputeRelayImpact(
 	}
 
 	targetParsed, _ := ParseRelayEndpointURL(target.URL, true)
-	viaTarget := make(map[string]bool)
-	onLAN := make(map[string]bool)
+	viaTarget, onLAN := make(map[string]bool), make(map[string]bool)
 	for _, sess := range sessions {
 		if sess.PhoneID == "" {
 			continue
 		}
 		if sess.Route == "lan" {
 			onLAN[sess.PhoneID] = true
-			continue
-		}
-		if sess.Route == "relay" {
-			if sess.RelayID != "" && sess.RelayID == target.ID {
-				viaTarget[sess.PhoneID] = true
-				continue
-			}
-			if sess.RelayURL != "" && (sess.RelayURL == target.URL || (targetParsed.DialWSURL != "" && sess.RelayURL == targetParsed.DialWSURL)) {
-				viaTarget[sess.PhoneID] = true
-			}
+		} else if sess.Route == "relay" && (sess.RelayID == target.ID || (sess.RelayURL != "" && (sess.RelayURL == target.URL || (targetParsed.DialWSURL != "" && sess.RelayURL == targetParsed.DialWSURL)))) {
+			viaTarget[sess.PhoneID] = true
 		}
 	}
 
@@ -798,24 +953,16 @@ func ComputeRelayImpact(
 	})
 
 	return RelayImpactPreview{
-		RelayID:                   target.ID,
-		RelayLabel:                SanitizeAuditLabel(target.Label, "Relay"),
-		Action:                    action,
-		RemainingEnabledRelays:    remainingEnabled,
-		WouldLeaveNoEnabledRelays: wouldLeaveNoEnabled,
-		ConnectedViaRelayCount:    connectedViaCount,
-		AffectedCount:             len(affected),
-		AffectedDevices:           affected,
+		RelayID: target.ID, RelayLabel: SanitizeAuditLabel(target.Label, "Relay"),
+		Action: action, RemainingEnabledRelays: remainingEnabled,
+		WouldLeaveNoEnabledRelays: wouldLeaveNoEnabled, ConnectedViaRelayCount: connectedViaCount,
+		AffectedCount: len(affected), AffectedDevices: affected,
 	}, nil
 }
 
 // PreviewRelayImpact computes the offline-device impact for disabling or
 // removing relayID using the Gateway's live chain state and active sessions.
-func (g *Gateway) PreviewRelayImpact(
-	relayID string,
-	action string,
-	activeDevices []ActiveDeviceSummary,
-) (RelayImpactPreview, error) {
+func (g *Gateway) PreviewRelayImpact(relayID, action string, activeDevices []ActiveDeviceSummary) (RelayImpactPreview, error) {
 	if g == nil {
 		return RelayImpactPreview{}, ErrRelayChainInvalid
 	}

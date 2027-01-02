@@ -275,6 +275,65 @@ describe("DeviceAuditCard", () => {
     );
     expect(screen.getByText(m.hostOnly)).toBeTruthy();
   });
+
+  it("backfills missing device_connected and device_disconnected deviceName from snapshot.devices", async () => {
+    const snapshot = sampleAuditSnapshot({
+      entries: [
+        {
+          id: "daudit_conn_empty",
+          occurredAt: "2027-01-02T10:05:00Z",
+          deviceId: "phone_1",
+          eventType: "device_connected",
+          outcome: "ok",
+          relayLabel: "Home Primary",
+        },
+        {
+          id: "daudit_disc_empty",
+          occurredAt: "2027-01-02T10:00:00Z",
+          deviceId: "phone_warn",
+          eventType: "device_disconnected",
+          outcome: "ok",
+        },
+      ],
+    });
+    const bridge: DesktopDeviceAuditBridge = {
+      get: vi.fn(
+        async (): Promise<DeviceAuditResult> => ({ ok: true, snapshot }),
+      ),
+      sweep: vi.fn(
+        async (): Promise<DeviceAuditSweepResult> => ({
+          ok: true,
+          snapshot,
+          revokedCount: 0,
+        }),
+      ),
+      previewRelayImpact: vi.fn(
+        async (): Promise<RelayImpactResult> => ({
+          ok: false,
+          reason: "unavailable",
+        }),
+      ),
+    };
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { deviceAudit: bridge },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeviceAuditCard airGapped={false} localClient tenantId="tenant-1" />
+      </QueryClientProvider>,
+    );
+
+    const list = await screen.findByTestId("device-audit-list");
+    expect(list.textContent).toContain("My Phone");
+    expect(list.textContent).toContain(
+      m.viaRelayDetail.replace("{relay}", "Home Primary"),
+    );
+    expect(list.textContent).toContain("Backup Tablet");
+  });
 });
 
 describe("RelayChainCard disable/remove offline-device impact warning", () => {
@@ -435,16 +494,17 @@ describe("RelayChainCard disable/remove offline-device impact warning", () => {
 
     await screen.findByText("Home Primary");
 
-    // 1. Toggling off the only enabled relay does NOT mutate immediately; shows exact affected devices warning!
-    fireEvent.click(
-      screen.getByRole("switch", {
-        name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
-      }),
-    );
+    // 1. Toggling off the only enabled relay does NOT mutate immediately; shows exact affected devices AND last-relay warning!
+    const enableSwitch = screen.getByRole("switch", {
+      name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
+    });
+    expect(enableSwitch).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(enableSwitch);
     const disableWarning = await screen.findByTestId("relay-impact-warning");
     expect(disableWarning.textContent).toContain("2");
     expect(disableWarning.textContent).toContain("My Phone");
     expect(disableWarning.textContent).toContain("Backup Tablet");
+    expect(disableWarning.textContent).toContain(m.impactDisableLastRelay);
     expect(relayBridge.setEnabled).not.toHaveBeenCalled();
 
     const confirmDisableBtn = screen.getByRole("button", {
@@ -459,7 +519,7 @@ describe("RelayChainCard disable/remove offline-device impact warning", () => {
     expect(screen.queryByTestId("relay-impact-warning")).toBeNull();
     expect(relayBridge.setEnabled).not.toHaveBeenCalled();
 
-    // 2. Clicking Remove shows offline-device warning inside inline remove confirmation.
+    // 2. Clicking Remove shows both affected devices AND last-relay warning inside inline remove confirmation.
     fireEvent.click(
       screen.getByRole("button", {
         name: `${rm.removeAction} Home Primary`,
@@ -468,6 +528,7 @@ describe("RelayChainCard disable/remove offline-device impact warning", () => {
     const removeWarning = await screen.findByTestId("relay-impact-warning");
     expect(removeWarning.textContent).toContain("My Phone");
     expect(removeWarning.textContent).toContain("Backup Tablet");
+    expect(removeWarning.textContent).toContain(m.impactRemoveLastRelay);
     expect(relayBridge.remove).not.toHaveBeenCalled();
 
     // Confirming disable works via two-step flow.
@@ -486,5 +547,201 @@ describe("RelayChainCard disable/remove offline-device impact warning", () => {
         enabled: false,
       }),
     );
+  });
+
+  it("shows fail-safe conservative warning when previewRelayImpact fails or audit bridge is unavailable", async () => {
+    const twoEnabledRelays = (): RelayChainSnapshot => ({
+      selectionPolicy: "priority",
+      activeRelayId: "relay_1",
+      maxStoredRelays: 8,
+      maxEnabledRelays: 5,
+      storedCount: 2,
+      enabledCount: 2,
+      perHostTimeoutMs: 15_000,
+      failbackCooldownSec: 30,
+      relays: [
+        {
+          id: "relay_1",
+          label: "Home Primary",
+          url: "wss://home.example.com",
+          enabled: true,
+          priority: 0,
+          bareIp: false,
+          pinned: false,
+          hasAuthToken: false,
+          active: true,
+          connected: true,
+          health: "healthy",
+          rttMs: 20,
+        },
+        {
+          id: "relay_2",
+          label: "Tokyo Backup",
+          url: "wss://tokyo.example.com",
+          enabled: true,
+          priority: 1,
+          bareIp: false,
+          pinned: false,
+          hasAuthToken: false,
+          active: false,
+          connected: true,
+          health: "healthy",
+          rttMs: 42,
+        },
+      ],
+    });
+
+    const cases: readonly {
+      readonly name: string;
+      readonly auditBridge: DesktopDeviceAuditBridge | undefined;
+    }[] = [
+      {
+        name: "previewRelayImpact returns ok:false",
+        auditBridge: {
+          get: vi.fn(
+            async (): Promise<DeviceAuditResult> => ({
+              ok: false,
+              reason: "unavailable",
+            }),
+          ),
+          sweep: vi.fn(
+            async (): Promise<DeviceAuditSweepResult> => ({
+              ok: false,
+              reason: "unavailable",
+            }),
+          ),
+          previewRelayImpact: vi.fn(
+            async (): Promise<RelayImpactResult> => ({
+              ok: false,
+              reason: "unavailable",
+            }),
+          ),
+        },
+      },
+      {
+        name: "previewRelayImpact rejects",
+        auditBridge: {
+          get: vi.fn(async () => {
+            throw new Error("ipc failed");
+          }),
+          sweep: vi.fn(async () => {
+            throw new Error("ipc failed");
+          }),
+          previewRelayImpact: vi.fn(async () => {
+            throw new Error("preview ipc failed");
+          }),
+        },
+      },
+      {
+        name: "auditBridge unavailable",
+        auditBridge: undefined,
+      },
+    ];
+
+    for (const tc of cases) {
+      let state = twoEnabledRelays();
+      const relayBridge: DesktopRelayChainBridge = {
+        get: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        add: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        remove: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        setEnabled: vi.fn(
+          async ({ id, enabled }): Promise<RelayChainResult> => {
+            state = {
+              ...state,
+              enabledCount: enabled ? 2 : 1,
+              relays: state.relays.map((r) =>
+                r.id === id ? { ...r, enabled } : r,
+              ),
+            };
+            return { ok: true, snapshot: state };
+          },
+        ),
+        reorder: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        setPolicy: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        updateEndpoint: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+        probe: vi.fn(
+          async (): Promise<RelayChainResult> => ({
+            ok: true,
+            snapshot: state,
+          }),
+        ),
+      };
+
+      defineGlobalProperty(window, "lingerDesktop", {
+        value: tc.auditBridge
+          ? { relayChain: relayBridge, deviceAudit: tc.auditBridge }
+          : { relayChain: relayBridge },
+      });
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RelayChainCard
+            airGapped={false}
+            localClient
+            pairedDevices={[]}
+            tenantId="tenant-1"
+          />
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Home Primary");
+      const enableSwitch = screen.getByRole("switch", {
+        name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
+      });
+      expect(enableSwitch, tc.name).toHaveAttribute("data-voice-risk", "never");
+
+      fireEvent.click(enableSwitch);
+      const warning = await screen.findByTestId("relay-impact-warning");
+      expect(warning.textContent, tc.name).toContain(
+        m.impactDisableUnavailable,
+      );
+      expect(relayBridge.setEnabled, tc.name).not.toHaveBeenCalled();
+
+      const confirmBtn = screen.getByRole("button", {
+        name: `${m.confirmDisableAction} Home Primary`,
+      });
+      expect(confirmBtn, tc.name).toHaveAttribute("data-voice-risk", "never");
+      fireEvent.click(confirmBtn);
+      await waitFor(() =>
+        expect(relayBridge.setEnabled).toHaveBeenCalledWith({
+          id: "relay_1",
+          enabled: false,
+        }),
+      );
+      cleanup();
+    }
   });
 });

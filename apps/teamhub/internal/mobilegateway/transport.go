@@ -495,7 +495,7 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 		// Browser-originated sessions may still use the existing Web client.
 		// Never let a socket head erase the actual HTTP upgrade's Origin.
 		parent := context.WithValue(serveCtx, tunnelOriginKey{}, len(r.Header.Values("Origin")) > 0)
-		g.serve(parent, newWSWireWithSocket(conn, sock), "lan")
+		g.serve(parent, g.wrapSessionWire(newWSWireWithSocket(conn, sock), nil), "lan")
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	afterDone := make(chan struct{})

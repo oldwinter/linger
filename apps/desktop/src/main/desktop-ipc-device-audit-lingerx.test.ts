@@ -11,6 +11,7 @@ import {
   type DesktopDeviceAuditApi,
   type LingerDesktopApi,
 } from "../shared/api.js";
+import { isSafeDeviceAuditLabel } from "../shared/device-audit-lingerx.js";
 import { registerDeviceAuditIpc } from "./desktop-ipc-device-audit-lingerx.js";
 
 const tempDirs: string[] = [];
@@ -106,6 +107,34 @@ describe("Desktop device-audit host-only IPC", () => {
   });
 
   it("strictly rejects privacy-leaking fields, file paths, URLs, or tokens in audit payloads and never writes them to disk", async () => {
+    const unsafeLabels = [
+      "/Users/alice/secrets.txt",
+      "../.ssh/id_ed25519",
+      "Users/alice/secret.txt",
+      "docs/taxes/2026.pdf",
+      "foo\\bar\\secret.key",
+      "Please transfer five thousand dollars tomorrow",
+      "Hello Alice please check my bank account",
+      "\u8bf7\u5e2e\u6211\u628a\u6628\u5929\u548c\u5f20\u4e09\u7684\u804a\u5929\u8bb0\u5f55\u53d1\u5230\u90ae\u7bb1",
+      ["sk", "live", "abcdefghijklmnopqrstuvwx"].join("_"),
+      "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "my secret password",
+      "Send money to Bob right now",
+    ];
+    for (const badLabel of unsafeLabels) {
+      expect(isSafeDeviceAuditLabel(badLabel), badLabel).toBe(false);
+    }
+    for (const goodLabel of [
+      "iPhone 16 Pro",
+      "iPad mini (\u5bb6\u91cc)",
+      "\u5bb6\u91cc\u4e3b\u8282\u70b9",
+      "Office Relay 1",
+      "\u5ba2\u5385\u7684\u4e3b\u7528 iPad",
+      "\u5de5\u4f5c MacBook Air",
+    ]) {
+      expect(isSafeDeviceAuditLabel(goodLabel), goodLabel).toBe(true);
+    }
+
     const badResponses = [
       // Unknown free-form privacy field
       {
@@ -124,8 +153,7 @@ describe("Desktop device-audit host-only IPC", () => {
           },
         ],
       },
-      // Absolute filesystem path in device_name
-      {
+      ...unsafeLabels.map((badLabel, idx) => ({
         retention_days: 30,
         max_entries: 500,
         inactivity_auto_revoke_days: 90,
@@ -133,31 +161,15 @@ describe("Desktop device-audit host-only IPC", () => {
         devices: [],
         entries: [
           {
-            id: "daudit_2",
+            id: `daudit_bad_${idx}`,
             occurred_at: "2027-01-02T11:00:00Z",
-            device_name: "/Users/alice/secrets.txt",
-            event_type: "device_connected",
+            device_name: idx % 2 === 0 ? badLabel : undefined,
+            relay_label: idx % 2 === 1 ? badLabel : undefined,
+            event_type: idx % 2 === 0 ? "device_connected" : "relay_switched",
             outcome: "ok",
           },
         ],
-      },
-      // Bearer token in relay_label
-      {
-        retention_days: 30,
-        max_entries: 500,
-        inactivity_auto_revoke_days: 90,
-        inactivity_warning_lead_days: 7,
-        devices: [],
-        entries: [
-          {
-            id: "daudit_3",
-            occurred_at: "2027-01-02T11:00:00Z",
-            event_type: "relay_switched",
-            outcome: "ok",
-            relay_label: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
-          },
-        ],
-      },
+      })),
     ];
 
     for (const payload of badResponses) {

@@ -33,6 +33,7 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	basePaired := now.Add(-150 * 24 * time.Hour)
 	memPhones.AddApproved("phone_healthy", "acc_1", "My Phone", "ios", []byte("k1-00000000000000000000000000000"), basePaired, now.Add(-2*24*time.Hour))
 	memPhones.AddApproved("phone_warn", "acc_1", "Backup Tablet", "ios", []byte("k2-00000000000000000000000000000"), basePaired, now.Add(-85*24*time.Hour))
+	memPhones.AddApproved("phone_unsafe", "acc_1", "../.ssh/id_ed25519", "ios", []byte("k4-00000000000000000000000000000"), basePaired, now.Add(-1*24*time.Hour))
 	memPhones.AddApproved("phone_expired", "acc_1", "/Users/alice/stale-phone", "android", []byte("k3-00000000000000000000000000000"), basePaired, now.Add(-91*24*time.Hour))
 
 	gw := mobilegateway.New(mobilegateway.Config{
@@ -104,8 +105,8 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET device-audit failed: %d %s", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), "/Users/alice") {
-		t.Fatalf("response leaked path-like device name: %s", w.Body.String())
+	if strings.Contains(w.Body.String(), "/Users/alice") || strings.Contains(w.Body.String(), "id_ed25519") {
+		t.Fatalf("response leaked unsafe device name: %s", w.Body.String())
 	}
 	var snap deviceAuditSnapshotResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
@@ -114,10 +115,10 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	if snap.RetentionDays != 30 || snap.MaxEntries != 500 || snap.InactivityAutoRevokeDays != 90 || snap.InactivityWarningLeadDays != 7 {
 		t.Fatalf("unexpected policy constants: %+v", snap)
 	}
-	if len(snap.Devices) != 2 {
-		t.Fatalf("expected 2 remaining active devices after 90d sweep, got %+v", snap.Devices)
+	if len(snap.Devices) != 3 {
+		t.Fatalf("expected 3 remaining active devices after 90d sweep, got %+v", snap.Devices)
 	}
-	var foundWarn bool
+	var foundWarn, foundSanitizedUnsafe bool
 	for _, dev := range snap.Devices {
 		if dev.DeviceID == "phone_warn" {
 			foundWarn = true
@@ -125,15 +126,45 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 				t.Fatalf("unexpected warning device status: %+v", dev)
 			}
 		}
+		if dev.DeviceID == "phone_unsafe" {
+			foundSanitizedUnsafe = dev.DeviceName == "Paired Device"
+		}
 	}
-	if !foundWarn {
-		t.Fatalf("missing phone_warn in active devices: %+v", snap.Devices)
+	if !foundWarn || !foundSanitizedUnsafe {
+		t.Fatalf("missing expected devices in snapshot: %+v", snap.Devices)
 	}
-	if len(snap.Entries) != 1 || snap.Entries[0].EventType != mobilegateway.DeviceAuditEventRevokedInactive90d || snap.Entries[0].InactiveDays != 91 || snap.Entries[0].DeviceName != "Paired Device" {
+	if len(snap.Entries) != 1 || snap.Entries[0].EventType != mobilegateway.DeviceAuditEventRevokedInactive90d || snap.Entries[0].InactiveDays != 91 || snap.Entries[0].DeviceName != "" {
 		t.Fatalf("unexpected audit entries after lazy sweep: %+v", snap.Entries)
 	}
 
-	// Repeat sweep is idempotent (revoked_count=0 and still 1 entry).
+	// Backfill sanitized device name on device_connected/device_disconnected when missing.
+	gw.RecordDeviceAudit(mobilegateway.DeviceAuditEntry{
+		DeviceID:  "phone_healthy",
+		EventType: mobilegateway.DeviceAuditEventConnected,
+		Outcome:   mobilegateway.DeviceAuditOutcomeOK,
+	})
+	gw.RecordDeviceAudit(mobilegateway.DeviceAuditEntry{
+		DeviceID:  "phone_unsafe",
+		EventType: mobilegateway.DeviceAuditEventDisconnected,
+		Outcome:   mobilegateway.DeviceAuditOutcomeOK,
+	})
+	w = invoke(http.MethodGet, mobilegateway.DeviceAuditControlPath, "", nil)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "id_ed25519") {
+		t.Fatalf("backfill snapshot check failed: %d %s", w.Code, w.Body.String())
+	}
+	var backfillSnap deviceAuditSnapshotResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &backfillSnap); err != nil {
+		t.Fatalf("decode backfill snapshot: %v", err)
+	}
+	if len(backfillSnap.Entries) != 3 ||
+		backfillSnap.Entries[0].EventType != mobilegateway.DeviceAuditEventDisconnected ||
+		backfillSnap.Entries[0].DeviceName != "" ||
+		backfillSnap.Entries[1].EventType != mobilegateway.DeviceAuditEventConnected ||
+		backfillSnap.Entries[1].DeviceName != "My Phone" {
+		t.Fatalf("unexpected backfilled entries: %+v", backfillSnap.Entries)
+	}
+
+	// Repeat sweep is idempotent (revoked_count=0 and still 3 entries).
 	w = invoke(http.MethodPost, mobilegateway.DeviceAuditSweepPath, "", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST device-audit sweep failed: %d %s", w.Code, w.Body.String())
@@ -142,7 +173,7 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &sweepResp); err != nil {
 		t.Fatalf("decode sweep response: %v", err)
 	}
-	if sweepResp.RevokedCount != 0 || len(sweepResp.Entries) != 1 {
+	if sweepResp.RevokedCount != 0 || len(sweepResp.Entries) != 3 {
 		t.Fatalf("expected idempotent repeat sweep, got %+v", sweepResp)
 	}
 
@@ -154,11 +185,14 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("relay impact failed: %d %s", w.Code, w.Body.String())
 	}
+	if strings.Contains(w.Body.String(), "id_ed25519") {
+		t.Fatalf("relay impact response leaked unsafe device name: %s", w.Body.String())
+	}
 	var impact mobilegateway.RelayImpactPreview
 	if err := json.Unmarshal(w.Body.Bytes(), &impact); err != nil {
 		t.Fatalf("decode relay impact: %v", err)
 	}
-	if !impact.WouldLeaveNoEnabledRelays || impact.AffectedCount != 2 || impact.RelayLabel != "Home Primary" {
+	if !impact.WouldLeaveNoEnabledRelays || impact.AffectedCount != 3 || impact.RelayLabel != "Home Primary" {
 		t.Fatalf("unexpected relay impact: %+v", impact)
 	}
 
@@ -169,7 +203,7 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 		t.Fatalf("remove relay failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// Audit log now contains relay_removed (newest), relay_disabled, and device_revoked_inactive_90d.
+	// Audit log now contains relay_removed (newest), relay_disabled, disconnected, connected, and device_revoked_inactive_90d.
 	w = invoke(http.MethodGet, mobilegateway.DeviceAuditControlPath, "", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("final GET device-audit failed: %d %s", w.Code, w.Body.String())
@@ -178,10 +212,10 @@ func TestDeviceAuditHostControlInactivitySweepAndRelayImpact(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &finalSnap); err != nil {
 		t.Fatalf("decode final snapshot: %v", err)
 	}
-	if len(finalSnap.Entries) != 3 ||
+	if len(finalSnap.Entries) != 5 ||
 		finalSnap.Entries[0].EventType != mobilegateway.DeviceAuditEventRelayRemoved ||
 		finalSnap.Entries[1].EventType != mobilegateway.DeviceAuditEventRelayDisabled ||
-		finalSnap.Entries[2].EventType != mobilegateway.DeviceAuditEventRevokedInactive90d {
+		finalSnap.Entries[4].EventType != mobilegateway.DeviceAuditEventRevokedInactive90d {
 		t.Fatalf("unexpected final audit entries: %+v", finalSnap.Entries)
 	}
 

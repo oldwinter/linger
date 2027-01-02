@@ -107,7 +107,7 @@ func (a *App) activeDeviceSummaries(ctx context.Context) ([]pairedphone.ActivePh
 	for _, rec := range records {
 		summaries = append(summaries, mobilegateway.ActiveDeviceSummary{
 			DeviceID:   rec.ID,
-			DeviceName: rec.Name,
+			DeviceName: mobilegateway.SanitizeAuditLabel(rec.Name, "Paired Device"),
 		})
 	}
 	return records, summaries
@@ -129,10 +129,17 @@ func (a *App) buildDeviceAuditSnapshot(ctx context.Context, now time.Time) devic
 	}
 
 	devices := make([]deviceInactivityView, 0, len(records))
+	safeNameByDeviceID := make(map[string]string, len(records))
 	for _, rec := range records {
 		eval := pairedphone.EvaluateInactivity(rec.ID, rec.Name, rec.LastSeenAt, rec.PairedAt, now)
 		if eval.Expired {
 			continue
+		}
+		if safeName := mobilegateway.SanitizeAuditLabel(rec.Name, ""); safeName != "" {
+			safeNameByDeviceID[rec.ID] = safeName
+		}
+		if a.mobileGateway != nil {
+			a.mobileGateway.RememberAuditDeviceName(rec.ID, rec.Name)
 		}
 		sess, connected := sessionByPhone[rec.ID]
 		lastActiveStr := ""
@@ -156,6 +163,17 @@ func (a *App) buildDeviceAuditSnapshot(ctx context.Context, now time.Time) devic
 	entries := []mobilegateway.DeviceAuditEntry{}
 	if a.mobileGateway != nil && a.mobileGateway.DeviceAudit() != nil {
 		entries = a.mobileGateway.DeviceAudit().Entries()
+		for i := range entries {
+			entries[i].DeviceName = mobilegateway.SanitizeAuditLabel(entries[i].DeviceName, "")
+			entries[i].RelayLabel = mobilegateway.SanitizeAuditLabel(entries[i].RelayLabel, "")
+			if entries[i].DeviceName == "" && entries[i].DeviceID != "" &&
+				(entries[i].EventType == mobilegateway.DeviceAuditEventConnected ||
+					entries[i].EventType == mobilegateway.DeviceAuditEventDisconnected) {
+				if knownName, ok := safeNameByDeviceID[entries[i].DeviceID]; ok {
+					entries[i].DeviceName = knownName
+				}
+			}
+		}
 	}
 
 	return deviceAuditSnapshotResponse{

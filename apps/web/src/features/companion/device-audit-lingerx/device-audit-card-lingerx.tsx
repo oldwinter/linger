@@ -11,7 +11,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { pairedPhonesQueryKey } from "@/features/settings/phone-queries";
-import { useTranslation } from "@/i18n/use-translation";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
@@ -63,16 +63,14 @@ function matchesFilter(
   }
 }
 
-function formatAuditTimestamp(rawIso: string, language: string): string {
+function formatAuditTimestamp(rawIso: string): string {
   const ms = Date.parse(rawIso);
   if (!Number.isFinite(ms)) return rawIso;
   const date = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   const monthDay = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  return language === "zh-CN"
-    ? `${date.getFullYear()}-${monthDay} ${time}`
-    : `${date.getFullYear()}-${monthDay} ${time}`;
+  return `${date.getFullYear()}-${monthDay} ${time}`;
 }
 
 export function DeviceAuditCard({
@@ -84,7 +82,7 @@ export function DeviceAuditCard({
   readonly localClient: boolean;
   readonly tenantId: string;
 }) {
-  const { language, t } = useTranslation();
+  const t = useT();
   const queryClient = useQueryClient();
   const bridge = localClient ? getDeviceAuditDesktopBridge() : undefined;
   const queryKey = deviceAuditQueryKey(tenantId);
@@ -144,6 +142,16 @@ export function DeviceAuditCard({
       : bridge && auditQuery.data && !auditQuery.data.ok
         ? auditQuery.data.reason
         : undefined);
+
+  const deviceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const dev of snapshot?.devices ?? []) {
+      if (dev.deviceId && dev.deviceName) {
+        map.set(dev.deviceId, dev.deviceName);
+      }
+    }
+    return map;
+  }, [snapshot?.devices]);
 
   const filteredEntries = useMemo(() => {
     const entries = snapshot?.entries ?? [];
@@ -314,9 +322,15 @@ export function DeviceAuditCard({
               >
                 {visibleEntries.map((entry) => {
                   const badge = outcomeBadge(entry);
-                  const subject = entry.deviceName || entry.relayLabel || "";
+                  const resolvedDeviceName =
+                    entry.deviceName ||
+                    (entry.deviceId
+                      ? deviceNameById.get(entry.deviceId)
+                      : undefined) ||
+                    "";
+                  const subject = resolvedDeviceName || entry.relayLabel || "";
                   const relayDetail =
-                    entry.deviceName && entry.relayLabel
+                    resolvedDeviceName && entry.relayLabel
                       ? t(m.viaRelayDetail, { relay: entry.relayLabel })
                       : "";
                   return (
@@ -347,7 +361,7 @@ export function DeviceAuditCard({
                         className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground"
                         dateTime={entry.occurredAt}
                       >
-                        {formatAuditTimestamp(entry.occurredAt, language)}
+                        {formatAuditTimestamp(entry.occurredAt)}
                       </time>
                     </li>
                   );
