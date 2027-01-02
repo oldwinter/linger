@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_BUDGET = {
   rootAgentsMaxBytes: 3_200,
@@ -189,16 +190,14 @@ export function checkAgentContextBudget(repoRoot, budget = DEFAULT_BUDGET) {
   return { ok: violations.length === 0, violations, metrics };
 }
 
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const isCli =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(new URL(import.meta.url).pathname);
+  Boolean(process.argv[1]) &&
+  (import.meta.url === pathToFileURL(process.argv[1]).href ||
+    path.resolve(process.argv[1]) === path.resolve(SCRIPT_PATH));
 
 if (isCli) {
-  const repoRoot = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
-    "../..",
-  );
+  const repoRoot = path.resolve(path.dirname(SCRIPT_PATH), "../..");
   const result = checkAgentContextBudget(repoRoot);
   if (!result.ok) {
     process.stderr.write(
