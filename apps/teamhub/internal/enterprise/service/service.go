@@ -125,9 +125,39 @@ func (s *Service) Repository() Repository {
 	return s.repo
 }
 
+const (
+	minEnterpriseSessionTTLHours = 1
+	maxEnterpriseSessionTTLHours = 8760
+)
+
+type strictestSessionTTLRepo interface {
+	GetStrictestMaxSessionTTLHours(ctx context.Context, accountID string, tenantIDs []string) (int, bool, error)
+}
+
+// sessionTTLHoursDuration converts a positive policy hour cap into a duration,
+// clamping hours to maxEnterpriseSessionTTLHours (8760h) so int64 duration
+// multiplication can never overflow.
+func sessionTTLHoursDuration(hours int) time.Duration {
+	if hours <= 0 {
+		return 0
+	}
+	if hours > maxEnterpriseSessionTTLHours {
+		hours = maxEnterpriseSessionTTLHours
+	}
+	return time.Duration(hours) * time.Hour
+}
+
 // ModeEnabled reports whether TEAMHUB_ENTERPRISE_MODE is active.
 func (s *Service) ModeEnabled() bool {
 	return s != nil && s.cfg.Enterprise.Mode
+}
+
+// Now returns the service's current UTC wall-clock timestamp.
+func (s *Service) Now() time.Time {
+	if s != nil && s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // EnsureOrganization ensures an enterprise_organizations row exists for tenantID.
@@ -217,21 +247,86 @@ func (s *Service) CheckPasswordLoginAllowed(ctx context.Context, accountID strin
 	return nil
 }
 
-// EffectiveSessionTTL returns the session idle TTL capped by the organization's
-// max_session_ttl_hours security policy when enterprise mode is active.
-func (s *Service) EffectiveSessionTTL(ctx context.Context, tenantID string, baseTTL time.Duration) time.Duration {
-	if !s.ModeEnabled() || tenantID == "" {
-		return baseTTL
+// StrictestSessionMaxLifetime resolves the strictest (minimum) persisted
+// max_session_ttl_hours cap across tenantIDs and all active enterprise
+// memberships (and non-inactive actor tenants) of accountID when enterprise
+// mode is active. Returns capped=false when enterprise mode is off or no
+// enterprise policy applies; fails closed on any repository error.
+func (s *Service) StrictestSessionMaxLifetime(
+	ctx context.Context,
+	accountID string,
+	tenantIDs []string,
+) (maxLifetime time.Duration, capped bool, err error) {
+	if !s.ModeEnabled() || s.repo == nil {
+		return 0, false, nil
 	}
-	pol, err := s.repo.GetSecurityPolicyByTenantID(ctx, tenantID)
-	if err != nil || pol.MaxSessionTTLHours <= 0 {
-		return baseTTL
+	trimmedAccount := strings.TrimSpace(accountID)
+	seen := make(map[string]struct{}, len(tenantIDs)+1)
+	candidates := make([]string, 0, len(tenantIDs)+1)
+	addTenant := func(tid string) {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			return
+		}
+		if _, exists := seen[tid]; exists {
+			return
+		}
+		seen[tid] = struct{}{}
+		candidates = append(candidates, tid)
 	}
-	policyMax := time.Duration(pol.MaxSessionTTLHours) * time.Hour
-	if policyMax < baseTTL {
-		return policyMax
+	for _, tid := range tenantIDs {
+		addTenant(tid)
 	}
-	return baseTTL
+	if fast, ok := s.repo.(strictestSessionTTLRepo); ok {
+		hours, found, queryErr := fast.GetStrictestMaxSessionTTLHours(ctx, trimmedAccount, candidates)
+		if queryErr != nil {
+			return 0, false, fmt.Errorf("load strictest enterprise session ttl: %w", queryErr)
+		}
+		if !found || hours <= 0 {
+			return 0, false, nil
+		}
+		return sessionTTLHoursDuration(hours), true, nil
+	}
+	if trimmedAccount != "" {
+		memberships, listErr := s.repo.ListMembershipsByAccount(ctx, trimmedAccount)
+		if listErr != nil {
+			return 0, false, fmt.Errorf("list enterprise memberships for session ttl: %w", listErr)
+		}
+		inactiveTenants := make(map[string]struct{})
+		for _, m := range memberships {
+			if m.Status == MemberStatusActive {
+				addTenant(m.TenantID)
+			} else if tid := strings.TrimSpace(m.TenantID); tid != "" {
+				inactiveTenants[tid] = struct{}{}
+			}
+		}
+		if mem, ok := s.repo.(*MemoryRepository); ok {
+			for _, tid := range mem.actorTenantsForAccount(trimmedAccount) {
+				if _, inactive := inactiveTenants[tid]; !inactive {
+					addTenant(tid)
+				}
+			}
+		}
+	}
+	slices.Sort(candidates)
+	for _, tid := range candidates {
+		pol, polErr := s.repo.GetSecurityPolicyByTenantID(ctx, tid)
+		if errors.Is(polErr, ErrNotFound) {
+			continue
+		}
+		if polErr != nil {
+			return 0, false, fmt.Errorf("load enterprise security policy for tenant %s: %w", tid, polErr)
+		}
+		policyMax := sessionTTLHoursDuration(pol.MaxSessionTTLHours)
+		if policyMax <= 0 {
+			continue
+		}
+		if !capped || policyMax < maxLifetime {
+			maxLifetime = policyMax
+			capped = true
+		}
+	}
+	return maxLifetime, capped, nil
 }
 
 // EffectiveSessionLifetimes returns the session idle TTL and absolute maximum
@@ -249,49 +344,11 @@ func (s *Service) EffectiveSessionLifetimes(
 	if maxLifetime > 0 && idleTTL > maxLifetime {
 		idleTTL = maxLifetime
 	}
-	if !s.ModeEnabled() || s.repo == nil {
-		return idleTTL, maxLifetime, nil
+	policyMax, capped, err := s.StrictestSessionMaxLifetime(ctx, accountID, tenantIDs)
+	if err != nil {
+		return 0, 0, err
 	}
-	seen := make(map[string]struct{}, len(tenantIDs)+1)
-	candidates := make([]string, 0, len(tenantIDs)+1)
-	addTenant := func(tid string) {
-		tid = strings.TrimSpace(tid)
-		if tid == "" {
-			return
-		}
-		if _, exists := seen[tid]; exists {
-			return
-		}
-		seen[tid] = struct{}{}
-		candidates = append(candidates, tid)
-	}
-	for _, tid := range tenantIDs {
-		addTenant(tid)
-	}
-	if trimmedAccount := strings.TrimSpace(accountID); trimmedAccount != "" {
-		memberships, listErr := s.repo.ListMembershipsByAccount(ctx, trimmedAccount)
-		if listErr != nil {
-			return 0, 0, fmt.Errorf("list enterprise memberships for session ttl: %w", listErr)
-		}
-		for _, m := range memberships {
-			if m.Status == MemberStatusActive {
-				addTenant(m.TenantID)
-			}
-		}
-	}
-	slices.Sort(candidates)
-	for _, tid := range candidates {
-		pol, polErr := s.repo.GetSecurityPolicyByTenantID(ctx, tid)
-		if errors.Is(polErr, ErrNotFound) {
-			continue
-		}
-		if polErr != nil {
-			return 0, 0, fmt.Errorf("load enterprise security policy for tenant %s: %w", tid, polErr)
-		}
-		if pol.MaxSessionTTLHours <= 0 {
-			continue
-		}
-		policyMax := time.Duration(pol.MaxSessionTTLHours) * time.Hour
+	if capped && policyMax > 0 {
 		if idleTTL <= 0 || policyMax < idleTTL {
 			idleTTL = policyMax
 		}

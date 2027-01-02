@@ -14,8 +14,10 @@ import (
 	"unicode"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -130,7 +132,83 @@ func (a *App) headIsolatedDocumentPreview(c *gin.Context) {
 	a.headDocumentPreviewWithIsolation(c, a.dedicatedListenerServesIsolatedPreview(c.Request))
 }
 
+const documentPreviewTokenDomain = "teamhub/document-preview/v1"
+
+type documentPreviewTokenClaims struct {
+	AccountID string `json:"a"`
+	SessionID string `json:"s"`
+	VersionID string `json:"v"`
+	ExpiresAt int64  `json:"e"`
+}
+
+func (a *App) ensureDocumentPreviewSessionAllowed(c *gin.Context, token string) bool {
+	if a == nil || !a.cfg.Enterprise.Mode {
+		return true
+	}
+	if a.enterprise == nil {
+		a.internalError(c, "resolve Document preview", errors.New("enterprise service is not configured"))
+		return false
+	}
+	if !a.enterprise.ModeEnabled() {
+		return true
+	}
+	if len(a.signingKey) == 0 {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	var signed documentPreviewTokenClaims
+	now := a.enterprise.Now()
+	if !secretbox.Verify(a.signingKey, documentPreviewTokenDomain, token, &signed) ||
+		signed.AccountID == "" || signed.SessionID == "" || signed.VersionID == "" ||
+		now.Unix() >= signed.ExpiresAt {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	ctx := c.Request.Context()
+	maxLifetime, capped, err := a.enterpriseSessionMaxLifetime(ctx, signed.AccountID)
+	if err != nil {
+		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {
+			a.internalError(c, "resolve Document preview", err)
+		}
+		return false
+	}
+	if !capped {
+		return true
+	}
+	if maxLifetime <= 0 || a.sessions == nil || !a.sessions.Configured() {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	createdAt, expiresAt, revoked, err := a.sessions.BoundsByID(ctx, signed.SessionID, signed.AccountID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	if err != nil {
+		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {
+			a.internalError(c, "resolve Document preview", err)
+		}
+		return false
+	}
+	if revoked || !expiresAt.After(now) {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	effectiveCap := createdAt.Add(maxLifetime)
+	if nowCap := now.Add(maxLifetime); nowCap.Before(effectiveCap) && nowCap.After(createdAt) {
+		effectiveCap = nowCap
+	}
+	if !effectiveCap.After(now) {
+		c.Status(http.StatusNotFound)
+		return false
+	}
+	return true
+}
+
 func (a *App) serveDocumentPreviewWithIsolation(c *gin.Context, isolated bool) {
+	if !a.ensureDocumentPreviewSessionAllowed(c, c.Param("token")) {
+		return
+	}
 	file, err := a.documentPreviews.Resolve(c.Request.Context(), c.Param("token"), c.Param("previewPath"))
 	if err != nil {
 		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {
@@ -149,6 +227,9 @@ func (a *App) serveDocumentPreviewWithIsolation(c *gin.Context, isolated bool) {
 }
 
 func (a *App) headDocumentPreviewWithIsolation(c *gin.Context, isolated bool) {
+	if !a.ensureDocumentPreviewSessionAllowed(c, c.Param("token")) {
+		return
+	}
 	file, err := a.documentPreviews.Resolve(c.Request.Context(), c.Param("token"), c.Param("previewPath"))
 	if err != nil {
 		if !a.writeDatabaseFailure(c, "resolve Document preview", err) {

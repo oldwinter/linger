@@ -80,7 +80,9 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 	if !writer.writeRaw(": connected\n\n") {
 		return
 	}
-	if !a.ensureStreamSession(c, writer, principal.Token) {
+	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
+	defer expiry.Stop()
+	if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 		return
 	}
 	streamCtx, cancelStream := a.streamContext(c.Request.Context())
@@ -119,8 +121,6 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 
 	ticker := time.NewTicker(a.systemTelemetryInterval())
 	defer ticker.Stop()
-	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
-	defer expiry.Stop()
 	var streamsDoneCh <-chan struct{}
 	if a.streamsDone != nil {
 		streamsDoneCh = a.streamsDone.Done()
@@ -137,19 +137,25 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 				return
 			}
 		case ev, ok := <-tokenRevokedCh:
+			if !ok {
+				tokenRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}
 		case ev, ok := <-accountRevokedCh:
+			if !ok {
+				accountRevokedCh = nil
+			}
 			if !ok || ev.Kind == realtime.SessionRevokedKind {
-				if !a.ensureStreamSession(c, writer, principal.Token) {
+				if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 					return
 				}
 			}
 		case <-ticker.C:
-			if !a.ensureStreamSession(c, writer, principal.Token) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
 			if !writeFrame(streamCtx) {

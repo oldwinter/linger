@@ -2,7 +2,9 @@ package pairedphone
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"testing"
 	"time"
 )
@@ -62,5 +64,55 @@ func TestMatchesReviewInvite(t *testing.T) {
 	service.now = func() time.Time { return expires }
 	if service.matchesReviewInvite(raw) {
 		t.Fatal("expired review invite matched its token")
+	}
+}
+
+func TestResolveEnterpriseMaxLifetimeAndEffectiveCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	svc := New(nil)
+	if dur, capped, err := svc.resolveEnterpriseMaxLifetime(ctx, "acct_1"); err != nil || capped || dur != 0 {
+		t.Fatalf("nil policy = (%s, %v, %v), want (0, false, nil)", dur, capped, err)
+	}
+
+	svc.SetSessionLifetimePolicy(func(context.Context, string) (time.Duration, bool, error) {
+		return 0, false, nil
+	})
+	if dur, capped, err := svc.resolveEnterpriseMaxLifetime(ctx, "acct_1"); err != nil || capped || dur != 0 {
+		t.Fatalf("uncapped policy = (%s, %v, %v), want (0, false, nil)", dur, capped, err)
+	}
+
+	svc.SetSessionLifetimePolicy(func(context.Context, string) (time.Duration, bool, error) {
+		return time.Hour, true, nil
+	})
+	if dur, capped, err := svc.resolveEnterpriseMaxLifetime(ctx, "acct_1"); err != nil || !capped || dur != time.Hour {
+		t.Fatalf("1h policy = (%s, %v, %v), want (1h, true, nil)", dur, capped, err)
+	}
+
+	svc.SetSessionLifetimePolicy(func(context.Context, string) (time.Duration, bool, error) {
+		return 0, true, nil
+	})
+	if _, _, err := svc.resolveEnterpriseMaxLifetime(ctx, "acct_1"); err == nil {
+		t.Fatal("capped non-positive policy must fail closed")
+	}
+
+	wantErr := errors.New("policy db unavailable")
+	svc.SetSessionLifetimePolicy(func(context.Context, string) (time.Duration, bool, error) {
+		return 0, false, wantErr
+	})
+	if _, _, err := svc.resolveEnterpriseMaxLifetime(ctx, "acct_1"); !errors.Is(err, wantErr) {
+		t.Fatalf("policy lookup error = %v, want %v", err, wantErr)
+	}
+
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	if got := effectiveSessionCap(now.Add(-10*time.Minute), now, time.Hour); !got.Equal(now.Add(50 * time.Minute)) {
+		t.Fatalf("normal effectiveSessionCap = %s, want %s", got, now.Add(50*time.Minute))
+	}
+	if got := effectiveSessionCap(now.Add(5*time.Minute), now, time.Hour); !got.Equal(now.Add(time.Hour)) {
+		t.Fatalf("mild future skew effectiveSessionCap = %s, want %s", got, now.Add(time.Hour))
+	}
+	if got := effectiveSessionCap(now.Add(2*time.Hour), now, time.Hour); !got.Equal(now.Add(3 * time.Hour)) {
+		t.Fatalf("severe future skew effectiveSessionCap = %s, want %s", got, now.Add(3*time.Hour))
 	}
 }

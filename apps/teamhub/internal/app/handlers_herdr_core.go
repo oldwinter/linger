@@ -1104,15 +1104,15 @@ func (a *App) herdrCoreWSOptions(p principal, watch *sessionRevocationWatch) wsP
 	if opts.checkSession == nil && a != nil && (a.sessions != nil || a.streamSessionChecker != nil) && len(p.Token) > 0 {
 		token := p.Token
 		opts.checkSession = func(checkCtx context.Context) (time.Time, bool, error) {
-			session, err := a.activeStreamSession(checkCtx, token)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return time.Time{}, false, nil
-			}
+			session, code, err := a.validateStreamSession(checkCtx, token)
 			if err != nil {
 				if checkCtx.Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
 					a.logger.Error("herdr_core_ws_session.lookup_failed", "error", err)
 				}
 				return time.Time{}, false, err
+			}
+			if code != "" {
+				return time.Time{}, false, nil
 			}
 			return session.ExpiresAt.Time, true, nil
 		}
@@ -1130,7 +1130,7 @@ func (o wsProxyOptions) sessionTicks() (<-chan time.Time, func()) {
 	return ticker.C, ticker.Stop
 }
 
-func (o wsProxyOptions) validateSession(ctx context.Context, expiry *time.Timer) bool {
+func (o wsProxyOptions) validateSession(ctx context.Context, expiry *streamExpiryTimer) bool {
 	if o.checkSession == nil {
 		return true
 	}
@@ -1141,7 +1141,7 @@ func (o wsProxyOptions) validateSession(ctx context.Context, expiry *time.Timer)
 		return false
 	}
 	if expiry != nil && !newExpiry.IsZero() {
-		expiry.Reset(max(time.Millisecond, time.Until(newExpiry)))
+		expiry.Reset(newExpiry)
 	}
 	return true
 }
@@ -1264,13 +1264,12 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 		sessionTickCh, stopChecks := opts.sessionTicks()
 		defer stopChecks()
 
-		var expiryTimer *time.Timer
-		var expiryCh <-chan time.Time
-		if opts.checkSession != nil && !opts.sessionExpiresAt.IsZero() {
-			expiryTimer = time.NewTimer(max(time.Millisecond, time.Until(opts.sessionExpiresAt)))
-			defer expiryTimer.Stop()
-			expiryCh = expiryTimer.C
+		var initialExpiry time.Time
+		if opts.checkSession != nil {
+			initialExpiry = opts.sessionExpiresAt
 		}
+		expiryTimer := newStreamExpiryTimer(initialExpiry)
+		defer expiryTimer.Stop()
 
 		tokenRevokedCh, accountRevokedCh := opts.sessionRevoked.Channels()
 		verifySession := func() bool {
@@ -1300,17 +1299,23 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 				if !verifySession() {
 					return
 				}
-			case <-expiryCh:
+			case <-expiryTimer.C():
 				if !verifySession() {
 					return
 				}
 			case ev, ok := <-tokenRevokedCh:
+				if !ok {
+					tokenRevokedCh = nil
+				}
 				if !ok || ev.Kind == realtime.SessionRevokedKind {
 					if !verifySession() {
 						return
 					}
 				}
 			case ev, ok := <-accountRevokedCh:
+				if !ok {
+					accountRevokedCh = nil
+				}
 				if !ok || ev.Kind == realtime.SessionRevokedKind {
 					if !verifySession() {
 						return

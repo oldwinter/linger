@@ -160,6 +160,11 @@ func (s *Sessions) CreateLocalOwnerSessionWithMaxLifetime(ctx context.Context, d
 	}, nil
 }
 
+// Configured reports whether the Session store is backed by a database query set.
+func (s *Sessions) Configured() bool {
+	return s != nil && s.queries != nil
+}
+
 // Active reads the live Session of a token digest. It reports pgx.ErrNoRows
 // for an expired, revoked or unknown token.
 func (s *Sessions) Active(ctx context.Context, digest []byte) (store.GetActiveSessionRow, error) {
@@ -170,6 +175,49 @@ func (s *Sessions) Active(ctx context.Context, digest []byte) (store.GetActiveSe
 		return store.GetActiveSessionRow{}, pgx.ErrNoRows
 	}
 	return s.queries.GetActiveSession(ctx, digest)
+}
+
+// BoundsByID reads a Session's creation, expiry, and revocation status by
+// session and account ID. It reports pgx.ErrNoRows when no matching row exists.
+func (s *Sessions) BoundsByID(ctx context.Context, sessionID, accountID string) (createdAt, expiresAt time.Time, revoked bool, err error) {
+	if s == nil || s.queries == nil {
+		return time.Time{}, time.Time{}, false, errors.New("session store is not configured")
+	}
+	if sessionID == "" || accountID == "" {
+		return time.Time{}, time.Time{}, false, pgx.ErrNoRows
+	}
+	row, err := s.queries.GetAuthSessionBoundsByID(ctx, store.GetAuthSessionBoundsByIDParams{
+		ID:        sessionID,
+		AccountID: accountID,
+	})
+	if err != nil {
+		return time.Time{}, time.Time{}, false, err
+	}
+	return row.CreatedAt.Time.UTC(), row.ExpiresAt.Time.UTC(), row.RevokedAt.Valid, nil
+}
+
+// ClampExpiry lowers an active Session's stored expires_at to its policy
+// maximum lifetime from created_at (bounded by now() + maxLifetime when
+// created_at is mildly ahead of now()). It reports updated=false when the
+// Session is already within the cap or is no longer active.
+func (s *Sessions) ClampExpiry(ctx context.Context, digest []byte, maxLifetime time.Duration) (time.Time, bool, error) {
+	if s == nil || s.queries == nil {
+		return time.Time{}, false, errors.New("session store is not configured")
+	}
+	if len(digest) == 0 || maxLifetime <= 0 {
+		return time.Time{}, false, nil
+	}
+	clamped, err := s.queries.ClampAuthSessionExpiry(ctx, store.ClampAuthSessionExpiryParams{
+		TokenHash:   digest,
+		MaxLifetime: pgtype.Interval{Microseconds: maxLifetime.Microseconds(), Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("clamp session expiry: %w", err)
+	}
+	return clamped.Time.UTC(), true, nil
 }
 
 // Revoke ends the Session of a token digest.

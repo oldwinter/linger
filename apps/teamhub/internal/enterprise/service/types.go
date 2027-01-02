@@ -352,6 +352,23 @@ type SecurityPolicy struct {
 	UpdatedAt                 time.Time
 }
 
+// ClampedSession records an active auth_sessions row whose expires_at was
+// lowered when an organization tightened max_session_ttl_hours.
+type ClampedSession struct {
+	SessionID  string
+	AccountID  string
+	TokenHash  []byte
+	ExpiresAt  time.Time
+	ExpiredNow bool
+}
+
+// UpsertSecurityPolicyResult returns the persisted SecurityPolicy alongside
+// any active auth_sessions rows clamped in the same atomic write.
+type UpsertSecurityPolicyResult struct {
+	Policy          SecurityPolicy
+	ClampedSessions []ClampedSession
+}
+
 // AuditEventRecord mirrors one row in enterprise_audit_events.
 type AuditEventRecord struct {
 	ID             string

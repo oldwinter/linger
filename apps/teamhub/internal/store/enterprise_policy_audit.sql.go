@@ -246,6 +246,49 @@ func (q *Queries) GetLatestEnterpriseAuditEvent(ctx context.Context, orgID strin
 	return i, err
 }
 
+const getStrictestEnterpriseMaxSessionTTLHours = `-- name: GetStrictestEnterpriseMaxSessionTTLHours :one
+SELECT COALESCE(MIN(p.max_session_ttl_hours), 0)::int AS max_session_ttl_hours
+FROM enterprise_security_policies p
+WHERE p.max_session_ttl_hours > 0
+  AND p.tenant_id IN (
+      SELECT unnest($1::text[])
+      UNION
+      SELECT m.tenant_id
+      FROM enterprise_memberships m
+      WHERE $2::text <> ''
+        AND m.account_id = $2::text
+        AND m.status = 'active'
+      UNION
+      SELECT a.tenant_id
+      FROM actors a
+      WHERE $2::text <> ''
+        AND a.account_id = $2::text
+        AND NOT EXISTS (
+            SELECT 1
+            FROM enterprise_memberships m
+            WHERE m.tenant_id = a.tenant_id
+              AND m.account_id = $2::text
+              AND m.status <> 'active'
+        )
+  )
+`
+
+type GetStrictestEnterpriseMaxSessionTTLHoursParams struct {
+	TenantIds []string `json:"tenant_ids"`
+	AccountID string   `json:"account_id"`
+}
+
+// Returns the strictest (minimum) positive max_session_ttl_hours policy across
+// explicit tenant_ids, active enterprise memberships of account_id, and
+// non-inactive actor tenants of account_id in a single indexed query. Returns
+// 0 when no policy row applies.
+func (q *Queries) GetStrictestEnterpriseMaxSessionTTLHours(ctx context.Context, arg GetStrictestEnterpriseMaxSessionTTLHoursParams) (int32, error) {
+	row := q.db.QueryRow(ctx, getStrictestEnterpriseMaxSessionTTLHours, arg.TenantIds, arg.AccountID)
+	var max_session_ttl_hours int32
+	err := row.Scan(&max_session_ttl_hours)
+	return max_session_ttl_hours, err
+}
+
 const listEnterpriseAuditEvents = `-- name: ListEnterpriseAuditEvents :many
 SELECT id, org_id, tenant_id, chain_seq, occurred_at,
        category, action, outcome, severity,
