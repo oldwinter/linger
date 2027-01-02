@@ -544,22 +544,16 @@ func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, params Upda
 		}
 		sessionRows.Close()
 
-		if current.ActorID.Valid && current.ActorID.String != "" {
-			if _, rtErr := tx.Exec(ctx, `
-				UPDATE agent_run_tokens
-				SET revoked_at = COALESCE(revoked_at, clock_timestamp())
-				WHERE tenant_id = $1
-				  AND revoked_at IS NULL
-				  AND agent_actor_id IN (
-				      SELECT actor_id FROM agent_registrations
-				      WHERE tenant_id = $1
-				        AND (created_by_actor_id = $2
-				          OR represented_human_actor_id = $2
-				          OR user_artifact_owner_actor_id = $2
-				          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
-				  )`, params.TenantID, current.ActorID.String); rtErr != nil {
-				return Member{}, mapPGError(rtErr)
-			}
+		targetHumanActorIDs, actorErr := resolveEnterpriseTargetHumanActorIDsTx(
+			ctx, tx, params.TenantID, current.AccountID, current.ActorID,
+		)
+		if actorErr != nil {
+			return Member{}, mapPGError(actorErr)
+		}
+		if _, revErr := revokeEnterpriseMemberComputeAndAgentsTx(
+			ctx, tx, params.TenantID, targetHumanActorIDs,
+		); revErr != nil {
+			return Member{}, mapPGError(revErr)
 		}
 		initiatedByAccountID := ""
 		if params.Audit != nil {
@@ -694,76 +688,22 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 		return OffboardResult{}, mapPGError(err)
 	}
 
-	// 6. Invalidate all local_computers credential generations owned by the member's actor,
-	// revoke all agent_access_credentials and agent_run_tokens, and deactivate agent_registrations.
-	var invalidatedComputers int64
-	var revokedAgentCreds int64
-	var revokedAgentRegs int64
-	if target.ActorID.Valid && target.ActorID.String != "" {
-		compTag, err := tx.Exec(ctx, `
-			UPDATE local_computers
-			SET credential_generation = credential_generation + 1,
-			    updated_at = clock_timestamp()
-			WHERE owner_tenant_id = $1 AND owner_actor_id = $2 AND status <> 'removed'`,
-			params.TenantID, target.ActorID.String)
-		if err != nil {
-			return OffboardResult{}, mapPGError(err)
-		}
-		invalidatedComputers = compTag.RowsAffected()
-
-		credTag, err := tx.Exec(ctx, `
-			UPDATE agent_access_credentials
-			SET expires_at = LEAST(COALESCE(expires_at, clock_timestamp()), clock_timestamp())
-			WHERE tenant_id = $1
-			  AND (expires_at IS NULL OR expires_at > clock_timestamp())
-			  AND agent_actor_id IN (
-			      SELECT actor_id FROM agent_registrations
-			      WHERE tenant_id = $1
-			        AND (created_by_actor_id = $2
-			          OR represented_human_actor_id = $2
-			          OR user_artifact_owner_actor_id = $2
-			          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
-			  )`,
-			params.TenantID, target.ActorID.String)
-		if err != nil {
-			return OffboardResult{}, mapPGError(err)
-		}
-		revokedAgentCreds = credTag.RowsAffected()
-
-		if _, err := tx.Exec(ctx, `
-			UPDATE agent_run_tokens
-			SET revoked_at = COALESCE(revoked_at, clock_timestamp())
-			WHERE tenant_id = $1
-			  AND revoked_at IS NULL
-			  AND agent_actor_id IN (
-			      SELECT actor_id FROM agent_registrations
-			      WHERE tenant_id = $1
-			        AND (created_by_actor_id = $2
-			          OR represented_human_actor_id = $2
-			          OR user_artifact_owner_actor_id = $2
-			          OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
-			  )`,
-			params.TenantID, target.ActorID.String); err != nil {
-			return OffboardResult{}, mapPGError(err)
-		}
-
-		regTag, err := tx.Exec(ctx, `
-			UPDATE agent_registrations
-			SET status = 'revoked',
-			    assignment_revision = assignment_revision + 1,
-			    updated_at = clock_timestamp()
-			WHERE tenant_id = $1
-			  AND status = 'active'
-			  AND (created_by_actor_id = $2
-			    OR represented_human_actor_id = $2
-			    OR user_artifact_owner_actor_id = $2
-			    OR computer_id IN (SELECT computer_id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))`,
-			params.TenantID, target.ActorID.String)
-		if err != nil {
-			return OffboardResult{}, mapPGError(err)
-		}
-		revokedAgentRegs = regTag.RowsAffected()
+	// 6. Invalidate all local_computers credential generations owned by the
+	// member's resolved human actors, revoke all agent_access_credentials and
+	// agent_run_tokens, and deactivate agent_registrations.
+	targetHumanActorIDs, err := resolveEnterpriseTargetHumanActorIDsTx(
+		ctx, tx, params.TenantID, target.AccountID, target.ActorID,
+	)
+	if err != nil {
+		return OffboardResult{}, mapPGError(err)
 	}
+	revCounts, err := revokeEnterpriseMemberComputeAndAgentsTx(ctx, tx, params.TenantID, targetHumanActorIDs)
+	if err != nil {
+		return OffboardResult{}, mapPGError(err)
+	}
+	invalidatedComputers := revCounts.invalidatedComputers
+	revokedAgentCreds := revCounts.revokedAgentCreds
+	revokedAgentRegs := revCounts.revokedAgentRegs
 
 	// 6b. Revoke all pending enterprise_member_invitations for the offboarded email so
 	// unredeemed links can never be used to self-reinstate.

@@ -72,6 +72,19 @@ func (s *Service) BindToRoom(ctx context.Context, input BindDocumentToRoomInput)
 	if input.AccountID == "" || input.DocumentID == "" || input.RoomID == "" {
 		return BindDocumentResult{}, ErrInvalidInput
 	}
+	var result BindDocumentResult
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.bindToRoomOnce(ctx, input)
+		return attemptErr
+	}))
+	if err != nil {
+		return BindDocumentResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) bindToRoomOnce(ctx context.Context, input BindDocumentToRoomInput) (BindDocumentResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return BindDocumentResult{}, err
@@ -142,6 +155,27 @@ func ensureRoomBindingsInTransaction(ctx context.Context, tx pgx.Tx, input Ensur
 			}
 			return nil, ErrNotFound
 		}
+		return nil, err
+	}
+
+	// Enforce canonical lock order (documents FOR KEY SHARE in id ASC ->
+	// lock_document_event_scopes -> document_context_bindings FOR UPDATE)
+	// before mutating any Room binding row.
+	docRows, err := tx.Query(ctx, `SELECT id
+		FROM documents
+		WHERE tenant_id = $1
+		  AND id = ANY($2::text[])
+		  AND status = 'active'
+		ORDER BY id ASC
+		FOR KEY SHARE`, input.TenantID, documentIDs)
+	if err != nil {
+		return nil, err
+	}
+	lockedActiveDocIDs, err := pgx.CollectRows(docRows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	if err := Lock(ctx, tx, lockedActiveDocIDs); err != nil {
 		return nil, err
 	}
 
@@ -362,21 +396,57 @@ func (s *Service) RemoveFromRoom(
 		input.ExpectedVersion < 1 {
 		return RoomBindingResult{}, ErrInvalidInput
 	}
+	var result RoomBindingResult
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.removeFromRoomOnce(ctx, input)
+		return attemptErr
+	}))
+	if err != nil {
+		return RoomBindingResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) removeFromRoomOnce(
+	ctx context.Context,
+	input RemoveRoomBindingInput,
+) (RoomBindingResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return RoomBindingResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Canonical lock order:
+	// 1. documents row lock (FOR KEY SHARE),
+	// 2. lock_document_event_scopes advisory lock,
+	// 3. document_context_bindings row lock (FOR UPDATE).
+	var tenantID string
+	err = tx.QueryRow(ctx, `SELECT tenant_id
+		FROM documents
+		WHERE id=$1 AND status='active'
+		FOR KEY SHARE`, input.DocumentID).Scan(&tenantID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RoomBindingResult{}, ErrNotFound
+		}
+		return RoomBindingResult{}, err
+	}
+	if err := Lock(ctx, tx, []string{input.DocumentID}); err != nil {
+		return RoomBindingResult{}, err
+	}
 	var result RoomBindingResult
-	var tenantID, oldStatus string
+	var oldStatus string
 	result.DocumentID, result.RoomID, result.Status = input.DocumentID, input.RoomID, "suspended"
-	err = tx.QueryRow(ctx, `SELECT binding.tenant_id,binding.id,binding.role,binding.status,binding.access_epoch
+	err = tx.QueryRow(ctx, `SELECT binding.id,binding.role,binding.status,binding.access_epoch
 		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id AND document.tenant_id=binding.tenant_id
-		 AND document.status='active'
-		WHERE binding.document_id=$1 AND binding.binding_kind='room'
-		 AND binding.room_id=$2 AND binding.status='active' FOR UPDATE OF binding`, input.DocumentID, input.RoomID).Scan(
-		&tenantID, &result.BindingID, &result.Role, &oldStatus, &result.Version,
+		WHERE binding.tenant_id=$1
+		  AND binding.document_id=$2
+		  AND binding.binding_kind='room'
+		  AND binding.room_id=$3
+		  AND binding.status='active'
+		FOR UPDATE OF binding`, tenantID, input.DocumentID, input.RoomID).Scan(
+		&result.BindingID, &result.Role, &oldStatus, &result.Version,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -515,6 +585,9 @@ func (s *Service) bindToContext(ctx context.Context, starter transactionStarter,
 func bindInTransaction(ctx context.Context, tx pgx.Tx, input bindingCommandInput) (string, error) {
 	tenantID, actorID, contextID, err := resolveBindingAuthority(ctx, tx, input)
 	if err != nil {
+		return "", err
+	}
+	if err := Lock(ctx, tx, []string{input.documentID}); err != nil {
 		return "", err
 	}
 	bindingID := stableCreateID("document_binding_", input.documentID, input.kind, contextID)

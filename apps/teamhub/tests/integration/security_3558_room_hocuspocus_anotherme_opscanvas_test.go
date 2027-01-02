@@ -96,21 +96,38 @@ func TestSecurity3558P1_1ConcurrentLeaveDeleteVsCreateCommentThreadNoDeadlock(t 
 
 	deadlocksBefore := currentDatabaseDeadlocks3511(t, env)
 	var http500Count atomic.Int64
+	var http400Count atomic.Int64
+	var createdCount atomic.Int64
 
-	runCommentCreate := func(client *http.Client, roundTag string) {
+	runCommentCreate := func(client *http.Client, mustSucceed bool, roundTag string) {
 		code, _, body := env.request(client, http.MethodPost, "/v0/documents/"+doc.ID+"/comment-threads", map[string]any{
-			"current_context": map[string]any{"kind": "room", "id": roomID},
+			"current_context": map[string]any{"binding_kind": "room", "context_id": roomID},
 			"anchor": map[string]any{
 				"quoted_text":    "concurrent lock order probe",
 				"block_id":       "blk-" + roundTag,
 				"context_before": "",
 				"context_after":  "",
 			},
-			"segments": []map[string]any{{"type": "text", "content": "comment " + roundTag}},
+			"initial_comment": map[string]any{
+				"segments": []map[string]any{{"type": "text", "content": "comment " + roundTag}},
+			},
 		}, "p1-1-cm-"+roundTag)
+		if code == http.StatusCreated {
+			createdCount.Add(1)
+			return
+		}
+		if code == http.StatusBadRequest {
+			http400Count.Add(1)
+			t.Errorf("CreateThread(%s) returned unexpected HTTP 400: %s", roundTag, body)
+			return
+		}
 		if code >= 500 {
 			http500Count.Add(1)
 			t.Errorf("CreateThread(%s) returned HTTP %d: %s", roundTag, code, body)
+			return
+		}
+		if mustSucceed {
+			t.Errorf("CreateThread(%s) expected HTTP 201 for active owner, got %d: %s", roundTag, code, body)
 		}
 	}
 
@@ -134,12 +151,12 @@ func TestSecurity3558P1_1ConcurrentLeaveDeleteVsCreateCommentThreadNoDeadlock(t 
 		go func() {
 			defer wg.Done()
 			<-start
-			runCommentCreate(alice, tag+"-a")
+			runCommentCreate(alice, true, tag+"-a")
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			runCommentCreate(bob, tag+"-b")
+			runCommentCreate(bob, false, tag+"-b")
 		}()
 		close(start)
 		wg.Wait()
@@ -161,7 +178,7 @@ func TestSecurity3558P1_1ConcurrentLeaveDeleteVsCreateCommentThreadNoDeadlock(t 
 		go func() {
 			defer wg.Done()
 			<-startRejoin
-			runCommentCreate(alice, tag+"-r")
+			runCommentCreate(alice, true, tag+"-r")
 		}()
 		close(startRejoin)
 		wg.Wait()
@@ -185,12 +202,12 @@ func TestSecurity3558P1_1ConcurrentLeaveDeleteVsCreateCommentThreadNoDeadlock(t 
 		go func() {
 			defer wg.Done()
 			<-start
-			runCommentCreate(alice, tag+"-a")
+			runCommentCreate(alice, true, tag+"-a")
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			runCommentCreate(bob, tag+"-b")
+			runCommentCreate(bob, false, tag+"-b")
 		}()
 		close(start)
 		wg.Wait()
@@ -201,6 +218,12 @@ func TestSecurity3558P1_1ConcurrentLeaveDeleteVsCreateCommentThreadNoDeadlock(t 
 	}
 
 	deadlocksAfter := currentDatabaseDeadlocks3511(t, env)
+	if got := http400Count.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP 400 responses across 64 concurrent rounds, got %d", got)
+	}
+	if got := createdCount.Load(); got < 96 {
+		t.Fatalf("expected at least 96 real HTTP 201 CreateThread writes, got %d", got)
+	}
 	if got := http500Count.Load(); got != 0 {
 		t.Fatalf("expected 0 HTTP 500 responses across 64 concurrent rounds, got %d", got)
 	}

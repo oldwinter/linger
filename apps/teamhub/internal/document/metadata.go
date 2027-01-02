@@ -23,6 +23,19 @@ func (s *Service) UpdateMetadata(ctx context.Context, input UpdateMetadataInput)
 	if input.AccountID == "" || input.DocumentID == "" || !ValidDocumentTitle(input.Title) {
 		return UpdateMetadataResult{}, ErrInvalidInput
 	}
+	var result UpdateMetadataResult
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.updateMetadataOnce(ctx, input)
+		return attemptErr
+	}))
+	if err != nil {
+		return UpdateMetadataResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) updateMetadataOnce(ctx context.Context, input UpdateMetadataInput) (UpdateMetadataResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return UpdateMetadataResult{}, err

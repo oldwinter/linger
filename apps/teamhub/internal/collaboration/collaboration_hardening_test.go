@@ -265,6 +265,13 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 			rows = append(rows, []any{id})
 		}
 		return &fakeRows{values: rows}, nil
+	case strings.Contains(sql, "FOR KEY SHARE OF document"):
+		tx.events = append(tx.events, "lock_doc_rows:"+strings.Join(tx.boundDocs, ","))
+		rows := make([][]any, 0, len(tx.boundDocs))
+		for _, id := range tx.boundDocs {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListRoomMembersForDeletion "):
 		rows := make([][]any, 0, len(tx.deletionMembers))
 		for _, m := range tx.deletionMembers {
@@ -430,6 +437,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			"lock_member:room_1:human_b",
 			"lock_contexts:agent_a,agent_c,human_b",
 			"lock_rooms:room_1,thread_1",
+			"lock_doc_rows:doc_1,doc_2",
 			"lock_docs:doc_1,doc_2",
 		}
 		if !slices.Equal(tx.events, want) {
