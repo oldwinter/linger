@@ -2846,3 +2846,178 @@ describe("#3672 nested malformed setup state and diagnosticsSend hardening", () 
     },
   );
 });
+
+describe("#3710 deep nested setup state validation and defensive consumers", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects all 8 malformed nested setup payloads before mutating global state (%s)",
+    async (language) => {
+      const initial = welcome(capable, {
+        location: { path: "~/.lingerx", custom: false },
+      });
+      const mounted = await openPage(initial, "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+      const base = welcome(capable, {
+        location: { path: "~/.lingerx", custom: false },
+      });
+
+      const missingFolders = { ...base } as Record<string, unknown>;
+      delete missingFolders.folders;
+
+      const malformedNestedPayloads: unknown[] = [
+        // 1. location: {}
+        {
+          ...base,
+          localServer: { ...base.localServer, location: {} },
+        },
+        // 2. location: { path: 12345 }
+        {
+          ...base,
+          localServer: { ...base.localServer, location: { path: 12345 } },
+        },
+        // 3. localServer.steps: [] (and unrecognized steps)
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            phase: "installing",
+            steps: [],
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            phase: "installing",
+            steps: ["not-a-step"],
+          },
+        },
+        // 4. missing state.folders
+        missingFolders,
+        // 5. state.folders: [null] / non-string label
+        { ...base, folders: [null] },
+        { ...base, folders: [{ grantId: "g1", label: 42, path: "/tmp" }] },
+        // 6. localModels.reasons malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              reasons: "bad",
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              reasons: [null],
+            },
+          },
+        },
+        // 7. localModels.models malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: true,
+              models: "bad",
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: true,
+              models: [null],
+            },
+          },
+        },
+        // 8. localModels.runtimes malformed or containing null
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              runtimes: [null],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              state: "checked",
+              eligible: false,
+              runtimes: "bad",
+            },
+          },
+        },
+      ];
+
+      for (const bad of malformedNestedPayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Global state remains intact: Local model stays eligible and Continue advances to settings.
+      expect(card("local").disabled).toBe(false);
+      expect(() => $("source-continue").click()).not.toThrow();
+      expect(stage()).toBe("settings");
+      expect($("local-model-name").textContent).toBe("qwen3-8b");
+      expect($("location-path").textContent).toBe("~/.lingerx");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards simpleByok fetchModels when local.byok.models returns ready without a valid models array (%s)",
+    async (language) => {
+      const base = welcome(small);
+      const mounted = await openPage(base, "welcome", language);
+      open("byok");
+      const setField = (id: string, value: string) => {
+        const input = $(id) as HTMLInputElement;
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      setField("byok-url", "https://api.example.com");
+      setField("byok-key", "sk-test");
+
+      const expectedNoAnswer =
+        language === "zh-CN" ? zhCN.setup.noAnswer : "LingerX did not answer.";
+
+      for (const badByokModels of [
+        { state: "ready" },
+        { state: "ready", models: "bad" },
+        { state: "ready", models: [null] },
+      ]) {
+        mounted.run.mockResolvedValueOnce({
+          ...base,
+          localServer: {
+            ...base.localServer,
+            byokModels: badByokModels,
+          },
+        } as unknown as SetupState);
+        $("byok-list").click();
+        await vi.waitFor(() =>
+          expect($("byok-model-note").textContent).toBe(expectedNoAnswer),
+        );
+        expect($("byok-model-toggle").hidden).toBe(true);
+      }
+
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+    },
+  );
+});

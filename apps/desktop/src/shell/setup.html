@@ -6122,9 +6122,14 @@
         bytes < 1024 ** 3
           ? Math.max(0, Math.round(bytes / 1024 ** 2)) + " MB"
           : (bytes / 1024 ** 3).toFixed(1) + " GB";
+      const isPlainSetupObject = (value) =>
+        Boolean(value) && typeof value === "object" && !Array.isArray(value);
+      const setupObjectList = (list) =>
+        Array.isArray(list) ? list.filter(isPlainSetupObject) : [];
       // A long folder keeps its start (the drive or home) and its end (the
       // folder itself), with … between, in about `max` characters.
       const shortPath = (value, max = 34) => {
+        if (typeof value !== "string") return "";
         if (value.length <= max) return value;
         const head = Math.ceil((max - 1) * 0.4);
         return value.slice(0, head) + "…" + value.slice(-(max - 1 - head));
@@ -6155,7 +6160,7 @@
       const defaults = () => {
         const local = state.localServer;
         const models = local.localModels;
-        const signedIn = (local.runtimes ?? []).some(
+        const signedIn = setupObjectList(local.runtimes).some(
           (row) => row.runtime !== "pi" && row.signedIn,
         );
         return models.state === "checked" &&
@@ -6444,7 +6449,7 @@
           : 0;
       const runtimeRows = (local) =>
         Object.fromEntries(
-          (local.runtimes ?? []).map((row) => [row.runtime, row]),
+          setupObjectList(local.runtimes).map((row) => [row.runtime, row]),
         );
       // BYOK. Requests go to the base URL + path + endpoint, used verbatim;
       // path and endpoint are optional, and a grey value is the default that
@@ -6664,14 +6669,83 @@
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
           : safeSetupError(answer, "noAnswer");
-      const isPlainSetupObject = (value) =>
-        Boolean(value) && typeof value === "object" && !Array.isArray(value);
-      const isValidSetupState = (next) =>
-        isPlainSetupObject(next) &&
-        isPlainSetupObject(next.localServer) &&
-        isPlainSetupObject(next.localServer.localModels) &&
-        Array.isArray(next.localServer.steps) &&
-        isPlainSetupObject(next.localServer.location);
+      const validByokModels = (answer) =>
+        answer?.state === "ready" && Array.isArray(answer.models)
+          ? answer.models.filter(
+              (item) => isPlainSetupObject(item) && typeof item.id === "string",
+            )
+          : null;
+      const isValidSetupState = (next) => {
+        if (!isPlainSetupObject(next)) return false;
+        if (
+          !Array.isArray(next.folders) ||
+          !next.folders.every(
+            (folder) =>
+              isPlainSetupObject(folder) &&
+              typeof folder.label === "string" &&
+              (folder.path === undefined || typeof folder.path === "string"),
+          )
+        )
+          return false;
+        const local = next.localServer;
+        if (!isPlainSetupObject(local)) return false;
+        if (
+          !isPlainSetupObject(local.location) ||
+          typeof local.location.path !== "string" ||
+          (local.location.rejectedPath !== undefined &&
+            typeof local.location.rejectedPath !== "string")
+        )
+          return false;
+        if (
+          !Array.isArray(local.steps) ||
+          local.steps.length === 0 ||
+          !local.steps.every((id) => typeof id === "string") ||
+          !ALL_STEPS.some(([id]) => local.steps.includes(id))
+        )
+          return false;
+        const models = local.localModels;
+        if (!isPlainSetupObject(models)) return false;
+        if (
+          models.reasons !== undefined &&
+          (!Array.isArray(models.reasons) ||
+            !models.reasons.every(
+              (entry) =>
+                isPlainSetupObject(entry) && typeof entry.code === "string",
+            ))
+        )
+          return false;
+        if (
+          models.models !== undefined &&
+          (!Array.isArray(models.models) ||
+            !models.models.every(isPlainSetupObject))
+        )
+          return false;
+        if (
+          models.runtimes !== undefined &&
+          (!Array.isArray(models.runtimes) ||
+            !models.runtimes.every(isPlainSetupObject))
+        )
+          return false;
+        if (
+          local.runtimes !== undefined &&
+          (!Array.isArray(local.runtimes) ||
+            !local.runtimes.every(isPlainSetupObject))
+        )
+          return false;
+        if (local.byokModels !== undefined) {
+          if (!isPlainSetupObject(local.byokModels)) return false;
+          if (
+            local.byokModels.state === "ready" &&
+            (!Array.isArray(local.byokModels.models) ||
+              !local.byokModels.models.every(
+                (entry) =>
+                  isPlainSetupObject(entry) && typeof entry.id === "string",
+              ))
+          )
+            return false;
+        }
+        return true;
+      };
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
@@ -6680,8 +6754,15 @@
           if (!isValidSetupState(next))
             return { state: "failed", message: t("noAnswer") };
           state = next;
+          const result = state.localServer[field];
+          if (
+            field === "byokModels" &&
+            result?.state === "ready" &&
+            !Array.isArray(result.models)
+          )
+            return { state: "failed", message: t("noAnswer") };
           return (
-            state.localServer[field] ?? {
+            result ?? {
               state: "failed",
               message: t("noAnswer"),
             }
@@ -7276,10 +7357,13 @@
               return [{ note: tHtml("listingFrom", { url: modelsUrl() }) }];
             if (models.state === "failed")
               return [{ note: esc(byokDetailMessage(models)), tone: "err" }];
-            const count = models.models.length;
+            const readyModels = validByokModels(models);
+            if (!readyModels)
+              return [{ note: esc(byokDetailMessage(models)), tone: "err" }];
+            const count = readyModels.length;
             return [
               { note: tHtml("modelsFrom", { count, url: models.url }) },
-              ...models.models.map((model) => ({
+              ...readyModels.map((model) => ({
                 value: model.id,
                 label: [
                   model.name !== model.id && model.name,
@@ -7314,7 +7398,7 @@
           models = answer;
           // The list it filled opens; a failure shows on the status line.
           closeCombos();
-          modelCombo.open = answer.state === "ready";
+          modelCombo.open = validByokModels(answer) !== null;
           render();
         });
         const test = root.querySelector(".test-btn");
@@ -7645,7 +7729,7 @@
         const configKey = () => JSON.stringify(config());
 
         const visibleModels = () => {
-          const list = models?.state === "ready" ? models.models : [];
+          const list = validByokModels(models) ?? [];
           if (!filtering) return list;
           const query = f.modelId.trim().toLowerCase();
           if (!query) return list;
@@ -7690,7 +7774,7 @@
             const trimmed = f.modelId.trim();
             if (trimmed !== f.modelId) f = { ...f, modelId: trimmed };
           },
-          canOpen: () => models?.state === "ready" && models.models.length > 0,
+          canOpen: () => (validByokModels(models)?.length ?? 0) > 0,
           onOpenByKey: () => {
             filtering = false;
           },
@@ -7701,7 +7785,7 @@
             f = { ...f, modelId: nextValue };
             resetCheck();
             cancelAutoFetch();
-            if (models?.state === "ready" && models.models.length > 0) {
+            if ((validByokModels(models)?.length ?? 0) > 0) {
               filtering = Boolean(nextValue.trim());
               if (visibleModels().length > 0) combo.open = true;
               else combo.close();
@@ -7710,11 +7794,7 @@
             }
           },
           onFocus: (combo) => {
-            if (
-              models?.state === "ready" &&
-              models.models.length > 0 &&
-              !combo.open
-            ) {
+            if ((validByokModels(models)?.length ?? 0) > 0 && !combo.open) {
               filtering = false;
               combo.openList(-1);
             }
@@ -7753,11 +7833,12 @@
             "byokModels",
           );
           if (seq !== modelSeq) return;
-          if (answer.state === "ready") {
-            models = answer;
+          const readyModels = validByokModels(answer);
+          if (readyModels) {
+            models = { ...answer, models: readyModels };
             modelListError = "";
             if (
-              answer.models.length > 0 &&
+              readyModels.length > 0 &&
               (!auto || document.activeElement === model)
             ) {
               filtering = false;
@@ -7766,13 +7847,17 @@
               closeMenu();
             }
           } else {
+            const failedAnswer =
+              answer?.state === "ready"
+                ? { state: "failed", message: t("noAnswer") }
+                : answer;
             closeMenu();
             if (auto && !hasApiKey) {
               models = null;
               modelListError = "";
             } else {
-              models = answer;
-              modelListError = byokFailureMessage(answer);
+              models = failedAnswer;
+              modelListError = byokFailureMessage(failedAnswer);
             }
           }
           render();
@@ -7967,8 +8052,7 @@
             else testBtn.removeAttribute("aria-busy");
             testBtn.textContent = t(checking ? "testing" : "test");
 
-            const hasModels =
-              models?.state === "ready" && models.models.length > 0;
+            const hasModels = (validByokModels(models)?.length ?? 0) > 0;
             modelCombo.sync({
               visible,
               disabled: busy || checking,
@@ -8229,11 +8313,15 @@
         const now = Date.now();
         const seconds = eased ? (now - eased) / 1000 : 0;
         eased = now;
+        const stepCount = Math.max(
+          1,
+          Array.isArray(local.steps) ? local.steps.length : 0,
+        );
         // A failure keeps the bar where it was, within the step that failed.
         if (local.phase === "failed")
           return (shown = Math.min(
             Math.max(local.progress, shown),
-            (at + 1) / local.steps.length,
+            (at + 1) / stepCount,
           ));
         if (local.phase !== "installing") return (shown = local.progress);
         // The engine and the model share one step. Reserve the rest of that
@@ -8244,8 +8332,8 @@
           local.step === "services" &&
           transfer?.subject !== "model";
         const cap = waitingForModel
-          ? (at + 0.25) / local.steps.length
-          : (at + 1) / local.steps.length - 0.02;
+          ? (at + 0.25) / stepCount
+          : (at + 1) / stepCount - 0.02;
         shown = Math.max(local.progress, shown);
         // A download with a known size moves the bar through its step as
         // the bytes arrive; one file of several says nothing about the rest.
@@ -8253,7 +8341,7 @@
           const start = transfer.subject === "model" ? 0.25 : 0;
           const fraction =
             start + (transfer.completed / transfer.total) * (0.98 - start);
-          shown = Math.max(shown, (at + fraction) / local.steps.length);
+          shown = Math.max(shown, (at + fraction) / stepCount);
         }
         if (shown < cap) shown += (cap - shown) * (1 - Math.exp(-seconds / 90));
         return shown;
@@ -8467,7 +8555,7 @@
             })
           : t("reasonFreeMemory", { counts: counts(free, needed) });
       const blockedModelName = (models) => {
-        const list = models.models ?? [];
+        const list = setupObjectList(models?.models);
         const matched = models.model?.library
           ? list.find((option) => option.library === models.model.library)
           : undefined;
@@ -8479,7 +8567,8 @@
         return display.trim() || undefined;
       };
       const reasonText = (reason, held, freeMemory, modelName) => {
-        switch (reason.code) {
+        const code = isPlainSetupObject(reason) ? reason.code : undefined;
+        switch (code) {
           case "gpu-memory-required": {
             const values = {
               gpu: String(reason.gpuIndex),
@@ -8567,11 +8656,11 @@
       };
       const reasonsText = (models, held) => {
         const modelName = blockedModelName(models);
+        const reasons = setupObjectList(models?.reasons);
         return [
           ...new Set(
-            (models.reasons?.length ? models.reasons : [{ code: "" }]).map(
-              (reason) =>
-                reasonText(reason, held, models.freeMemory, modelName),
+            (reasons.length ? reasons : [{ code: "" }]).map((reason) =>
+              reasonText(reason, held, models?.freeMemory, modelName),
             ),
           ),
         ].join(" ");
@@ -8589,8 +8678,8 @@
         "cuda-driver-version-unknown",
       ]);
       const cudaDriverHeld = (models) =>
-        Boolean(
-          models.reasons?.some((reason) => CUDA_DRIVER_CODES.has(reason.code)),
+        setupObjectList(models?.reasons).some((reason) =>
+          CUDA_DRIVER_CODES.has(reason.code),
         );
 
       // The model step 2 shows: the one picked (while it still fits or has an
@@ -8598,7 +8687,7 @@
       // offers when the kit could list them.
       const chosenModel = (models, modelCheck) => {
         if (models.state !== "checked") return undefined;
-        const list = models.models ?? [];
+        const list = setupObjectList(models.models);
         const held = !!models.blockedNow;
         const fallback = models.model && {
           library: models.model.library,
@@ -8682,7 +8771,7 @@
         pending,
         localUsable,
       ) => {
-        const options = models.models ?? [];
+        const options = setupObjectList(models?.models);
         const total = models.totalMemoryBytes ?? models.memoryBytes;
         const gpuTotal = models.gpuTotalMemoryBytes;
         const gpuFree = models.gpuFreeMemoryBytes;
@@ -8980,7 +9069,8 @@
       // cannot run here is dimmed and says what it needs.
       let pickerKey = "";
       const renderPicker = (models, chosen, busy) => {
-        const options = models.state === "checked" ? (models.models ?? []) : [];
+        const options =
+          models?.state === "checked" ? setupObjectList(models.models) : [];
         const total = models.totalMemoryBytes ?? models.memoryBytes;
         const gpuTotal = models.gpuTotalMemoryBytes;
         $("model-sheet-title").textContent = t("pickerTitleComputer");
@@ -9190,7 +9280,9 @@
       // after closing the programs that held its memory or ports.
       const pickModel = (library) => {
         const models = state.localServer.localModels;
-        const option = (models.models ?? []).find((o) => o.library === library);
+        const option = setupObjectList(models?.models).find(
+          (o) => o.library === library,
+        );
         if (models.blockedNow || !option?.fits) return;
         const changed =
           chosenModel(models, state.localServer.modelCheck)?.library !==
@@ -9639,7 +9731,10 @@
               })
             : "");
         const shownPath =
-          (location.error && location.rejectedPath) || location.path;
+          (location.error &&
+            typeof location.rejectedPath === "string" &&
+            location.rejectedPath) ||
+          (typeof location.path === "string" ? location.path : "");
         $("location-row").dataset.warn = String(Boolean(locationWarning));
         // Shortened in the middle so the drive and the folder's own name
         // both stay; the whole path is in the tooltip.
@@ -9744,7 +9839,7 @@
           held ||
           (models.state === "checked" &&
             !models.eligible &&
-            !!models.reasons?.some((reason) =>
+            setupObjectList(models.reasons).some((reason) =>
               RECHECKABLE_REASONS.has(reason.code),
             ));
         const showDriverActions =
@@ -10015,16 +10110,15 @@
           case "source":
             return t("stepDownload");
           default:
-            return step[1]();
+            return typeof step?.[1] === "function" ? step[1]() : "";
         }
       };
       const renderLocal = (busy) => {
         const local = state.localServer;
         renderWelcome(local, busy);
         const detectedRuntimes = new Set(
-          local.localModels.state === "checked" &&
-            Array.isArray(local.localModels.runtimes)
-            ? local.localModels.runtimes
+          local.localModels.state === "checked"
+            ? setupObjectList(local.localModels.runtimes)
                 .filter((entry) => entry.installed)
                 .map((entry) => entry.runtime)
             : [],
@@ -10053,7 +10147,9 @@
           local.source === "local" && local.phase === "installing"
         );
         const section = document.querySelector('[data-step="installing"]');
-        const steps = ALL_STEPS.filter(([id]) => local.steps.includes(id));
+        const rawSteps = Array.isArray(local.steps) ? local.steps : [];
+        const matchedSteps = ALL_STEPS.filter(([id]) => rawSteps.includes(id));
+        const steps = matchedSteps.length > 0 ? matchedSteps : ALL_STEPS;
         section.dataset.failed = String(failed);
         // The scene's mark is grey once it failed, its trace stopped where
         // it was, and breathes while it works.
@@ -10236,12 +10332,14 @@
         }
         const folders = $("folders");
         folders.replaceChildren(
-          ...state.folders.map((f) => {
-            const chip = document.createElement("span");
-            chip.textContent = f.label;
-            chip.title = f.path;
-            return chip;
-          }),
+          ...setupObjectList(state.folders)
+            .filter((f) => typeof f.label === "string")
+            .map((f) => {
+              const chip = document.createElement("span");
+              chip.textContent = f.label;
+              chip.title = typeof f.path === "string" ? f.path : "";
+              return chip;
+            }),
         );
       };
 
@@ -10458,7 +10556,7 @@
                 );
                 if (!option?.library) return undefined;
                 if (option.library === pickedModel) return option.library;
-                return models.models?.length &&
+                return setupObjectList(models?.models).length &&
                   option.fits &&
                   !option.recommended
                   ? option.library
@@ -10926,7 +11024,7 @@
         const models = state?.localServer?.localModels;
         const reason =
           models?.state === "checked"
-            ? models.reasons?.find(
+            ? setupObjectList(models.reasons).find(
                 (entry) =>
                   entry.code === "cuda-driver-update-required" ||
                   entry.code === "cuda-driver-version-unknown",

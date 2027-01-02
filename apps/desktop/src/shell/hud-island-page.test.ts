@@ -1557,3 +1557,132 @@ describe("#3672 nested malformed HUD dropTargets and worldRadio hardening", () =
     },
   );
 });
+
+describe("#3710 BCP-47 Intl fallback hardening in messages.html", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "handles POSIX zh_CN language tags without throwing RangeError and keeps updating #pill-meta-dot (%s)",
+    async (language) => {
+      let langListener: ((payload: unknown) => void) | undefined;
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          blockedTerminalsCount: 2,
+        }),
+      });
+      // Re-hook onLanguageChanged via a fresh mount capturing raw unknown payload.
+      const originalOnLanguageChanged = (
+        window as unknown as {
+          lingerHudIsland: {
+            onLanguageChanged: (cb: (payload: unknown) => void) => () => void;
+          };
+        }
+      ).lingerHudIsland.onLanguageChanged;
+      expect(typeof originalOnLanguageChanged).toBe("function");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const expectedTwo =
+        language === "zh-CN"
+          ? zhCN.hudIsland.blockedBadge.replace("{count}", "2")
+          : "2 blocked";
+      const expectedFive =
+        language === "zh-CN"
+          ? zhCN.hudIsland.blockedBadge.replace("{count}", "5")
+          : "5 blocked";
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expectedTwo,
+      );
+
+      const resolved = resolvePageMessages(hudIslandMessages, language);
+      const posixEntries = Object.fromEntries(
+        Object.entries(resolved.messages).map(([key, [, source]]) => [
+          key,
+          ["zh_CN", source],
+        ]),
+      );
+
+      // Mount a dedicated instance where we push a raw POSIX zh_CN locale payload.
+      document.body.innerHTML = "";
+      let stateListener: ((snapshot: HudSnapshot) => void) | undefined;
+      Object.defineProperty(window, "lingerHudIsland", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          getSnapshot: vi.fn(async () =>
+            defaultSnapshot({ state: "ambient", blockedTerminalsCount: 2 }),
+          ),
+          onStateChanged: (cb: (snap: HudSnapshot) => void) => {
+            stateListener = cb;
+            return () => {
+              stateListener = undefined;
+            };
+          },
+          onLanguageChanged: (cb: (payload: unknown) => void) => {
+            langListener = cb;
+            return () => {
+              langListener = undefined;
+            };
+          },
+          setExpanded: vi.fn(),
+          setDropActive: vi.fn(),
+          focusSelf: vi.fn(),
+          hide: vi.fn(),
+          resetPosition: vi.fn(),
+          openInLinger: vi.fn(),
+          openQuickPanel: vi.fn(),
+          decide: vi.fn(async () => ({ ok: true })),
+          handoffFiles: vi.fn(async () => ({
+            ok: true,
+            targetName: "Another Me",
+            count: 1,
+          })),
+          resolveFilePaths: vi.fn(() => []),
+          worldRadioAction: vi.fn(),
+        },
+      });
+      const page = localizePage(
+        rawPage,
+        messagesRuntime,
+        hudIslandMessages,
+        language,
+      );
+      const body = /<body[^>]*>([\s\S]*)<\/body>/u.exec(page)![1]!;
+      const jsonText =
+        /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
+          body,
+        )![1]!;
+      const scripts = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+      document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+      const jsonEl = document.createElement("script");
+      jsonEl.type = "application/json";
+      jsonEl.id = "linger-messages";
+      jsonEl.textContent = jsonText;
+      document.body.appendChild(jsonEl);
+      for (const match of scripts) {
+        new Function(match[1]!)();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expectedTwo,
+      );
+
+      // Push malformed POSIX zh_CN tag + entries; Intl.NumberFormat and Intl.PluralRules must fall back safely.
+      expect(() =>
+        langListener?.({ language: "zh_CN", messages: posixEntries }),
+      ).not.toThrow();
+      expect(() =>
+        stateListener?.(
+          defaultSnapshot({ state: "ambient", blockedTerminalsCount: 5 }),
+        ),
+      ).not.toThrow();
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        expectedFive,
+      );
+
+      // Keep the earlier mounted reference cleanly exercised.
+      expect(hud.setExpanded).toHaveBeenCalled();
+    },
+  );
+});

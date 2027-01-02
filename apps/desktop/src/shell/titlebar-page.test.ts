@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { localizePage } from "../i18n/page.js";
+import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import { titlebarMessages } from "./titlebar.messages.js";
 
 const shellDir = path.dirname(new URL(import.meta.url).pathname);
@@ -180,6 +180,189 @@ describe("titlebar.html malformed state handling", () => {
       harness.MESSAGES.messages = null;
       expect(() => harness.pickMessage("restore")).not.toThrow();
       expect(harness.t("restore")).toBe("restore");
+    },
+  );
+
+  it.each(["zh-CN", "en"] as const)(
+    "rejects non-BCP-47 language tags and empty or invalid message catalogs atomically in titlebar.html (%s)",
+    (initialLanguage) => {
+      const page = mountTitlebar(initialLanguage);
+      const otherLanguage = initialLanguage === "zh-CN" ? "en" : "zh-CN";
+      const otherMessages = resolvePageMessages(
+        titlebarMessages,
+        otherLanguage,
+      ).messages;
+
+      const expected =
+        initialLanguage === "zh-CN"
+          ? {
+              restore: "\u8fd8\u539f",
+              minimize: "\u6700\u5c0f\u5316",
+              close: "\u5173\u95ed",
+              companion: "\u79fb\u52a8\u7aef\u4f34\u4fa3",
+            }
+          : {
+              restore: "Restore",
+              minimize: "Minimize",
+              close: "Close",
+              companion: "Mobile Companion",
+            };
+
+      page.listener({
+        platform: "linux",
+        focused: true,
+        maximized: true,
+      });
+
+      const badLocales: unknown[] = [
+        // P1-2: non-BCP-47 POSIX tags
+        { language: "zh_CN", messages: otherMessages },
+        { language: "en_US", messages: otherMessages },
+        { language: "not_a_locale", messages: otherMessages },
+        // P1-3: empty, null-proto empty, and invalid-entry catalogs
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        { language: otherLanguage, messages: { bogus: 123 } },
+        {
+          language: otherLanguage,
+          messages: { restore: ["zh_CN", "Restore"] },
+        },
+        {
+          language: otherLanguage,
+          messages: { restore: [otherLanguage, 42] },
+        },
+      ];
+
+      for (const locale of badLocales) {
+        expect(() =>
+          page.listener({
+            platform: "linux",
+            focused: true,
+            maximized: true,
+            locale,
+          }),
+        ).not.toThrow();
+        expect(document.documentElement.lang).toBe(initialLanguage);
+        expect(document.getElementById("maximize")?.getAttribute("title")).toBe(
+          expected.restore,
+        );
+        expect(
+          document.getElementById("maximize")?.getAttribute("aria-label"),
+        ).toBe(expected.restore);
+        expect(document.getElementById("minimize")?.getAttribute("title")).toBe(
+          expected.minimize,
+        );
+        expect(
+          document.getElementById("minimize")?.getAttribute("aria-label"),
+        ).toBe(expected.minimize);
+        expect(document.getElementById("close")?.getAttribute("title")).toBe(
+          expected.close,
+        );
+        expect(
+          document.getElementById("close")?.getAttribute("aria-label"),
+        ).toBe(expected.close);
+        expect(
+          document.getElementById("mobile-companion")?.getAttribute("title"),
+        ).toBe(expected.companion);
+        expect(
+          document
+            .getElementById("mobile-companion")
+            ?.getAttribute("aria-label"),
+        ).toBe(expected.companion);
+      }
+
+      // Valid BCP-47 tag with valid catalog still switches cleanly (and canonicalizes).
+      page.listener({
+        platform: "linux",
+        focused: true,
+        maximized: true,
+        locale: {
+          language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+          messages: otherMessages,
+        },
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("maximize")?.getAttribute("title")).toBe(
+        otherLanguage === "zh-CN" ? "\u8fd8\u539f" : "Restore",
+      );
+    },
+  );
+
+  it.each(["zh-CN", "en"] as const)(
+    "guards messages.html BCP-47 tags, empty catalogs, and Intl.PluralRules/NumberFormat fallbacks (%s)",
+    (initialLanguage) => {
+      const otherLanguage = initialLanguage === "zh-CN" ? "en" : "zh-CN";
+      const page = localizePage(
+        rawPage,
+        messagesRuntime,
+        titlebarMessages,
+        initialLanguage,
+      );
+      document.documentElement.lang = initialLanguage;
+      document.documentElement.innerHTML = page;
+      const lookupMatch = /<script>([\s\S]*?)<\/script>/u.exec(messagesRuntime);
+      expect(lookupMatch).not.toBeNull();
+      const harness = new Function(
+        `${lookupMatch![1]}; return { MESSAGES, isValidBcp47Tag, isValidMessageCatalog, pickMessage, fillMessage, renderStaticMessages, t };`,
+      )() as {
+        MESSAGES: { language: unknown; messages: Record<string, unknown> };
+        isValidBcp47Tag: (tag: unknown) => boolean;
+        isValidMessageCatalog: (catalog: unknown) => boolean;
+        pickMessage: (
+          name: string,
+          values?: Record<string, unknown>,
+        ) => { language: string; text: string };
+        fillMessage: (
+          picked: { language: string; text: string },
+          values?: Record<string, unknown>,
+        ) => string;
+        renderStaticMessages: (payload?: unknown) => void;
+        t: (name: string, values?: Record<string, unknown>) => string;
+      };
+
+      expect(harness.isValidBcp47Tag("en")).toBe(true);
+      expect(harness.isValidBcp47Tag("zh-CN")).toBe(true);
+      expect(harness.isValidBcp47Tag("zh_CN")).toBe(false);
+      expect(harness.isValidBcp47Tag("")).toBe(false);
+      expect(harness.isValidMessageCatalog({})).toBe(false);
+      expect(harness.isValidMessageCatalog(Object.create(null))).toBe(false);
+      expect(harness.isValidMessageCatalog({ bogus: 123 })).toBe(false);
+      expect(
+        harness.isValidMessageCatalog({ restore: ["zh_CN", "Restore"] }),
+      ).toBe(false);
+
+      const originalMessages = harness.MESSAGES.messages;
+      const validOther = resolvePageMessages(
+        titlebarMessages,
+        otherLanguage,
+      ).messages;
+      for (const badPayload of [
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        { language: otherLanguage, messages: { bogus: 123 } },
+      ]) {
+        expect(() => harness.renderStaticMessages(badPayload)).not.toThrow();
+        expect(harness.MESSAGES.messages).toBe(originalMessages);
+        expect(harness.MESSAGES.language).toBe(initialLanguage);
+        expect(document.documentElement.lang).toBe(initialLanguage);
+      }
+
+      // Invalid POSIX entry language tags fall back safely in Intl.PluralRules and Intl.NumberFormat.
+      harness.MESSAGES.messages = {
+        items: ["zh_CN", { one: "{count} item", other: "{count} items" }],
+        blocked: ["zh_CN", "{count} blocked"],
+      };
+      expect(() => harness.t("items", { count: 1 })).not.toThrow();
+      expect(harness.t("items", { count: 1 })).toBe("1 item");
+      expect(harness.t("items", { count: 5 })).toBe("5 items");
+      expect(harness.t("blocked", { count: 5 })).toBe("5 blocked");
+      expect(
+        harness.fillMessage(
+          { language: "zh_CN", text: "{count} blocked" },
+          { count: 1000 },
+        ),
+      ).toBe("1,000 blocked");
     },
   );
 });
