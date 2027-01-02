@@ -5,10 +5,17 @@ import type {
   OpsCanvasHandoffSendBackRecord,
   OpsCanvasWorkflowDiffChange,
   OpsCanvasWorkflowDiffReason,
-  OpsCanvasWorkflowDiffResponse,
   OpsCanvasWorkflowValidationIssue,
 } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
+
+export {
+  canApplyWorkflowDiff,
+  isElevatedWorkflowDiff,
+  isValidWorkflowDiffResponse,
+  safeWorkflowCount,
+  safeWorkflowDiffChanges,
+} from "./ops-canvas-workflow-diff-policy";
 
 export type Phase3Translator = (
   message: Message,
@@ -232,36 +239,6 @@ export function safeWorkflowDiffReasons(
       message: typeof reason.message === "string" ? reason.message : "",
       severity: reason.severity === "low" ? "low" : "elevated",
       ...(typeof reason.stepId === "string" ? { stepId: reason.stepId } : {}),
-    });
-  }
-  return out;
-}
-
-/** Safely normalizes workflow diff changes (guards against Go `null` slices). */
-export function safeWorkflowDiffChanges(
-  raw: unknown,
-): OpsCanvasWorkflowDiffChange[] {
-  if (!Array.isArray(raw)) return [];
-  const out: OpsCanvasWorkflowDiffChange[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object") continue;
-    const change = entry as Partial<OpsCanvasWorkflowDiffChange>;
-    if (typeof change.kind !== "string" || !change.kind.trim()) continue;
-    out.push({
-      ...(typeof change.afterValue === "string"
-        ? { afterValue: change.afterValue }
-        : {}),
-      ...(typeof change.beforeValue === "string"
-        ? { beforeValue: change.beforeValue }
-        : {}),
-      ...(typeof change.field === "string" ? { field: change.field } : {}),
-      ...(typeof change.handoffKey === "string"
-        ? { handoffKey: change.handoffKey }
-        : {}),
-      kind: change.kind.trim(),
-      message: typeof change.message === "string" ? change.message : "",
-      riskImpact: change.riskImpact === "elevated" ? "elevated" : "low",
-      ...(typeof change.stepId === "string" ? { stepId: change.stepId } : {}),
     });
   }
   return out;
@@ -639,34 +616,6 @@ export function describeWorkflowValidationIssue(
     default:
       return t(p3.valIssueGeneric);
   }
-}
-
-/**
- * Hard UI gate for applying a workflow template:
- * - Always requires a completed diff result;
- * - When `diff.riskLevel === "elevated"` or any elevated reason exists, requires
- *   explicit human confirmation (`elevatedConfirmed === true`).
- */
-export function isElevatedWorkflowDiff(
-  diff: OpsCanvasWorkflowDiffResponse | null | undefined,
-): boolean {
-  if (!diff || typeof diff !== "object") return false;
-  if (diff.riskLevel === "elevated") return true;
-  if ((diff.summary?.elevatedReasonCount ?? 0) > 0) return true;
-  return safeWorkflowDiffReasons(diff.reasons).some(
-    (reason) => reason.severity === "elevated",
-  );
-}
-
-export function canApplyWorkflowDiff(
-  diff: OpsCanvasWorkflowDiffResponse | null | undefined,
-  elevatedConfirmed: boolean,
-): boolean {
-  if (!diff) return false;
-  if (isElevatedWorkflowDiff(diff)) {
-    return elevatedConfirmed;
-  }
-  return true;
 }
 
 /** Formats byte lengths cleanly in B / KiB for template size indicators. */

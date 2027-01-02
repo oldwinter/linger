@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   desktopPlatform,
+  focusDesktopWindow,
   isDesktopShell,
   markDesktopShell,
 } from "./desktop-shell";
@@ -12,6 +13,7 @@ const desktop = window as { lingerDesktop?: unknown };
 describe("desktop shell", () => {
   afterEach(() => {
     delete desktop.lingerDesktop;
+    vi.restoreAllMocks();
   });
 
   it("leaves the web layout alone in a browser", () => {
@@ -39,5 +41,26 @@ describe("desktop shell", () => {
     expect(desktopPlatform()).toBe("linux");
     desktop.lingerDesktop = { platform: "freebsd" };
     expect(desktopPlatform()).toBeUndefined();
+  });
+
+  it("catches synchronous throws and async rejections from preload wake bridges in focusDesktopWindow", () => {
+    const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => {});
+    desktop.lingerDesktop = {
+      window: {
+        showAndFocus: () => {
+          throw new Error("sync IPC bridge failure");
+        },
+      },
+    };
+    expect(() => focusDesktopWindow()).not.toThrow();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    desktop.lingerDesktop = {
+      window: {
+        showAndFocus: () => Promise.reject(new Error("async IPC failure")),
+      },
+    };
+    expect(() => focusDesktopWindow()).not.toThrow();
+    expect(focusSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -95,4 +95,19 @@ describe("code-block-highlight", () => {
     const huge = "const a = 1;\n".repeat(5_000);
     expect(tokenizeCode(huge, "ts")).toEqual([{ kind: "plain", value: huge }]);
   });
+
+  it("P2-4: ignores Object.prototype keys in isSupportedHighlightLanguage and tokenizeCode without throwing", () => {
+    for (const protoKey of [
+      "constructor",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ]) {
+      expect(isSupportedHighlightLanguage(protoKey), protoKey).toBe(false);
+      expect(tokenizeCode("const x = 1;", protoKey), protoKey).toEqual([
+        { kind: "plain", value: "const x = 1;" },
+      ]);
+    }
+  });
 });

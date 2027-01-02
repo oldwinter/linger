@@ -8,6 +8,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { formatOpsCanvasError } from "../ops-canvas-handoff-model";
+import type { OpsCanvasWorkflowStep } from "../ops-canvas-types";
 import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import { OpsCanvasWorkflowDiffView } from "./ops-canvas-workflow-diff-view";
 import type {
@@ -72,12 +73,22 @@ export function WorkflowImportPanel({
     state.validateResult?.errors,
   );
   const parsedSteps = Array.isArray(state.validateResult?.template?.steps)
-    ? state.validateResult.template.steps
+    ? state.validateResult.template.steps.filter(
+        (step): step is OpsCanvasWorkflowStep =>
+          Boolean(step && typeof step === "object" && !Array.isArray(step)) &&
+          typeof step.id === "string" &&
+          step.id.length > 0,
+      )
     : [];
-  const unboundSteps = parsedSteps.filter(
-    (step) =>
-      !step.assigneeHint || !bindableOptionSet.has(step.assigneeHint.trim()),
-  );
+  const unboundSteps = parsedSteps.filter((step) => {
+    const hint =
+      typeof step.assigneeHint === "string" ? step.assigneeHint.trim() : "";
+    return !hint || !bindableOptionSet.has(hint);
+  });
+  const templateName =
+    typeof state.validateResult?.template?.name === "string"
+      ? state.validateResult.template.name.trim()
+      : "";
 
   const draftMatchesCheck = state.checkedYaml === state.yamlDraft;
   const hasCurrentValidCheck = Boolean(
@@ -194,9 +205,9 @@ export function WorkflowImportPanel({
           <StatusPill tone="success">
             {t(p3.importValidationPassedBadge)}
           </StatusPill>
-          {state.validateResult?.template?.name ? (
+          {templateName ? (
             <span className="truncate text-xs font-medium text-app-ink">
-              {state.validateResult.template.name}
+              {templateName}
             </span>
           ) : null}
         </div>

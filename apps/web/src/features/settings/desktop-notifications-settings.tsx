@@ -95,6 +95,7 @@ export function DesktopNotificationsSettings({
     setPermissionState({ accountId, value: next });
   };
   const [requesting, setRequesting] = useState(false);
+  const requestingRef = useRef(false);
   const arrivalPosition = useArrivalNotificationPosition(accountId);
   const pauseUntil = useDesktopNotificationPause(accountId);
   const pausedUntil =
@@ -111,10 +112,20 @@ export function DesktopNotificationsSettings({
   const testController = useDesktopNotificationTestController({
     accountId,
     pausedUntil,
+    permissionRequestInFlightRef: requestingRef,
     setPermission,
   });
 
   async function enable() {
+    if (
+      requestingRef.current ||
+      requesting ||
+      testController.testing ||
+      testController.isInFlight()
+    ) {
+      return;
+    }
+    requestingRef.current = true;
     setRequesting(true);
     try {
       const next = await requestDesktopNotificationPermission();
@@ -124,6 +135,7 @@ export function DesktopNotificationsSettings({
         testController.clearDismissedPromptNotice();
       }
     } finally {
+      requestingRef.current = false;
       if (testController.mountedRef.current) setRequesting(false);
     }
   }
@@ -144,6 +156,7 @@ export function DesktopNotificationsSettings({
   const enableButton =
     permission === "default" ? (
       <Button
+        disabled={requesting || testController.testing}
         loading={requesting}
         onClick={() => void enable()}
         size="compact"

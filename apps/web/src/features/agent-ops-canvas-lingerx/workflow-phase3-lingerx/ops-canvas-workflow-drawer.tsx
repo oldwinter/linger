@@ -21,7 +21,10 @@ import {
   canApplyWorkflowDiff,
   utf8ByteLength,
 } from "./ops-canvas-workflow-model";
-import { downloadWorkflowYamlFile } from "./ops-canvas-workflow-queries";
+import {
+  downloadWorkflowYamlFile,
+  sanitizeWorkflowDownloadFilename,
+} from "./ops-canvas-workflow-queries";
 
 export type { OpsCanvasWorkflowDrawerProps } from "./ops-canvas-workflow-drawer-state";
 
@@ -209,15 +212,23 @@ export default function OpsCanvasWorkflowDrawer({
             exporting={exporting}
             onCopy={handleCopyYaml}
             onDownload={() => {
-              if (!exportData) return;
               if (
-                downloadWorkflowYamlFile(exportData.yaml, exportData.filename)
-              )
+                !exportData ||
+                typeof exportData.yaml !== "string" ||
+                !exportData.yaml.trim()
+              ) {
+                return;
+              }
+              const safeFilename = sanitizeWorkflowDownloadFilename(
+                exportData.filename,
+              );
+              if (downloadWorkflowYamlFile(exportData.yaml, safeFilename)) {
                 setLocalNotice(
                   t(p3.exportNoticeDownloaded, {
-                    filename: exportData.filename,
+                    filename: safeFilename,
                   }),
                 );
+              }
             }}
             onRefresh={runExport}
             onTogglePreview={() => setExportPreviewOpen((open) => !open)}
