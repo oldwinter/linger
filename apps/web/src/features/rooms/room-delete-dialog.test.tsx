@@ -63,7 +63,7 @@ describe("Room deletion", () => {
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
 
     const confirm = screen.getByRole("button", { name: "Delete Room" });
-    expect(confirm).toBeEnabled();
+    await waitFor(() => expect(confirm).toBeEnabled());
     fireEvent.click(confirm);
 
     await waitFor(() => expect(router.state.navigation.state).toBe("loading"));
@@ -81,7 +81,7 @@ describe("Room deletion", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     unsubscribe();
-    expect(removedWhileMounted).toEqual([false, false]);
+    expect(removedWhileMounted).toEqual([false, false, false]);
     expect(queryClient.getQueriesData({ queryKey: roomKey })).toEqual([]);
     expect(
       queryClient
@@ -116,7 +116,9 @@ describe("Room deletion", () => {
     expect(dialog).not.toHaveTextContent(/Every member will lose access/i);
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
+    const confirm = screen.getByRole("button", { name: "Delete Room" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
     await screen.findByText("Rooms index");
     expect(router.state.location.pathname).toBe("/t/tenant-northstar/rooms");
   });
@@ -141,7 +143,9 @@ describe("Room deletion", () => {
       const roomKey = roomQueryKey("tenant-northstar", room.id);
       queryClient.setQueryData(roomKey, room);
       const { unmount } = renderDeleteDialog({ queryClient, room, runtime });
-      fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
+      const confirmBtn = screen.getByRole("button", { name: "Delete Room" });
+      await waitFor(() => expect(confirmBtn).toBeEnabled());
+      fireEvent.click(confirmBtn);
       await waitFor(() => expect(deletion).toHaveBeenCalledOnce());
       unmount();
       expect(queryClient.getQueryData(roomKey)).toEqual(room);
@@ -164,7 +168,9 @@ describe("Room deletion", () => {
     runtime.server.on("DELETE", "/v0/rooms/{roomId}", deleteRoom);
     renderDeleteDialog({ queryClient: new QueryClient(), room, runtime });
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
+    const confirmBtn = screen.getByRole("button", { name: "Delete Room" });
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
     await screen.findByText(/did not confirm whether this Room was deleted/);
     fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
 
@@ -185,7 +191,9 @@ describe("Room deletion", () => {
     queryClient.setQueryData(tenantRoomsQueryKey("tenant-northstar"), rooms);
     const { router } = renderDeleteDialog({ queryClient, room, runtime });
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
+    const confirmBtn = screen.getByRole("button", { name: "Delete Room" });
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
 
     // Router state changes before React commits the route and unmounts this
     // dialog. Cache removal belongs to that unmount, so await its outcome.

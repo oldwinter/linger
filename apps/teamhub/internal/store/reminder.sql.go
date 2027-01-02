@@ -4794,6 +4794,44 @@ func (q *Queries) ListOwnerWebhookEndpointsForEventAdvisor(ctx context.Context, 
 	return items, nil
 }
 
+const listRoomReminderIDsBySelection = `-- name: ListRoomReminderIDsBySelection :many
+SELECT id
+FROM room_reminders
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND id=ANY($3::text[])
+ORDER BY id
+FOR UPDATE
+`
+
+type ListRoomReminderIDsBySelectionParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomID   string   `json:"room_id"`
+	Ids      []string `json:"ids"`
+}
+
+// Verifies and locks Routine rows owned by a Room before selectively pausing
+// them inside the Room restore transaction.
+func (q *Queries) ListRoomReminderIDsBySelection(ctx context.Context, arg ListRoomReminderIDsBySelectionParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRoomReminderIDsBySelection, arg.TenantID, arg.RoomID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRoomReminders = `-- name: ListRoomReminders :many
 SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence, rrule, rrule_dtstart, rrule_fire_count, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
 FROM room_reminders
@@ -6505,6 +6543,34 @@ func (q *Queries) PauseAgentTemplateOriginRoutines(ctx context.Context, template
 		return nil, err
 	}
 	return items, nil
+}
+
+const pauseRoomRemindersForRestore = `-- name: PauseRoomRemindersForRestore :execrows
+UPDATE room_reminders
+SET enabled=false,
+    next_run_at=NULL,
+    revision=revision+1,
+    updated_at=clock_timestamp()
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND id=ANY($3::text[])
+  AND enabled=true
+`
+
+type PauseRoomRemindersForRestoreParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomID   string   `json:"room_id"`
+	Ids      []string `json:"ids"`
+}
+
+// Atomically pauses selected enabled Routines during Room restore before
+// AdvancePastDueForRestoredRoomTx runs and before archived_at is cleared.
+func (q *Queries) PauseRoomRemindersForRestore(ctx context.Context, arg PauseRoomRemindersForRestoreParams) (int64, error) {
+	result, err := q.db.Exec(ctx, pauseRoomRemindersForRestore, arg.TenantID, arg.RoomID, arg.Ids)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const recordRoomReminderFireOutcome = `-- name: RecordRoomReminderFireOutcome :exec

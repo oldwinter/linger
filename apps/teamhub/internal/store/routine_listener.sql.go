@@ -441,6 +441,26 @@ func (q *Queries) LockInvalidRoutineListeners(ctx context.Context) ([]string, er
 	return items, nil
 }
 
+const pauseRoomRoutineListenersForRestore = `-- name: PauseRoomRoutineListenersForRestore :exec
+UPDATE room_routine_listeners
+SET poll_next_at=NULL,
+    updated_at=clock_timestamp()
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND routine_id=ANY($3::text[])
+`
+
+type PauseRoomRoutineListenersForRestoreParams struct {
+	TenantID   string   `json:"tenant_id"`
+	RoomID     string   `json:"room_id"`
+	RoutineIds []string `json:"routine_ids"`
+}
+
+func (q *Queries) PauseRoomRoutineListenersForRestore(ctx context.Context, arg PauseRoomRoutineListenersForRestoreParams) error {
+	_, err := q.db.Exec(ctx, pauseRoomRoutineListenersForRestore, arg.TenantID, arg.RoomID, arg.RoutineIds)
+	return err
+}
+
 const resumeArchivedRoomRoutineListeners = `-- name: ResumeArchivedRoomRoutineListeners :exec
 UPDATE room_routine_listeners
 SET poll_next_at=clock_timestamp(),

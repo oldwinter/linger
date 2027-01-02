@@ -11659,8 +11659,14 @@ type AgentRoomArchiveRequest struct {
 
 	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
 	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
-	OperationId          *string `json:"operation_id,omitempty"`
-	RoomId               *string `json:"room_id,omitempty"`
+
+	// KeepRoutinesPaused When true during restore (archived=false), atomically pauses all enabled Routines in the Room before clearing archived_at. Mutually exclusive with pause_routine_ids.
+	KeepRoutinesPaused *bool   `json:"keep_routines_paused,omitempty"`
+	OperationId        *string `json:"operation_id,omitempty"`
+
+	// PauseRoutineIds Optional Routine IDs in this Room to atomically keep paused when restoring (archived=false). Mutually exclusive with keep_routines_paused.
+	PauseRoutineIds *[]string `json:"pause_routine_ids,omitempty"`
+	RoomId          *string   `json:"room_id,omitempty"`
 }
 
 // AgentRoomArchiveResponse defines model for AgentRoomArchiveResponse.

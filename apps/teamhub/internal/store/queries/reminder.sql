@@ -2392,3 +2392,27 @@ WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
   AND conn.id = sqlc.arg(connection_id)::text
   AND lower(conn.provider) = lower(sqlc.arg(provider)::text)
   AND conn.status = 'active';
+
+-- name: ListRoomReminderIDsBySelection :many
+-- Verifies and locks Routine rows owned by a Room before selectively pausing
+-- them inside the Room restore transaction.
+SELECT id
+FROM room_reminders
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND id=ANY(sqlc.arg(ids)::text[])
+ORDER BY id
+FOR UPDATE;
+
+-- name: PauseRoomRemindersForRestore :execrows
+-- Atomically pauses selected enabled Routines during Room restore before
+-- AdvancePastDueForRestoredRoomTx runs and before archived_at is cleared.
+UPDATE room_reminders
+SET enabled=false,
+    next_run_at=NULL,
+    revision=revision+1,
+    updated_at=clock_timestamp()
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND id=ANY(sqlc.arg(ids)::text[])
+  AND enabled=true;

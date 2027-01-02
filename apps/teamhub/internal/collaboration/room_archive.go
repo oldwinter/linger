@@ -51,7 +51,9 @@ func preflightSetRoomArchiveWithQueries(ctx context.Context, queries *store.Quer
 // current archive state keeps the existing archived_at timestamp and returns
 // the Room without emitting another event.
 func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error) {
-	return s.SetRoomArchiveWithExpectedVersion(ctx, accountID, "", roomID, archived, keepChildSideChats, "")
+	return s.SetRoomArchiveWithOptions(ctx, accountID, "", roomID, SetRoomArchiveOptions{
+		Archived: archived, KeepChildSideChats: keepChildSideChats,
+	})
 }
 
 // SetRoomArchiveWithExpectedVersion archives or restores a Room for its owner,
@@ -63,12 +65,28 @@ func (s *Service) SetRoomArchiveWithExpectedVersion(
 	archived, keepChildSideChats bool,
 	expectedStateVersion string,
 ) (httpapi.Room, error) {
+	return s.SetRoomArchiveWithOptions(ctx, accountID, tenantID, roomID, SetRoomArchiveOptions{
+		Archived: archived, KeepChildSideChats: keepChildSideChats, ExpectedStateVersion: expectedStateVersion,
+	})
+}
+
+// SetRoomArchiveWithOptions archives or restores a Room with optional version
+// guard and restore-time atomic Routine pausing inside the same transaction.
+func (s *Service) SetRoomArchiveWithOptions(
+	ctx context.Context,
+	accountID, tenantID, roomID string,
+	opts SetRoomArchiveOptions,
+) (httpapi.Room, error) {
+	opts, err := validateArchiveOptions(opts)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
 	defer tx.Rollback(ctx)
-	model, err := s.setRoomArchiveInTx(ctx, tx, accountID, tenantID, roomID, archived, keepChildSideChats, expectedStateVersion)
+	model, err := s.setRoomArchiveWithOptionsInTx(ctx, tx, accountID, tenantID, roomID, opts)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
@@ -85,6 +103,22 @@ func (s *Service) setRoomArchiveInTx(
 	archived, keepChildSideChats bool,
 	expectedStateVersion string,
 ) (httpapi.Room, error) {
+	return s.setRoomArchiveWithOptionsInTx(ctx, tx, accountID, tenantID, roomID, SetRoomArchiveOptions{
+		Archived: archived, KeepChildSideChats: keepChildSideChats, ExpectedStateVersion: expectedStateVersion,
+	})
+}
+
+func (s *Service) setRoomArchiveWithOptionsInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID, tenantID, roomID string,
+	opts SetRoomArchiveOptions,
+) (httpapi.Room, error) {
+	opts, err := validateArchiveOptions(opts)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	archived, keepChildSideChats, expectedStateVersion := opts.Archived, opts.KeepChildSideChats, opts.ExpectedStateVersion
 	queries := store.New(tx)
 	if s != nil && s.queries != nil {
 		queries = s.queries.WithTx(tx)
@@ -104,6 +138,11 @@ func (s *Service) setRoomArchiveInTx(
 			return httpapi.Room{}, ErrRoomVersionConflict
 		}
 	}
+	if !archived {
+		if err := verifyRoomPauseRoutineIDsTx(ctx, queries, room.TenantID, roomID, opts.PauseRoutineIDs); err != nil {
+			return httpapi.Room{}, err
+		}
+	}
 
 	snapshotRoomSeq := room.NextRoomSeq
 	var model httpapi.Room
@@ -115,6 +154,9 @@ func (s *Service) setRoomArchiveInTx(
 	} else {
 		now := time.Now().UTC()
 		if !archived {
+			if err := pauseSelectedRoutinesForRestoreTx(ctx, queries, room.TenantID, roomID, opts.PauseRoutineIDs, opts.KeepRoutinesPaused, now); err != nil {
+				return httpapi.Room{}, err
+			}
 			// Advance past-due recurring Routines and finish expired one-shot
 			// Routines before clearing archived_at so scheduler workers never
 			// observe stale past-due rows for the restored Room.

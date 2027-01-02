@@ -41,6 +41,7 @@ type agentRoomLifecycleService interface {
 	PreflightSetRoomArchive(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error)
 	SetRoomArchiveWithExpectedVersion(ctx context.Context, accountID, tenantID, roomID string, archived, keepChildSideChats bool, expectedStateVersion string) (httpapi.Room, error)
+	SetRoomArchiveWithOptions(ctx context.Context, accountID, tenantID, roomID string, opts collaboration.SetRoomArchiveOptions) (httpapi.Room, error)
 	PreflightDeleteRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	DeleteRoom(ctx context.Context, accountID, roomID string) error
 }
@@ -262,17 +263,37 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 		return
 	}
 	var req struct {
-		RoomId               *string `json:"room_id,omitempty"`
-		Archived             *bool   `json:"archived"`
-		DryRun               *bool   `json:"dry_run,omitempty"`
-		ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
-		OperationId          *string `json:"operation_id,omitempty"`
+		RoomId               *string   `json:"room_id,omitempty"`
+		Archived             *bool     `json:"archived"`
+		PauseRoutineIds      *[]string `json:"pause_routine_ids,omitempty"`
+		KeepRoutinesPaused   *bool     `json:"keep_routines_paused,omitempty"`
+		DryRun               *bool     `json:"dry_run,omitempty"`
+		ExpectedStateVersion *string   `json:"expected_state_version,omitempty"`
+		OperationId          *string   `json:"operation_id,omitempty"`
 	}
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
 	if req.Archived == nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "archived must be a boolean")
+		return
+	}
+	keepRoutinesPaused := derefBool(req.KeepRoutinesPaused)
+	var rawPauseIDs []string
+	if req.PauseRoutineIds != nil {
+		rawPauseIDs = *req.PauseRoutineIds
+	}
+	if *req.Archived && (len(rawPauseIDs) > 0 || keepRoutinesPaused) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, collaboration.ErrPauseRoutinesOnArchive.Error())
+		return
+	}
+	if keepRoutinesPaused && len(rawPauseIDs) > 0 {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "keep_routines_paused and pause_routine_ids are mutually exclusive")
+		return
+	}
+	pauseRoutineIDs, normErr := collaboration.NormalizePauseRoutineIDs(rawPauseIDs)
+	if normErr != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, normErr.Error())
 		return
 	}
 	roomID, valid := a.requireAgentTargetRoomID(c, req.RoomId, auth)
@@ -302,9 +323,11 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 		stateBefore := roomArchiveStateLabel(room)
 		stateAfter := "active"
 		verb := "Unarchive"
+		actionKind := "unarchive"
 		if targetArchived {
 			stateAfter = "archived"
 			verb = "Archive"
+			actionKind = "archive"
 		}
 		affectedCount := 0
 		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
@@ -312,6 +335,11 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 			affectedCount = 1
 			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagArchiveStateChange)
 		}
+		changes := []teamhubagentapi.AgentDryRunDiffChange{
+			dryRunDiffChange("archived", strconv.FormatBool(currentlyArchived), strconv.FormatBool(targetArchived)),
+		}
+		routines := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		changes = appendRoomRoutineDryRunChanges(changes, routines, actionKind, pauseRoutineIDs, keepRoutinesPaused, time.Now().UTC())
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "room_archive_update",
 			AffectedCount:        affectedCount,
@@ -323,20 +351,21 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 			StateBefore:          stateBefore,
 			StateAfter:           stateAfter,
 			Summary:              fmt.Sprintf("%s Room %q (%s)", verb, room.Name, room.Id),
-			Changes: []teamhubagentapi.AgentDryRunDiffChange{
-				dryRunDiffChange("archived", strconv.FormatBool(currentlyArchived), strconv.FormatBool(targetArchived)),
-			},
+			Changes:              changes,
 		})
 		return
 	}
-	room, err := svc.SetRoomArchiveWithExpectedVersion(
+	room, err := svc.SetRoomArchiveWithOptions(
 		c.Request.Context(),
 		auth.SponsorAccountID,
 		auth.TenantID,
 		roomID,
-		*req.Archived,
-		false,
-		expectedVersion,
+		collaboration.SetRoomArchiveOptions{
+			Archived:             *req.Archived,
+			ExpectedStateVersion: expectedVersion,
+			PauseRoutineIDs:      pauseRoutineIDs,
+			KeepRoutinesPaused:   keepRoutinesPaused,
+		},
 	)
 	if a.writeAgentRoomLifecycleError(c, "update agent room archive", err) {
 		return
@@ -379,6 +408,13 @@ func (a *App) deleteAgentRoom(c *gin.Context) {
 	currentState := roomArchiveStateLabel(room)
 	summary := fmt.Sprintf("Permanently delete Room %q (%s)", room.Name, room.Id)
 	if derefBool(req.DryRun) {
+		changes := []teamhubagentapi.AgentDryRunDiffChange{
+			dryRunDiffChange("room_id", room.Id, "deleted"),
+			dryRunDiffChange("room_name", room.Name, ""),
+			dryRunDiffChange("action", currentState, "permanent_delete"),
+		}
+		routines := a.listRoomRoutinesForDryRun(c.Request.Context(), auth.TenantID, room.Id)
+		changes = appendRoomRoutineDryRunChanges(changes, routines, "delete", nil, false, time.Now().UTC())
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "room_delete",
 			RequiresConfirmation: true,
@@ -395,11 +431,7 @@ func (a *App) deleteAgentRoom(c *gin.Context) {
 			StateBefore:  currentState,
 			StateAfter:   "deleted",
 			Summary:      summary,
-			Changes: []teamhubagentapi.AgentDryRunDiffChange{
-				dryRunDiffChange("room_id", room.Id, "deleted"),
-				dryRunDiffChange("room_name", room.Name, ""),
-				dryRunDiffChange("action", currentState, "permanent_delete"),
-			},
+			Changes:      changes,
 		})
 		return
 	}
@@ -542,6 +574,9 @@ func (a *App) writeAgentRoomLifecycleError(c *gin.Context, action string, err er
 		return false
 	}
 	switch {
+	case errors.Is(err, collaboration.ErrInvalidPauseRoutineIDs),
+		errors.Is(err, collaboration.ErrPauseRoutinesOnArchive):
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, err.Error())
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Room was not found")
 	case errors.Is(err, collaboration.ErrRoomOwnerRequired):

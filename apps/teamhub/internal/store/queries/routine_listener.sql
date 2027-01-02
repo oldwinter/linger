@@ -99,6 +99,14 @@ WHERE room_id=sqlc.arg(room_id)::text
   AND poll_next_at IS NOT NULL
   AND poll_next_at<clock_timestamp();
 
+-- name: PauseRoomRoutineListenersForRestore :exec
+UPDATE room_routine_listeners
+SET poll_next_at=NULL,
+    updated_at=clock_timestamp()
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND room_id=sqlc.arg(room_id)::text
+  AND routine_id=ANY(sqlc.arg(routine_ids)::text[]);
+
 -- name: ResumeRoomRoutineListeners :exec
 UPDATE room_routine_listeners
 SET poll_next_at=clock_timestamp(),

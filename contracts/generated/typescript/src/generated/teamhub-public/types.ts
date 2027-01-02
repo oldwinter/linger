@@ -22803,6 +22803,8 @@ export interface components {
       archived: boolean;
       /** @description Defaults to false. When archiving a group Room, detach active non-ephemeral standard Side Chats as independent Rooms with their existing members. Ignored on restore. */
       keep_child_side_chats?: boolean;
+      /** @description Optional Routine IDs belonging to this Room to atomically pause (enabled=false, next_run_at=NULL) during restore before active schedules advance. Only valid when archived is false. */
+      pause_routine_ids?: components["schemas"]["Id"][];
     };
     MessageActivityInstructionBlock: {
       record_ordinal: number;

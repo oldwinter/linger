@@ -23,6 +23,7 @@ func (a *App) updateRoomArchive(c *gin.Context) {
 	var request struct {
 		Archived           *bool           `json:"archived"`
 		KeepChildSideChats json.RawMessage `json:"keep_child_side_chats"`
+		PauseRoutineIDs    json.RawMessage `json:"pause_routine_ids"`
 	}
 	if decodeJSON(c, &request) != nil || request.Archived == nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "archived must be a boolean")
@@ -35,10 +36,35 @@ func (a *App) updateRoomArchive(c *gin.Context) {
 			return
 		}
 	}
-	room, err := a.collaboration.SetRoomArchive(
-		c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, *request.Archived, keep,
+	var pauseRoutineIDs []string
+	if raw := request.PauseRoutineIDs; raw != nil {
+		if string(raw) == "null" || json.Unmarshal(raw, &pauseRoutineIDs) != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "pause_routine_ids must be an array of routine IDs")
+			return
+		}
+		normalized, normErr := collaboration.NormalizePauseRoutineIDs(pauseRoutineIDs)
+		if normErr != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", normErr.Error())
+			return
+		}
+		pauseRoutineIDs = normalized
+	}
+	if *request.Archived && len(pauseRoutineIDs) > 0 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", collaboration.ErrPauseRoutinesOnArchive.Error())
+		return
+	}
+	room, err := a.collaboration.SetRoomArchiveWithOptions(
+		c.Request.Context(), currentPrincipal(c).Session.AccountID, "", roomID,
+		collaboration.SetRoomArchiveOptions{
+			Archived:           *request.Archived,
+			KeepChildSideChats: keep,
+			PauseRoutineIDs:    pauseRoutineIDs,
+		},
 	)
 	switch {
+	case errors.Is(err, collaboration.ErrInvalidPauseRoutineIDs),
+		errors.Is(err, collaboration.ErrPauseRoutinesOnArchive):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "room was not found")
 	case errors.Is(err, collaboration.ErrRoomOwnerRequired):

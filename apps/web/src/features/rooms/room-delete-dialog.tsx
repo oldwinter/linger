@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive02Icon, Delete02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -17,7 +17,15 @@ import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { roomDialogMessages as m } from "./room-dialogs.messages";
-import { roomQueryKey, tenantRoomsQueryKey } from "./room-queries";
+import {
+  roomQueryKey,
+  roomRoutinesQueryOptions,
+  tenantRoomsQueryKey,
+} from "./room-queries";
+import {
+  filterRoutinesForDelete,
+  RoomRoutinesImpactList,
+} from "./safe-cleanup-lingerx/room-routines-impact-list";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 
 export function RoomDeleteDialog({
@@ -146,6 +154,15 @@ export function RoomDeleteDialog({
     },
   });
   const archiveRoom = useRoomArchive(tenantId);
+  const routinesQuery = useQuery({
+    ...roomRoutinesQueryOptions(client, tenantId, room.id),
+    retry: false,
+  });
+  const routines = routinesQuery.data?.items ?? [];
+  const routinesBlocking = routinesQuery.isPending || routinesQuery.isError;
+  const showRoutinesSection =
+    routinesBlocking ||
+    filterRoutinesForDelete(routines, Date.now()).length > 0;
   const canArchiveInstead = !room.archived_at && isArchivableRoom(room);
   const busy = deleteRoom.isPending || archiveRoom.isPending;
   // TeamHub's own message is shown as it is; an unknown outcome is worded here.
@@ -205,10 +222,11 @@ export function RoomDeleteDialog({
           ) : null}
           <Button
             data-voice-risk="never"
-            disabled={closingLocked}
+            disabled={closingLocked || routinesBlocking}
             loading={deleteBusy}
             onClick={() => {
-              if (closingLocked || actionLockRef.current) return;
+              if (closingLocked || routinesBlocking || actionLockRef.current)
+                return;
               actionLockRef.current = true;
               deleteRoom.mutate();
             }}
@@ -221,6 +239,17 @@ export function RoomDeleteDialog({
       }
     >
       {archiveRoom.dialog}
+      {showRoutinesSection ? (
+        <div className="px-5 pt-3">
+          <RoomRoutinesImpactList
+            error={routinesQuery.isError ? "load-failed" : null}
+            loading={routinesQuery.isPending}
+            mode="delete"
+            onRetry={() => void routinesQuery.refetch()}
+            routines={routines}
+          />
+        </div>
+      ) : null}
       {canArchiveInstead ? (
         <p className="px-5 pt-3 text-xs leading-5 text-app-muted">
           {t(m.archiveInsteadHint)}

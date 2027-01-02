@@ -174,6 +174,7 @@ describe("Room delete/pin mobile overflow (#1244) and lifecycle concurrency lock
     const archiveInsteadBtn = screen.getByRole("button", {
       name: "Archive instead",
     });
+    await waitFor(() => expect(deleteBtn).toBeEnabled());
 
     // Double-clicking Delete Room and clicking Archive Instead in the same frame sends only 1 DELETE.
     fireEvent.click(deleteBtn);

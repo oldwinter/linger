@@ -212,7 +212,15 @@ func (f *fakeAgentRoomLifecycleService) SetRoomArchive(ctx context.Context, acco
 	return f.SetRoomArchiveWithExpectedVersion(ctx, accountID, "", roomID, archived, keepChildSideChats, "")
 }
 
-func (f *fakeAgentRoomLifecycleService) SetRoomArchiveWithExpectedVersion(_ context.Context, _, tenantID, roomID string, archived, _ bool, expectedStateVersion string) (httpapi.Room, error) {
+func (f *fakeAgentRoomLifecycleService) SetRoomArchiveWithExpectedVersion(ctx context.Context, accountID, tenantID, roomID string, archived, keepChildSideChats bool, expectedStateVersion string) (httpapi.Room, error) {
+	return f.SetRoomArchiveWithOptions(ctx, accountID, tenantID, roomID, collaboration.SetRoomArchiveOptions{
+		Archived:             archived,
+		KeepChildSideChats:   keepChildSideChats,
+		ExpectedStateVersion: expectedStateVersion,
+	})
+}
+
+func (f *fakeAgentRoomLifecycleService) SetRoomArchiveWithOptions(_ context.Context, _, tenantID, roomID string, opts collaboration.SetRoomArchiveOptions) (httpapi.Room, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.archiveErr != nil {
@@ -226,11 +234,11 @@ func (f *fakeAgentRoomLifecycleService) SetRoomArchiveWithExpectedVersion(_ cont
 		f.beforeArchiveVersionCheckFn(&room)
 		f.rooms[roomID] = room
 	}
-	if expectedStateVersion != "" && collaboration.RoomArchiveStateVersion(room) != expectedStateVersion {
+	if opts.ExpectedStateVersion != "" && collaboration.RoomArchiveStateVersion(room) != opts.ExpectedStateVersion {
 		return httpapi.Room{}, collaboration.ErrRoomVersionConflict
 	}
 	f.archiveCall++
-	if archived {
+	if opts.Archived {
 		now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
 		room.ArchivedAt = &now
 	} else {

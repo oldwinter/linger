@@ -119,6 +119,7 @@ async function requestRoomArchive(
   roomId: string,
   archived: boolean,
   keepChildIds?: readonly string[],
+  pauseRoutineIds?: readonly string[],
 ): Promise<TeamHubRoom> {
   const isCurrent = captureCleanupSession(queryClient, tenantId);
   const updated = await teamHubData(
@@ -128,6 +129,9 @@ async function requestRoomArchive(
         archived,
         ...(archived && keepChildIds?.length
           ? { keep_child_side_chats: true }
+          : {}),
+        ...(!archived && pauseRoutineIds?.length
+          ? { pause_routine_ids: [...pauseRoutineIds] }
           : {}),
       },
     }),
@@ -162,7 +166,12 @@ export function useRoomArchive(
 
   const mutation = useMutation({
     onMutate: () => captureCleanupSession(queryClient, tenantId),
-    mutationFn: ({ archived, roomId, keepChildIds }: RoomArchiveIntent) =>
+    mutationFn: ({
+      archived,
+      roomId,
+      keepChildIds,
+      pauseRoutineIds,
+    }: RoomArchiveIntent) =>
       requestRoomArchive(
         client,
         queryClient,
@@ -170,6 +179,7 @@ export function useRoomArchive(
         roomId,
         archived,
         keepChildIds,
+        pauseRoutineIds,
       ),
     onSuccess: (_updated, variables, isCurrent) => {
       if (!isCurrent()) return;

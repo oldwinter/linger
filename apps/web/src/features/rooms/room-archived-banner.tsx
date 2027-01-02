@@ -1,5 +1,4 @@
 import { Archive02Icon, ArchiveRestoreIcon } from "@hugeicons/core-free-icons";
-import { useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -13,7 +12,8 @@ import { useRoomArchive } from "./use-room-archive";
 
 /**
  * Replaces the message composer when a Room or Direct Helper is archived.
- * Owners get a direct Restore button; non-owners get a read-only notice.
+ * Owners get a Restore button routed through the archive/routine guard;
+ * non-owners get a read-only notice.
  */
 export function RoomArchivedBanner({
   compact = false,
@@ -28,7 +28,6 @@ export function RoomArchivedBanner({
 }) {
   const t = useT();
   const archive = useRoomArchive(room.tenant_id);
-  const restoreLockRef = useRef(false);
   const targetRoomId = room.parent_room_id ?? room.id;
   const isArchivedHelper = Boolean(room.direct_peer_archived);
   const roomName =
@@ -41,6 +40,7 @@ export function RoomArchivedBanner({
       className={compact ? "shrink-0 px-3 pb-2" : "shrink-0 px-3 py-2"}
       data-testid="room-archived-banner"
     >
+      {archive.dialog}
       {archive.error ? (
         <ChatComposerNotice className="mb-1" role="alert" tone="danger">
           {archive.error.message || t(m.archiveRoomFailed)}
@@ -58,20 +58,13 @@ export function RoomArchivedBanner({
                   onRestoreHelper();
                   return;
                 }
-                if (restoreLockRef.current || archive.isPending) return;
-                restoreLockRef.current = true;
-                archive.mutate(
-                  {
-                    archived: false,
-                    roomId: targetRoomId,
-                    roomName,
-                  },
-                  {
-                    onSettled: () => {
-                      restoreLockRef.current = false;
-                    },
-                  },
-                );
+                if (archive.isPending) return;
+                archive.request({
+                  archived_at: room.archived_at ?? "archived",
+                  id: targetRoomId,
+                  kind: room.kind,
+                  name: roomName,
+                });
               }}
               size={compact ? "compact" : "default"}
               tone="primary"

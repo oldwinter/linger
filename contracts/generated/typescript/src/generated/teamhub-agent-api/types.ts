@@ -10924,6 +10924,10 @@ export interface components {
     AgentRoomArchiveRequest: {
       room_id?: string;
       archived: boolean;
+      /** @description Optional Routine IDs in this Room to atomically keep paused when restoring (archived=false). Mutually exclusive with keep_routines_paused. */
+      pause_routine_ids?: string[];
+      /** @description When true during restore (archived=false), atomically pauses all enabled Routines in the Room before clearing archived_at. Mutually exclusive with pause_routine_ids. */
+      keep_routines_paused?: boolean;
       /** @description When true, authorizes and returns a canonical dry-run plan without changing archive state. */
       dry_run?: boolean;
       /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift. */

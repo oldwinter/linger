@@ -3,7 +3,7 @@ import type {
   CommandArguments,
   CommandDefinition,
 } from "./command-definition.js";
-import { assertPositionals, option } from "./command-input.js";
+import { assertPositionals, option, values } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
 import {
@@ -44,6 +44,43 @@ function validateRoomId(raw: string, path: string): string {
     ]);
   }
   return trimmed;
+}
+
+const ROUTINE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
+
+function parsePauseRoutineFlags(args: CommandArguments): {
+  readonly keep_routines_paused?: true;
+  readonly pause_routine_ids?: readonly string[];
+} {
+  const keepPaused = option(args, "--keep-routines-paused") !== undefined;
+  const rawPauseIds = values(args, "--pause-routine");
+  if (keepPaused && rawPauseIds.length > 0)
+    throw conflictingFlags(["--keep-routines-paused", "--pause-routine"]);
+  if (rawPauseIds.length > 200)
+    throw invalidFlag(
+      "--pause-routine",
+      "out_of_range",
+      "specify at most 200 routine IDs.",
+    );
+  const seen = new Set<string>();
+  const pauseIds: string[] = [];
+  for (const raw of rawPauseIds) {
+    const id = raw.trim();
+    if (!ROUTINE_ID_PATTERN.test(id))
+      throw invalidFlag(
+        "--pause-routine",
+        "invalid_value",
+        "must be 1 to 128 ASCII identifier characters.",
+      );
+    if (!seen.has(id)) {
+      seen.add(id);
+      pauseIds.push(id);
+    }
+  }
+  return {
+    ...(keepPaused ? { keep_routines_paused: true as const } : {}),
+    ...(pauseIds.length > 0 ? { pause_routine_ids: pauseIds } : {}),
+  };
 }
 
 function parseOptionalRoomSelector(args: CommandArguments): string | undefined {
@@ -417,7 +454,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     discoveryTags: ["room", "unarchive", "restore", "reopen", "activate"],
     discoveryAliases: ["unarchive room", "restore room", "reopen room"],
     usage: [
-      "[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]",
+      "[<room-id>] [--room-id <room-id>] [--keep-routines-paused | --pause-routine <id>...] [--dry-run] [--expected-version <token>] [flags]",
     ],
     arguments: [
       "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
@@ -426,15 +463,26 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       "--room-id": {
         description: "Target Room ID (defaults to the current Room context).",
       },
+      "--keep-routines-paused": {
+        description:
+          "Restore the Room while keeping all associated Routines paused.",
+        boolean: true,
+      },
+      "--pause-routine": {
+        description:
+          "Routine ID in this Room to keep paused on restore (repeatable, up to 200).",
+        repeatable: true,
+      },
       ...dryRunCommandOptions,
     },
     examples: [
       "teamhub room unarchive room_123 --dry-run --json",
-      "teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json",
-      "teamhub room unarchive --json",
+      "teamhub room unarchive room_123 --keep-routines-paused --json",
+      "teamhub room unarchive room_123 --pause-routine routine_1 --pause-routine routine_2 --json",
     ],
     notes: [
       "Idempotent: restoring an active Room returns its current state.",
+      "Use --keep-routines-paused or repeatable --pause-routine <id> to keep Routines paused atomically on restore.",
       "Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).",
     ],
     inputSchema: {
@@ -444,6 +492,12 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         room_id: { type: "string", minLength: 1, maxLength: 128 },
         archived: { const: false },
+        keep_routines_paused: { type: "boolean" },
+        pause_routine_ids: {
+          type: "array",
+          maxItems: 200,
+          items: { type: "string", minLength: 1, maxLength: 128 },
+        },
         ...dryRunInputSchemaProperties,
       },
     },
@@ -451,10 +505,12 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     async normalize(args) {
       const roomId = parseOptionalRoomSelector(args);
       const dryRunFlags = parseDryRunFlags(args);
+      const routineFlags = parsePauseRoutineFlags(args);
       return {
         input: {
           ...(roomId !== undefined ? { room_id: roomId } : {}),
           archived: false,
+          ...routineFlags,
           ...dryRunFlags,
         },
       };
