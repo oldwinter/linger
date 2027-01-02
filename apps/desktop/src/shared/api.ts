@@ -167,6 +167,11 @@ import {
 } from "./meeting-call-detector-api.js";
 export * from "./meeting-call-detector-api.js";
 import {
+  DEVICE_AUDIT_IPC,
+  type DesktopDeviceAuditApi,
+} from "./device-audit-lingerx.js";
+export * from "./device-audit-lingerx.js";
+import {
   RELAY_CHAIN_IPC,
   type DesktopRelayChainApi,
 } from "./relay-chain-lingerx.js";
@@ -944,6 +949,7 @@ export interface DesktopAgentPackagesApi {
 export interface LingerDesktopApi {
   readonly intranetTunnel?: import("@linger/service-kit/intranet-tunnel").IntranetTunnelBridge;
   readonly relayChain?: DesktopRelayChainApi;
+  readonly deviceAudit?: DesktopDeviceAuditApi;
   readonly version: string;
   readonly platform: "darwin" | "win32" | "linux";
   readonly computer: {
@@ -1799,6 +1805,7 @@ export const IPC = {
   ...GLOBAL_DICTATION_IPC,
   ...MEETING_CALL_DETECTOR_IPC,
   ...RELAY_CHAIN_IPC,
+  ...DEVICE_AUDIT_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",
 } as const;

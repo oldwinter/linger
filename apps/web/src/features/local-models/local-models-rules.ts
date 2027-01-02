@@ -309,7 +309,7 @@ function orderGroupVariants(members: ModelEntry[], isInklingGroup: boolean) {
   const first = members[0];
   if (
     first?.status !== "unavailable" ||
-    first.model.availability.downloadable ||
+    first.model.availability?.downloadable ||
     blockedReason(first.model) !== "unsupported"
   )
     return members;
@@ -321,8 +321,8 @@ function orderGroupVariants(members: ModelEntry[], isInklingGroup: boolean) {
   if (
     leaders.length === 1 &&
     preferred?.model.group_id &&
-    preferred.model.availability.downloadable &&
-    preferred.model.availability.reason?.code === "MEMORY_INSUFFICIENT" &&
+    preferred.model.availability?.downloadable &&
+    preferred.model.availability?.reason?.code === "MEMORY_INSUFFICIENT" &&
     members.every(
       ({ model }) =>
         model.group_id === preferred.model.group_id &&

@@ -458,7 +458,7 @@ func (g *Gateway) dialRelayData(ctx context.Context, link *relayLink, connID, ti
 	if wire == nil {
 		return
 	}
-	g.serve(ctx, wire, "relay")
+	g.serve(ctx, g.wrapRelayWire(wire, link), "relay")
 }
 
 // holdRelaySpare dials a data socket before any phone needs it and waits for
@@ -492,7 +492,7 @@ func (g *Gateway) holdRelaySpare(ctx context.Context, link *relayLink, connID, t
 		wire.Close(websocket.CloseGoingAway, "")
 		return
 	}
-	g.serve(ctx, &primedWire{wire: wire, first: first}, "relay")
+	g.serve(ctx, g.wrapRelayWire(&primedWire{wire: wire, first: first}, link), "relay")
 }
 
 func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, ticket string) *wsWire {

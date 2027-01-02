@@ -279,6 +279,7 @@ type App struct {
 	agentPinnedWidgets                agentPinnedWidgetsService
 	sessions                          *account.Sessions
 	pairedPhones                      *pairedphone.Service
+	deviceInactivity                  *pairedphone.InactivityMonitor
 	notificationPrefs                 *notificationprefs.Service
 	benchmarkHandler                  *benchmark.Handler
 	localAiLab                        *localailab.Service
@@ -817,6 +818,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerMobile(cfg.Mobile)
+	a.initDeviceAuditLingerX()
 	a.registerMeetingWorkspace()
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
@@ -1221,6 +1223,11 @@ func (a *App) startWorkersNow(ctx context.Context, skip ...Worker) error {
 			a.startMobileRelays(workerCtx)
 			a.mobileGateway.Run(workerCtx)
 		})
+		if a.deviceInactivity != nil {
+			a.spawnWorker(func(workerCtx context.Context) {
+				a.deviceInactivity.RunSweepLoop(workerCtx, pairedphone.DefaultInactivitySweepInterval)
+			})
+		}
 	}
 	if runs(ExternalChannelTunnel) && a.externalChannelTunnel != nil {
 		a.spawnWorker(func(workerCtx context.Context) {

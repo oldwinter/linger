@@ -1002,8 +1002,16 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
   });
 
   it("carries the displayed Devices computer ID in ?computer= when switching to Computer use or Browser tabs (R2 P2-2)", async () => {
-    // Seed a different last-visited Models computer to prove Computers does not silently switch devices.
+    // Seed a different last-visited Models computer while the active Desktop
+    // host resolves to Jenny's Mac so Computers displays Jenny's Mac without a
+    // ?computer= param and must carry it when switching tabs.
     writeLastModelsComputer(TENANT, "computer-offline-lab");
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        getStatus: vi.fn(async () => ({ computerId: "computer-jenny-mac" })),
+        onStatus: vi.fn(() => () => undefined),
+      },
+    };
 
     renderArchCut1([`/t/${TENANT}/settings/computers`]);
     expect(

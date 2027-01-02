@@ -1,0 +1,44 @@
+name: Code Ratchets
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-ratchets-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-ratchets:
+    name: Code Ratchets
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Run one-way code-health and diff anti-slop ratchets
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null; then
+            echo "::error::Unable to resolve base ref origin/${BASE_REF}"
+            exit 1
+          fi
+          node scripts/ratchets/run-ratchets.mjs \
+            --check \
+            --base "origin/${BASE_REF}" \
+            --summary-file "$GITHUB_STEP_SUMMARY"

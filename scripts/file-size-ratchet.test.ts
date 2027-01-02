@@ -24,6 +24,8 @@ import {
   normalizeRepoPath,
   parseCliArgs,
   parseJsonStrict,
+  pruneFileSizeBaseline,
+  resolveCiPrBaseRef,
   runCli,
   updateFileSizeBaseline,
   validateBaseline,
@@ -229,7 +231,7 @@ describe("file-size-ratchet pure helpers", () => {
 
     const canonicalBaseline = validateBaseline({
       version: 1,
-      newFileMaxLines: 1000,
+      newFileMaxLines: 500,
       legacyGrowthMargin: 50,
       files: {
         "apps/web/src/legacy.tsx": 1100,
@@ -297,12 +299,13 @@ describe("file-size-ratchet pure helpers", () => {
     expect(hasGeneratedHeader(afterLine10)).toBe(false);
   });
 
-  it("strictly validates baseline schema v1 parameters, raw POSIX keys, duplicate JSON keys, sort order, and > 1000 integer counts", () => {
+  it("strictly validates baseline schema v1 parameters, raw POSIX keys, duplicate JSON keys, sort order, and > 500 integer counts", () => {
+    expect(NEW_FILE_MAX_LINES).toBe(500);
     expect(() => validateBaseline(null)).toThrow(/JSON object/);
     expect(() =>
       validateBaseline({
         version: 2,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: {},
       }),
@@ -310,7 +313,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 5000,
         files: {},
       }),
@@ -318,7 +321,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 2000,
+        newFileMaxLines: 1000,
         legacyGrowthMargin: 50,
         files: {},
       }),
@@ -326,7 +329,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/../etc/passwd": 1200 },
       }),
@@ -334,7 +337,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/./a.ts": 1200 },
       }),
@@ -342,7 +345,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "/apps/a.ts": 1200 },
       }),
@@ -350,7 +353,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "C:/apps/a.ts": 1200 },
       }),
@@ -358,7 +361,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps\\a.ts": 1200 },
       }),
@@ -366,7 +369,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "scripts/a.ts": 1200 },
       }),
@@ -374,7 +377,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { constructor: 1200 },
       }),
@@ -382,7 +385,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
         files: { "apps/b.ts": 1200, "apps/a.ts": 1100 },
       }),
@@ -390,19 +393,19 @@ describe("file-size-ratchet pure helpers", () => {
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
-        files: { "apps/a.ts": 1000 },
+        files: { "apps/a.ts": 500 },
       }),
-    ).toThrow(/integer > 1000/);
+    ).toThrow(/integer > 500/);
     expect(() =>
       validateBaseline({
         version: 1,
-        newFileMaxLines: 1000,
+        newFileMaxLines: 500,
         legacyGrowthMargin: 50,
-        files: { "apps/a.ts": 900 },
+        files: { "apps/a.ts": 450 },
       }),
-    ).toThrow(/integer > 1000/);
+    ).toThrow(/integer > 500/);
 
     // Duplicate JSON keys (top-level, inside files, CRLF, and Unicode escapes) must be rejected.
     expect(() =>
@@ -419,7 +422,7 @@ describe("file-size-ratchet pure helpers", () => {
     const dupFilesBaseline = path.join(dir, "dup-files.json");
     fs.writeFileSync(
       dupFilesBaseline,
-      '{\r\n  "version": 1,\r\n  "newFileMaxLines": 1000,\r\n  "legacyGrowthMargin": 50,\r\n  "files": {\r\n    "apps/a.ts": 1100,\r\n    "apps/a.ts": 2000\r\n  }\r\n}\r\n',
+      '{\r\n  "version": 1,\r\n  "newFileMaxLines": 500,\r\n  "legacyGrowthMargin": 50,\r\n  "files": {\r\n    "apps/a.ts": 1100,\r\n    "apps/a.ts": 2000\r\n  }\r\n}\r\n',
       "utf8",
     );
     expect(() => loadBaseline(dupFilesBaseline)).toThrow(
@@ -432,7 +435,7 @@ describe("file-size-ratchet pure helpers", () => {
     const dupTopBaseline = path.join(dir, "dup-top.json");
     fs.writeFileSync(
       dupTopBaseline,
-      '{\n  "version": 1,\n  "newFileMaxLines": 1000,\n  "legacyGrowthMargin": 50,\n  "legacyGrowthMargin": 50,\n  "files": {}\n}\n',
+      '{\n  "version": 1,\n  "newFileMaxLines": 500,\n  "legacyGrowthMargin": 50,\n  "legacyGrowthMargin": 50,\n  "files": {}\n}\n',
       "utf8",
     );
     expect(() => loadBaseline(dupTopBaseline)).toThrow(
@@ -668,15 +671,15 @@ describe("file-size-ratchet fixture enforcement", () => {
     );
   });
 
-  it("passes new production files <= 1000 lines and fails 1001-line new files (including ones with DO NOT EDIT string literal)", () => {
+  it("passes new production files <= 500 lines and fails 501-line new files (including ones with DO NOT EDIT string literal)", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {});
-    writeRepoFile(dir, "apps/web/src/ok.ts", makeLines(1000));
+    writeRepoFile(dir, "apps/web/src/ok.ts", makeLines(500));
     writeRepoFile(
       dir,
       "packages/service-kit/src/ok.go",
-      makeLines(999, "\r\n"),
+      makeLines(499, "\r\n"),
     );
 
     const passRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
@@ -684,11 +687,11 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(passRes.scannedCount).toBe(2);
     expect(passRes.violations).toEqual([]);
 
-    // String literal containing "DO NOT EDIT" in line 1 must NOT exempt a 1001-line production file.
+    // String literal containing "DO NOT EDIT" in line 1 must NOT exempt a 501-line production file.
     writeRepoFile(
       dir,
       "apps/web/src/too-big.tsx",
-      `export const notice = "DO NOT EDIT";\n${makeLines(1000)}`,
+      `export const notice = "DO NOT EDIT";\n${makeLines(500)}`,
     );
     const failRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(failRes.ok).toBe(false);
@@ -696,14 +699,14 @@ describe("file-size-ratchet fixture enforcement", () => {
       {
         path: "apps/web/src/too-big.tsx",
         kind: "new_file_exceeds_limit",
-        lines: 1001,
+        lines: 501,
         baselineLines: null,
-        maxLines: 1000,
+        maxLines: 500,
         overage: 1,
       },
     ]);
     const report = formatCheckReport(failRes);
-    expect(report).toContain("apps/web/src/too-big.tsx: 1001 lines");
+    expect(report).toContain("apps/web/src/too-big.tsx: 501 lines");
     expect(report).toContain("(+1)");
     expect(report).toContain("pure sub-modules");
   });
@@ -742,14 +745,14 @@ describe("file-size-ratchet fixture enforcement", () => {
     ]);
   });
 
-  it("passes cleanly when legacy monoliths are deleted or shrunk <= 1000 lines in a populated repo", () => {
+  it("passes cleanly when legacy monoliths are deleted or shrunk <= 500 lines in a populated repo", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {
       "apps/web/src/deleted-monolith.ts": 2200,
       "apps/web/src/shrunk-monolith.ts": 1600,
     });
-    writeRepoFile(dir, "apps/web/src/shrunk-monolith.ts", makeLines(850));
+    writeRepoFile(dir, "apps/web/src/shrunk-monolith.ts", makeLines(450));
 
     const res = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(res.ok).toBe(true);
@@ -761,7 +764,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       {
         path: "apps/web/src/shrunk-monolith.ts",
         baselineLines: 1600,
-        lines: 850,
+        lines: 450,
       },
     ]);
   });
@@ -846,16 +849,16 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(isTargetSourcePath("apps/web/src/gittest/runtime.ts")).toBe(true);
     expect(isTargetSourcePath("apps/web/src/testgorace/runtime.ts")).toBe(true);
 
-    writeRepoFile(dir, "apps/web/src/testserver/runtime.ts", makeLines(1001));
+    writeRepoFile(dir, "apps/web/src/testserver/runtime.ts", makeLines(501));
     const counterRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
     expect(counterRes.ok).toBe(false);
     expect(counterRes.violations).toEqual([
       {
         path: "apps/web/src/testserver/runtime.ts",
         kind: "new_file_exceeds_limit",
-        lines: 1001,
+        lines: 501,
         baselineLines: null,
-        maxLines: 1000,
+        maxLines: 500,
         overage: 1,
       },
     ]);
@@ -962,7 +965,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       checkFileSizeRatchet({ rootDir: dir, baselinePath, scanMode: "git" }).ok,
     ).toBe(true);
 
-    writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(1005));
+    writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(505));
 
     // Poison subprocess env with mixed-case Git_Index_File, GIT_TEMPLATE_DIR, GIT_DIR, and global excludesFile hiding *.ts.
     const globalIgnore = path.join(poisonDir, "global-ignore");
@@ -1007,9 +1010,9 @@ describe("file-size-ratchet fixture enforcement", () => {
       "packages/z.go": 1400,
     });
 
-    // Shrink a.ts, bring b.ts <= 1000, keep z.go unchanged, delete deleted.ts -> monotonic update succeeds.
+    // Shrink a.ts, bring b.ts <= 500, keep z.go unchanged, delete deleted.ts -> monotonic update succeeds.
     writeRepoFile(dir, "apps/a.ts", makeLines(1200));
-    writeRepoFile(dir, "apps/b.ts", makeLines(950));
+    writeRepoFile(dir, "apps/b.ts", makeLines(450));
     writeRepoFile(dir, "packages/z.go", makeLines(1400));
 
     const down = updateFileSizeBaseline({ rootDir: dir, baselinePath });
@@ -1119,6 +1122,74 @@ describe("file-size-ratchet fixture enforcement", () => {
     }
   });
 
+  it("enforces strictly downward-only --prune alias (never adds or relaxes entries and forbids --allow-increase)", () => {
+    expect(() => parseCliArgs(["--prune", "--allow-increase"])).toThrow(
+      /--allow-increase cannot be used with --prune/,
+    );
+    expect(() => parseCliArgs(["--check", "--prune"])).toThrow(
+      /Cannot combine --check and --prune/,
+    );
+    expect(() => parseCliArgs(["--update", "--prune"])).toThrow(
+      /Cannot combine --update and --prune/,
+    );
+
+    const dir = makeTempDir("file-size-ratchet-prune-");
+    const baselinePath = path.join(dir, "baseline.json");
+    writeBaseline(baselinePath, {
+      "apps/a.ts": 900,
+      "apps/b.ts": 700,
+      "apps/deleted.ts": 650,
+      "apps/in-margin.ts": 800,
+    });
+
+    // Shrink a.ts, bring b.ts <= 500, delete deleted.ts, grow in-margin.ts within +50 margin.
+    writeRepoFile(dir, "apps/a.ts", makeLines(750));
+    writeRepoFile(dir, "apps/b.ts", makeLines(480));
+    writeRepoFile(dir, "apps/in-margin.ts", makeLines(820));
+
+    const pruned = pruneFileSizeBaseline({ rootDir: dir, baselinePath });
+    expect(pruned.ok).toBe(true);
+    expect(pruned.written).toBe(true);
+    expect(pruned.lowered).toEqual([
+      { path: "apps/a.ts", previousLines: 900, currentLines: 750 },
+    ]);
+    expect(pruned.removed.map((r) => r.path).sort(compareCodepoint)).toEqual([
+      "apps/b.ts",
+      "apps/deleted.ts",
+    ]);
+    expect(pruned.added).toEqual([]);
+    expect(pruned.increased).toEqual([]);
+    // in-margin.ts stays frozen at 800 (never raised to 820).
+    expect(loadBaseline(baselinePath).files).toEqual({
+      "apps/a.ts": 750,
+      "apps/in-margin.ts": 800,
+    });
+
+    // Adding a new >500 file or exceeding +50 margin must refuse --prune and leave disk untouched.
+    writeRepoFile(dir, "apps/new-over.ts", makeLines(520));
+    writeRepoFile(dir, "apps/in-margin.ts", makeLines(851));
+    const cliRefused = captureIo();
+    expect(
+      runCli(
+        ["--prune", "--root", dir, "--baseline", baselinePath],
+        cliRefused.io,
+      ),
+    ).toBe(1);
+    expect(cliRefused.stderr).toContain("REFUSED --prune");
+    expect(loadBaseline(baselinePath).files).toEqual({
+      "apps/a.ts": 750,
+      "apps/in-margin.ts": 800,
+    });
+
+    expect(() =>
+      pruneFileSizeBaseline({
+        rootDir: dir,
+        baselinePath,
+        allowIncrease: true,
+      }),
+    ).toThrow(/--allow-increase cannot be used with --prune/);
+  });
+
   it("validates CLI flags strictly (rejecting conflicting modes and missing or flag-like values)", () => {
     expect(() => parseCliArgs(["--check", "--update"])).toThrow(
       /Cannot combine --check and --update/,
@@ -1138,6 +1209,15 @@ describe("file-size-ratchet fixture enforcement", () => {
     );
     expect(() => parseCliArgs(["--allow-increase"])).toThrow(
       /--allow-increase requires --update/,
+    );
+    expect(() => parseCliArgs(["--head", "HEAD"])).toThrow(
+      /--head requires --base/,
+    );
+    expect(() => parseCliArgs(["--base", "main", "--prune"])).toThrow(
+      /--base requires --check/,
+    );
+    expect(() => parseCliArgs(["--strict-all", "--prune"])).toThrow(
+      /--strict-all requires --check/,
     );
 
     const dir = makeTempDir();
@@ -1170,23 +1250,336 @@ describe("file-size-ratchet fixture enforcement", () => {
       scannedCount: 1,
     });
 
-    writeRepoFile(dir, "apps/web/src/over.ts", makeLines(1002));
+    writeRepoFile(dir, "apps/web/src/over.ts", makeLines(502));
     const failRun = captureIo();
     expect(
       runCli(["--root", dir, "--baseline", baselinePath], failRun.io),
     ).toBe(1);
     expect(failRun.stderr).toContain("apps/web/src/over.ts");
   });
+
+  it("scopes --base PR mode to touched files, warns without blocking untouched drift, fails closed on bad refs, and enforces full repo without --base or with --strict-all", () => {
+    const repo = makeTempDir("file-size-ratchet-base-scope-");
+    const baselinePath = path.join(repo, "baseline.json");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    runIsolatedGit(repo, ["config", "user.name", "Test"]);
+    runIsolatedGit(repo, ["config", "user.email", "test@example.invalid"]);
+
+    // Main commit already contains an untouched baseline drift (520 LOC unbaselined)
+    // plus a frozen monolith at 700 LOC.
+    writeRepoFile(repo, "apps/web/src/untouched-drift.ts", makeLines(520));
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(700));
+    writeRepoFile(repo, "apps/web/src/clean.ts", makeLines(20));
+    writeBaseline(baselinePath, {
+      "apps/web/src/frozen-monolith.ts": 700,
+    });
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: base with drift"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Case 2: PR touches only a clean file; untouched drift emits non-blocking WARNING and exit 0.
+    writeRepoFile(repo, "apps/web/src/clean.ts", makeLines(30));
+    const warnRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+        ],
+        warnRun.io,
+      ),
+    ).toBe(0);
+    expect(warnRun.stdout).toContain("PASS with 1 warning(s)");
+    expect(warnRun.stdout).toContain("[WARN] apps/web/src/untouched-drift.ts");
+
+    const warnJsonRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        warnJsonRun.io,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(warnJsonRun.stdout)).toMatchObject({
+      ok: true,
+      scopeMode: "pr-touched",
+      violations: [],
+      warnings: [
+        expect.objectContaining({
+          path: "apps/web/src/untouched-drift.ts",
+          scope: "untouched_baseline_drift",
+        }),
+      ],
+    });
+
+    // Case 5: without --base OR with --strict-all, untouched drift still strictly exits 1.
+    const fullStrict = captureIo();
+    expect(
+      runCli(
+        ["--check", "--root", repo, "--baseline", baselinePath],
+        fullStrict.io,
+      ),
+    ).toBe(1);
+    expect(fullStrict.stderr).toContain("apps/web/src/untouched-drift.ts");
+
+    const baseStrictAll = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--strict-all",
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        baseStrictAll.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(baseStrictAll.stdout)).toMatchObject({
+      ok: false,
+      scopeMode: "all",
+      strictAll: true,
+      warnings: [],
+      violations: [
+        expect.objectContaining({ path: "apps/web/src/untouched-drift.ts" }),
+      ],
+    });
+
+    // Case 1: PR introduces a new >500 LOC file -> blocked (exit 1) while untouched drift remains a warning.
+    writeRepoFile(repo, "apps/web/src/pr-new-big.ts", makeLines(510));
+    const touchedNewFail = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        touchedNewFail.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(touchedNewFail.stdout)).toMatchObject({
+      ok: false,
+      violations: [
+        expect.objectContaining({
+          path: "apps/web/src/pr-new-big.ts",
+          kind: "new_file_exceeds_limit",
+        }),
+      ],
+      warnings: [
+        expect.objectContaining({ path: "apps/web/src/untouched-drift.ts" }),
+      ],
+    });
+    fs.rmSync(path.join(repo, "apps/web/src/pr-new-big.ts"));
+
+    // Case 3: PR grows an already-frozen baseline file past +50 margin -> blocked (exit 1).
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(751));
+    const touchedLegacyFail = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        touchedLegacyFail.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(touchedLegacyFail.stdout)).toMatchObject({
+      ok: false,
+      violations: [
+        expect.objectContaining({
+          path: "apps/web/src/frozen-monolith.ts",
+          kind: "legacy_file_exceeds_limit",
+          overage: 1,
+        }),
+      ],
+    });
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(700));
+
+    // Case 4: invalid --base ref fails closed with exit 1.
+    const badBaseRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          "refs/heads/nonexistent-ratchet-base",
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+        ],
+        badBaseRun.io,
+      ),
+    ).toBe(1);
+    expect(badBaseRun.stderr).toContain("Failed to resolve git merge-base");
+  });
+
+  it("resolves CI PR base refs from GITHUB_BASE_REF across origin, fork, shallow merge-commit, and local fallbacks", () => {
+    const repo = makeTempDir("file-size-ratchet-ci-base-");
+    const baselinePath = path.join(repo, "baseline.json");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    runIsolatedGit(repo, ["config", "user.name", "Test"]);
+    runIsolatedGit(repo, ["config", "user.email", "test@example.invalid"]);
+
+    writeRepoFile(repo, "apps/web/src/base.ts", makeLines(20));
+    writeBaseline(baselinePath, {});
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: initial upstream"]);
+    const upstreamSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Advance main with an untouched drifted file (> 500 LOC) to simulate concurrent main merge.
+    writeRepoFile(repo, "apps/web/src/untouched-drift.ts", makeLines(520));
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "feat: concurrent main drift"]);
+    const forkMainSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // PR branch touches only a clean file.
+    runIsolatedGit(repo, ["checkout", "-q", "-b", "feat/pr"]);
+    writeRepoFile(repo, "apps/web/src/clean-pr.ts", makeLines(30));
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "feat: clean pr file"]);
+
+    // 1) Unset GITHUB_BASE_REF -> null (strict full-repo mode fails on untouched drift).
+    expect(resolveCiPrBaseRef(repo, {})).toBeNull();
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "   " })).toBeNull();
+    expect(() =>
+      resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "--upload-pack=evil" }),
+    ).toThrow(/Invalid GITHUB_BASE_REF/);
+
+    // 2) Local branch fallback when no remote refs exist.
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "refs/heads/main",
+    );
+
+    // 3) Unresolvable GITHUB_BASE_REF returns null (fail-closed into strict mode).
+    expect(
+      resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "nonexistent-branch" }),
+    ).toBeNull();
+
+    // 4) origin/main present (standard GitHub Actions checkout) -> resolves origin/main.
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/origin/main",
+      forkMainSha,
+    ]);
+    const originResolved = resolveCiPrBaseRef(repo, {
+      GITHUB_BASE_REF: "main",
+    });
+    expect(originResolved).toBe("origin/main");
+
+    // Live-test pattern under GITHUB_BASE_REF=main: untouched drift warns and passes,
+    // while PR-touched overage still fails.
+    const prPass = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: originResolved ?? undefined,
+    });
+    expect(prPass.ok).toBe(true);
+    expect(prPass.scopeMode).toBe("pr-touched");
+    expect(prPass.violations).toEqual([]);
+    expect(prPass.warnings).toEqual([
+      expect.objectContaining({
+        path: "apps/web/src/untouched-drift.ts",
+        scope: "untouched_baseline_drift",
+      }),
+    ]);
+
+    writeRepoFile(repo, "apps/web/src/pr-oversized.ts", makeLines(515));
+    const prFail = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: originResolved ?? undefined,
+    });
+    expect(prFail.ok).toBe(false);
+    expect(prFail.violations).toEqual([
+      expect.objectContaining({
+        path: "apps/web/src/pr-oversized.ts",
+        kind: "new_file_exceeds_limit",
+      }),
+    ]);
+    fs.rmSync(path.join(repo, "apps/web/src/pr-oversized.ts"));
+
+    // 5) Fork setup where origin/main tracks older upstream and oldwinter/main tracks fork main
+    // -> selects closer merge-base oldwinter/main.
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/origin/main",
+      upstreamSha,
+    ]);
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/oldwinter/main",
+      forkMainSha,
+    ]);
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "oldwinter/main",
+    );
+
+    // 6) Shallow PR merge-commit checkout without remote refs -> resolves HEAD^1.
+    const prSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+    runIsolatedGit(repo, ["checkout", "-q", "--detach", forkMainSha]);
+    runIsolatedGit(repo, ["merge", "--no-ff", "--no-edit", prSha]);
+    runIsolatedGit(repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
+    runIsolatedGit(repo, ["update-ref", "-d", "refs/remotes/oldwinter/main"]);
+    runIsolatedGit(repo, ["branch", "-D", "main"]);
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "HEAD^1",
+    );
+    const mergePass = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: "HEAD^1",
+    });
+    expect(mergePass.ok).toBe(true);
+    expect(mergePass.violations).toEqual([]);
+    expect(mergePass.warnings).toHaveLength(1);
+  });
 });
 
 describe("live repository G1 file-size ratchet self-check", () => {
   it("passes with zero violations against the live repository and committed baseline", () => {
+    const ciBaseRef = resolveCiPrBaseRef(DEFAULT_REPO_ROOT);
     const result = checkFileSizeRatchet({
       rootDir: DEFAULT_REPO_ROOT,
       baselinePath: DEFAULT_BASELINE_PATH,
+      ...(ciBaseRef ? { base: ciBaseRef } : {}),
     });
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
+    expect(result.scopeMode).toBe(ciBaseRef ? "pr-touched" : "all");
+    if (!ciBaseRef) {
+      expect(result.warnings).toEqual([]);
+    }
+    expect(result.newFileMaxLines).toBe(500);
     expect(result.scannedCount).toBeGreaterThan(1000);
     expect(result.baselineCount).toBeGreaterThan(0);
 
@@ -1205,11 +1598,14 @@ describe("live repository G1 file-size ratchet self-check", () => {
       expect(count, filePath).toBeGreaterThan(parsed.newFileMaxLines);
     }
 
-    const cli = spawnSync(process.execPath, [CLI_PATH], {
+    const cliArgs = ciBaseRef
+      ? [CLI_PATH, "--check", "--base", ciBaseRef]
+      : [CLI_PATH];
+    const cli = spawnSync(process.execPath, cliArgs, {
       cwd: DEFAULT_REPO_ROOT,
       encoding: "utf8",
     });
-    expect(cli.status).toBe(0);
+    expect(cli.status, cli.stderr).toBe(0);
     expect(cli.stdout).toContain("file-size-ratchet: PASS");
     expect(cli.stderr).toBe("");
   });

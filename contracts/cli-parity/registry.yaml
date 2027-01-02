@@ -1281,6 +1281,13 @@ operations:
     status: exempt
     exemption_reason: human_device_pairing
     notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: GET
+    path: /v0/me/phone/push-preferences
+    operation_id: getPhonePushPreferences
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
   - method: PUT
     path: /v0/me/phone/push-preferences
     operation_id: putPhonePushPreferences
@@ -1375,6 +1382,13 @@ operations:
       - room
       - update
     server_action: room_update
+  - method: PUT
+    path: /v0/rooms/{roomId}/push-mode
+    operation_id: updateRoomPushMode
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Per-Room mobile push notification mode override for the signed-in Human.
   - method: GET
     path: /v0/rooms/{roomId}/active-voice-capture
     operation_id: getActiveVoiceCapture

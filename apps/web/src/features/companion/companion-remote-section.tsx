@@ -57,6 +57,14 @@ import {
   CompanionSection,
   CompanionSwitchRow,
 } from "./companion-ui";
+import {
+  deviceAuditQueryKey,
+  evaluateLocalInactivity,
+  getDeviceAuditDesktopBridge,
+  type DeviceAuditResult,
+  type DeviceInactivityStatus,
+} from "./device-audit-lingerx/device-audit-bridge";
+import { DeviceInactivityBadge } from "./device-audit-lingerx/device-inactivity-badge-lingerx";
 
 const phonesListPollMs = 3_000;
 
@@ -64,6 +72,12 @@ const phonesListPollMs = 3_000;
 const LazyRelayChainCard = lazy(async () => ({
   default: (await import("./relay-chain-lingerx/relay-chain-card-lingerx"))
     .RelayChainCard,
+}));
+
+// Keep the zero-privacy paired-device behavioral audit card code-split too.
+const LazyDeviceAuditCard = lazy(async () => ({
+  default: (await import("./device-audit-lingerx/device-audit-card-lingerx"))
+    .DeviceAuditCard,
 }));
 
 function RoutingTierCard({
@@ -132,6 +146,19 @@ export function CompanionRemoteSection({
     refetchInterval: (query) => (query.state.data ? phonesListPollMs : false),
   });
   const localClient = isLocalClient(client.api);
+  const deviceAuditBridge = localClient
+    ? getDeviceAuditDesktopBridge()
+    : undefined;
+  const deviceAuditQuery = useQuery({
+    enabled: Boolean(deviceAuditBridge),
+    gcTime: 0,
+    queryFn: async (): Promise<DeviceAuditResult> =>
+      deviceAuditBridge
+        ? deviceAuditBridge.get()
+        : { ok: false, reason: "hostOnly" },
+    queryKey: deviceAuditQueryKey(tenantId),
+    retry: false,
+  });
   const relayTrafficQuery = useQuery({
     enabled: localClient,
     queryFn: ({ signal }) =>
@@ -179,8 +206,12 @@ export function CompanionRemoteSection({
 
   const approvePhoneMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
+      void queryClient.invalidateQueries({
+        queryKey: deviceAuditQueryKey(tenantId),
+      });
+    },
     onSettled: (_data, _error, phoneId) => {
       approvingPhoneIdsRef.current.delete(phoneId);
     },
@@ -192,6 +223,9 @@ export function CompanionRemoteSection({
       setConfirmRevokeId(null);
       setDeviceNotice(t(m.remoteDeviceRevoked));
       void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
+      void queryClient.invalidateQueries({
+        queryKey: deviceAuditQueryKey(tenantId),
+      });
     },
     onSettled: (_data, _error, phoneId) => {
       revokingPhoneIdsRef.current.delete(phoneId);
@@ -227,12 +261,37 @@ export function CompanionRemoteSection({
   const spkiPins = Array.isArray(relay?.spki_pins)
     ? relay.spki_pins.filter((pin): pin is string => typeof pin === "string")
     : [];
-  const phones = Array.isArray(phonesQuery.data?.items)
-    ? phonesQuery.data.items.filter(
-        (phone): phone is NonNullable<typeof phone> =>
-          isPlainRecord(phone) && Boolean(phone.id),
-      )
-    : [];
+  const phones = useMemo(
+    () =>
+      Array.isArray(phonesQuery.data?.items)
+        ? phonesQuery.data.items.filter(
+            (phone): phone is NonNullable<typeof phone> =>
+              isPlainRecord(phone) && Boolean(phone.id),
+          )
+        : [],
+    [phonesQuery.data?.items],
+  );
+
+  const auditDevicesById = useMemo(() => {
+    const map = new Map<string, DeviceInactivityStatus>();
+    if (deviceAuditQuery.data?.ok) {
+      for (const dev of deviceAuditQuery.data.snapshot.devices) {
+        map.set(dev.deviceId, dev);
+      }
+    }
+    return map;
+  }, [deviceAuditQuery.data]);
+
+  const pairedDevicesLite = useMemo(
+    () =>
+      phones.map((phone) => ({
+        connected: Boolean(phone.connected),
+        id: phone.id,
+        name: safeString(phone.name),
+        pending: phone.status === "pending",
+      })),
+    [phones],
+  );
 
   const relaySwitchDisabled =
     status.air_gapped ||
@@ -268,6 +327,7 @@ export function CompanionRemoteSection({
         <LazyRelayChainCard
           airGapped={status.air_gapped}
           localClient={localClient}
+          pairedDevices={pairedDevicesLite}
           tenantId={tenantId}
         />
       </Suspense>
@@ -488,6 +548,17 @@ export function CompanionRemoteSection({
             {pairedPhoneRows(phones).map(({ phone, code }) => {
               const confirming = confirmRevokeId === phone.id;
               const { pairing, target } = pairedPhoneLabel(t, phone, code);
+              const inactivity =
+                phone.status === "pending"
+                  ? null
+                  : (auditDevicesById.get(phone.id) ??
+                    evaluateLocalInactivity(
+                      phone.id,
+                      safeString(phone.name),
+                      safeString(phone.last_seen_at),
+                      safeString(phone.paired_at),
+                      Boolean(phone.connected),
+                    ));
               return (
                 <li
                   aria-label={target}
@@ -508,6 +579,7 @@ export function CompanionRemoteSection({
                           ? t(m.remoteDeviceConnected)
                           : t(m.remoteDeviceOffline)}
                     </p>
+                    <DeviceInactivityBadge status={inactivity} />
                   </div>
                   <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     {phone.status === "pending" ? (
@@ -534,7 +606,7 @@ export function CompanionRemoteSection({
                           ? t(labels.cancelRevoke, { target })
                           : t(labels.revoke, { target })
                       }
-                      data-voice-risk={confirming ? undefined : "confirm"}
+                      data-voice-risk={confirming ? undefined : "never"}
                       disabled={confirming && revokePhoneMutation.isPending}
                       onClick={() =>
                         setConfirmRevokeId(confirming ? null : phone.id)
@@ -554,7 +626,7 @@ export function CompanionRemoteSection({
                     {confirming ? (
                       <Button
                         aria-label={t(labels.confirmRevoke, { target })}
-                        data-voice-risk="confirm"
+                        data-voice-risk="never"
                         loading={revokePhoneMutation.isPending}
                         onClick={() => {
                           if (revokingPhoneIdsRef.current.has(phone.id)) {
@@ -576,6 +648,14 @@ export function CompanionRemoteSection({
           </ul>
         )}
       </CompanionCard>
+
+      <Suspense fallback={null}>
+        <LazyDeviceAuditCard
+          airGapped={status.air_gapped}
+          localClient={localClient}
+          tenantId={tenantId}
+        />
+      </Suspense>
 
       {pairingOpen ? (
         <PhonePairingDialog
