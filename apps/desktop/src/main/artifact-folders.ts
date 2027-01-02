@@ -4,14 +4,27 @@ import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 
-import { renameRetrying } from "@linger/local-installation/fs-retry";
-
 import type { ArtifactFolderActionResult } from "../shared/api.js";
 import {
+  closePinnedDirs,
+  isMissingOrRealDirInPinnedCache,
+  openPinnedArtifactStaging,
   placeFileWithoutClobber,
+  readConfinedArtifactFolderCache,
+  removePinnedCacheEntry,
+  replaceConfinedArtifactDir,
   sanitizeFolderSegment,
   writeBoundedResponseToFile,
 } from "./artifact-fs.js";
+import {
+  ensureAndPinConfinedDirectory,
+  isSingleLinkRegularFile,
+  READ_NOFOLLOW_FLAGS,
+  safeRegularFileSize,
+  writeFileAtomicInPinnedDir,
+  type EntryIdentity,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import {
   isPathWithinRoot,
   normalizePlatformPath,
@@ -32,6 +45,11 @@ const MAX_CENTRAL_DIR_BYTES = 4 * 1024 * 1024;
 const MAX_PATH_DEPTH = 32;
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const COMPLETE_MARKER = ".complete.json";
+const INVALID_ARCHIVE_ERRORS = new Set(
+  "EMPTY_ARCHIVE TOO_MANY_FILES UNSAFE_ARCHIVE_PATH DUPLICATE_ARCHIVE_PATH FILE_TOO_LARGE ARCHIVE_TOO_LARGE INVALID_ZIP UNSUPPORTED_ZIP ENCRYPTED_ZIP_UNSUPPORTED SYMLINK_UNSUPPORTED UNSUPPORTED_COMPRESSION".split(
+    " ",
+  ),
+);
 
 const EOCD_SIGNATURE = 0x06054b50;
 const CENTRAL_DIR_SIGNATURE = 0x02014b50;
@@ -42,28 +60,11 @@ const UNIX_DIR_MODE = 0o040000;
 
 // Directory extensions that macOS LaunchServices executes/opens as packages
 // instead of browsing inside Finder when passed to shell.openPath.
-const MACOS_PACKAGE_EXTENSIONS = new Set([
-  ".action",
-  ".app",
-  ".appex",
-  ".bundle",
-  ".component",
-  ".framework",
-  ".kext",
-  ".mdimporter",
-  ".mpkg",
-  ".pkg",
-  ".plugin",
-  ".prefpane",
-  ".qlgenerator",
-  ".saver",
-  ".scptd",
-  ".service",
-  ".slidesaver",
-  ".systemextension",
-  ".workflow",
-  ".xpc",
-]);
+const MACOS_PACKAGE_EXTENSIONS = new Set(
+  ".action .app .appex .bundle .component .framework .kext .mdimporter .mpkg .pkg .plugin .prefpane .qlgenerator .saver .scptd .service .slidesaver .systemextension .workflow .xpc".split(
+    " ",
+  ),
+);
 
 export interface OpenArtifactFolderRequest {
   readonly publicationGroupId: string;
@@ -188,13 +189,17 @@ export async function extractSafeZipArchiveFromFile(
   readonly fileCount: number;
   readonly containsInfoPlist: boolean;
 }> {
-  const handle = await fs.open(zipFilePath, "r");
+  const handle = await fs.open(zipFilePath, READ_NOFOLLOW_FLAGS);
   try {
-    const stats = await handle.stat();
+    const stats = await handle.stat({ bigint: true });
+    if (!isSingleLinkRegularFile(stats)) {
+      throw new Error("INVALID_ZIP");
+    }
+    const zipSize = safeRegularFileSize(stats);
     const source: ZipByteSource = {
-      size: stats.size,
+      size: zipSize,
       read: async (offset, length) => {
-        if (offset < 0 || length < 0 || offset + length > stats.size) {
+        if (offset < 0 || length < 0 || offset + length > zipSize) {
           throw new Error("INVALID_ZIP");
         }
         const buffer = Buffer.allocUnsafe(length);
@@ -787,127 +792,134 @@ export class ArtifactFolders implements ArtifactFoldersHost {
       sanitizeFolderSegment(
         path.posix.basename(rawRootPath.replaceAll("\\", "/")),
       ) || groupId;
-    await fs.mkdir(this.#cacheRoot, { recursive: true });
-    const realCacheRoot = await fs.realpath(this.#cacheRoot);
-    const groupDir = path.join(realCacheRoot, groupId);
-    const markerPath = path.join(groupDir, COMPLETE_MARKER);
-
-    const cached = await this.#readCompletedCache(
-      realCacheRoot,
-      groupDir,
-      markerPath,
+    const pinnedCacheRoot = await ensureAndPinConfinedDirectory(
+      this.#cacheRoot,
+      { mode: 0o700, platform: this.#platform },
     );
-    if (cached) {
-      return this.#revealOrOpen(cached.folderPath, cached.revealOnly);
-    }
-
-    const serverUrl = this.#resolveServerUrl();
-    if (!serverUrl) {
-      return { ok: false, code: "NOT_AVAILABLE" };
-    }
-    let archiveUrl: URL;
-    try {
-      archiveUrl = new URL(
-        `/v0/document-publication-groups/${encodeURIComponent(groupId)}/archive.zip`,
-        serverUrl,
-      );
-      if (roomId) {
-        archiveUrl.searchParams.set("room_id", roomId);
-      }
-    } catch {
-      return { ok: false, code: "NOT_AVAILABLE" };
+    if (!pinnedCacheRoot) {
+      return {
+        ok: false,
+        code: "DOWNLOAD_FAILED",
+        message: "Artifact cache directory failed confinement",
+      };
     }
 
     const controller = new AbortController();
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, this.#fetchTimeoutMs);
-    this.#controllers.add(controller);
-
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const runId = crypto.randomUUID();
-    const stagingGroupDir = path.join(
-      realCacheRoot,
-      `.staging-${groupId}-${runId}`,
-    );
-    const stagingZipPath = path.join(
-      realCacheRoot,
-      `.download-${groupId}-${runId}.zip`,
-    );
+    const stagingGroupName = `.staging-${groupId}-${runId}`;
+    const stagingZipName = `.download-${groupId}-${runId}.zip`;
+    let stagingGroupId: EntryIdentity | null = null;
+    let stagingMoved = false;
+    let pinnedStagingGroup: PinnedConfinedDirectory | null = null;
+    let pinnedFinalGroup: PinnedConfinedDirectory | null = null;
+    let pinnedFinalFolder: PinnedConfinedDirectory | null = null;
+
     try {
+      if (!(await isMissingOrRealDirInPinnedCache(pinnedCacheRoot, groupId))) {
+        return {
+          ok: false,
+          code: "DOWNLOAD_FAILED",
+          message: "Artifact folder cache entry failed confinement",
+        };
+      }
+      const cached = await readConfinedArtifactFolderCache(
+        pinnedCacheRoot,
+        groupId,
+        this.#platform,
+        isMacOsPackageName,
+      );
+      if (cached)
+        return this.#revealOrOpen(cached.folderPath, cached.revealOnly);
+      const serverUrl = this.#resolveServerUrl();
+      if (!serverUrl) return { ok: false, code: "NOT_AVAILABLE" };
+      let archiveUrl: URL;
+      try {
+        archiveUrl = new URL(
+          `/v0/document-publication-groups/${encodeURIComponent(groupId)}/archive.zip`,
+          serverUrl,
+        );
+        if (roomId) archiveUrl.searchParams.set("room_id", roomId);
+      } catch {
+        return { ok: false, code: "NOT_AVAILABLE" };
+      }
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, this.#fetchTimeoutMs);
+      this.#controllers.add(controller);
+
       const response = await this.#fetchArchive(
         archiveUrl.href,
         controller.signal,
       );
-      if (response.status === 404) {
-        return { ok: false, code: "NOT_FOUND" };
-      }
-      if (!response.ok) {
+      if (response.status === 404) return { ok: false, code: "NOT_FOUND" };
+      if (!response.ok)
         return {
           ok: false,
           code: "DOWNLOAD_FAILED",
           message: `HTTP ${response.status}`,
         };
-      }
       await writeBoundedResponseToFile(
         response,
-        stagingZipPath,
+        pinnedCacheRoot.entryPath(stagingZipName),
         MAX_TOTAL_BYTES + MAX_ARCHIVE_OVERHEAD_BYTES,
       );
       clearTimeout(timer);
-      const extractedDir = path.join(stagingGroupDir, safeName);
-      const { containsInfoPlist } = await extractSafeZipArchiveFromFile(
-        stagingZipPath,
-        extractedDir,
+
+      const staged = await openPinnedArtifactStaging(
+        pinnedCacheRoot,
+        stagingGroupName,
+        this.#platform,
       );
-      if (this.#disposed) {
-        await fs.rm(stagingGroupDir, { force: true, recursive: true });
-        return { ok: false, code: "CANCELLED" };
-      }
+      if (!staged) return { ok: false, code: "DOWNLOAD_FAILED" };
+      pinnedStagingGroup = staged.dir;
+      stagingGroupId = staged.id;
+
+      const { containsInfoPlist } = await extractSafeZipArchiveFromFile(
+        pinnedCacheRoot.entryPath(stagingZipName),
+        path.join(pinnedStagingGroup.expectedDir, safeName),
+      );
+      if (this.#disposed) return { ok: false, code: "CANCELLED" };
       const revealOnly =
         this.#platform === "darwin" &&
         (isMacOsPackageName(safeName) || containsInfoPlist);
-      await fs.writeFile(
-        path.join(stagingGroupDir, COMPLETE_MARKER),
+      await writeFileAtomicInPinnedDir(
+        pinnedStagingGroup,
+        COMPLETE_MARKER,
         JSON.stringify({ folderName: safeName, revealOnly }),
-        "utf8",
+        { mode: 0o600, platform: this.#platform },
       );
+      await pinnedStagingGroup.close();
+      pinnedStagingGroup = null;
 
-      await fs.rm(groupDir, { force: true, recursive: true });
-      await renameRetrying(stagingGroupDir, groupDir);
-      const realFolder = await fs.realpath(path.join(groupDir, safeName));
-      if (!isPathWithinRoot(realCacheRoot, realFolder, this.#platform)) {
+      pinnedFinalGroup = await replaceConfinedArtifactDir(
+        pinnedCacheRoot,
+        stagingGroupName,
+        stagingGroupId,
+        groupId,
+      );
+      if (!pinnedFinalGroup) return { ok: false, code: "DOWNLOAD_FAILED" };
+      stagingMoved = true;
+      const openedFolder = await pinnedFinalGroup.openChildDirectory(safeName);
+      if (openedFolder.kind !== "ok")
         return { ok: false, code: "INVALID_ARCHIVE" };
-      }
-      return this.#revealOrOpen(realFolder, revealOnly);
+      pinnedFinalFolder = openedFolder.dir;
+      return this.#revealOrOpen(pinnedFinalFolder.expectedDir, revealOnly);
     } catch (error) {
-      await fs.rm(stagingGroupDir, { force: true, recursive: true });
       if (controller.signal.aborted) {
-        if (timedOut) {
-          return {
-            ok: false,
-            code: "DOWNLOAD_FAILED",
-            message: "Archive download timed out",
-          };
-        }
-        return { ok: false, code: "CANCELLED" };
+        return timedOut
+          ? {
+              ok: false,
+              code: "DOWNLOAD_FAILED",
+              message: "Archive download timed out",
+            }
+          : { ok: false, code: "CANCELLED" };
       }
       const code =
-        error instanceof Error &&
-        [
-          "EMPTY_ARCHIVE",
-          "TOO_MANY_FILES",
-          "UNSAFE_ARCHIVE_PATH",
-          "DUPLICATE_ARCHIVE_PATH",
-          "FILE_TOO_LARGE",
-          "ARCHIVE_TOO_LARGE",
-          "INVALID_ZIP",
-          "UNSUPPORTED_ZIP",
-          "ENCRYPTED_ZIP_UNSUPPORTED",
-          "SYMLINK_UNSUPPORTED",
-          "UNSUPPORTED_COMPRESSION",
-        ].includes(error.message)
+        error instanceof Error && INVALID_ARCHIVE_ERRORS.has(error.message)
           ? "INVALID_ARCHIVE"
           : "DOWNLOAD_FAILED";
       return {
@@ -916,39 +928,22 @@ export class ArtifactFolders implements ArtifactFoldersHost {
         message: error instanceof Error ? error.message : String(error),
       };
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       this.#controllers.delete(controller);
-      await fs.rm(stagingZipPath, { force: true });
-    }
-  }
-
-  async #readCompletedCache(
-    realCacheRoot: string,
-    groupDir: string,
-    markerPath: string,
-  ): Promise<{ folderPath: string; revealOnly: boolean } | null> {
-    try {
-      const raw = await fs.readFile(markerPath, "utf8");
-      const parsed = JSON.parse(raw) as {
-        folderName?: unknown;
-        revealOnly?: unknown;
-      };
-      if (typeof parsed.folderName !== "string") return null;
-      const safe = sanitizeFolderSegment(parsed.folderName);
-      if (!safe || safe !== parsed.folderName) return null;
-      const candidate = path.join(groupDir, safe);
-      const realFolder = await fs.realpath(candidate);
-      if (!isPathWithinRoot(realCacheRoot, realFolder, this.#platform)) {
-        return null;
+      await closePinnedDirs([
+        pinnedFinalFolder,
+        pinnedFinalGroup,
+        pinnedStagingGroup,
+      ]);
+      if (!stagingMoved && stagingGroupId) {
+        await removePinnedCacheEntry(
+          pinnedCacheRoot,
+          stagingGroupName,
+          stagingGroupId,
+        );
       }
-      const stat = await fs.stat(realFolder);
-      if (!stat.isDirectory()) return null;
-      const revealOnly =
-        Boolean(parsed.revealOnly) ||
-        (this.#platform === "darwin" && isMacOsPackageName(safe));
-      return { folderPath: realFolder, revealOnly };
-    } catch {
-      return null;
+      await removePinnedCacheEntry(pinnedCacheRoot, stagingZipName);
+      await pinnedCacheRoot.close();
     }
   }
 

@@ -15,16 +15,6 @@
  * - `0o700` directory / `0o600` file permissions.
  */
 import { randomBytes } from "node:crypto";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
 import path from "node:path";
 
 import { z } from "zod";
@@ -40,6 +30,16 @@ import {
   type RearviewStats,
   type RearviewStatus,
 } from "../shared/rearview-lingerx.js";
+import {
+  ensureAndPinConfinedDirectory,
+  ensureChildDirectory,
+  isSafeSingleBasename,
+  openRegularFileInPinnedDir,
+  pinExistingConfinedDirectory,
+  readRegularFileInPinnedDir,
+  writeFileAtomicInPinnedDir,
+  type PinnedConfinedDirectory,
+} from "./confined-dirfd-fs.js";
 import { sanitizeErrorForRenderer } from "./desktop-ipc-sanitizers.js";
 
 const MARK_OK: RearviewMark = "\u2713";
@@ -50,6 +50,8 @@ const REARVIEW_MILESTONES = [100, 500, 1000, 5000, 10000, 50000] as const;
 const MAX_REARVIEW_MILESTONE = 50_000;
 const MAX_LEDGER_LINE_BYTES = 512;
 const MAX_READ_ARCHIVE_FILES = 12;
+const MAX_REARVIEW_META_BYTES = 64 * 1024;
+const MAX_REARVIEW_LEDGER_FILE_BYTES = 52 * 1024 * 1024;
 
 const REARVIEW_ID_REGEX = /^rv_[0-9a-z]{8}$/;
 const REARVIEW_TIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/;
@@ -59,35 +61,11 @@ const ARCHIVE_FILE_REGEX = /^ledger-(\d{6})(?:-([0-9a-z]+))?\.jsonl$/;
 const SNAPSHOT_FILENAME_REGEX =
   /^rearview-\d{4}-\d{2}-\d{2}-\d{4}-[0-9a-f]{8}\.txt$/;
 
-const CLOSED_WAYPOINTS: ReadonlySet<string> = new Set([
-  "turn",
-  "agent",
-  "provider",
-  "reference",
-  "airlock",
-  "bash",
-  "read",
-  "edit",
-  "write",
-  "glob",
-  "grep",
-  "task",
-  "skill",
-  "websearch",
-  "webfetch",
-  "browser",
-  "computer_use",
-  "local_vault",
-  "wiki",
-  "memory",
-  "send_file",
-  "image",
-  "todo",
-  "mail",
-  "mcp",
-  "plugin_tool",
-  "tool",
-]);
+const CLOSED_WAYPOINTS: ReadonlySet<string> = new Set(
+  "turn agent provider reference airlock bash read edit write glob grep task skill websearch webfetch browser computer_use local_vault wiki memory send_file image todo mail mcp plugin_tool tool".split(
+    " ",
+  ),
+);
 
 const entriesRequestSchema = z
   .object({
@@ -131,25 +109,16 @@ const openSnapshotsRequestSchema = z
   .strict()
   .optional();
 
-export function parseRearviewEntriesRequest(value: unknown) {
-  return entriesRequestSchema.parse(value);
-}
-
-export function parseRearviewEntryRequest(value: unknown) {
-  return entryRequestSchema.parse(value);
-}
-
-export function parseRearviewFreezeRequest(value: unknown) {
-  return freezeRequestSchema.parse(value);
-}
-
-export function parseRearviewAckRequest(value: unknown) {
-  return ackRequestSchema.parse(value);
-}
-
-export function parseRearviewOpenSnapshotsRequest(value: unknown) {
-  return openSnapshotsRequestSchema.parse(value);
-}
+export const parseRearviewEntriesRequest = (value: unknown) =>
+  entriesRequestSchema.parse(value);
+export const parseRearviewEntryRequest = (value: unknown) =>
+  entryRequestSchema.parse(value);
+export const parseRearviewFreezeRequest = (value: unknown) =>
+  freezeRequestSchema.parse(value);
+export const parseRearviewAckRequest = (value: unknown) =>
+  ackRequestSchema.parse(value);
+export const parseRearviewOpenSnapshotsRequest = (value: unknown) =>
+  openSnapshotsRequestSchema.parse(value);
 
 interface RearviewMeta {
   readonly count: number;
@@ -165,24 +134,12 @@ function milestoneForCount(count: number): number {
   return highest;
 }
 
-function formatUtcMinute(epochMs: number): string {
-  const date = new Date(epochMs);
-  const year = String(date.getUTCFullYear()).padStart(4, "0");
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const hour = String(date.getUTCHours()).padStart(2, "0");
-  const minute = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day}T${hour}:${minute}Z`;
-}
-
-function formatUtcDateMinuteCompact(epochMs: number): string {
-  const date = new Date(epochMs);
-  const year = String(date.getUTCFullYear()).padStart(4, "0");
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const hour = String(date.getUTCHours()).padStart(2, "0");
-  const minute = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day}-${hour}${minute}`;
+function formatUtcMinute(epochMs: number, compact = false): string {
+  const d = new Date(epochMs);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  const datePart = `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  const hm = `${pad(d.getUTCHours())}${compact ? "" : ":"}${pad(d.getUTCMinutes())}`;
+  return compact ? `${datePart}-${hm}` : `${datePart}T${hm}Z`;
 }
 
 export function compareArchiveFilenames(left: string, right: string): number {
@@ -290,19 +247,18 @@ function parseLedgerLine(line: string): RearviewEntry | null {
   };
 }
 
+function nonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
 function normalizeAckFile(raw: unknown): number {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return 0;
-  }
-  const obj = raw as Record<string, unknown>;
-  if (
-    typeof obj.ackedMilestone === "number" &&
-    Number.isFinite(obj.ackedMilestone) &&
-    obj.ackedMilestone >= 0
-  ) {
-    return Math.min(Math.floor(obj.ackedMilestone), MAX_REARVIEW_MILESTONE);
-  }
-  return 0;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return 0;
+  return Math.min(
+    nonNegInt((raw as Record<string, unknown>).ackedMilestone),
+    MAX_REARVIEW_MILESTONE,
+  );
 }
 
 function normalizeMeta(raw: unknown): RearviewMeta {
@@ -310,54 +266,16 @@ function normalizeMeta(raw: unknown): RearviewMeta {
     return { count: 0, lastMilestone: 0, ackedMilestone: 0 };
   }
   const obj = raw as Record<string, unknown>;
-  const count =
-    typeof obj.count === "number" &&
-    Number.isFinite(obj.count) &&
-    obj.count >= 0
-      ? Math.floor(obj.count)
-      : 0;
-  const lastMilestone =
-    typeof obj.lastMilestone === "number" &&
-    Number.isFinite(obj.lastMilestone) &&
-    obj.lastMilestone >= 0
-      ? Math.floor(obj.lastMilestone)
-      : milestoneForCount(count);
-  const ackedMilestone =
-    typeof obj.ackedMilestone === "number" &&
-    Number.isFinite(obj.ackedMilestone) &&
-    obj.ackedMilestone >= 0
-      ? Math.min(Math.floor(obj.ackedMilestone), MAX_REARVIEW_MILESTONE)
-      : 0;
-  return {
-    count,
-    lastMilestone: Math.max(lastMilestone, milestoneForCount(count)),
-    ackedMilestone,
-  };
-}
-
-async function ensurePrivateDir(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    await chmod(dirPath, 0o700).catch(() => undefined);
-  }
-}
-
-async function writePrivateFileAtomic(
-  filePath: string,
-  content: string,
-): Promise<void> {
-  await ensurePrivateDir(path.dirname(filePath));
-  const tempPath = `${filePath}.tmp.${randomBytes(6).toString("hex")}`;
-  try {
-    await writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
-    if (process.platform !== "win32") {
-      await chmod(tempPath, 0o600).catch(() => undefined);
-    }
-    await rename(tempPath, filePath);
-  } catch (error) {
-    await unlink(tempPath).catch(() => undefined);
-    throw error;
-  }
+  const count = nonNegInt(obj.count);
+  const lastMilestone = Math.max(
+    nonNegInt(obj.lastMilestone, milestoneForCount(count)),
+    milestoneForCount(count),
+  );
+  const ackedMilestone = Math.min(
+    nonNegInt(obj.ackedMilestone),
+    MAX_REARVIEW_MILESTONE,
+  );
+  return { count, lastMilestone, ackedMilestone };
 }
 
 export interface RearviewLocalStoreOptions {
@@ -385,6 +303,295 @@ export interface RearviewLocalStore {
   openSnapshotsFolder(filename?: string): Promise<RearviewOpenSnapshotsResult>;
 }
 
+async function withPinnedRearviewDir<T>(
+  root: string,
+  needSnapshots: boolean,
+  fn: (dir: PinnedConfinedDirectory) => Promise<T>,
+): Promise<T> {
+  const pinnedRoot = await ensureAndPinConfinedDirectory(root, {
+    mode: 0o700,
+    enforceMode: true,
+  });
+  if (!pinnedRoot) throw new Error("Rearview directory failed confinement");
+  let pinnedSnap: PinnedConfinedDirectory | null = null;
+  try {
+    if (!needSnapshots) return await fn(pinnedRoot);
+    pinnedSnap = await ensureChildDirectory(pinnedRoot, "snapshots", {
+      mode: 0o700,
+      enforceMode: true,
+    });
+    if (!pinnedSnap) {
+      throw new Error("Rearview snapshots directory failed confinement");
+    }
+    return await fn(pinnedSnap);
+  } finally {
+    if (pinnedSnap) await pinnedSnap.close();
+    await pinnedRoot.close();
+  }
+}
+
+const assertSnapshotsConfined = async (snap: PinnedConfinedDirectory) => {
+  if (!(await snap.verifyStillConfined())) {
+    throw new Error("Rearview snapshots directory failed confinement");
+  }
+};
+
+async function readRearviewJsonInDir(
+  dir: PinnedConfinedDirectory,
+  filename: string,
+): Promise<unknown> {
+  const res = await readRegularFileInPinnedDir(
+    dir,
+    filename,
+    MAX_REARVIEW_META_BYTES,
+  );
+  if (!res.ok) return undefined;
+  try {
+    return JSON.parse(res.data.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+async function readRearviewMetaFromDir(root: string): Promise<RearviewMeta> {
+  const pinnedRoot = await pinExistingConfinedDirectory(root);
+  if (!pinnedRoot) return { count: 0, lastMilestone: 0, ackedMilestone: 0 };
+  try {
+    const [rawMeta, rawAck] = await Promise.all([
+      readRearviewJsonInDir(pinnedRoot, "meta.json"),
+      readRearviewJsonInDir(pinnedRoot, "ack.json"),
+    ]);
+    const diskMeta = normalizeMeta(rawMeta);
+    return {
+      count: diskMeta.count,
+      lastMilestone: diskMeta.lastMilestone,
+      ackedMilestone: Math.max(
+        normalizeAckFile(rawAck),
+        diskMeta.ackedMilestone,
+      ),
+    };
+  } finally {
+    await pinnedRoot.close();
+  }
+}
+
+async function readRearviewLedgerChronological(
+  root: string,
+): Promise<RearviewEntry[]> {
+  const pinnedRoot = await pinExistingConfinedDirectory(root);
+  if (!pinnedRoot) return [];
+  try {
+    const names = await pinnedRoot.readdir();
+    const files = names
+      .filter((name) => ARCHIVE_FILE_REGEX.test(name))
+      .sort(compareArchiveFilenames)
+      .slice(-MAX_READ_ARCHIVE_FILES);
+    if (names.includes("ledger.jsonl")) files.push("ledger.jsonl");
+    const entries: RearviewEntry[] = [];
+    for (const filename of files) {
+      if (!isSafeSingleBasename(filename)) continue;
+      const res = await readRegularFileInPinnedDir(
+        pinnedRoot,
+        filename,
+        MAX_REARVIEW_LEDGER_FILE_BYTES,
+        { allowGrowWithinLimit: true },
+      );
+      if (!res.ok) continue;
+      for (const line of res.data.toString("utf8").split("\n")) {
+        const parsed = parseLedgerLine(line);
+        if (parsed) entries.push(parsed);
+      }
+    }
+    return entries;
+  } finally {
+    await pinnedRoot.close();
+  }
+}
+
+function summarizeRearviewStats(all: readonly RearviewEntry[]): RearviewStats {
+  const byMark: Record<RearviewMark, number> = {
+    "\u2713": 0,
+    "?": 0,
+    "!": 0,
+  };
+  const byRoot: Record<string, number> = Object.create(null);
+  const byWaypoint: Record<
+    string,
+    { total: number; error: number; unknown: number }
+  > = Object.create(null);
+  for (const entry of all) {
+    byMark[entry.m] += 1;
+    const steps = parseChainSteps(entry.c);
+    if (steps.length > 0) {
+      const rootName = steps[0]!.name;
+      byRoot[rootName] = (byRoot[rootName] ?? 0) + 1;
+    }
+    for (const step of steps) {
+      const bucket = (byWaypoint[step.name] ??= {
+        total: 0,
+        error: 0,
+        unknown: 0,
+      });
+      bucket.total += 1;
+      if (step.mark === MARK_ERROR) bucket.error += 1;
+      else if (step.mark === MARK_UNKNOWN) bucket.unknown += 1;
+    }
+  }
+  return {
+    total: all.length,
+    byMark,
+    byRoot: { ...byRoot },
+    byWaypoint: { ...byWaypoint },
+  };
+}
+
+function filterRearviewEntries(
+  all: readonly RearviewEntry[],
+  request: {
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly filter?: "all" | "issues" | RearviewMark;
+    readonly query?: string;
+  },
+): readonly RearviewEntry[] {
+  const filter = request.filter ?? "all";
+  const query = request.query?.trim().toLowerCase() ?? "";
+  const filtered: RearviewEntry[] = [];
+  for (let index = all.length - 1; index >= 0; index -= 1) {
+    const entry = all[index]!;
+    if (filter === "issues") {
+      if (entry.m !== MARK_ERROR && entry.m !== MARK_UNKNOWN) continue;
+    } else if (filter !== "all" && entry.m !== filter) {
+      continue;
+    }
+    if (query) {
+      const haystack =
+        `${entry.i} ${entry.t} ${entry.c} ${entry.m}`.toLowerCase();
+      if (!haystack.includes(query)) continue;
+    }
+    filtered.push(entry);
+  }
+  const offset = request.offset ?? 0;
+  return filtered.slice(offset, offset + (request.limit ?? 50));
+}
+
+function formatRearviewSnapshot(
+  all: readonly RearviewEntry[],
+  filter: "all" | "issues",
+  nowMs: number,
+) {
+  const selected =
+    filter === "issues"
+      ? all.filter(
+          (entry) => entry.m === MARK_ERROR || entry.m === MARK_UNKNOWN,
+        )
+      : all;
+  const header = [
+    "# LingerX Rearview Public Trail Snapshot",
+    "# Public columns only: UTC_MINUTE ID CHAIN RECEIPT (no prompts, paths, identities, or room pointers)",
+    `# Filter: ${filter} | Entries: ${selected.length} | Exported: ${formatUtcMinute(nowMs)}`,
+  ];
+  // Strictly 4 public columns only; private `x` NEVER leaves ledger.jsonl.
+  const allLines = [
+    ...header,
+    ...selected.map((e) => `${e.t} ${e.i} ${e.c} ${e.m}`),
+  ];
+  return {
+    lineCount: selected.length,
+    previewLines: allLines.slice(0, 20),
+    content: `${allLines.join("\n")}\n`,
+    filename: `rearview-${formatUtcMinute(nowMs, true)}-${randomBytes(4).toString("hex")}.txt`,
+  };
+}
+
+async function ackRearviewMilestone(
+  root: string,
+  milestone?: number,
+): Promise<RearviewAckResult> {
+  const [current, all] = await Promise.all([
+    readRearviewMetaFromDir(root),
+    readRearviewLedgerChronological(root),
+  ]);
+  const effectiveCount = Math.max(current.count, all.length);
+  const lastMilestone = Math.max(
+    current.lastMilestone,
+    milestoneForCount(effectiveCount),
+  );
+  const requested =
+    milestone !== undefined
+      ? Math.min(Math.floor(milestone), MAX_REARVIEW_MILESTONE)
+      : lastMilestone;
+  const ackedMilestone = Math.max(
+    current.ackedMilestone,
+    Math.min(requested, lastMilestone),
+  );
+  // Single-writer separation: Desktop writes ONLY `ack.json`, never `meta.json`.
+  await withPinnedRearviewDir(root, false, (dir) =>
+    writeFileAtomicInPinnedDir(
+      dir,
+      "ack.json",
+      `${JSON.stringify({ ackedMilestone })}\n`,
+      { mode: 0o600 },
+    ),
+  );
+  return {
+    count: effectiveCount,
+    lastMilestone,
+    ackedMilestone,
+    pendingMilestoneAck: lastMilestone > ackedMilestone,
+  };
+}
+
+async function openRearviewSnapshotsInPinnedDir(
+  root: string,
+  filename: string | undefined,
+  openPath: (targetPath: string) => Promise<string>,
+  showItemInFolder: (targetPath: string) => void,
+): Promise<RearviewOpenSnapshotsResult> {
+  const fallbackPath = path.join(root, "snapshots");
+  try {
+    return await withPinnedRearviewDir(root, true, async (snap) => {
+      const canonical = snap.expectedDir;
+      if (filename) {
+        const invalid = {
+          ok: false as const,
+          path: canonical,
+          error: "Invalid snapshot path",
+        };
+        if (
+          !isSafeSingleBasename(filename) ||
+          !SNAPSHOT_FILENAME_REGEX.test(filename)
+        ) {
+          return invalid;
+        }
+        const opened = await openRegularFileInPinnedDir(snap, filename);
+        if (opened.ok) {
+          await opened.handle.close().catch(() => undefined);
+          await assertSnapshotsConfined(snap);
+          showItemInFolder(opened.realPath);
+          return { ok: true, path: opened.realPath };
+        }
+        if (opened.reason !== "not_found") return invalid;
+      }
+      await assertSnapshotsConfined(snap);
+      const openError = await openPath(canonical);
+      return openError
+        ? {
+            ok: false,
+            path: canonical,
+            error: sanitizeErrorForRenderer(openError),
+          }
+        : { ok: true, path: canonical };
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      path: fallbackPath,
+      error: sanitizeErrorForRenderer(error),
+    };
+  }
+}
+
 export function createRearviewLocalStore(
   options: RearviewLocalStoreOptions,
 ): RearviewLocalStore {
@@ -394,150 +601,18 @@ export function createRearviewLocalStore(
     options.openPath ?? (async () => "Desktop shell unavailable");
   const showItemInFolder = options.showItemInFolder ?? (() => {});
   let lastNotifiedMilestone = 0;
-
-  function resolvePaths() {
-    const root = path.resolve(options.getRearviewDir());
-    return {
-      root,
-      metaPath: path.join(root, "meta.json"),
-      ackPath: path.join(root, "ack.json"),
-      snapshotsDir: path.join(root, "snapshots"),
-    };
-  }
-
-  async function readAckFile(): Promise<number> {
-    const { ackPath } = resolvePaths();
-    try {
-      const text = await readFile(ackPath, "utf8");
-      return normalizeAckFile(JSON.parse(text));
-    } catch {
-      return 0;
-    }
-  }
-
-  async function readMeta(): Promise<RearviewMeta> {
-    const { metaPath } = resolvePaths();
-    const [diskMeta, ackFileMilestone] = await Promise.all([
-      readFile(metaPath, "utf8")
-        .then((text) => normalizeMeta(JSON.parse(text)))
-        .catch(() => ({ count: 0, lastMilestone: 0, ackedMilestone: 0 })),
-      readAckFile(),
-    ]);
-    return {
-      count: diskMeta.count,
-      lastMilestone: diskMeta.lastMilestone,
-      ackedMilestone: Math.max(ackFileMilestone, diskMeta.ackedMilestone),
-    };
-  }
-
-  async function readAllChronological(): Promise<RearviewEntry[]> {
-    const { root } = resolvePaths();
-    let names: string[];
-    try {
-      names = await readdir(root);
-    } catch {
-      return [];
-    }
-    const files = names
-      .filter((name) => ARCHIVE_FILE_REGEX.test(name))
-      .sort(compareArchiveFilenames)
-      .slice(-MAX_READ_ARCHIVE_FILES)
-      .map((name) => path.join(root, name));
-    if (names.includes("ledger.jsonl")) {
-      files.push(path.join(root, "ledger.jsonl"));
-    }
-
-    const entries: RearviewEntry[] = [];
-    for (const filePath of files) {
-      let text: string;
-      try {
-        const info = await lstat(filePath);
-        if (info.isSymbolicLink() || !info.isFile()) continue;
-        text = await readFile(filePath, "utf8");
-      } catch {
-        continue;
-      }
-      for (const line of text.split("\n")) {
-        const parsed = parseLedgerLine(line);
-        if (parsed) entries.push(parsed);
-      }
-    }
-    return entries;
-  }
-
-  async function computeStats(): Promise<RearviewStats> {
-    const all = await readAllChronological();
-    const byMark: Record<RearviewMark, number> = {
-      "\u2713": 0,
-      "?": 0,
-      "!": 0,
-    };
-    const byRoot: Record<string, number> = Object.create(null);
-    const byWaypoint: Record<
-      string,
-      { total: number; error: number; unknown: number }
-    > = Object.create(null);
-
-    for (const entry of all) {
-      byMark[entry.m] += 1;
-      const steps = parseChainSteps(entry.c);
-      if (steps.length > 0) {
-        const rootName = steps[0]!.name;
-        byRoot[rootName] = (byRoot[rootName] ?? 0) + 1;
-      }
-      for (const step of steps) {
-        const bucket = (byWaypoint[step.name] ??= {
-          total: 0,
-          error: 0,
-          unknown: 0,
-        });
-        bucket.total += 1;
-        if (step.mark === MARK_ERROR) bucket.error += 1;
-        else if (step.mark === MARK_UNKNOWN) bucket.unknown += 1;
-      }
-    }
-    return {
-      total: all.length,
-      byMark,
-      byRoot: { ...byRoot },
-      byWaypoint: { ...byWaypoint },
-    };
-  }
-
-  async function ack(milestone?: number): Promise<RearviewAckResult> {
-    const { ackPath } = resolvePaths();
-    const [current, all] = await Promise.all([
-      readMeta(),
-      readAllChronological(),
-    ]);
-    const effectiveCount = Math.max(current.count, all.length);
-    const lastMilestone = Math.max(
-      current.lastMilestone,
-      milestoneForCount(effectiveCount),
-    );
-    const requested =
-      milestone !== undefined
-        ? Math.min(Math.floor(milestone), MAX_REARVIEW_MILESTONE)
-        : lastMilestone;
-    const clampedTarget = Math.min(requested, lastMilestone);
-    const ackedMilestone = Math.max(current.ackedMilestone, clampedTarget);
-    // Single-writer separation: Desktop writes ONLY `ack.json`, never `meta.json`.
-    await writePrivateFileAtomic(
-      ackPath,
-      `${JSON.stringify({ ackedMilestone })}\n`,
-    );
-    return {
-      count: effectiveCount,
-      lastMilestone,
-      ackedMilestone,
-      pendingMilestoneAck: lastMilestone > ackedMilestone,
-    };
-  }
+  const rootDir = () => path.resolve(options.getRearviewDir());
+  const ack = (milestone?: number) =>
+    ackRearviewMilestone(rootDir(), milestone);
 
   return {
     async status(): Promise<RearviewStatus> {
-      const { snapshotsDir } = resolvePaths();
-      const [meta, stats] = await Promise.all([readMeta(), computeStats()]);
+      const root = rootDir();
+      const [meta, all] = await Promise.all([
+        readRearviewMetaFromDir(root),
+        readRearviewLedgerChronological(root),
+      ]);
+      const stats = summarizeRearviewStats(all);
       const effectiveCount = Math.max(meta.count, stats.total);
       const lastMilestone = Math.max(
         meta.lastMilestone,
@@ -557,126 +632,53 @@ export function createRearviewLocalStore(
         okCount: stats.byMark[MARK_OK],
         errorCount: stats.byMark[MARK_ERROR],
         unknownCount: stats.byMark[MARK_UNKNOWN],
-        snapshotsDir,
+        snapshotsDir: path.join(root, "snapshots"),
       };
     },
-
     async entries(request = {}): Promise<readonly RearviewEntry[]> {
-      const all = await readAllChronological();
-      const filter = request.filter ?? "all";
-      const query = request.query?.trim().toLowerCase() ?? "";
-      const filtered: RearviewEntry[] = [];
-      for (let index = all.length - 1; index >= 0; index -= 1) {
-        const entry = all[index]!;
-        if (filter === "issues") {
-          if (entry.m !== MARK_ERROR && entry.m !== MARK_UNKNOWN) continue;
-        } else if (filter !== "all") {
-          if (entry.m !== filter) continue;
-        }
-        if (query) {
-          const haystack =
-            `${entry.i} ${entry.t} ${entry.c} ${entry.m}`.toLowerCase();
-          if (!haystack.includes(query)) continue;
-        }
-        filtered.push(entry);
-      }
-      const offset = request.offset ?? 0;
-      const limit = request.limit ?? 50;
-      return filtered.slice(offset, offset + limit);
+      return filterRearviewEntries(
+        await readRearviewLedgerChronological(rootDir()),
+        request,
+      );
     },
-
     async entry(id: string): Promise<RearviewEntry | null> {
-      const all = await readAllChronological();
-      for (let index = all.length - 1; index >= 0; index -= 1) {
-        if (all[index]!.i === id) return all[index]!;
+      const all = await readRearviewLedgerChronological(rootDir());
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        if (all[i]!.i === id) return all[i]!;
       }
       return null;
     },
-
-    stats: computeStats,
-
-    async freeze(request = {}): Promise<RearviewFreezeResult> {
-      const { snapshotsDir } = resolvePaths();
-      const filter = request.filter === "issues" ? "issues" : "all";
-      const all = await readAllChronological();
-      const selected =
-        filter === "issues"
-          ? all.filter(
-              (entry) => entry.m === MARK_ERROR || entry.m === MARK_UNKNOWN,
-            )
-          : all;
-      const nowMs = now();
-      const header = [
-        "# LingerX Rearview Public Trail Snapshot",
-        "# Public columns only: UTC_MINUTE ID CHAIN RECEIPT (no prompts, paths, identities, or room pointers)",
-        `# Filter: ${filter} | Entries: ${selected.length} | Exported: ${formatUtcMinute(nowMs)}`,
-      ];
-      // Strictly 4 public columns only; private `x` NEVER leaves ledger.jsonl.
-      const dataLines = selected.map(
-        (entry) => `${entry.t} ${entry.i} ${entry.c} ${entry.m}`,
+    async stats(): Promise<RearviewStats> {
+      return summarizeRearviewStats(
+        await readRearviewLedgerChronological(rootDir()),
       );
-      const allLines = [...header, ...dataLines];
-      const content = `${allLines.join("\n")}\n`;
-
-      const token = randomBytes(4).toString("hex");
-      const filename = `rearview-${formatUtcDateMinuteCompact(nowMs)}-${token}.txt`;
-      const filePath = path.join(snapshotsDir, filename);
-
-      await ensurePrivateDir(snapshotsDir);
-      await writePrivateFileAtomic(filePath, content);
-      await ack();
-
-      return {
-        path: filePath,
-        filename,
-        lineCount: selected.length,
-        previewLines: allLines.slice(0, 20),
-        content,
-        filter,
-      };
     },
-
+    async freeze(request = {}): Promise<RearviewFreezeResult> {
+      const root = rootDir();
+      const filter = request.filter === "issues" ? "issues" : "all";
+      const snap = formatRearviewSnapshot(
+        await readRearviewLedgerChronological(root),
+        filter,
+        now(),
+      );
+      const filePath = await withPinnedRearviewDir(root, true, async (dir) => {
+        await writeFileAtomicInPinnedDir(dir, snap.filename, snap.content, {
+          mode: 0o600,
+        });
+        await assertSnapshotsConfined(dir);
+        return path.join(dir.expectedDir, snap.filename);
+      });
+      await ack();
+      return { path: filePath, ...snap, filter };
+    },
     ack,
-
-    async openSnapshotsFolder(
-      filename?: string,
-    ): Promise<RearviewOpenSnapshotsResult> {
-      const { snapshotsDir } = resolvePaths();
-      try {
-        await ensurePrivateDir(snapshotsDir);
-        if (filename) {
-          const targetPath = path.join(snapshotsDir, filename);
-          const resolvedSnapshots = path.resolve(snapshotsDir);
-          const resolvedTarget = path.resolve(targetPath);
-          if (!resolvedTarget.startsWith(`${resolvedSnapshots}${path.sep}`)) {
-            return {
-              ok: false,
-              path: snapshotsDir,
-              error: "Invalid snapshot path",
-            };
-          }
-          const info = await lstat(resolvedTarget).catch(() => undefined);
-          if (info && !info.isSymbolicLink() && info.isFile()) {
-            showItemInFolder(resolvedTarget);
-            return { ok: true, path: resolvedTarget };
-          }
-        }
-        const openError = await openPath(snapshotsDir);
-        if (openError) {
-          return {
-            ok: false,
-            path: snapshotsDir,
-            error: sanitizeErrorForRenderer(openError),
-          };
-        }
-        return { ok: true, path: snapshotsDir };
-      } catch (error) {
-        return {
-          ok: false,
-          path: snapshotsDir,
-          error: sanitizeErrorForRenderer(error),
-        };
-      }
+    openSnapshotsFolder(filename?: string) {
+      return openRearviewSnapshotsInPinnedDir(
+        rootDir(),
+        filename,
+        openPath,
+        showItemInFolder,
+      );
     },
   };
 }
@@ -707,46 +709,31 @@ export function registerRearviewIpcHandlers(
       showItemInFolder: options.showItemInFolder,
     });
 
+  const parseOpt = <T>(
+    req: unknown,
+    parse: (v: unknown) => T,
+  ): T | undefined =>
+    req === undefined ? undefined : parse(rejectForbiddenKeys(req));
+
   handleMainFrame(REARVIEW_IPC.status, () => store.status());
-
-  handleMainFrame(REARVIEW_IPC.entries, (request) => {
-    const parsed =
-      request === undefined
-        ? undefined
-        : parseRearviewEntriesRequest(rejectForbiddenKeys(request));
-    return store.entries(parsed);
-  });
-
-  handleMainFrame(REARVIEW_IPC.entry, (request) => {
-    const parsed = parseRearviewEntryRequest(rejectForbiddenKeys(request));
-    return store.entry(parsed.id);
-  });
-
+  handleMainFrame(REARVIEW_IPC.entries, (req) =>
+    store.entries(parseOpt(req, parseRearviewEntriesRequest)),
+  );
+  handleMainFrame(REARVIEW_IPC.entry, (req) =>
+    store.entry(parseRearviewEntryRequest(rejectForbiddenKeys(req)).id),
+  );
   handleMainFrame(REARVIEW_IPC.stats, () => store.stats());
-
-  handleMainFrame(REARVIEW_IPC.freeze, (request) => {
-    const parsed =
-      request === undefined
-        ? undefined
-        : parseRearviewFreezeRequest(rejectForbiddenKeys(request));
-    return store.freeze(parsed);
-  });
-
-  handleMainFrame(REARVIEW_IPC.ack, (request) => {
-    const parsed =
-      request === undefined
-        ? undefined
-        : parseRearviewAckRequest(rejectForbiddenKeys(request));
-    return store.ack(parsed?.milestone);
-  });
-
-  handleMainFrame(REARVIEW_IPC.openSnapshotsFolder, (request) => {
-    const parsed =
-      request === undefined
-        ? undefined
-        : parseRearviewOpenSnapshotsRequest(rejectForbiddenKeys(request));
-    return store.openSnapshotsFolder(parsed?.filename);
-  });
+  handleMainFrame(REARVIEW_IPC.freeze, (req) =>
+    store.freeze(parseOpt(req, parseRearviewFreezeRequest)),
+  );
+  handleMainFrame(REARVIEW_IPC.ack, (req) =>
+    store.ack(parseOpt(req, parseRearviewAckRequest)?.milestone),
+  );
+  handleMainFrame(REARVIEW_IPC.openSnapshotsFolder, (req) =>
+    store.openSnapshotsFolder(
+      parseOpt(req, parseRearviewOpenSnapshotsRequest)?.filename,
+    ),
+  );
 
   return () => {};
 }
