@@ -30,10 +30,12 @@ import {
   hasBrokenGitDirFile,
   isRegisteredLinkedWorktreeSync,
   probeDynamicGitConfigOverrides,
+  runHardenedGit,
   staticHardenedGitConfigPairs,
   validateRepoDotGitBoundary,
   verifyConfinedLinkedWorktreeAdmin,
 } from "./git-hardening.js";
+import { validateGitDirInternals } from "./git-hardening-internals.js";
 import { validateWorkspaceGitControlFiles } from "./git-hardening-metadata.js";
 import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
 import {
@@ -49,20 +51,24 @@ import {
 } from "./workspace-inspector.js";
 
 function runSetupGit(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", [...args], {
-    cwd,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Tester",
-      GIT_AUTHOR_EMAIL: "tester@linger.dev",
-      GIT_COMMITTER_NAME: "Tester",
-      GIT_COMMITTER_EMAIL: "tester@linger.dev",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  return execFileSync(
+    "git",
+    ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args],
+    {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Tester",
+        GIT_AUTHOR_EMAIL: "tester@linger.dev",
+        GIT_COMMITTER_NAME: "Tester",
+        GIT_COMMITTER_EMAIL: "tester@linger.dev",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  );
 }
 
 function initRepo(
@@ -204,7 +210,10 @@ describe("Issue #3708: P0 symlink/.. lexical collapse, P1-1 multi-pack-index PNA
   ): Promise<void> {
     const t0 = Date.now();
     const boundary = await validateRepoDotGitBoundary(repoDir);
-    expect(boundary.ok, `${label}: validateRepoDotGitBoundary`).toBe(false);
+    expect(
+      boundary.ok,
+      `${label}: validateRepoDotGitBoundary got ${JSON.stringify(boundary)}`,
+    ).toBe(false);
 
     const session = createGitHardeningSession();
     const probe = await probeDynamicGitConfigOverrides(repoDir, {
@@ -1040,5 +1049,270 @@ describe("Issue #3708: P0 symlink/.. lexical collapse, P1-1 multi-pack-index PNA
       true,
     );
     expect((await validateRepoDotGitBoundary(benignNested)).ok).toBe(true);
+  });
+
+  it("Group 5 (R2 P1-1): blocks missing/.., ENOTDIR, ELOOP, and outside not_found escapes in worktrees/<id>/gitdir and all sibling Git pointers with 0 spawns while preserving real linked worktrees", async () => {
+    const baseDir = makeTempDir("linger-3708-r2-p1-1-");
+    const outsideDir = path.join(baseDir, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideRepo = initRepo(
+      outsideDir,
+      "repo",
+      { "secret.txt": "OUTSIDE_WORKTREE_SECRET_3708_R2\n" },
+      [],
+      "outside secret commit",
+    );
+    const outsidePlain = path.join(outsideDir, "plain");
+    mkdirSync(outsidePlain, { recursive: true });
+    writeFileSync(
+      path.join(outsidePlain, "host.txt"),
+      "OUTSIDE_PLAIN_SECRET_3708_R2\n",
+    );
+    const outsideCfg = path.join(outsideDir, "evil.gitconfig");
+    writeFileSync(outsideCfg, "[user]\n\tname = Outside\n");
+
+    const createRepoWithWorktreeAdmin = (
+      name: string,
+      gitdirContent: string,
+      setupAdmin?: (adminDir: string, repoDir: string) => void,
+    ): string => {
+      const repoDir = initRepo(baseDir, name, { "a.txt": "1\n" });
+      const adminDir = path.join(repoDir, ".git", "worktrees", "id");
+      mkdirSync(adminDir, { recursive: true });
+      writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+      writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(path.join(adminDir, "gitdir"), `${gitdirContent}\n`);
+      setupAdmin?.(adminDir, repoDir);
+      return repoDir;
+    };
+
+    const assertWorktreeListBlocked = async (
+      repoDir: string,
+      label: string,
+    ): Promise<void> => {
+      const gitDirReal = path.join(repoDir, ".git");
+      expect(
+        (
+          await validateGitDirInternals(
+            gitDirReal,
+            gitDirReal,
+            process.platform,
+          )
+        ).ok,
+        `${label}: validateGitDirInternals`,
+      ).toBe(false);
+      await assertBlockedFastZeroSpawns(repoDir, label, outsideRepo);
+
+      const session = createGitHardeningSession();
+      const wtList = await runHardenedGit(
+        repoDir,
+        ["worktree", "list", "--porcelain"],
+        { timeoutMs: 3_000, maxBuffer: 64 * 1024, probeSession: session },
+      );
+      expect(wtList.ok, `${label}: runHardenedGit worktree list`).toBe(false);
+      if (!wtList.ok) {
+        expect(wtList.blocked, `${label}: blocked`).toBe(true);
+      }
+      expect(session.probeSpawns, `${label}: 0 spawns on worktree list`).toBe(
+        0,
+      );
+    };
+
+    // 1. Exact Grok R1 repro: .git/worktrees/id/gitdir = no-such/../../../../../outside/repo/.git.
+    const repoNoSuch = createRepoWithWorktreeAdmin(
+      "r2-wt-nosuch-dotdot",
+      "no-such/../../../../../outside/repo/.git",
+    );
+    await assertWorktreeListBlocked(repoNoSuch, "r2_wt_nosuch_dotdot");
+
+    // 2. ENOTDIR variant: regular-file/../../../../../outside/repo/.git.
+    const repoEnotdir = createRepoWithWorktreeAdmin(
+      "r2-wt-enotdir",
+      "regular-file/../../../../../outside/repo/.git",
+      (adminDir) => {
+        writeFileSync(path.join(adminDir, "regular-file"), "not a dir\n");
+      },
+    );
+    await assertWorktreeListBlocked(repoEnotdir, "r2_wt_enotdir");
+
+    // 3. ELOOP symlink loop variants (both direct loop and loop/..).
+    if (process.platform !== "win32") {
+      const repoEloop = createRepoWithWorktreeAdmin(
+        "r2-wt-eloop",
+        "loop-a/.git",
+        (adminDir) => {
+          symlinkSync("loop-b", path.join(adminDir, "loop-a"));
+          symlinkSync("loop-a", path.join(adminDir, "loop-b"));
+        },
+      );
+      await assertWorktreeListBlocked(repoEloop, "r2_wt_eloop");
+
+      const repoEloopDotDot = createRepoWithWorktreeAdmin(
+        "r2-wt-eloop-dotdot",
+        "loop-a/../../../../../outside/repo/.git",
+        (adminDir) => {
+          symlinkSync("loop-b", path.join(adminDir, "loop-a"));
+          symlinkSync("loop-a", path.join(adminDir, "loop-b"));
+        },
+      );
+      await assertWorktreeListBlocked(repoEloopDotDot, "r2_wt_eloop_dotdot");
+    }
+
+    // 4. Segment depth overflow (> 128 segments) in worktrees/id/gitdir.
+    const repoDepthOverflow = createRepoWithWorktreeAdmin(
+      "r2-wt-depth-overflow",
+      `${"a/".repeat(140)}.git`,
+    );
+    await assertWorktreeListBlocked(repoDepthOverflow, "r2_wt_depth_overflow");
+
+    // 5. not_found outside-boundary variants + direct unowned outside repo target.
+    const repoAbsOutsideMissing = createRepoWithWorktreeAdmin(
+      "r2-wt-abs-outside-missing",
+      "/outside/missing/.git",
+    );
+    await assertWorktreeListBlocked(
+      repoAbsOutsideMissing,
+      "r2_wt_abs_outside_missing",
+    );
+
+    const repoSiblingMissing = createRepoWithWorktreeAdmin(
+      "r2-wt-sibling-outside-missing",
+      `${outsideDir}/missing/.git`,
+    );
+    await assertWorktreeListBlocked(
+      repoSiblingMissing,
+      "r2_wt_sibling_outside_missing",
+    );
+
+    const repoRelOutsideMissing = createRepoWithWorktreeAdmin(
+      "r2-wt-rel-outside-missing",
+      "../../../../outside/missing/.git",
+    );
+    await assertWorktreeListBlocked(
+      repoRelOutsideMissing,
+      "r2_wt_rel_outside_missing",
+    );
+
+    const repoDirectOutsideExisting = createRepoWithWorktreeAdmin(
+      "r2-wt-direct-outside-existing",
+      `${outsideRepo}/.git`,
+    );
+    await assertWorktreeListBlocked(
+      repoDirectOutsideExisting,
+      "r2_wt_direct_outside_existing",
+    );
+
+    if (process.platform !== "win32") {
+      const repoSymMissing = createRepoWithWorktreeAdmin(
+        "r2-wt-symlink-outside-missing",
+        "symlink-to-outside/missing/.git",
+        (adminDir) => {
+          symlinkSync(outsideDir, path.join(adminDir, "symlink-to-outside"));
+        },
+      );
+      await assertWorktreeListBlocked(
+        repoSymMissing,
+        "r2_wt_symlink_outside_missing",
+      );
+    }
+
+    // 6. Sibling pointers: no-such/.. and regular-file/.. fail closed with 0 spawns across ALL pointer types.
+    // 6a. .git gitdir: pointer (must NOT be misclassified as benign broken gitdir).
+    for (const [label, target, createFile] of [
+      ["dotgit_nosuch_dotdot", "no-such/../../outside/repo/.git", false],
+      ["dotgit_enotdir_dotdot", "regular-file/../../outside/repo/.git", true],
+    ] as const) {
+      const ws = path.join(baseDir, `ws-${label}`);
+      mkdirSync(ws, { recursive: true });
+      if (createFile) {
+        writeFileSync(path.join(ws, "regular-file"), "file\n");
+      }
+      writeFileSync(path.join(ws, ".git"), `gitdir: ${target}\n`);
+      expect(await hasBrokenGitDirFile(ws), `${label}: not broken`).toBe(false);
+      await assertBlockedFastZeroSpawns(ws, label, outsideRepo);
+    }
+
+    // 6b. commondir with no-such/..
+    const mainCd = initRepo(baseDir, "r2-main-commondir", { "a.txt": "1\n" });
+    const wtCdRaw = path.join(baseDir, "r2-wt-commondir");
+    runSetupGit(mainCd, ["worktree", "add", "-b", "feat/r2-cd", wtCdRaw]);
+    const wtCd = realpathSync.native(wtCdRaw);
+    const wtCdAdmin = path.join(
+      mainCd,
+      ".git",
+      "worktrees",
+      readdirSync(path.join(mainCd, ".git", "worktrees"))[0]!,
+    );
+    writeFileSync(
+      path.join(wtCdAdmin, "commondir"),
+      "no-such/../../../../../outside/repo/.git\n",
+    );
+    await assertBlockedFastZeroSpawns(wtCd, "r2_commondir_nosuch_wt");
+    await assertBlockedFastZeroSpawns(mainCd, "r2_commondir_nosuch_main");
+
+    // 6c. objects/info/alternates with no-such/..
+    const repoAlt = initRepo(baseDir, "r2-alternates", { "a.txt": "1\n" });
+    writeFileSync(
+      path.join(repoAlt, ".git", "objects", "info", "alternates"),
+      "no-such/../../../../outside/repo/.git/objects\n",
+    );
+    await assertBlockedFastZeroSpawns(repoAlt, "r2_alternates_nosuch");
+
+    // 6d. [core] worktree with no-such/.. and regular-file/..
+    for (const [label, wtVal, createFile] of [
+      ["core_worktree_nosuch", "no-such/../../../outside/plain", false],
+      ["core_worktree_enotdir", "regular-file/../../../outside/plain", true],
+    ] as const) {
+      const repoWt = initRepo(baseDir, `r2-${label}`, { "a.txt": "1\n" });
+      if (createFile) {
+        writeFileSync(path.join(repoWt, ".git", "regular-file"), "file\n");
+      }
+      writeFileSync(
+        path.join(repoWt, ".git", "config"),
+        `\n[core]\n\tworktree = ${wtVal}\n`,
+        { flag: "a" },
+      );
+      await assertBlockedFastZeroSpawns(repoWt, label);
+    }
+
+    // 6e. [include] path with no-such/.. and regular-file/..
+    for (const [label, incVal, createFile] of [
+      ["include_nosuch", "no-such/../../../outside/evil.gitconfig", false],
+      ["include_enotdir", "regular-file/../../../outside/evil.gitconfig", true],
+    ] as const) {
+      const repoInc = initRepo(baseDir, `r2-${label}`, { "a.txt": "1\n" });
+      if (createFile) {
+        writeFileSync(path.join(repoInc, ".git", "regular-file"), "file\n");
+      }
+      writeFileSync(
+        path.join(repoInc, ".git", "config"),
+        `\n[include]\n\tpath = ${incVal}\n`,
+        { flag: "a" },
+      );
+      await assertBlockedFastZeroSpawns(repoInc, label);
+    }
+
+    // 7. Benign regression: real linked worktree (`git worktree add`) continues to pass cleanly.
+    const benignMain = initRepo(baseDir, "r2-benign-main", { "a.txt": "1\n" });
+    const benignWtRaw = path.join(baseDir, "r2-benign-wt");
+    runSetupGit(benignMain, [
+      "worktree",
+      "add",
+      "-b",
+      "feat/r2-benign",
+      benignWtRaw,
+    ]);
+    const benignWt = realpathSync.native(benignWtRaw);
+    expect((await validateRepoDotGitBoundary(benignMain)).ok).toBe(true);
+    expect((await validateRepoDotGitBoundary(benignWt)).ok).toBe(true);
+    const benignList = await runHardenedGit(
+      benignMain,
+      ["worktree", "list", "--porcelain"],
+      { timeoutMs: 3_000, maxBuffer: 64 * 1024 },
+    );
+    expect(benignList.ok).toBe(true);
+    if (benignList.ok) {
+      expect(benignList.stdout).toContain(benignWt);
+    }
   });
 });

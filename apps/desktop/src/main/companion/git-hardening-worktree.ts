@@ -26,7 +26,10 @@ import {
   checkNonBlockingRegularOrAbsent,
   validateWorkspaceGitControlFiles,
 } from "./git-hardening-metadata.js";
-import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+} from "./git-hardening-pointer-resolve.js";
 import {
   KNOWN_GIT_CONFIG_SCOPES,
   MAX_DYNAMIC_GIT_DRIVERS,
@@ -225,7 +228,12 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
       platform,
     );
     if (!resolved.ok) {
-      if (resolved.kind === "symlink_dotdot" || resolved.kind === "invalid") {
+      if (
+        resolved.kind === "symlink_dotdot" ||
+        resolved.kind === "missing_dotdot" ||
+        resolved.kind === "invalid" ||
+        resolved.kind === "error"
+      ) {
         return { ok: false, reason: resolved.reason };
       }
       continue;
@@ -578,7 +586,7 @@ export async function validateRepoLocalCoreWorktree(
     );
     if (!resolvedGitDirTarget.ok) {
       return fail(
-        resolvedGitDirTarget.kind === "symlink_dotdot"
+        isDotDotCollapseRejection(resolvedGitDirTarget)
           ? resolvedGitDirTarget.reason
           : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
       );
@@ -598,7 +606,7 @@ export async function validateRepoLocalCoreWorktree(
         );
       if (!resolvedOriginTarget.ok) {
         return fail(
-          resolvedOriginTarget.kind === "symlink_dotdot"
+          isDotDotCollapseRejection(resolvedOriginTarget)
             ? resolvedOriginTarget.reason
             : "Refusing to run Git: local core.worktree target does not exist or cannot be resolved.",
         );

@@ -25,7 +25,10 @@ import {
   readStrictGitDirPointerAsync,
   readStrictPathPointerAsync,
 } from "./git-hardening-metadata.js";
-import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+} from "./git-hardening-pointer-resolve.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
@@ -299,7 +302,7 @@ async function resolveConfigCoreWorktreeSingleRoot(
     );
     if (!resolved.ok) {
       return fail(
-        resolved.kind === "symlink_dotdot"
+        isDotDotCollapseRejection(resolved)
           ? resolved.reason
           : "Refusing to run Git: external gitdir core.worktree target cannot be resolved.",
       );
@@ -383,7 +386,7 @@ export async function readSafeCommonDir(
   );
   if (!resolved.ok) {
     return fail(
-      resolved.kind === "symlink_dotdot"
+      isDotDotCollapseRejection(resolved)
         ? resolved.reason
         : "Refusing to run Git: repository commondir target does not exist.",
     );
@@ -481,7 +484,7 @@ async function verifyLinkedWorktreeOwnership(
   );
   if (!backResolved.ok) {
     return fail(
-      backResolved.kind === "symlink_dotdot"
+      isDotDotCollapseRejection(backResolved)
         ? backResolved.reason
         : "Refusing to run Git: linked worktree back-pointer target cannot be resolved.",
     );
@@ -816,7 +819,7 @@ async function inspectDotGitEntry(
   );
   if (!resolved.ok) {
     return unsafe(
-      resolved.kind === "symlink_dotdot"
+      isDotDotCollapseRejection(resolved)
         ? resolved.reason
         : "Refusing to run Git: .git gitdir target cannot be resolved.",
     );

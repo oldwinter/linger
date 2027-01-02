@@ -25,7 +25,11 @@ import {
   validateReftableTablesList,
 } from "./git-hardening-metadata.js";
 import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
-import { resolvePointerPathNoLexicalCollapseAsync } from "./git-hardening-pointer-resolve.js";
+import {
+  isDotDotCollapseRejection,
+  resolvePointerPathNoLexicalCollapseAsync,
+  validateWorktreeAdminGitDirPointer,
+} from "./git-hardening-pointer-resolve.js";
 import {
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
@@ -478,7 +482,7 @@ async function validateWorktreesSubdir(
         );
         if (!resolvedCommon.ok) {
           return failInternal(
-            resolvedCommon.kind === "symlink_dotdot"
+            isDotDotCollapseRejection(resolvedCommon)
               ? resolvedCommon.reason
               : "Refusing to run Git: git worktree commondir target cannot be resolved.",
           );
@@ -503,19 +507,14 @@ async function validateWorktreesSubdir(
             "Refusing to run Git: git worktree gitdir pointer is invalid.",
           );
         }
-        const resolvedGitdir = await resolvePointerPathNoLexicalCollapseAsync(
+        const gitdirValid = await validateWorktreeAdminGitDirPointer(
           adminReal,
+          commonDirReal,
           rawGitdir,
           platform,
-          { allowMissingTail: true },
         );
-        if (
-          !resolvedGitdir.ok &&
-          (resolvedGitdir.kind === "symlink_dotdot" ||
-            resolvedGitdir.kind === "invalid" ||
-            resolvedGitdir.kind === "not_directory")
-        ) {
-          return failInternal(resolvedGitdir.reason);
+        if (!gitdirValid.ok) {
+          return failInternal(gitdirValid.reason);
         }
       }
     }
@@ -665,7 +664,7 @@ async function validateAlternatesFiles(
       );
       if (!resolvedAlt.ok) {
         return failInternal(
-          resolvedAlt.kind === "symlink_dotdot"
+          isDotDotCollapseRejection(resolvedAlt)
             ? resolvedAlt.reason
             : "Refusing to run Git: git objects/info/alternates target cannot be verified.",
         );

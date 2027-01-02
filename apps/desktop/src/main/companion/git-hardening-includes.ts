@@ -38,6 +38,7 @@ import {
   readStrictPathPointerSync,
 } from "./git-hardening-metadata.js";
 import {
+  isDotDotCollapseRejection,
   resolvePointerPathNoLexicalCollapseAsync,
   resolvePointerPathNoLexicalCollapseSync,
 } from "./git-hardening-pointer-resolve.js";
@@ -168,7 +169,15 @@ export async function resolveConfigOriginFile(
       originRaw,
       platform,
     );
-    if (!res.ok && res.kind === "symlink_dotdot") return undefined;
+    if (
+      !res.ok &&
+      (res.kind === "symlink_dotdot" ||
+        res.kind === "missing_dotdot" ||
+        res.kind === "invalid" ||
+        res.kind === "error")
+    ) {
+      return undefined;
+    }
     const candidate =
       res.ok && !res.leafWasSymlink ? res.resolvedReal : undefined;
     try {
@@ -442,7 +451,14 @@ export async function validateRepoLocalConfigFiles(
             rawWorktree,
             platform,
           );
-          if (!wtRes.ok && wtRes.kind === "symlink_dotdot") {
+          if (
+            !wtRes.ok &&
+            (wtRes.kind === "symlink_dotdot" ||
+              wtRes.kind === "missing_dotdot" ||
+              wtRes.kind === "not_directory" ||
+              wtRes.kind === "invalid" ||
+              wtRes.kind === "error")
+          ) {
             return failInternal(wtRes.reason);
           }
         }
@@ -576,17 +592,18 @@ export async function verifyConfinedLinkedWorktreeAdmin(
       { allowMissingTail: !requireExistingBackPointer },
     );
     if (!resolvedGitdirRes.ok) {
-      if (
-        resolvedGitdirRes.kind === "symlink_dotdot" ||
-        resolvedGitdirRes.kind === "invalid"
-      ) {
+      if (resolvedGitdirRes.kind !== "not_found") {
         return failInternal(resolvedGitdirRes.reason);
       }
       continue;
     }
-    if (resolvedGitdirRes.leafWasSymlink) {
+    if (
+      resolvedGitdirRes.leafWasSymlink ||
+      resolvedGitdirRes.traversedNonRootSymlink ||
+      (!resolvedGitdirRes.exists && resolvedGitdirRes.hasDotDot)
+    ) {
       return failInternal(
-        "Refusing to access worktree: worktree admin gitdir pointer must not target a symlink.",
+        "Refusing to access worktree: worktree admin gitdir pointer must not traverse symlinks or missing '..' segments.",
       );
     }
     const resolvedGitdir = resolvedGitdirRes.resolvedReal;
@@ -635,7 +652,7 @@ export async function verifyConfinedLinkedWorktreeAdmin(
     );
     if (!resolvedCommonRes.ok) {
       return failInternal(
-        resolvedCommonRes.kind === "symlink_dotdot"
+        isDotDotCollapseRejection(resolvedCommonRes)
           ? resolvedCommonRes.reason
           : "Refusing to access worktree: worktree admin commondir target cannot be resolved.",
       );
@@ -713,7 +730,7 @@ export async function verifyConfinedLinkedWorktreeAdmin(
   );
   if (!backResolvedRes.ok) {
     return failInternal(
-      backResolvedRes.kind === "symlink_dotdot"
+      isDotDotCollapseRejection(backResolvedRes)
         ? backResolvedRes.reason
         : "Refusing to access worktree: target worktree .git pointer target cannot be resolved.",
     );
@@ -826,7 +843,14 @@ export function isRegisteredLinkedWorktreeSync(
       platform,
       { allowMissingTail: true },
     );
-    if (!resolved.ok || resolved.leafWasSymlink) continue;
+    if (
+      !resolved.ok ||
+      resolved.leafWasSymlink ||
+      resolved.traversedNonRootSymlink ||
+      (!resolved.exists && resolved.hasDotDot)
+    ) {
+      continue;
+    }
     const base = p.basename(resolved.resolvedReal);
     if (
       (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !==
