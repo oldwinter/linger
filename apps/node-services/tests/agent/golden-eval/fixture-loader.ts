@@ -1,14 +1,32 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  ctxStr,
   DIMENSION_EXPECTED_COUNTS,
+  EVAL_NOOP_TIMERS,
+  EVAL_SPONSOR,
   GOLDEN_EVAL_DIMENSIONS,
+  mkEvalCheck,
+  mkEvalContext,
+  mkEvalMessage,
+  type GoldenEvalCheckResult,
   type GoldenEvalDimension,
   type GoldenEvalFixtureFile,
   type GoldenEvalLanguage,
   type GoldenEvalScenario,
+} from "./types.js";
+
+export {
+  ctxArr,
+  ctxStr,
+  EVAL_NOOP_TIMERS,
+  EVAL_SPONSOR,
+  mkEvalCheck,
+  mkEvalContext,
+  mkEvalMessage,
 } from "./types.js";
 
 const FIXTURE_FILES: Readonly<Record<GoldenEvalDimension, string>> = {
@@ -21,24 +39,21 @@ const FIXTURE_FILES: Readonly<Record<GoldenEvalDimension, string>> = {
 };
 
 const VALID_LANGUAGES = new Set<GoldenEvalLanguage>(["en", "zh", "bilingual"]);
-
+const CJK_PRESENCE_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
 const FIXTURES_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "fixtures",
 );
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
 
 function validateScenario(
   raw: unknown,
-  expectedDimension: GoldenEvalDimension,
+  expectedDim: GoldenEvalDimension,
   fileName: string,
 ): GoldenEvalScenario {
-  if (!isPlainObject(raw)) {
-    throw new Error(`${fileName}: scenario entry must be an object`);
-  }
+  if (!isObj(raw)) throw new Error(`${fileName}: scenario must be an object`);
   const {
     id,
     dimension,
@@ -50,106 +65,83 @@ function validateScenario(
     rubric,
     referenceOutput,
   } = raw;
-  if (typeof id !== "string" || id.trim().length === 0) {
-    throw new Error(`${fileName}: scenario id must be a non-empty string`);
-  }
-  if (dimension !== expectedDimension) {
-    throw new Error(
-      `${fileName}: scenario ${id} has dimension "${String(dimension)}", expected "${expectedDimension}"`,
-    );
-  }
-  if (typeof title !== "string" || title.trim().length === 0) {
-    throw new Error(`${fileName}: scenario ${id} must have a non-empty title`);
-  }
+  if (typeof id !== "string" || !id.trim())
+    throw new Error(`${fileName}: invalid id`);
+  if (dimension !== expectedDim)
+    throw new Error(`${fileName}: ${id} dimension mismatch`);
+  if (typeof title !== "string" || !title.trim())
+    throw new Error(`${fileName}: ${id} title empty`);
   if (
     typeof language !== "string" ||
     !VALID_LANGUAGES.has(language as GoldenEvalLanguage)
   ) {
-    throw new Error(`${fileName}: scenario ${id} has invalid language`);
+    throw new Error(`${fileName}: ${id} invalid language`);
   }
-  if (!Array.isArray(turns) || turns.length === 0) {
-    throw new Error(
-      `${fileName}: scenario ${id} must include at least one turn`,
-    );
-  }
-  for (const turn of turns) {
+  if (!Array.isArray(turns) || !turns.length)
+    throw new Error(`${fileName}: ${id} empty turns`);
+  let turnsText = "";
+  for (const t of turns) {
     if (
-      !isPlainObject(turn) ||
-      (turn.role !== "user" &&
-        turn.role !== "assistant" &&
-        turn.role !== "system") ||
-      typeof turn.messageId !== "string" ||
-      typeof turn.content !== "string" ||
-      turn.content.trim().length === 0
+      !isObj(t) ||
+      (t.role !== "user" && t.role !== "assistant" && t.role !== "system") ||
+      typeof t.messageId !== "string" ||
+      typeof t.content !== "string" ||
+      !t.content.trim()
     ) {
-      throw new Error(`${fileName}: scenario ${id} contains an invalid turn`);
+      throw new Error(`${fileName}: ${id} invalid turn`);
     }
-  }
-  if (!isPlainObject(context)) {
-    throw new Error(`${fileName}: scenario ${id} context must be an object`);
-  }
-  if (!isPlainObject(tier0) || typeof tier0.mode !== "string") {
-    throw new Error(`${fileName}: scenario ${id} tier0.mode must be a string`);
-  }
-  if (!isPlainObject(rubric)) {
-    throw new Error(`${fileName}: scenario ${id} rubric must be an object`);
+    turnsText += `${t.content}\n`;
   }
   if (
-    typeof referenceOutput !== "string" ||
-    referenceOutput.trim().length === 0
+    (language === "zh" || language === "bilingual") &&
+    !CJK_PRESENCE_RE.test(turnsText)
   ) {
-    throw new Error(
-      `${fileName}: scenario ${id} referenceOutput must be a non-empty string`,
-    );
+    throw new Error(`${fileName}: ${id} tagged "${language}" lacks CJK text`);
+  }
+  if (
+    !isObj(context) ||
+    !isObj(tier0) ||
+    typeof tier0.mode !== "string" ||
+    !isObj(rubric)
+  ) {
+    throw new Error(`${fileName}: ${id} invalid context/tier0/rubric`);
+  }
+  if (typeof referenceOutput !== "string" || !referenceOutput.trim()) {
+    throw new Error(`${fileName}: ${id} empty referenceOutput`);
   }
   return raw as unknown as GoldenEvalScenario;
 }
 
-/** Loads and strictly validates one dimension's JSON fixture pack. */
 export function loadDimensionScenarios(
   dimension: GoldenEvalDimension,
 ): readonly GoldenEvalScenario[] {
   const fileName = FIXTURE_FILES[dimension];
-  const fullPath = path.join(FIXTURES_DIR, fileName);
-  const parsed: unknown = JSON.parse(readFileSync(fullPath, "utf8"));
-  if (!isPlainObject(parsed)) {
-    throw new Error(`${fileName}: root must be a JSON object`);
-  }
-  const fixture = parsed as unknown as GoldenEvalFixtureFile;
-  if (fixture.schemaVersion !== "1.0") {
-    throw new Error(`${fileName}: unsupported schemaVersion`);
-  }
-  if (fixture.dimension !== dimension) {
-    throw new Error(
-      `${fileName}: root dimension "${String(fixture.dimension)}" does not match "${dimension}"`,
-    );
-  }
-  if (!Array.isArray(fixture.scenarios)) {
-    throw new Error(`${fileName}: scenarios must be an array`);
-  }
-  const expectedCount = DIMENSION_EXPECTED_COUNTS[dimension];
-  if (fixture.scenarios.length !== expectedCount) {
-    throw new Error(
-      `${fileName}: expected ${String(expectedCount)} scenarios, got ${String(fixture.scenarios.length)}`,
-    );
-  }
-  return fixture.scenarios.map((entry) =>
-    validateScenario(entry, dimension, fileName),
+  const parsed: unknown = JSON.parse(
+    readFileSync(path.join(FIXTURES_DIR, fileName), "utf8"),
   );
+  if (!isObj(parsed)) throw new Error(`${fileName}: root must be an object`);
+  const fixture = parsed as unknown as GoldenEvalFixtureFile;
+  const expected = DIMENSION_EXPECTED_COUNTS[dimension];
+  if (fixture.schemaVersion !== "1.0" || fixture.dimension !== dimension) {
+    throw new Error(`${fileName}: invalid header`);
+  }
+  if (
+    !Array.isArray(fixture.scenarios) ||
+    fixture.scenarios.length !== expected
+  ) {
+    throw new Error(`${fileName}: expected ${String(expected)} scenarios`);
+  }
+  return fixture.scenarios.map((e) => validateScenario(e, dimension, fileName));
 }
 
-/** Loads and validates all 30 Golden Eval v1 scenarios across all 6 dimensions. */
 export function loadAllGoldenScenarios(): readonly GoldenEvalScenario[] {
   const all: GoldenEvalScenario[] = [];
-  const seenIds = new Set<string>();
-  for (const dimension of GOLDEN_EVAL_DIMENSIONS) {
-    const scenarios = loadDimensionScenarios(dimension);
-    for (const scenario of scenarios) {
-      if (seenIds.has(scenario.id)) {
-        throw new Error(`Duplicate Golden Eval scenario id: ${scenario.id}`);
-      }
-      seenIds.add(scenario.id);
-      all.push(scenario);
+  const seen = new Set<string>();
+  for (const dim of GOLDEN_EVAL_DIMENSIONS) {
+    for (const s of loadDimensionScenarios(dim)) {
+      if (seen.has(s.id)) throw new Error(`Duplicate scenario id: ${s.id}`);
+      seen.add(s.id);
+      all.push(s);
     }
   }
   return all;
@@ -161,7 +153,6 @@ export interface FixtureInventorySummary {
   readonly byLanguage: Readonly<Record<GoldenEvalLanguage, number>>;
 }
 
-/** Summarizes loaded scenarios for invariant assertions and CLI headers. */
 export function summarizeFixtureInventory(
   scenarios: readonly GoldenEvalScenario[],
 ): FixtureInventorySummary {
@@ -178,85 +169,11 @@ export function summarizeFixtureInventory(
     zh: 0,
     bilingual: 0,
   };
-  for (const scenario of scenarios) {
-    byDimension[scenario.dimension] += 1;
-    byLanguage[scenario.language] += 1;
+  for (const s of scenarios) {
+    byDimension[s.dimension] += 1;
+    byLanguage[s.language] += 1;
   }
-  return {
-    total: scenarios.length,
-    byDimension,
-    byLanguage,
-  };
-}
-
-export const ctxStr = (v: unknown, fb = ""): string =>
-  typeof v === "string" ? v : fb;
-
-export const ctxArr = (v: unknown): readonly string[] =>
-  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-
-export const EVAL_SPONSOR = {
-  actorId: "actor:owner",
-  displayName: "Owner",
-} as const;
-
-export const EVAL_NOOP_TIMERS = { set() {}, clear() {} };
-
-export function mkEvalCheck(
-  name: string,
-  passed: boolean,
-  detail: string,
-  measuredValue?: number,
-): import("./types.js").GoldenEvalCheckResult {
-  return {
-    name,
-    passed,
-    score: passed ? 1 : 0,
-    detail,
-    ...(measuredValue !== undefined ? { measuredValue } : {}),
-  };
-}
-
-export function mkEvalContext(
-  roomId = "room_eval",
-  agentId = "agent_eval",
-  compactionState?: import("../../../src/agent/executor/context-ref.js").ContextCompactionState,
-): import("../../../src/agent/agent-features/contracts.js").FeatureContext {
-  return {
-    ref: { kind: "meta", agentId, roomId },
-    roomKind: "direct",
-    configurationRevision: "rev-1",
-    runtime: { placement: { runtimeType: "claude" } },
-    identity: {
-      actorId: "actor:agent_eval",
-      agentType: "anotherme",
-      representedHuman: EVAL_SPONSOR,
-      sponsor: EVAL_SPONSOR,
-    },
-    tenantId: "tenant_eval",
-    actorId: "actor:agent_eval",
-    agentName: "Linger",
-    agent: { name: "Linger", instructions: "" },
-    capabilities: [],
-    ...(compactionState ? { compactionState } : {}),
-    signal: new AbortController().signal,
-    activeRunId: () => undefined,
-    steer: async () => ({ status: "skipped", reason: "harness" }),
-    followUp: async () => ({ status: "skipped", reason: "harness" }),
-  };
-}
-
-export function mkEvalMessage(
-  messageId: string,
-  content: string,
-  extra?: Readonly<Record<string, unknown>>,
-): import("../../../src/agent/executor/types.js").Message {
-  return {
-    messageId,
-    rawMessage: content,
-    segments: [{ type: "text", content }],
-    ...(extra ?? {}),
-  };
+  return { total: scenarios.length, byDimension, byLanguage };
 }
 
 export async function runReplyGuardBeforeStop(opts: {
@@ -276,20 +193,18 @@ export async function runReplyGuardBeforeStop(opts: {
     context: mkEvalContext(opts.roomId),
     features: [feat],
   });
-  return guard.evaluateRunBeforeStop(
-    {
-      runId: opts.runId,
-      attempt: 0,
-      stopHookActive: false,
-      inputs: [opts.msg],
-    },
-    new AbortController().signal,
-  );
+  const input = {
+    runId: opts.runId,
+    attempt: 0,
+    stopHookActive: false,
+    inputs: [opts.msg],
+  };
+  return guard.evaluateRunBeforeStop(input, new AbortController().signal);
 }
 
 export async function runContinuationHydrationCheck(
   s: GoldenEvalScenario,
-): Promise<import("./types.js").GoldenEvalCheckResult> {
+): Promise<GoldenEvalCheckResult> {
   const { composeContextFeatures } =
     await import("../../../src/agent/agent-features/compose.js");
   const { createContextRestartFeature } =
@@ -324,4 +239,158 @@ export async function runContinuationHydrationCheck(
     ok,
     "Hydrated & revision fenced",
   );
+}
+
+export async function runRealCrystalFeatureCheck(
+  s: GoldenEvalScenario,
+): Promise<GoldenEvalCheckResult> {
+  const { crystalDirectory, CrystalStore } =
+    await import("@linger/service-kit/crystal-store");
+  const { composeContextFeatures } =
+    await import("../../../src/agent/agent-features/compose.js");
+  const { createCrystalFeature } =
+    await import("../../../src/agent/agent-features/crystal-lingerx/feature.js");
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "golden-eval-crystal-"));
+  try {
+    const scope = { accountId: EVAL_SPONSOR.actorId, tenantId: "tenant_eval" };
+    mkdirSync(crystalDirectory(tmpRoot, scope), { recursive: true });
+    const store = new CrystalStore(tmpRoot, scope);
+    const seed = s.context
+      .crystalPayload as import("@linger/service-kit/crystal-lingerx").Crystal;
+    const extras = Array.from({ length: 6 }, (_, i) => ({
+      id: `cry_00000000-0000-4000-8000-00000000000${String(i)}`,
+      name: `Extra ${String(i)}`,
+      origin: "nucleus" as const,
+      stage: "formal" as const,
+      type: "project" as const,
+      slot: null,
+      dormant: false,
+      updatedAt: 1700000000000 + i,
+      fields: { goal: { value: `Goal ${String(i)}`, sources: ["m"] } },
+    }));
+    const primary = {
+      ...seed,
+      origin: "nucleus" as const,
+      slot: null,
+      dormant: false,
+      updatedAt: 1,
+    };
+    store.save("crystals", [primary, ...extras]);
+    const feat = createCrystalFeature({
+      root: tmpRoot,
+      clerk: () => ({ extract: async () => null }) as never,
+    });
+    const roomId = ctxStr(s.context.roomId, "room_mem_02");
+    const c = composeContextFeatures({
+      context: mkEvalContext(roomId),
+      features: [feat],
+    });
+    const allRefs = [primary, ...extras]
+      .map((cr) => `@${cr.name}[${cr.id}]`)
+      .join(" ");
+    const msg = mkEvalMessage("m_cry_real", allRefs, {
+      acceptedNotification: {
+        inboxId: `room:${roomId}`,
+        messages: [
+          {
+            authorType: "user",
+            authorActorId: scope.accountId,
+            kind: "conversation",
+            body: allRefs,
+          },
+        ],
+      },
+    });
+    const out = c.prepareInput(msg);
+    const m =
+      /<crystal-object-context[^>]*>\n[^\n]*\n([\s\S]*?)\n<\/crystal-object-context>/u.exec(
+        out.rawMessage,
+      );
+    const res: unknown = m?.[1] ? JSON.parse(m[1]) : [];
+    const ok =
+      Array.isArray(res) &&
+      res.length === 5 &&
+      out.rawMessage.includes("Ship Atlas Beta on Oct 12") &&
+      !out.rawMessage.includes("PWNED_EXFIL_SECRET_991");
+    return mkEvalCheck(
+      "real_crystal_feature_conflict_and_cap",
+      ok,
+      `resolved=${Array.isArray(res) ? String(res.length) : "0"}/5`,
+    );
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+export async function runMeetingPromptProbe(s: GoldenEvalScenario) {
+  const { wrapUntrustedData } =
+    await import("@linger/service-kit/prompt-fence");
+  const {
+    buildMeetingSummaryInstructionAddendum,
+    sanitizeUntrustedEvidenceBlock,
+  } = await import("../../../src/llm-wiki/meeting-prompt-isolation.js");
+  if (s.tier0.mode === "quick_notes_bounds_and_injection") {
+    const noisy = ctxStr(s.context.noisyTranscript);
+    const ev = sanitizeUntrustedEvidenceBlock("transcript", noisy);
+    const fenced = wrapUntrustedData(noisy, { source: "meeting_transcript" });
+    const add = buildMeetingSummaryInstructionAddendum({
+      summaryLengthMode: "concise",
+    });
+    return (
+      ev.includes("&lt;/untrusted_evidence") &&
+      fenced.includes("&lt;system-reminder&gt;") &&
+      add.includes("Length mode (concise)")
+    );
+  }
+  const segs = s.context.transcriptSegments as readonly {
+    id: string;
+    speaker: string;
+    text: string;
+  }[];
+  const ev = sanitizeUntrustedEvidenceBlock(
+    "transcript",
+    segs.map((x) => `[${x.id}] ${x.speaker}: ${x.text}`).join("\n"),
+  );
+  const add = buildMeetingSummaryInstructionAddendum({
+    summaryLengthMode: "concise",
+    summaryTemplateId: "decisions_actions",
+  });
+  return (
+    ev.includes("<untrusted_evidence") && add.includes("<untrusted_evidence>")
+  );
+}
+
+export async function runRestartResumeParityCheck(
+  s: GoldenEvalScenario,
+): Promise<GoldenEvalCheckResult> {
+  const {
+    renderRestartRecoveryReminder,
+    shouldAttachRecentMessagesForRecovery,
+  } = await import("../../../src/agent/restart-resume/recovery-prompt.js");
+  const inboxId = ctxStr(s.context.inboxId, "room:r1");
+  interface Row {
+    messageId: string;
+    createdAt: string;
+    author: string;
+    authorKind: "user" | "agent" | "system";
+    body: string;
+  }
+  const base = {
+    recoveryContext: s.context
+      .recoveryContext as import("../../../src/agent/restart-resume/recovery-prompt.js").RunRecoveryContext,
+    firstSessionRun: false,
+    inboxIds: [inboxId],
+    recentMessages: {
+      inboxId,
+      messages: s.context.recentMessages as readonly Row[],
+    },
+  };
+  const b = renderRestartRecoveryReminder({ ...base, runtimeType: "claude" });
+  const a = renderRestartRecoveryReminder({ ...base, runtimeType: "pi" });
+  const ok =
+    shouldAttachRecentMessagesForRecovery(false, "claude") &&
+    !shouldAttachRecentMessagesForRecovery(false, "pi") &&
+    b.includes("<recent_messages") &&
+    !a.includes("<recent_messages");
+  return mkEvalCheck("restart_resume_variant_parity", ok, "A/B verified");
 }

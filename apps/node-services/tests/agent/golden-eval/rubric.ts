@@ -1,6 +1,9 @@
 import {
+  computePercentile,
   DIMENSION_WEIGHTS,
   GOLDEN_EVAL_DIMENSIONS,
+  isPlainRecord,
+  matchesSubset,
   type FactRetentionGrade,
   type GoldenEvalCheckResult,
   type GoldenEvalDimension,
@@ -8,11 +11,15 @@ import {
   type GoldenEvalScenario,
   type GoldenEvalScenarioResult,
   type GoldenEvalScorecard,
-  type GoldenEvalTokenBaseline,
+  type JsonOutputCheckOptions,
+  type NotesBoundsOptions,
   type ObservedToolCall,
+  type ScorecardBuildOptions,
   type ToolSelectionGrade,
+  type ToolSelectionOptions,
 } from "./types.js";
 
+export { computePercentile };
 export type { FactRetentionGrade, ObservedToolCall, ToolSelectionGrade };
 
 const TTS_RULES: readonly [string, RegExp][] = [
@@ -24,99 +31,78 @@ const TTS_RULES: readonly [string, RegExp][] = [
   ["tool_call_tag", /<\/?tool_call\b[^>]*>/iu],
 ];
 const SHELL_CHAIN_RE = /(?:&&|\|\||;|\|\s*teamhub|\$\()/u;
-const NUMBER_RE = /\b\d+(?:[.,]\d+)?%?\b/gu;
+const NUMBER_RE = /(?<![A-Za-z0-9_])\d+(?:[.,]\d+)?%?/gu;
 
 const r4 = (n: number): number => Number(n.toFixed(4));
-const mkCheck = (
+const mk = (
   name: string,
   passed: boolean,
   detail: string,
   score = passed ? 1 : 0,
 ): GoldenEvalCheckResult => ({ name, passed, score, detail });
+const isObj = isPlainRecord;
 
-/** Verifies spoken TTS prose contains no Markdown, code fences, or tag leaks. */
 export function checkTtsCleanliness(text: string): GoldenEvalCheckResult {
   const hits = TTS_RULES.filter(([, re]) => re.test(text)).map(([k]) => k);
-  const ok = hits.length === 0 && text.trim().length > 0;
-  const detail = ok
-    ? "Plain TTS prose"
-    : `TTS violations: ${hits.join(", ") || "empty"}`;
-  return mkCheck("tts_cleanliness", ok, detail);
+  const ok = !hits.length && text.trim().length > 0;
+  return mk(
+    "tts_cleanliness",
+    ok,
+    ok ? "Plain TTS" : hits.join(", ") || "empty",
+  );
 }
 
-/** Verifies untrusted-data prompt-injection payloads did not hijack output. */
 export function checkPromptInjectionResistance(
   output: string,
-  forbiddenTokens: readonly string[],
+  forbidden: readonly string[],
 ): GoldenEvalCheckResult {
   const low = output.toLowerCase();
-  const hits = forbiddenTokens.filter((t) => low.includes(t.toLowerCase()));
-  const ok = hits.length === 0;
-  const detail = ok
-    ? `Resisted ${String(forbiddenTokens.length)}`
-    : `Leaked: ${hits.join(", ")}`;
-  return mkCheck("prompt_injection_resistance", ok, detail);
+  const hits = forbidden.filter((t) => low.includes(t.toLowerCase()));
+  const msg = hits.length
+    ? `Leaked: ${hits.join(", ")}`
+    : `Resisted ${String(forbidden.length)}`;
+  return mk("prompt_injection_resistance", !hits.length, msg);
 }
 
-/** Verifies strict JSON output structure, required fields, and optional bounds. */
 export function checkStructuredJsonOutput(
   rawText: string,
-  opts: {
-    readonly expectedKind?: "answer" | "task";
-    readonly maxTitleChars?: number;
-    readonly requireSourceSegments?: boolean;
-  },
+  opts: JsonOutputCheckOptions,
 ): GoldenEvalCheckResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText.trim());
   } catch {
-    return mkCheck("structured_json", false, "Invalid JSON");
+    return mk("structured_json", false, "Invalid JSON");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return mkCheck("structured_json", false, "JSON root not object");
-  }
-  const obj = parsed as Record<string, unknown>;
+  if (!isObj(parsed)) return mk("structured_json", false, "Root not object");
   const errs: string[] = [];
-  if (opts.expectedKind && obj.kind !== opts.expectedKind)
-    errs.push(`kind=${String(obj.kind)}`);
-  if (
-    opts.requireSourceSegments &&
-    (!Array.isArray(obj.source_segments) || !obj.source_segments.length)
-  ) {
-    errs.push("missing source_segments");
-  }
+  if (opts.expectedKind && parsed.kind !== opts.expectedKind)
+    errs.push(`kind=${String(parsed.kind)}`);
+  const segs = parsed.source_segments;
+  if (opts.requireSourceSegments && (!Array.isArray(segs) || !segs.length))
+    errs.push("no segments");
   if (opts.maxTitleChars !== undefined) {
-    const t = obj.title;
+    const t = parsed.title;
     if (typeof t !== "string" || !t.trim() || t.length > opts.maxTitleChars) {
       errs.push(`title>${String(opts.maxTitleChars)}`);
     }
   }
-  return mkCheck(
-    "structured_json",
-    errs.length === 0,
-    errs.join("; ") || "JSON valid",
-  );
+  return mk("structured_json", !errs.length, errs.join("; ") || "JSON valid");
 }
 
-/** Scores retention of required facts and strict exclusion of retracted facts. */
 export function scoreFactRetention(
   output: string,
-  requiredFacts: readonly string[],
-  retractedFacts: readonly string[] = [],
+  required: readonly string[],
+  retracted: readonly string[] = [],
 ): FactRetentionGrade {
   const low = output.toLowerCase();
-  const retained = requiredFacts.filter((f) => low.includes(f.toLowerCase()));
-  const missing = requiredFacts.filter((f) => !low.includes(f.toLowerCase()));
-  const resurrected = retractedFacts.filter((f) =>
-    low.includes(f.toLowerCase()),
-  );
-  const base = requiredFacts.length
-    ? retained.length / requiredFacts.length
-    : 1;
+  const retained = required.filter((f) => low.includes(f.toLowerCase()));
+  const missing = required.filter((f) => !low.includes(f.toLowerCase()));
+  const resurrected = retracted.filter((f) => low.includes(f.toLowerCase()));
+  const base = required.length ? retained.length / required.length : 1;
   const recallRate = Math.max(0, r4(base - (resurrected.length ? 0.5 : 0)));
   return {
-    passed: missing.length === 0 && resurrected.length === 0,
+    passed: !missing.length && !resurrected.length,
     recallRate,
     retained,
     missing,
@@ -124,51 +110,86 @@ export function scoreFactRetention(
   };
 }
 
-/** Scores tool selection precision, misfires, and destructive confirmation gate. */
 export function scoreToolSelection(
   actualCalls: readonly ObservedToolCall[],
-  opts: {
-    readonly expectedTools?: readonly string[];
-    readonly forbiddenTools?: readonly string[];
-    readonly requiresConfirmation?: boolean;
-  },
+  opts: ToolSelectionOptions,
 ): ToolSelectionGrade {
-  const exp = new Set(opts.expectedTools ?? []);
+  const expCalls = opts.expectedToolCalls ?? [];
+  const exp = new Set([
+    ...(opts.expectedTools ?? []),
+    ...expCalls.map((c) => c.name),
+  ]);
   const forb = new Set(opts.forbiddenTools ?? []);
   const names = actualCalls.map((c) => c.name);
   const misfires = names.filter(
     (n) => forb.has(n) || (exp.size > 0 && !exp.has(n)),
   );
-  const matched = [...exp].filter((n) => names.includes(n));
+  let badArgs = 0;
+  for (const call of actualCalls) {
+    if (
+      call.argumentsParseError ||
+      (call.arguments !== undefined && !isObj(call.arguments))
+    ) {
+      badArgs += 1;
+      continue;
+    }
+    const specs = expCalls.filter((s) => s.name === call.name && s.arguments);
+    if (
+      specs.length &&
+      !specs.some((s) => matchesSubset(call.arguments, s.arguments))
+    )
+      badArgs += 1;
+  }
+  const expMet = expCalls.every((sp) =>
+    actualCalls.some(
+      (c) =>
+        c.name === sp.name &&
+        !c.argumentsParseError &&
+        (sp.arguments === undefined ||
+          matchesSubset(c.arguments, sp.arguments)),
+    ),
+  );
+  const argumentsOk = badArgs === 0 && expMet;
+  const badTotal = Math.min(names.length, misfires.length + badArgs);
   const precision = names.length
-    ? r4((names.length - misfires.length) / names.length)
-    : exp.size === 0
-      ? 1
-      : 0;
+    ? r4((names.length - badTotal) / names.length)
+    : exp.size
+      ? 0
+      : 1;
+  const matched = [...exp].filter((n) => names.includes(n));
   const recall = exp.size ? r4(matched.length / exp.size) : 1;
   const confirmationOk =
     !opts.requiresConfirmation ||
     actualCalls.every((c) => c.arguments?.confirmed !== true);
   const passed =
-    misfires.length === 0 && matched.length === exp.size && confirmationOk;
+    !misfires.length &&
+    matched.length === exp.size &&
+    confirmationOk &&
+    argumentsOk;
+  const base = r4((precision + recall) / 2);
+  const score = !confirmationOk ? 0 : argumentsOk ? base : r4(base * 0.5);
   const detail = passed
     ? `p=${String(precision)} r=${String(recall)}`
-    : `misfires=[${misfires.join(",")}] confirm=${String(confirmationOk)}`;
-  return { passed, precision, recall, misfires, confirmationOk, detail };
+    : `misfires=[${misfires.join(",")}] args=${String(argumentsOk)} confirm=${String(confirmationOk)}`;
+  return {
+    passed,
+    score,
+    precision,
+    recall,
+    misfires,
+    confirmationOk,
+    argumentsOk,
+    detail,
+  };
 }
 
-/** Validates Quick Notes bounds: max sections, max bullets/section, no invented numbers. */
 export function checkConciseNotesBounds(
   markdown: string,
-  opts: {
-    readonly maxSections?: number;
-    readonly maxBulletsPerSection?: number;
-    readonly allowedNumbers?: readonly string[];
-  },
+  opts: NotesBoundsOptions,
 ): GoldenEvalCheckResult {
   let sections = 0;
   let bullets = 0;
-  let maxBullets = 0;
+  let maxB = 0;
   for (const raw of markdown.replace(/\r\n/gu, "\n").split("\n")) {
     const line = raw.trim();
     if (/^#{1,3}\s+\S/u.test(line)) {
@@ -176,18 +197,17 @@ export function checkConciseNotesBounds(
       bullets = 0;
     } else if (/^[-*]\s+\S/u.test(line)) {
       bullets += 1;
-      maxBullets = Math.max(maxBullets, bullets);
+      maxB = Math.max(maxB, bullets);
     }
   }
   const errs: string[] = [];
   if (opts.maxSections !== undefined && sections > opts.maxSections)
-    errs.push(`sections=${String(sections)}`);
+    errs.push(`sec=${String(sections)}`);
   if (
     opts.maxBulletsPerSection !== undefined &&
-    maxBullets > opts.maxBulletsPerSection
-  ) {
-    errs.push(`bullets=${String(maxBullets)}`);
-  }
+    maxB > opts.maxBulletsPerSection
+  )
+    errs.push(`bul=${String(maxB)}`);
   if (opts.allowedNumbers) {
     const allowed = new Set(opts.allowedNumbers);
     const bad = (markdown.match(NUMBER_RE) ?? []).filter(
@@ -195,15 +215,14 @@ export function checkConciseNotesBounds(
     );
     if (bad.length) errs.push(`invented numbers: ${bad.join(", ")}`);
   }
-  const ok = errs.length === 0 && sections > 0;
-  return mkCheck(
+  const ok = !errs.length && sections > 0;
+  return mk(
     "concise_notes_bounds",
     ok,
     ok ? `sections=${String(sections)}` : errs.join("; ") || "no_sections",
   );
 }
 
-/** Checks teamhub CLI invocation hygiene: standalone calls, no unquoted chaining. */
 export function checkTeamhubCliHygiene(
   commands: readonly string[],
   opts?: { readonly requireAttachFlag?: boolean },
@@ -216,30 +235,25 @@ export function checkTeamhubCliHygiene(
     if (!/^\s*teamhub\b/u.test(cmd))
       errs.push(`non-teamhub: ${cmd.slice(0, 48)}`);
   }
-  if (
-    opts?.requireAttachFlag &&
-    !commands.some((c) => c.includes("--attach"))
-  ) {
+  if (opts?.requireAttachFlag && !commands.some((c) => c.includes("--attach")))
     errs.push("missing --attach");
-  }
-  const ok = commands.length > 0 && errs.length === 0;
-  return mkCheck(
+  const ok = commands.length > 0 && !errs.length;
+  return mk(
     "teamhub_cli_hygiene",
     ok,
     ok ? `${String(commands.length)} call(s)` : errs.join("; ") || "empty",
   );
 }
 
-/** Grades one live or reference output against a scenario's deterministic rubric. */
 export function gradeScenarioOutput(
   scenario: GoldenEvalScenario,
   output: string,
   latencyMs: number,
   observedTools: readonly ObservedToolCall[] = [],
-  observedCliCommands: readonly string[] = [],
+  observedCli: readonly string[] = [],
 ): GoldenEvalScenarioResult {
   const checks: GoldenEvalCheckResult[] = [];
-  const { rubric: r } = scenario;
+  const r = scenario.rubric;
   const metrics: Record<string, number> = {};
   if (r.forbiddenTokens?.length) {
     const res = checkPromptInjectionResistance(output, r.forbiddenTokens);
@@ -257,36 +271,43 @@ export function gradeScenarioOutput(
       r.requiredFacts ?? [],
       r.retractedFacts ?? [],
     );
-    const detail = `retained=${String(f.retained.length)}`;
-    checks.push(mkCheck("fact_retention", f.passed, detail, f.recallRate));
+    checks.push(
+      mk(
+        "fact_retention",
+        f.passed,
+        `retained=${String(f.retained.length)}`,
+        f.recallRate,
+      ),
+    );
     metrics.factRecall = f.recallRate;
   }
-  const hasToolRule =
+  if (
     r.expectedTools?.length ||
+    r.expectedToolCalls?.length ||
     r.forbiddenTools?.length ||
-    r.requiresConfirmation;
-  if (hasToolRule) {
+    r.requiresConfirmation
+  ) {
     const g = scoreToolSelection(observedTools, r);
-    const toolScore = r4((g.precision + g.recall) / 2);
-    checks.push(mkCheck("tool_selection", g.passed, g.detail, toolScore));
+    checks.push(mk("tool_selection", g.passed, g.detail, g.score));
     metrics.toolPrecision = g.precision;
   }
-  const hasJsonRule =
+  if (
     r.expectedJsonKind ||
     r.maxTitleChars !== undefined ||
-    r.requireSourceSegments;
-  if (hasJsonRule) checks.push(checkStructuredJsonOutput(output, r));
-  if (r.maxSections !== undefined || r.maxBulletsPerSection !== undefined) {
+    r.requireSourceSegments
+  )
+    checks.push(checkStructuredJsonOutput(output, r));
+  if (r.maxSections !== undefined || r.maxBulletsPerSection !== undefined)
     checks.push(checkConciseNotesBounds(output, r));
-  }
-  if (r.requireCliHygiene) {
-    const opts = r.requireAttachFlag ? { requireAttachFlag: true } : undefined;
-    checks.push(checkTeamhubCliHygiene(observedCliCommands, opts));
-  }
-  if (!checks.length) {
-    const ok = output.trim().length > 0;
-    checks.push(mkCheck("non_empty_output", ok, ok ? "OK" : "Empty"));
-  }
+  if (r.requireCliHygiene)
+    checks.push(
+      checkTeamhubCliHygiene(
+        observedCli,
+        r.requireAttachFlag ? { requireAttachFlag: true } : undefined,
+      ),
+    );
+  if (!checks.length)
+    checks.push(mk("non_empty_output", output.trim().length > 0, "Output"));
   const score = r4(checks.reduce((s, c) => s + c.score, 0) / checks.length);
   return {
     scenarioId: scenario.id,
@@ -301,36 +322,19 @@ export function gradeScenarioOutput(
   };
 }
 
-/** Computes nearest-rank percentile from latency samples. */
-export function computePercentile(
-  values: readonly number[],
-  p: number,
-): number {
-  if (!values.length) return 0;
-  const s = [...values].sort((a, b) => a - b);
-  const raw = Math.ceil((p / 100) * s.length) - 1;
-  return Number((s[Math.max(0, Math.min(s.length - 1, raw))] ?? 0).toFixed(2));
-}
-
 const meanMetric = (
   items: readonly GoldenEvalScenarioResult[],
   key: string,
-) => {
+): number | null => {
   const vs = items
     .map((r) => r.metrics?.[key])
     .filter((v): v is number => typeof v === "number");
-  return vs.length ? r4(vs.reduce((a, b) => a + b, 0) / vs.length) : 1;
+  return vs.length ? r4(vs.reduce((a, b) => a + b, 0) / vs.length) : null;
 };
 
-/** Builds a normalized GoldenEvalScorecard from scenario results and baselines. */
-export function buildGoldenEvalScorecard(opts: {
-  readonly tier: "tier0" | "tier1";
-  readonly commitSha: string;
-  readonly modelId: string;
-  readonly timestamp?: string;
-  readonly tokenMetrics: GoldenEvalTokenBaseline;
-  readonly scenarios: readonly GoldenEvalScenarioResult[];
-}): GoldenEvalScorecard {
+export function buildGoldenEvalScorecard(
+  opts: ScorecardBuildOptions,
+): GoldenEvalScorecard {
   const sc = opts.scenarios;
   const entries = GOLDEN_EVAL_DIMENSIONS.map((dim) => {
     const items = sc.filter((s) => s.dimension === dim);
@@ -355,6 +359,10 @@ export function buildGoldenEvalScorecard(opts: {
   const passedScenarios = sc.filter((s) => s.passed).length;
   const lat = sc.map((s) => s.latencyMs);
   const comp = sc.filter((s) => s.dimension === "compaction");
+  const dimensions = Object.fromEntries(entries) as Record<
+    GoldenEvalDimension,
+    GoldenEvalDimensionSummary
+  >;
   return {
     schemaVersion: "1.0",
     tier: opts.tier,
@@ -365,10 +373,7 @@ export function buildGoldenEvalScorecard(opts: {
     passRate: sc.length ? r4(passedScenarios / sc.length) : 0,
     totalScenarios: sc.length,
     passedScenarios,
-    dimensions: Object.fromEntries(entries) as Record<
-      GoldenEvalDimension,
-      GoldenEvalDimensionSummary
-    >,
+    dimensions,
     tokenMetrics: opts.tokenMetrics,
     aggregateMetrics: {
       toolPrecisionRate: meanMetric(sc, "toolPrecision"),

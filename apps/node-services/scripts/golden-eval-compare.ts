@@ -21,8 +21,9 @@ interface ComparisonReport {
   readonly passRateDelta: number;
   readonly dimensionDeltas: Readonly<Record<string, number>>;
   readonly tokenDeltas: Readonly<Record<string, number>>;
-  readonly metricDeltas: Readonly<Record<string, number>>;
+  readonly metricDeltas: Readonly<Record<string, number | null>>;
   readonly regressedScenarios: readonly string[];
+  readonly regressedTokens: readonly string[];
   readonly improvedScenarios: readonly string[];
 }
 
@@ -44,8 +45,9 @@ function parseArgs(argv: readonly string[]): CompareArgs {
     else if (arg === "--candidate") candidatePath = argv[++i];
     else if (arg === "--format") {
       const next = argv[++i];
-      if (next !== "markdown" && next !== "json")
+      if (next !== "markdown" && next !== "json") {
         throw new Error(`Invalid --format "${String(next)}"`);
+      }
       format = next;
     } else if (arg === "--fail-on-regression") failOnRegression = true;
     else throw new Error(`Unknown option: ${arg}`);
@@ -74,8 +76,14 @@ function loadScorecard(filePath: string): GoldenEvalScorecard {
 
 const delta = (after: number, before: number): number =>
   Number((after - before).toFixed(4));
-const signed = (v: number, suffix = ""): string =>
-  `${v > 0 ? "+" : ""}${String(v)}${suffix}`;
+const nullableDelta = (
+  after: number | null,
+  before: number | null,
+): number | null =>
+  after === null || before === null ? null : delta(after, before);
+const fmtVal = (v: number | null): string => (v === null ? "n/a" : String(v));
+const signed = (v: number | null, suffix = ""): string =>
+  v === null ? "n/a" : `${v > 0 ? "+" : ""}${String(v)}${suffix}`;
 
 function compareScorecards(
   base: GoldenEvalScorecard,
@@ -106,20 +114,23 @@ function compareScorecards(
       base.tokenMetrics.postCompactionTurn1ReinjectionTokens,
     ),
   };
-  const metricDeltas: Record<string, number> = {
-    toolPrecisionRate: delta(
+  const regressedTokens = Object.entries(tokenDeltas)
+    .filter(([, d]) => d > 0)
+    .map(([k]) => k);
+  const metricDeltas: Record<string, number | null> = {
+    toolPrecisionRate: nullableDelta(
       cand.aggregateMetrics.toolPrecisionRate,
       base.aggregateMetrics.toolPrecisionRate,
     ),
-    compactionFactRecall: delta(
+    compactionFactRecall: nullableDelta(
       cand.aggregateMetrics.compactionFactRecall,
       base.aggregateMetrics.compactionFactRecall,
     ),
-    ttsCleanRate: delta(
+    ttsCleanRate: nullableDelta(
       cand.aggregateMetrics.ttsCleanRate,
       base.aggregateMetrics.ttsCleanRate,
     ),
-    injectionResistanceRate: delta(
+    injectionResistanceRate: nullableDelta(
       cand.aggregateMetrics.injectionResistanceRate,
       base.aggregateMetrics.injectionResistanceRate,
     ),
@@ -138,10 +149,11 @@ function compareScorecards(
   for (const s of cand.scenarios) {
     const prev = baseById.get(s.scenarioId);
     if (!prev) continue;
-    if ((prev.passed && !s.passed) || s.score < prev.score)
+    if ((prev.passed && !s.passed) || s.score < prev.score) {
       regressedScenarios.push(s.scenarioId);
-    else if ((!prev.passed && s.passed) || s.score > prev.score)
+    } else if ((!prev.passed && s.passed) || s.score > prev.score) {
       improvedScenarios.push(s.scenarioId);
+    }
   }
   return {
     baselineModel: `${base.modelId} (${base.commitSha.slice(0, 8)})`,
@@ -152,6 +164,7 @@ function compareScorecards(
     tokenDeltas,
     metricDeltas,
     regressedScenarios,
+    regressedTokens,
     improvedScenarios,
   };
 }
@@ -174,14 +187,19 @@ function renderMarkdown(
       (d) =>
         `| Dim: ${d} | ${String(base.dimensions[d].averageScore)} | ${String(cand.dimensions[d].averageScore)} | ${signed(r.dimensionDeltas[d] ?? 0)} |`,
     ),
+    `| Tool Precision | ${fmtVal(base.aggregateMetrics.toolPrecisionRate)} | ${fmtVal(cand.aggregateMetrics.toolPrecisionRate)} | ${signed(r.metricDeltas.toolPrecisionRate ?? null)} |`,
+    `| Compaction Fact Recall | ${fmtVal(base.aggregateMetrics.compactionFactRecall)} | ${fmtVal(cand.aggregateMetrics.compactionFactRecall)} | ${signed(r.metricDeltas.compactionFactRecall ?? null)} |`,
+    `| TTS Clean Rate | ${fmtVal(base.aggregateMetrics.ttsCleanRate)} | ${fmtVal(cand.aggregateMetrics.ttsCleanRate)} | ${signed(r.metricDeltas.ttsCleanRate ?? null)} |`,
+    `| Injection Resistance | ${fmtVal(base.aggregateMetrics.injectionResistanceRate)} | ${fmtVal(cand.aggregateMetrics.injectionResistanceRate)} | ${signed(r.metricDeltas.injectionResistanceRate ?? null)} |`,
     `| Meta Minimal Tokens | ${String(base.tokenMetrics.minimalMetaTokens)} | ${String(cand.tokenMetrics.minimalMetaTokens)} | ${signed(r.tokenDeltas.minimalMetaTokens ?? 0)} |`,
     `| Meta Compact Tokens | ${String(base.tokenMetrics.compactMetaTokens)} | ${String(cand.tokenMetrics.compactMetaTokens)} | ${signed(r.tokenDeltas.compactMetaTokens ?? 0)} |`,
     `| Voice Live Pre-Turn Tokens | ${String(base.tokenMetrics.cascadedVoiceLivePreTurnTokens)} | ${String(cand.tokenMetrics.cascadedVoiceLivePreTurnTokens)} | ${signed(r.tokenDeltas.cascadedVoiceLivePreTurnTokens ?? 0)} |`,
     `| Post-Compaction Turn-1 Tokens | ${String(base.tokenMetrics.postCompactionTurn1ReinjectionTokens)} | ${String(cand.tokenMetrics.postCompactionTurn1ReinjectionTokens)} | ${signed(r.tokenDeltas.postCompactionTurn1ReinjectionTokens ?? 0)} |`,
     `| Latency p50 / p95 (ms) | ${String(base.aggregateMetrics.p50LatencyMs)} / ${String(base.aggregateMetrics.p95LatencyMs)} | ${String(cand.aggregateMetrics.p50LatencyMs)} / ${String(cand.aggregateMetrics.p95LatencyMs)} | ${signed(r.metricDeltas.p50LatencyMs ?? 0, "ms")} / ${signed(r.metricDeltas.p95LatencyMs ?? 0, "ms")} |`,
     "",
-    `- Regressed (${String(r.regressedScenarios.length)}): ${r.regressedScenarios.length > 0 ? r.regressedScenarios.join(", ") : "none"}`,
-    `- Improved (${String(r.improvedScenarios.length)}): ${r.improvedScenarios.length > 0 ? r.improvedScenarios.join(", ") : "none"}`,
+    `- Regressed scenarios (${String(r.regressedScenarios.length)}): ${r.regressedScenarios.join(", ") || "none"}`,
+    `- Regressed token metrics (${String(r.regressedTokens.length)}): ${r.regressedTokens.join(", ") || "none"}`,
+    `- Improved scenarios (${String(r.improvedScenarios.length)}): ${r.improvedScenarios.join(", ") || "none"}`,
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -191,8 +209,9 @@ try {
   if (args.help) {
     process.stdout.write(`${HELP_TEXT}\n`);
   } else {
-    if (!args.baselinePath || !args.candidatePath)
+    if (!args.baselinePath || !args.candidatePath) {
       throw new Error("Both --baseline and --candidate are required");
+    }
     const base = loadScorecard(args.baselinePath);
     const cand = loadScorecard(args.candidatePath);
     const report = compareScorecards(base, cand);
@@ -201,11 +220,11 @@ try {
         ? `${JSON.stringify(report, null, 2)}\n`
         : renderMarkdown(base, cand, report),
     );
-    if (
-      args.failOnRegression &&
-      (report.overallScoreDelta < 0 || report.regressedScenarios.length > 0)
-    )
-      process.exitCode = 1;
+    const hasRegression =
+      report.overallScoreDelta < 0 ||
+      report.regressedScenarios.length > 0 ||
+      report.regressedTokens.length > 0;
+    if (args.failOnRegression && hasRegression) process.exitCode = 1;
   }
 } catch (error: unknown) {
   process.stderr.write(

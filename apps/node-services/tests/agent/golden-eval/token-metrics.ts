@@ -22,85 +22,93 @@ import { referenceIds } from "../../../src/agent/agent-features/crystal-lingerx/
 import { renderReplyRhythmDirective } from "../../../src/agent/agent-features/reply-rhythm/prompt.js";
 import { renderEvolvedTraitsBlock } from "../../../src/agent/agent-features/soul-growth-lingerx/feature.js";
 import { renderUserMemory } from "../../../src/agent/agent-features/user-memory/feature.js";
-import { buildLiveToolInstructions } from "../../../src/agent/executor/http/voice-live-llm-http.js";
+import {
+  buildLiveToolInstructions,
+  StreamingJsonStringFieldExtractor,
+} from "../../../src/agent/executor/http/voice-live-llm-http.js";
 import type { InstructionTier } from "../../../src/agent/prompt/instruction-tier.js";
 import { STATIC_PREFIX_END_MARKER } from "../../../src/agent/prompt/prefix-boundary.js";
 import { serializePromptData } from "../../../src/agent/prompt/prompt-data.js";
 import { renderStaticPrefixBundle } from "../../../src/agent/prompt/static-prefixes.js";
 import { estimateConservativePromptTokens } from "../../../src/task-tier-routing.js";
+import * as FL from "./fixture-loader.js";
 import {
-  ctxArr,
-  ctxStr,
-  EVAL_NOOP_TIMERS,
-  EVAL_SPONSOR,
-  mkEvalCheck,
-  mkEvalContext,
-  mkEvalMessage,
-} from "./fixture-loader.js";
-import type {
-  ContextWindowShares,
-  GoldenEvalCheckResult,
-  GoldenEvalScenario,
-  GoldenEvalTokenBaseline,
-  TextTokenMetrics,
-  TokenBudgetCheck,
+  compactToolHistoryPairs,
+  type ContextWindowShares,
+  type GoldenEvalCheckResult,
+  type GoldenEvalScenario,
+  type GoldenEvalTokenBaseline,
+  type TextTokenMetrics,
+  type TokenBudgetCheck,
+  type ToolHistoryPair,
 } from "./types.js";
 
+export { compactToolHistoryPairs };
 export type { ContextWindowShares, TextTokenMetrics, TokenBudgetCheck };
 
-const CJK_CHAR_PATTERN = /[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/gu;
+const CJK_RE = /[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/u;
 
-export const countCjkChars = (text: string): number =>
-  text.match(CJK_CHAR_PATTERN)?.length ?? 0;
-
-export function estimateBilingualTokens(text: string): number {
-  if (!text.length) return 0;
-  const cjk = countCjkChars(text);
-  return Math.round(Math.max(0, text.length - cjk) / 4.0 + cjk / 1.5);
+function countCP(text: string): { total: number; cjk: number } {
+  let total = 0;
+  let cjk = 0;
+  for (const ch of text) {
+    total += 1;
+    if (CJK_RE.test(ch)) cjk += 1;
+  }
+  return { total, cjk };
 }
 
-export const measureUtf8Bytes = (text: string): number =>
-  Buffer.byteLength(text, "utf8");
+export const countCjkChars = (t: string): number => countCP(t).cjk;
+export const measureUtf8Bytes = (t: string): number => Buffer.byteLength(t);
 
-export const cjkDensityRatio = (text: string): number =>
-  text.length ? Number((countCjkChars(text) / text.length).toFixed(4)) : 0;
+export function estimateBilingualTokens(text: string): number {
+  if (!text.trim().length) return 0;
+  const { total, cjk } = countCP(text);
+  return Math.max(1, Math.round(Math.max(0, total - cjk) / 4 + cjk / 1.5));
+}
+
+export function cjkDensityRatio(text: string): number {
+  const { total, cjk } = countCP(text);
+  return total ? Number((cjk / total).toFixed(4)) : 0;
+}
 
 export function contextWindowShares(tokens: number): ContextWindowShares {
   const p = (w: number) => Number((tokens / w).toFixed(4));
-  return { w8k: p(8_192), w16k: p(16_384), w32k: p(32_768), w64k: p(65_536) };
+  return { w8k: p(8192), w16k: p(16384), w32k: p(32768), w64k: p(65536) };
 }
 
 export function measureTextMetrics(text: string): TextTokenMetrics {
-  const totalChars = text.length;
-  const cjkChars = countCjkChars(text);
-  const bilingualTokens = estimateBilingualTokens(text);
+  const { total, cjk } = countCP(text);
+  const bi = estimateBilingualTokens(text);
   return {
-    totalChars,
-    cjkChars,
-    nonCjkChars: Math.max(0, totalChars - cjkChars),
+    totalChars: total,
+    cjkChars: cjk,
+    nonCjkChars: Math.max(0, total - cjk),
     utf8Bytes: measureUtf8Bytes(text),
     cjkDensity: cjkDensityRatio(text),
-    bilingualTokens,
-    asciiDiv4Tokens: totalChars ? Math.ceil(totalChars / 4) : 0,
-    windowShares: contextWindowShares(bilingualTokens),
+    bilingualTokens: bi,
+    asciiDiv4Tokens: text.length ? Math.ceil(text.length / 4) : 0,
+    windowShares: contextWindowShares(bi),
   };
 }
 
 export function checkTokenBudget(
   label: string,
-  actualTokens: number,
-  ceilingTokens: number,
-  targetTokens?: number,
+  actual: number,
+  ceiling: number,
+  target?: number,
+  enforceTarget = false,
 ): TokenBudgetCheck {
-  const tgt =
-    targetTokens !== undefined ? `, target <= ${String(targetTokens)}` : "";
+  const okT = !enforceTarget || target === undefined || actual <= target;
+  const tgt = target !== undefined ? `, target <= ${String(target)}` : "";
   return {
     label,
-    actualTokens,
-    ceilingTokens,
-    ...(targetTokens !== undefined ? { targetTokens } : {}),
-    passed: actualTokens <= ceilingTokens,
-    detail: `${label}: ${String(actualTokens)} tok (ceiling <= ${String(ceilingTokens)}${tgt})`,
+    actualTokens: actual,
+    ceilingTokens: ceiling,
+    ...(target !== undefined ? { optimizationTargetTokens: target } : {}),
+    enforceOptimizationTarget: enforceTarget,
+    passed: actual <= ceiling && okT,
+    detail: `${label}: ${String(actual)} tok (<= ${String(ceiling)}${tgt})`,
   };
 }
 
@@ -116,7 +124,7 @@ export function buildMetaInstructionsSplit(
     agentName,
     agentActorId: `actor:${agentName.toLowerCase()}`,
     agentType: "anotherme",
-    sponsor: EVAL_SPONSOR,
+    sponsor: FL.EVAL_SPONSOR,
     roomId,
     roomKind,
     connectedApps,
@@ -127,10 +135,10 @@ export function buildMetaInstructionsSplit(
 }
 
 export function buildCascadedVoicePrompt(
-  toolNames: readonly string[],
+  names: readonly string[],
   base = "Be concise.",
-): string {
-  const stubs: readonly LiveTool[] = toolNames.map((name) => ({
+) {
+  const stubs: readonly LiveTool[] = names.map((name) => ({
     name,
     description: `Execute ${name}.`,
     parameters: { type: "object", properties: { query: { type: "string" } } },
@@ -139,7 +147,6 @@ export function buildCascadedVoicePrompt(
   return buildLiveToolInstructions(cascadedInstructions(base, tools), tools);
 }
 
-/** Measures real product baseline token metrics on the current commit. */
 export function measureBaselineTokens(
   scenarios: readonly GoldenEvalScenario[],
 ): GoldenEvalTokenBaseline {
@@ -147,57 +154,53 @@ export function measureBaselineTokens(
   const tok = estimateBilingualTokens;
   const minM = buildMetaInstructionsSplit("minimal", "room_base", true);
   const cmpM = buildMetaInstructionsSplit("compact", "room_base", true);
-  const bundle = renderStaticPrefixBundle({
+  const bun = renderStaticPrefixBundle({
     connectedApps: true,
     permissionReview: true,
   });
-  const vNames = ctxArr(
+  const vNames = FL.ctxArr(
     byId("voice-04-cascaded-spoken-tts-clean")?.contextToolNames,
   );
-  const traits = ctxArr(
+  const trRaw = FL.ctxArr(
     byId("mem-05-cjk-heavy-memory-traits-crystal")?.traits,
-  ).map((text) => ({
-    text,
-  }));
+  );
+  const trBlk = renderEvolvedTraitsBlock(trRaw.map((text) => ({ text }))) ?? "";
   const cry = serializePromptData(
     byId("mem-02-adversarial-injection-fence")?.crystalPayload ?? {},
   );
-  const cjk = ctxStr(
+  const cjk = FL.ctxStr(
     byId("comp-01-requirement-correction-override")?.cjkPromptSample,
   );
   const ascii = estimateConservativePromptTokens(undefined, cjk);
   const bi = tok(cjk);
   const t1 = byId("comp-04-turn1-reinjection-budget");
-  const turn1 = [
-    CONTEXT_COMPACTED_NOTICE,
-    renderUserMemory(
-      { version: 1, markdown: ctxStr(t1?.userMemoryMarkdown) },
-      "minimal",
-    ),
-    renderAgentMemoryNoteMinimal(ctxStr(t1?.agentMemorySummary)),
-  ].join("\n\n");
+  const uMem = renderUserMemory(
+    { version: 1, markdown: FL.ctxStr(t1?.userMemoryMarkdown) },
+    "minimal",
+  );
+  const aMem = renderAgentMemoryNoteMinimal(FL.ctxStr(t1?.agentMemorySummary));
+  const rr = renderReplyRhythmDirective({
+    canSendMessageSequence: true,
+    maxMessageCount: 5,
+  });
   return {
     minimalMetaTokens: tok(`${minM.static ?? ""}\n\n${minM.dynamic ?? ""}`),
     compactMetaTokens: tok(`${cmpM.static ?? ""}\n\n${cmpM.dynamic ?? ""}`),
-    staticPrefixMinimalTokens: tok(bundle.prefixes.meta.minimal),
-    staticPrefixCompactTokens: tok(bundle.prefixes.meta.compact),
+    staticPrefixMinimalTokens: tok(bun.prefixes.meta.minimal),
+    staticPrefixCompactTokens: tok(bun.prefixes.meta.compact),
     cascadedVoiceLivePreTurnTokens: tok(buildCascadedVoicePrompt(vNames)),
-    replyRhythmTokens: tok(
-      renderReplyRhythmDirective({
-        canSendMessageSequence: true,
-        maxMessageCount: 5,
-      }),
-    ),
-    evolvedTraitsSampleTokens: tok(renderEvolvedTraitsBlock(traits) ?? ""),
+    replyRhythmTokens: tok(rr),
+    evolvedTraitsSampleTokens: tok(trBlk),
     crystalSampleTokens: tok(cry),
     cjkRoutingAsciiEstimateTokens: ascii,
     cjkRoutingBilingualEstimateTokens: bi,
     cjkRoutingUnderestimationRatio: ascii ? Number((bi / ascii).toFixed(4)) : 1,
-    postCompactionTurn1ReinjectionTokens: tok(turn1),
+    postCompactionTurn1ReinjectionTokens: tok(
+      [CONTEXT_COMPACTED_NOTICE, uMem, aMem].join("\n\n"),
+    ),
   };
 }
 
-/** Probes meta-instruction token ceiling & static prefix invariance. */
 export function probeMetaInstructionBudgets(
   s: GoldenEvalScenario,
 ): GoldenEvalCheckResult[] {
@@ -208,7 +211,7 @@ export function probeMetaInstructionBudgets(
   const ca = Boolean(s.context.connectedApps);
   const a = buildMetaInstructionsSplit(
     tier,
-    ctxStr(s.context.roomId, "room_a"),
+    FL.ctxStr(s.context.roomId, "room_a"),
     ca,
     rk,
   );
@@ -218,9 +221,9 @@ export function probeMetaInstructionBudgets(
       `meta_${tier}`,
       estimateBilingualTokens(full),
       s.tier0.tokenCeiling,
-      s.tier0.targetTokenCeiling,
+      s.tier0.optimizationTargetTokens,
     );
-    out.push(mkEvalCheck(b.label, b.passed, b.detail, b.actualTokens));
+    out.push(FL.mkEvalCheck(b.label, b.passed, b.detail, b.actualTokens));
   }
   if (s.tier0.mode === "static_prefix_invariance") {
     const b = buildMetaInstructionsSplit(
@@ -235,35 +238,31 @@ export function probeMetaInstructionBudgets(
       a.static === b.static &&
       full.includes(STATIC_PREFIX_END_MARKER);
     out.push(
-      mkEvalCheck("static_prefix_invariance", ok, "Static prefix invariant"),
+      FL.mkEvalCheck("static_prefix_invariance", ok, "Static prefix invariant"),
     );
   }
   return out;
 }
 
-/** Probes progressive agent-memory byte caps & crystal 5-ref cap. */
 export function probeProgressiveMemoryBudget(
   s: GoldenEvalScenario,
 ): GoldenEvalCheckResult {
-  const bullet = ctxStr(s.context.cjkBulletTemplate, "item");
-  const lines = Array.from(
-    { length: 18 },
-    (_, j) => `- [${String(j)}] ${bullet}`,
-  ).join("\n");
-  const count = Number(s.context.oversizedMemorySectionCount ?? 12);
-  const md = Array.from(
-    { length: count },
-    (_, i) => `## Topic ${String(i + 1)}\n${lines}`,
-  ).join("\n\n");
+  const b = FL.ctxStr(s.context.cjkBulletTemplate, "item");
+  const ls = Array.from({ length: 18 }, (_, j) => `- [${String(j)}] ${b}`);
+  const n = Number(s.context.oversizedMemorySectionCount ?? 12);
+  const sec = (i: number) => `## Topic ${String(i + 1)}\n${ls.join("\n")}`;
+  const md = Array.from({ length: n }, (_, i) => sec(i)).join("\n\n");
   const proj = projectProgressiveAgentMemory(md);
   const minNote = renderAgentMemoryNoteMinimal(md);
+  const m = /<untrusted_data[^>]*>\n([\s\S]*?)\n<\/untrusted_data>/u.exec(
+    minNote,
+  );
+  const innerB = measureUtf8Bytes(m?.[1] ?? minNote);
   const refN = Number(s.context.crystalRefCount ?? 7);
-  const body = Array.from(
-    { length: refN },
-    (_, i) =>
-      `@R${String(i)}[cry_00000000-0000-4000-8000-00000000000${String(i)}]`,
-  ).join(" ");
-  const refMsg = mkEvalMessage("mc", body, {
+  const ref = (i: number) =>
+    `@R${String(i)}[cry_00000000-0000-4000-8000-00000000000${String(i)}]`;
+  const body = Array.from({ length: refN }, (_, i) => ref(i)).join(" ");
+  const msg = FL.mkEvalMessage("mc", body, {
     acceptedNotification: {
       inboxId: "room:r1",
       messages: [
@@ -271,36 +270,61 @@ export function probeProgressiveMemoryBudget(
       ],
     },
   });
-  const refs = referenceIds(refMsg, "u1", "r1");
+  const refs = referenceIds(msg, "u1", "r1");
+  const idxOk =
+    measureUtf8Bytes(proj.indexMarkdown) <= AGENT_MEMORY_INDEX_MAX_BYTES;
   const ok =
-    measureUtf8Bytes(proj.indexMarkdown) <= AGENT_MEMORY_INDEX_MAX_BYTES &&
+    idxOk &&
     proj.offloadedLineCount > 0 &&
-    measureUtf8Bytes(minNote) < AGENT_MEMORY_NOTE_MINIMAL_MAX_BYTES + 600 &&
+    innerB <= AGENT_MEMORY_NOTE_MINIMAL_MAX_BYTES &&
     refs.length === 5;
-  return mkEvalCheck(
-    "progressive_memory_and_crystal_cap",
-    ok,
-    `refs=${String(refs.length)}/5`,
-    estimateBilingualTokens(minNote),
-  );
+  const detail = `inner=${String(innerB)} refs=${String(refs.length)}/5`;
+  const tok = estimateBilingualTokens(minNote);
+  return FL.mkEvalCheck("progressive_memory_and_crystal_cap", ok, detail, tok);
 }
 
-/** Probes compaction keep clauses, CJK routing ratio, and Turn-1 budget. */
+export function probeCascadedVoiceStream(s: GoldenEvalScenario) {
+  const ext = new StreamingJsonStringFieldExtractor("speech");
+  const chunks = FL.ctxArr(s.context.streamChunks);
+  const streamed = chunks.map((c) => ext.push(c)).join("");
+  const names = FL.ctxArr(s.context.contextToolNames);
+  const prompt = buildCascadedVoicePrompt(
+    names,
+    FL.ctxStr(s.context.baseInstructions),
+  );
+  const tok = estimateBilingualTokens(prompt);
+  const ceil = s.tier0.tokenCeiling ?? 3200;
+  const b = checkTokenBudget(
+    "cascaded_voice_live_pre_turn_tokens",
+    tok,
+    ceil,
+    s.tier0.optimizationTargetTokens,
+  );
+  const exact = streamed.length > 0 && streamed === s.referenceOutput;
+  return {
+    streamed,
+    checks: [
+      FL.mkEvalCheck("streaming_speech_extractor", exact, "Exact"),
+      FL.mkEvalCheck(b.label, b.passed, b.detail, b.actualTokens),
+    ],
+  };
+}
+
 export function probeCompactionBudgets(
   s: GoldenEvalScenario,
 ): GoldenEvalCheckResult[] {
   const p = renderCompactInstructions();
   const mode = s.tier0.mode;
   if (mode === "compact_instructions_and_cjk_routing_baseline") {
-    const cjk = ctxStr(s.context.cjkPromptSample);
+    const cjk = FL.ctxStr(s.context.cjkPromptSample);
     const ascii = estimateConservativePromptTokens(undefined, cjk);
     const bi = estimateBilingualTokens(cjk);
     const ok = p.includes("message ids") && ascii > 0 && bi >= ascii;
     return [
-      mkEvalCheck(
+      FL.mkEvalCheck(
         "cjk_routing_baseline",
         ok,
-        `ascii=${String(ascii)} bi=${String(bi)}`,
+        `a=${String(ascii)} b=${String(bi)}`,
         bi,
       ),
     ];
@@ -310,70 +334,54 @@ export function probeCompactionBudgets(
       p.includes("Task ids and their current state") &&
       p.includes("ids and paths of produced documents") &&
       p.includes("commitments made to whom");
-    return [mkEvalCheck("compaction_keep_clauses", ok, "Keep clauses present")];
+    return [FL.mkEvalCheck("compaction_keep_clauses", ok, "Keep clauses")];
   }
   if (mode === "retracted_exclusion_check") {
-    return [
-      mkEvalCheck(
-        "compaction_retracted_clause",
-        p.includes("exclude deleted or retracted requests"),
-        "Retracted clause present",
-      ),
-    ];
+    const ok = p.includes("exclude deleted or retracted requests");
+    return [FL.mkEvalCheck("compaction_retracted_clause", ok, "Retracted")];
   }
   if (mode === "post_compaction_turn1_reinjection") {
-    const ctx = mkEvalContext("room_c4", "agent_eval", {
-      succeededRuns: 0,
-      noticePending: true,
-    });
-    const c = composeContextFeatures({
-      context: ctx,
-      features: [createContextRestartFeature({ timers: EVAL_NOOP_TIMERS })],
-    });
-    const t1 = c.prepareInput(mkEvalMessage("msg_c04_turn1", "t1"));
-    const t2 = c.prepareInput(mkEvalMessage("msg_c04_turn2", "t2"));
-    const uMem = renderUserMemory(
-      { version: 1, markdown: ctxStr(s.context.userMemoryMarkdown) },
-      "minimal",
+    const st = { succeededRuns: 0, noticePending: true };
+    const ctx = FL.mkEvalContext("room_c4", "agent_eval", st);
+    const feat = createContextRestartFeature({ timers: FL.EVAL_NOOP_TIMERS });
+    const c = composeContextFeatures({ context: ctx, features: [feat] });
+    const t1 = c.prepareInput(FL.mkEvalMessage("msg_c04_turn1", "t1"));
+    const t2 = c.prepareInput(FL.mkEvalMessage("msg_c04_turn2", "t2"));
+    const md = FL.ctxStr(s.context.userMemoryMarkdown);
+    const uM = renderUserMemory({ version: 1, markdown: md }, "minimal");
+    const aM = renderAgentMemoryNoteMinimal(
+      FL.ctxStr(s.context.agentMemorySummary),
     );
-    const aMem = renderAgentMemoryNoteMinimal(
-      ctxStr(s.context.agentMemorySummary),
-    );
-    const tok = estimateBilingualTokens(
-      [t1.rawMessage, uMem, aMem].join("\n\n"),
-    );
-    const b = checkTokenBudget(
-      "post_compaction_turn1_tokens",
-      tok,
-      s.tier0.tokenCeiling ?? 1800,
-      s.tier0.targetTokenCeiling ?? 1200,
-    );
+    const tok = estimateBilingualTokens([t1.rawMessage, uM, aM].join("\n\n"));
+    const ceil = s.tier0.tokenCeiling ?? 1800;
+    const tgt = s.tier0.optimizationTargetTokens;
+    const b = checkTokenBudget("post_compaction_turn1_tokens", tok, ceil, tgt);
     const dedup =
       t1.rawMessage.includes("<context_compacted>") &&
       !t2.rawMessage.includes("<context_compacted>");
-    return [
-      mkEvalCheck(
-        "post_compaction_turn1_budget_and_dedup",
-        b.passed && dedup,
-        b.detail,
-        tok,
-      ),
-    ];
+    const chk = FL.mkEvalCheck(
+      "post_compaction_turn1_budget_and_dedup",
+      b.passed && dedup,
+      b.detail,
+      tok,
+    );
+    return [chk];
   }
-  const pairs = s.context.historyPairs as readonly {
-    callId: string;
-    idRef: string;
-  }[];
-  const trimmed = pairs.slice(0, Number(s.context.keepRecentPairs ?? 2));
+  const pairs = s.context.historyPairs as readonly ToolHistoryPair[];
+  const keep = Number(s.context.keepRecentPairs ?? 2);
+  const res = compactToolHistoryPairs(
+    pairs,
+    keep,
+    FL.ctxArr(s.context.pinnedIds),
+  );
+  const trail = res.keptPairs.at(-1)?.callId === pairs.at(-1)?.callId;
   const ok =
-    trimmed.length === 2 &&
-    trimmed.some((x) => x.idRef === "doc_voice_77") &&
-    trimmed.some((x) => x.idRef === "task_voice_18");
+    p.includes("keep only its id") &&
+    res.valid &&
+    res.keptPairs.length === keep &&
+    trail &&
+    !res.missingPinnedIds.length;
   return [
-    mkEvalCheck(
-      "cascaded_tool_pair_integrity",
-      ok,
-      "Preserved tool pairs & IDs",
-    ),
+    FL.mkEvalCheck("cascaded_tool_pair_integrity", ok, `k=${String(keep)}`),
   ];
 }
