@@ -3,7 +3,6 @@ import {
   constants as fsConstants,
   lstatSync,
   readdirSync,
-  renameSync,
   type BigIntStats,
   type Dirent,
 } from "node:fs";
@@ -27,9 +26,11 @@ import {
   pinParentDirSync,
   readConfinedRegularFile,
   readConfinedRegularFileSync,
+  renameConfinedEntryInDirFdSync,
   verifyLinuxFdConfinement,
   verifyParentConfinement,
   verifyParentConfinementSync,
+  withPinnedDirFdSync,
   writeConfinedFileAtomic,
   writeConfinedFileAtomicSync,
   type PinnedParentDir,
@@ -84,7 +85,9 @@ function isConfinementErrno(error: unknown): boolean {
     isNodeError(error, "ELOOP") ||
     isNodeError(error, "EMLINK") ||
     isNodeError(error, "ENXIO") ||
-    isNodeError(error, "ENOTDIR")
+    isNodeError(error, "ENOTDIR") ||
+    (isNodeError(error, "EINVAL") &&
+      (error as NodeJS.ErrnoException).syscall === "readlink")
   );
 }
 
@@ -816,56 +819,30 @@ export function quarantineCorruptRegistrySync(
   assertSafeSoulGrowthFilename(backupName);
   const pinnedTenant = resolveExistingTenantDirSync(rootDir, tenantId);
   if (!pinnedTenant) return false;
-  const corruptEntry = findExactDirEntrySync(
-    pinnedTenant.canonicalPath,
-    registryFilename,
+  return wrapSync(
+    () =>
+      withPinnedDirFdSync(pinnedTenant, "Soul-growth tenant", (dirFd) => {
+        dirFd.hardenOwnerOnlyMode("Soul-growth tenant");
+        const corruptEntry = findExactDirEntrySync(
+          dirFd.dirPath,
+          registryFilename,
+        );
+        if (!corruptEntry) return false;
+        if (corruptEntry.isSymbolicLink() || !corruptEntry.isFile()) {
+          throw new SoulGrowthSymlinkError(UNSAFE_FILE_MSG);
+        }
+        return renameConfinedEntryInDirFdSync(
+          dirFd,
+          registryFilename,
+          backupName,
+          {
+            label: "Soul-growth registry",
+            disallowOverwrite: true,
+          },
+        );
+      }),
+    UNSAFE_FILE_MSG,
   );
-  if (!corruptEntry) return false;
-  if (corruptEntry.isSymbolicLink() || !corruptEntry.isFile()) {
-    throw new SoulGrowthSymlinkError(UNSAFE_FILE_MSG);
-  }
-  const sourcePath = path.join(pinnedTenant.canonicalPath, registryFilename);
-  const backupPath = path.join(pinnedTenant.canonicalPath, backupName);
-  let preStat: BigIntStats;
-  try {
-    preStat = lstatSync(sourcePath, { bigint: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return false;
-    rethrowConfinementError(error, UNSAFE_FILE_MSG);
-  }
-  if (preStat.isSymbolicLink() || !preStat.isFile() || preStat.nlink !== 1n) {
-    throw new SoulGrowthSymlinkError(UNSAFE_FILE_MSG);
-  }
-  try {
-    lstatSync(backupPath);
-    return false;
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) return false;
-  }
-  return wrapSync(() => {
-    verifyParentConfinementSync(
-      pinnedTenant.parentDir,
-      pinnedTenant,
-      "Soul-growth tenant",
-    );
-    const recheck = lstatSync(sourcePath, { bigint: true });
-    if (
-      recheck.isSymbolicLink() ||
-      !recheck.isFile() ||
-      recheck.nlink !== 1n ||
-      recheck.dev !== preStat.dev ||
-      recheck.ino !== preStat.ino
-    ) {
-      throw new SoulGrowthSymlinkError(UNSAFE_FILE_MSG);
-    }
-    verifyParentConfinementSync(
-      pinnedTenant.parentDir,
-      pinnedTenant,
-      "Soul-growth tenant",
-    );
-    renameSync(sourcePath, backupPath);
-    return true;
-  }, UNSAFE_FILE_MSG);
 }
 
 export function hasConfinedRegularFileSync(

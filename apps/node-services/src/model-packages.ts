@@ -1,14 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import {
-  mkdir,
-  readdir,
-  rename,
-  rm,
-  rmdir,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { readdir, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { isNodeError, orderByRegion, type Region } from "@linger/service-kit";
@@ -24,6 +16,11 @@ import {
   verifyParentConfinement,
   type PinnedParentDir,
 } from "./confined-file-io.js";
+import {
+  assertModelPackageTargetChainSymlinkFree,
+  parseModelPackageName,
+  stageAndCommitModelPackage,
+} from "./model-packages-install.js";
 import { mirrorHome, packageRoot } from "./paths.js";
 
 // Packages holding model data that installers do not ship: they install
@@ -180,7 +177,11 @@ export async function installModelPackages(
       throw failure.error;
     let pending = installing.get(name);
     if (!pending) {
-      pending = install(name, modelPackages()[name]!, environment, options);
+      const item = modelPackages()[name];
+      if (!item) {
+        throw new Error(`Model package ${name} is not listed`);
+      }
+      pending = installModelPackage(name, item, environment, options);
       installing.set(name, pending);
       void pending.then(
         () => {
@@ -335,44 +336,37 @@ export async function pruneModelPackages(
   return removed;
 }
 
-async function install(
+/**
+ * Installs a single verified model package strictly through confined dirfds
+ * (`mirrorHome -> models -> node_modules -> [@scope]`) without traversing
+ * symlinks or running path-level recursive `rm`.
+ */
+export async function installModelPackage(
   name: string,
   item: ModelPackage,
-  environment: NodeJS.ProcessEnv,
-  options: { fetch?: typeof fetch; timeoutMs?: number; region?: Region },
+  environment: NodeJS.ProcessEnv = process.env,
+  options: { fetch?: typeof fetch; timeoutMs?: number; region?: Region } = {},
 ): Promise<void> {
+  const parsed = parseModelPackageName(name);
+  const home = mirrorHome(environment);
   const root = modelPackagesRoot(environment);
-  const directory = path.join(root, name);
+  await assertModelPackageTargetChainSymlinkFree(home, root, parsed);
+
   const tarball = await download(name, item, options);
-  await mkdir(path.dirname(directory), { recursive: true });
-  // A download another process left half way, or one that stopped with it.
-  for (const entry of await readdir(path.dirname(directory))) {
-    const partial = path.join(path.dirname(directory), entry);
-    if (
-      entry.startsWith(`${path.basename(directory)}.partial-`) &&
-      Date.now() - (await stat(partial)).mtimeMs > 10 * 60_000
-    )
-      await rm(partial, { recursive: true, force: true });
-  }
-  const staging = `${directory}.partial-${randomUUID()}`;
-  try {
-    for (const [file, body] of unpackTarball(gunzipSync(tarball))) {
-      const target = path.join(staging, ...file.split("/"));
-      await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, body);
-    }
-    await writeFile(
-      path.join(staging, COMPLETE),
-      JSON.stringify({ version: item.version, integrity: item.integrity }),
-    );
-    await rm(directory, { recursive: true, force: true });
-    await rename(staging, directory);
-  } catch (error) {
-    await rm(staging, { recursive: true, force: true });
-    if (readInstalledModelPackageIntegrity(directory) === item.integrity)
-      return;
-    throw error;
-  }
+  const entries = unpackTarball(gunzipSync(tarball));
+  await stageAndCommitModelPackage({
+    home,
+    name,
+    parsed,
+    entries,
+    markerFilename: COMPLETE,
+    markerJson: JSON.stringify({
+      version: item.version,
+      integrity: item.integrity,
+    }),
+    expectedIntegrity: item.integrity,
+    readInstalledIntegrity: readInstalledModelPackageIntegrity,
+  });
 }
 
 async function download(

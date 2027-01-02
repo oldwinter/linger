@@ -4,22 +4,24 @@ import {
   type SharedTaskScope,
   encodeExecutionContextRef,
 } from "./context-ref.js";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  lstat,
-  mkdir,
-  readdir,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import {
   createAgentLogger,
   type AgentLogger,
 } from "../observability/agent-log.js";
-import { isNodeError } from "@linger/service-kit";
+import {
+  ensureConfinedParentDir,
+  hardenConfinedDirMode,
+  isSafeSingleSegment,
+  pinConfinedChildDir,
+  removeConfinedEntryInDirFd,
+  verifyParentConfinement,
+  withPinnedDirFd,
+  writeConfinedFileInDirFd,
+  type PinnedParentDir,
+} from "../../confined-file-io.js";
 import type { DocumentInputContent } from "./teamhub-context-resolvers.js";
 
 export interface AgentContextRoots {
@@ -102,10 +104,14 @@ export const createAgentContextHost = async (
   if (options.rootPath.trim() === "") {
     throw new Error("Agent Context root path is required");
   }
-  await mkdir(path.resolve(options.rootPath), { recursive: true, mode: 0o700 });
-  const canonicalRoot = await realpath(path.resolve(options.rootPath));
+  const pinnedRoot = await ensureConfinedParentDir(
+    path.resolve(options.rootPath),
+    "Agent Context root",
+    0o700,
+  );
+  await hardenConfinedDirMode(pinnedRoot, 0o700, "Agent Context root");
   return new FileSystemAgentContextHost(
-    canonicalRoot,
+    pinnedRoot,
     options.logger ?? createAgentLogger({ component: "context-host" }),
   );
 };
@@ -115,7 +121,7 @@ class FileSystemAgentContextHost implements AgentContextHost {
   private readonly agentTails = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly contextRoot: string,
+    private readonly pinnedContextRoot: PinnedParentDir,
     private readonly logger: AgentLogger,
   ) {}
 
@@ -128,28 +134,26 @@ class FileSystemAgentContextHost implements AgentContextHost {
       const existing = this.roots.get(agentId);
       if (existing) return existing;
 
-      const agentRoot = await ensureOwnedDirectory(
-        this.contextRoot,
-        path.join(this.contextRoot, agentId),
+      const pinnedAgent = await ensureOwnedChild(
+        this.pinnedContextRoot,
+        agentId,
       );
-      const documentProjectionRoot = await ensureOwnedDirectory(
-        agentRoot,
-        path.join(agentRoot, "document-projections"),
+      const pinnedDocProj = await ensureOwnedChild(
+        pinnedAgent,
+        "document-projections",
       );
-      const playgroundRoot = await ensureOwnedDirectory(
-        agentRoot,
-        path.join(agentRoot, "playground"),
+      const pinnedPlayground = await ensureOwnedChild(
+        pinnedAgent,
+        "playground",
       );
-      const sharedPlaygroundRoot = await ensureOwnedDirectory(
-        playgroundRoot,
-        path.join(playgroundRoot, "shared"),
-      );
+      const pinnedShared = await ensureOwnedChild(pinnedPlayground, "shared");
+      const sharedPath = pinnedShared.canonicalPath;
       const result: AgentContextRoots = {
-        agentRoot,
-        documentProjectionRoot,
-        playgroundRoot,
-        metaPlaygroundRoot: sharedPlaygroundRoot,
-        alterEgoPlaygroundRoot: sharedPlaygroundRoot,
+        agentRoot: pinnedAgent.canonicalPath,
+        documentProjectionRoot: pinnedDocProj.canonicalPath,
+        playgroundRoot: pinnedPlayground.canonicalPath,
+        metaPlaygroundRoot: sharedPath,
+        alterEgoPlaygroundRoot: sharedPath,
       };
       this.roots.set(agentId, result);
       return result;
@@ -194,25 +198,24 @@ class FileSystemAgentContextHost implements AgentContextHost {
     }
     const currentDocumentBytes = new Uint8Array(currentDocument.bytes);
 
-    const roots = await this.ensureAgentRoots(input.agentId);
+    await this.ensureAgentRoots(input.agentId);
     const viewId = createHash("sha256")
       .update(input.runtimeInstanceKey)
       .digest("hex");
-    const viewRoot = await ensureOwnedDirectory(
-      roots.documentProjectionRoot,
-      path.join(roots.documentProjectionRoot, viewId),
-    );
-    const stateRoot = await ensureOwnedDirectory(
-      viewRoot,
-      path.join(viewRoot, "state-root"),
-    );
-    const scopeRoot = await ensureOwnedDirectory(
-      stateRoot,
-      path.join(stateRoot, currentDocument.documentId),
+    const scopeSegments = [
+      input.agentId,
+      "document-projections",
+      viewId,
+      "state-root",
+      currentDocument.documentId,
+    ] as const;
+    const pinnedScope = await ensureOwnedChain(
+      this.pinnedContextRoot,
+      scopeSegments,
     );
     const mapping: DirectoryViewMapping = Object.freeze({
       kind: "inbox_view",
-      sourcePath: scopeRoot,
+      sourcePath: pinnedScope.canonicalPath,
       targetPath: path.posix.join(
         RUNTIME_WORKSPACE,
         currentDocument.documentId,
@@ -223,26 +226,17 @@ class FileSystemAgentContextHost implements AgentContextHost {
     const activate = (): Promise<DirectoryViewMapping> =>
       this.withTail(this.agentTails, input.agentId, async () => {
         if (released) throw new Error("Document projection stage is released");
-        await atomicWriteFile(
-          path.join(scopeRoot, currentDocument.filename),
-          currentDocumentBytes,
+        const activeScope = await pinOwnedChain(
+          this.pinnedContextRoot,
+          scopeSegments,
+          "Document projection scope",
         );
-        await atomicWriteFile(
-          path.join(scopeRoot, "comments.md"),
+        await activateDocumentScope(
+          activeScope,
+          currentDocument.filename,
+          currentDocumentBytes,
           commentsMarkdown,
         );
-        for (const entry of await readdir(scopeRoot, { withFileTypes: true })) {
-          if (
-            entry.name === currentDocument.filename ||
-            entry.name === "comments.md"
-          ) {
-            continue;
-          }
-          await rm(path.join(scopeRoot, entry.name), {
-            recursive: true,
-            force: true,
-          });
-        }
         return mapping;
       });
     const release = (): Promise<void> =>
@@ -270,30 +264,35 @@ class FileSystemAgentContextHost implements AgentContextHost {
         this.agentTails,
         ref.agentId,
         async () => {
-          // Memory writes this projection only for an Another Me.
-          const memoryMarker = path.join(roots.agentRoot, "memory.revision");
-          const memoryRoot = await publishedProjection(
-            roots.agentRoot,
-            memoryMarker,
+          const pinnedAgent = await pinOwnedChain(
+            this.pinnedContextRoot,
+            [ref.agentId],
+            "Agent Context",
           );
+          // Memory writes this projection only for an Another Me.
+          const memoryRoot = await publishedProjection(pinnedAgent);
           const mappings: RuntimeViewMapping[] = [];
           if (ref.kind === "document") {
             assertSafeId(ref.documentId, "documentId");
             const viewId = createHash("sha256")
               .update(contextKey)
               .digest("hex");
-            const sourcePath = path.join(
-              roots.documentProjectionRoot,
-              viewId,
-              "state-root",
-              ref.documentId,
+            const pinnedDocScope = await pinOwnedChain(
+              pinnedAgent,
+              ["document-projections", viewId, "state-root", ref.documentId],
+              "Document projection",
             );
-            const metadata = await lstat(path.join(sourcePath, "comments.md"));
-            if (!metadata.isFile() || metadata.isSymbolicLink())
+            const commentsStat = await withPinnedDirFd(
+              pinnedDocScope,
+              "Document projection",
+              (fd) => fd.lstatEntry("comments.md", "Document projection"),
+            );
+            if (!isRegularSingleLink(commentsStat)) {
               throw new Error("Document Comment has no canonical projection");
+            }
             mappings.push({
               kind: "inbox_view",
-              sourcePath,
+              sourcePath: pinnedDocScope.canonicalPath,
               fileLinkRootPaths: [roots.agentRoot],
               targetPath: path.posix.join(RUNTIME_WORKSPACE, ref.documentId),
               access: "read_only",
@@ -307,7 +306,11 @@ class FileSystemAgentContextHost implements AgentContextHost {
               access: "read_only",
             });
           }
-          const playgroundSourcePath = roots.metaPlaygroundRoot;
+          const pinnedSharedPlayground = await pinOwnedChain(
+            pinnedAgent,
+            ["playground", "shared"],
+            "Agent Context playground",
+          );
           // A shared Task directory is linked by the Runner; its files never
           // pass through this snapshot.
           const scopeId =
@@ -320,14 +323,11 @@ class FileSystemAgentContextHost implements AgentContextHost {
                 : ref.roomId;
           if (scopeId) {
             assertSafeId(scopeId, "scopeId");
-            await ensureOwnedDirectory(
-              playgroundSourcePath,
-              path.join(playgroundSourcePath, scopeId),
-            );
+            await ensureOwnedChild(pinnedSharedPlayground, scopeId);
           }
           mappings.push({
             kind: "playground",
-            sourcePath: playgroundSourcePath,
+            sourcePath: pinnedSharedPlayground.canonicalPath,
             targetPath: path.posix.join(RUNTIME_WORKSPACE, "playground"),
             access: "read_write",
           });
@@ -335,7 +335,7 @@ class FileSystemAgentContextHost implements AgentContextHost {
           return {
             ref,
             contextKey,
-            playgroundRootPath: roots.metaPlaygroundRoot,
+            playgroundRootPath: pinnedSharedPlayground.canonicalPath,
             mappings,
             ...(sharedTaskScope ? { sharedTaskScope } : {}),
           };
@@ -385,57 +385,95 @@ const assertSafeId = (value: string, name: string): void => {
   }
 };
 
-const ensureOwnedDirectory = async (
-  canonicalParent: string,
-  candidate: string,
-): Promise<string> => {
-  const resolvedCandidate = path.resolve(candidate);
-  const lexicalRel = path.relative(canonicalParent, resolvedCandidate);
-  if (
-    lexicalRel === ".." ||
-    lexicalRel.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(lexicalRel)
-  ) {
+const ensureOwnedChild = async (
+  pinnedParent: PinnedParentDir,
+  segment: string,
+): Promise<PinnedParentDir> => {
+  if (!isSafeSingleSegment(segment)) {
     throw new Error("Agent Context directory path escapes its root");
   }
-  await mkdir(resolvedCandidate, { recursive: true, mode: 0o700 });
-  return ownedDirectory(canonicalParent, resolvedCandidate);
+  return withPinnedDirFd(pinnedParent, "Agent Context", async (parentFd) => {
+    const existing = await parentFd.lstatEntry(segment, "Agent Context");
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      throw new Error("Agent Context path must be a real directory");
+    }
+    const childFd = await parentFd.ensureChildDirFd(segment, "Agent Context");
+    try {
+      return childFd.pinned;
+    } finally {
+      await childFd.close();
+    }
+  });
 };
 
-/** The canonical path of a real directory inside its parent. */
-const ownedDirectory = async (
-  canonicalParent: string,
-  candidate: string,
-): Promise<string> => {
-  const metadata = await lstat(candidate);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-    throw new Error("Agent Context path must be a real directory");
+const ensureOwnedChain = async (
+  pinnedRoot: PinnedParentDir,
+  segments: readonly string[],
+): Promise<PinnedParentDir> => {
+  let current = pinnedRoot;
+  for (const segment of segments) {
+    current = await ensureOwnedChild(current, segment);
   }
-  const canonical = await realpath(candidate);
-  const relative = path.relative(canonicalParent, canonical);
-  if (relative === "" && canonical !== canonicalParent) {
-    throw new Error("Agent Context directory identity is invalid");
-  }
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error("Agent Context directory resolved outside its root");
-  }
-  return canonical;
+  return current;
 };
+
+const pinOwnedChain = async (
+  pinnedRoot: PinnedParentDir,
+  segments: readonly string[],
+  label: string,
+): Promise<PinnedParentDir> => {
+  let current = pinnedRoot;
+  await verifyParentConfinement(current.parentDir, current, label);
+  for (const segment of segments) {
+    const next = await pinConfinedChildDir(current, segment, label);
+    if (!next) throw new Error("Agent Context path must be a real directory");
+    current = next;
+  }
+  return current;
+};
+
+const activateDocumentScope = async (
+  activeScope: PinnedParentDir,
+  filename: string,
+  docBytes: Uint8Array,
+  commentsMarkdown: string,
+): Promise<void> => {
+  const scope = "Document projection scope";
+  const stale = "Stale document projection entry";
+  await withPinnedDirFd(activeScope, scope, async (fd) => {
+    await writeConfinedFileInDirFd(fd, filename, docBytes, {
+      label: "Document projection file",
+      fileMode: 0o600,
+    });
+    await writeConfinedFileInDirFd(fd, "comments.md", commentsMarkdown, {
+      label: "Document projection comments",
+      fileMode: 0o600,
+    });
+    for (const name of await fd.readdirNames(scope)) {
+      if (name === filename || name === "comments.md") continue;
+      await removeConfinedEntryInDirFd(fd, name, stale);
+    }
+  });
+};
+
+const isRegularSingleLink = (stat: BigIntStats | undefined): boolean =>
+  Boolean(stat && !stat.isSymbolicLink() && stat.isFile() && stat.nlink === 1n);
 
 /** The Memory projection directory once Memory has published it: its marker exists. */
 const publishedProjection = async (
-  agentRoot: string,
-  markerPath: string,
+  pinnedAgent: PinnedParentDir,
 ): Promise<string | undefined> => {
-  try {
-    await lstat(markerPath);
-    return await ownedDirectory(agentRoot, path.join(agentRoot, "memory"));
-  } catch (error) {
-    if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
-      return undefined;
-    }
-    throw error;
+  const markerStat = await withPinnedDirFd(pinnedAgent, "Agent Context", (fd) =>
+    fd.lstatEntry("memory.revision", "Agent Context memory revision"),
+  );
+  if (!markerStat) return undefined;
+  if (!isRegularSingleLink(markerStat)) {
+    throw new Error(
+      "Agent Context memory revision marker must be a single-link regular file",
+    );
   }
+  return (await pinOwnedChain(pinnedAgent, ["memory"], "Agent Context"))
+    .canonicalPath;
 };
 
 const assertDocumentAuthorityId = (value: string, label: string): void => {
@@ -453,21 +491,3 @@ const validDocumentFilename = (value: unknown): value is string =>
   !value.includes("\u0000") &&
   !value.includes("/") &&
   !value.includes("\\");
-
-const atomicWriteFile = async (
-  destination: string,
-  content: string | Uint8Array,
-): Promise<void> => {
-  await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
-  const temporary = path.join(
-    path.dirname(destination),
-    `.${path.basename(destination)}.${process.pid}.${randomUUID()}.tmp`,
-  );
-  try {
-    await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
-    await rename(temporary, destination);
-  } catch (error) {
-    await rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
-  }
-};

@@ -9,7 +9,6 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  unlinkSync,
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
@@ -26,8 +25,11 @@ import {
   pinParentDirSync,
   readConfinedRegularFileSync,
   resolveConfinedFileUnderRootSync,
+  unlinkConfinedEntryInDirFdSync,
+  unlinkConfinedEntryInPinnedDirSync,
   verifyLinuxFdConfinementSync,
   verifyParentConfinementSync,
+  withPinnedDirFdSync,
   type PinnedParentDir,
 } from "../confined-file-io.js";
 
@@ -132,6 +134,7 @@ export function ensureConfinedLedgerDir(
   }
   try {
     let created = false;
+    let existingMode: number | undefined;
     try {
       assertNoSymlinkAncestorsSync(dirPath, "Outbound intent ledger");
       const stat = lstatSync(dirPath, { bigint: true });
@@ -144,6 +147,7 @@ export function ensureConfinedLedgerDir(
         });
         return { ok: false, error: err };
       }
+      existingMode = Number(stat.mode) & 0o777;
     } catch (statErr) {
       if (!isNodeError(statErr, "ENOENT")) {
         throw statErr;
@@ -155,6 +159,12 @@ export function ensureConfinedLedgerDir(
       : pinParentDirSync(dirPath, "Outbound intent ledger");
     if (created) {
       hardenConfinedDirModeSync(pinnedDir, 0o700, "Outbound intent ledger");
+    } else if (existingMode !== undefined && (existingMode & 0o077) !== 0) {
+      hardenConfinedDirModeSync(
+        pinnedDir,
+        existingMode & 0o700,
+        "Outbound intent ledger",
+      );
     }
     return { ok: true, dirPath: pinnedDir.parentDir, pinnedDir };
   } catch (err) {
@@ -179,51 +189,44 @@ export function cleanupOwnerClaimFilesByPrefixBestEffort(
       typeof dirOrPinned === "string"
         ? pinParentDirSync(dirOrPinned, "Outbound intent ledger")
         : dirOrPinned;
-    verifyParentConfinementSync(
-      pinnedDir.parentDir,
-      pinnedDir,
-      "Outbound intent ledger",
-    );
     let unlinkedAny = false;
-    for (const name of readdirSync(pinnedDir.canonicalPath)) {
-      if (
-        !isSafeLedgerFilename(name) ||
-        !name.startsWith(prefix) ||
-        !name.endsWith(".claim")
-      ) {
-        continue;
-      }
-      const fullPath = path.join(pinnedDir.parentDir, name);
-      try {
-        const stat = lstatSync(fullPath, { bigint: true });
-        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) {
-          continue;
-        }
-        if (expectedBindingId !== undefined) {
-          const bindingId = readClaimBindingId?.(fullPath, pinnedDir);
-          if (!bindingId || bindingId !== expectedBindingId) continue;
-        }
-        verifyParentConfinementSync(
-          pinnedDir.parentDir,
-          pinnedDir,
-          "Outbound intent ledger",
-        );
-        const recheck = lstatSync(fullPath, { bigint: true });
+    withPinnedDirFdSync(pinnedDir, "Outbound intent ledger", (dirFd) => {
+      dirFd.hardenOwnerOnlyMode("Outbound intent ledger");
+      for (const name of readdirSync(dirFd.dirPath)) {
         if (
-          recheck.isSymbolicLink() ||
-          !recheck.isFile() ||
-          recheck.nlink !== 1n ||
-          recheck.dev !== stat.dev ||
-          recheck.ino !== stat.ino
+          !isSafeLedgerFilename(name) ||
+          !name.startsWith(prefix) ||
+          !name.endsWith(".claim")
         ) {
           continue;
         }
-        unlinkSync(fullPath);
-        unlinkedAny = true;
-      } catch {
-        // Best-effort cleanup of completed takeover claim markers.
+        try {
+          const stat = dirFd.lstatEntry(name, "Outbound intent ledger claim");
+          if (
+            !stat ||
+            stat.isSymbolicLink() ||
+            !stat.isFile() ||
+            stat.nlink !== 1n
+          ) {
+            continue;
+          }
+          if (expectedBindingId !== undefined) {
+            const fullPath = path.join(pinnedDir.parentDir, name);
+            const bindingId = readClaimBindingId?.(fullPath, pinnedDir);
+            if (!bindingId || bindingId !== expectedBindingId) continue;
+          }
+          const outcome = unlinkConfinedEntryInDirFdSync(dirFd, name, {
+            label: "Outbound intent ledger claim",
+            expectedIdentity: { dev: stat.dev, ino: stat.ino },
+          });
+          if (outcome === "deleted") {
+            unlinkedAny = true;
+          }
+        } catch {
+          // Best-effort cleanup of completed takeover claim markers.
+        }
       }
-    }
+    });
     if (unlinkedAny) {
       fsyncLedgerDirectoryBestEffort(pinnedDir);
     }
@@ -334,21 +337,15 @@ export function publishExclusiveClaimFileAtomic(
     }
     if (tmpCreated) {
       try {
-        verifyParentConfinementSync(
-          pinnedDir.parentDir,
-          pinnedDir,
-          "Outbound intent ledger",
-        );
-        const cleanupStat = lstatSync(tmpPath, { bigint: true });
-        if (
-          !cleanupStat.isSymbolicLink() &&
-          cleanupStat.isFile() &&
-          (!tmpIdentity ||
-            (cleanupStat.dev === tmpIdentity.dev &&
-              cleanupStat.ino === tmpIdentity.ino))
-        ) {
-          unlinkSync(tmpPath);
-        }
+        unlinkConfinedEntryInPinnedDirSync(pinnedDir, tmpFilename, {
+          label: "Outbound intent ledger claim",
+          ...(tmpIdentity
+            ? {
+                expectedIdentity: tmpIdentity,
+                allowHardlinkedExpectedIdentity: true,
+              }
+            : {}),
+        });
       } catch {
         // Ignore temp file cleanup errors and never unlink outside pinned dir.
       }
@@ -404,19 +401,25 @@ export function deleteConfinedLedgerEntryFile(
       pinnedDir,
       "Outbound intent ledger entry",
     );
-    let stat: BigIntStats;
-    try {
-      stat = lstatSync(confinedTarget.resolvedPath, { bigint: true });
-    } catch (err) {
-      if (isNodeError(err, "ENOENT")) {
-        if (ownerClaimPrefix) {
-          cleanupOwnerClaimFilesByPrefixBestEffort(pinnedDir, ownerClaimPrefix);
+    const deleteOutcome = withPinnedDirFdSync(
+      pinnedDir,
+      "Outbound intent ledger",
+      (dirFd): "deleted" | "already_absent" | "unsafe_entry" => {
+        dirFd.hardenOwnerOnlyMode("Outbound intent ledger");
+        const stat = dirFd.lstatEntry(filename, "Outbound intent ledger entry");
+        if (!stat) {
+          return "already_absent";
         }
-        return { status: "already_absent", filePath: targetPath };
-      }
-      throw err;
-    }
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) {
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) {
+          return "unsafe_entry";
+        }
+        return unlinkConfinedEntryInDirFdSync(dirFd, filename, {
+          label: "Outbound intent ledger entry",
+          expectedIdentity: { dev: stat.dev, ino: stat.ino },
+        });
+      },
+    );
+    if (deleteOutcome === "unsafe_entry") {
       const err = new Error(
         `Refusing to unlink symlink, non-file, or hard-linked ledger entry: ${confinedTarget.resolvedPath}`,
       );
@@ -425,21 +428,11 @@ export function deleteConfinedLedgerEntryFile(
       });
       return { status: "failed", error: err };
     }
-    verifyParentConfinementSync(
-      pinnedDir.parentDir,
-      pinnedDir,
-      "Outbound intent ledger",
-    );
-    try {
-      unlinkSync(confinedTarget.resolvedPath);
-    } catch (unlinkErr) {
-      if (isNodeError(unlinkErr, "ENOENT")) {
-        if (ownerClaimPrefix) {
-          cleanupOwnerClaimFilesByPrefixBestEffort(pinnedDir, ownerClaimPrefix);
-        }
-        return { status: "already_absent", filePath: targetPath };
+    if (deleteOutcome === "already_absent") {
+      if (ownerClaimPrefix) {
+        cleanupOwnerClaimFilesByPrefixBestEffort(pinnedDir, ownerClaimPrefix);
       }
-      throw unlinkErr;
+      return { status: "already_absent", filePath: targetPath };
     }
     if (ownerClaimPrefix) {
       cleanupOwnerClaimFilesByPrefixBestEffort(pinnedDir, ownerClaimPrefix);

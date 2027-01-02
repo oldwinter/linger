@@ -55,18 +55,56 @@ export {
   type PinnedParentDir,
 } from "./confined-path-pin.js";
 
-export {
-  appendConfinedFile,
-  pinConfinedChildDir,
-  removeConfinedDirTree,
-  renameConfinedSiblingFile,
-  writeConfinedFileAtomic,
-  writeConfinedFileAtomicSync,
-  type AppendConfinedFileOptions,
-  type RemoveConfinedDirTreeOptions,
-  type WriteConfinedFileAtomicOptions,
-  type WriteConfinedFileAtomicSyncOptions,
-} from "./confined-file-write.js";
+export * from "./confined-dirfd-ops.js";
+export * from "./confined-file-write.js";
+
+const lstatBigIntSync = (targetPath: string): BigIntStats =>
+  lstatSync(targetPath, { bigint: true });
+
+const closeFdBestEffortSync = (fd: number): void => {
+  try {
+    closeSync(fd);
+  } catch {
+    // Ignore close failure while unwinding.
+  }
+};
+
+function resolveConfinedTargetSync(
+  filePath: string,
+  label: string,
+  confinedRoot?: PinnedParentDir,
+  pinnedParentOpt?: PinnedParentDir,
+): {
+  readonly resolvedPath: string;
+  readonly parentDir: string;
+  readonly baseName: string;
+  readonly pinnedParent: PinnedParentDir;
+} {
+  if (confinedRoot) {
+    return resolveConfinedFileUnderRootSync(filePath, confinedRoot, label);
+  }
+  const parsed = parseConfinedFilePath(filePath, label);
+  let pinnedParent: PinnedParentDir;
+  if (pinnedParentOpt) {
+    verifyParentConfinementSync(parsed.parentDir, pinnedParentOpt, label);
+    pinnedParent = pinnedParentOpt;
+  } else {
+    pinnedParent = pinParentDirSync(parsed.parentDir, label);
+  }
+  return { ...parsed, pinnedParent };
+}
+
+function verifyParentAndRootSync(
+  parentDir: string,
+  pinnedParent: PinnedParentDir,
+  confinedRoot: PinnedParentDir | undefined,
+  label: string,
+): void {
+  verifyParentConfinementSync(parentDir, pinnedParent, label);
+  if (confinedRoot && pinnedParent !== confinedRoot) {
+    verifyParentConfinementSync(confinedRoot.parentDir, confinedRoot, label);
+  }
+}
 
 const DEFAULT_READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_READ_FLAGS =
@@ -86,8 +124,8 @@ export interface ReadConfinedFileOptions {
   };
 }
 
-export interface ReadConfinedFileSyncOptions {
-  readonly maxBytes: number;
+export interface VerifyConfinedRegularFileSyncOptions {
+  readonly maxBytes?: number;
   readonly label?: string;
   readonly allowEmpty?: boolean;
   readonly pinnedParent?: PinnedParentDir;
@@ -96,6 +134,10 @@ export interface ReadConfinedFileSyncOptions {
     readonly platform?: NodeJS.Platform;
     readonly readlinkSync?: (targetPath: string) => string;
   };
+}
+
+export interface ReadConfinedFileSyncOptions extends VerifyConfinedRegularFileSyncOptions {
+  readonly maxBytes: number;
 }
 
 export interface ConfinedReadResult {
@@ -131,40 +173,116 @@ export function statConfinedRegularFileSync(
 ): ConfinedStatResult {
   const label = options.label ?? "Target";
   assertValidMaxBytes(options.maxBytes, label);
-  let resolvedPath: string;
-  let parentDir: string;
-  let pinnedParent: PinnedParentDir;
-  if (options.confinedRoot) {
-    const resolved = resolveConfinedFileUnderRootSync(
-      filePath,
-      options.confinedRoot,
-      label,
-    );
-    resolvedPath = resolved.resolvedPath;
-    parentDir = resolved.parentDir;
-    pinnedParent = resolved.pinnedParent;
-  } else {
-    const parsed = parseConfinedFilePath(filePath, label);
-    resolvedPath = parsed.resolvedPath;
-    parentDir = parsed.parentDir;
-    pinnedParent = pinParentDirSync(parentDir, label);
-  }
-  const stat = lstatSync(resolvedPath, { bigint: true });
+  const { resolvedPath, parentDir, pinnedParent } = resolveConfinedTargetSync(
+    filePath,
+    label,
+    options.confinedRoot,
+  );
+  const stat = lstatBigIntSync(resolvedPath);
   assertRegularSingleLinkStat(
     stat,
     label,
     options.maxBytes,
     options.allowEmpty ?? true,
   );
-  verifyParentConfinementSync(parentDir, pinnedParent, label);
-  if (options.confinedRoot && pinnedParent !== options.confinedRoot) {
-    verifyParentConfinementSync(
-      options.confinedRoot.parentDir,
+  verifyParentAndRootSync(parentDir, pinnedParent, options.confinedRoot, label);
+  return { stat, pinnedParent };
+}
+
+function openVerifiedRegularFileSync(
+  filePath: string,
+  options: VerifyConfinedRegularFileSyncOptions & {
+    readonly linuxFdMode: "read" | "exclusive_write";
+  },
+): {
+  readonly fd: number;
+  readonly stat: BigIntStats;
+  readonly pinnedParent: PinnedParentDir;
+} {
+  const label = options.label ?? "Target";
+  const allowEmpty = options.allowEmpty ?? true;
+  if (options.maxBytes !== undefined) {
+    assertValidMaxBytes(options.maxBytes, label);
+  }
+  const { resolvedPath, parentDir, baseName, pinnedParent } =
+    resolveConfinedTargetSync(
+      filePath,
+      label,
+      options.confinedRoot,
+      options.pinnedParent,
+    );
+  const expectedCanonicalFilePath = path.join(
+    pinnedParent.canonicalPath,
+    baseName,
+  );
+  const preStat = lstatBigIntSync(resolvedPath);
+  assertRegularSingleLinkStat(preStat, label, options.maxBytes, allowEmpty);
+
+  let fd: number;
+  try {
+    fd = openSync(resolvedPath, OPEN_READ_FLAGS);
+  } catch (error) {
+    if (isNodeError(error, "ELOOP")) {
+      throw new Error(`${label} must not be a symlink`, { cause: error });
+    }
+    throw error;
+  }
+
+  let keep = false;
+  try {
+    const fdStat = fstatSync(fd, { bigint: true });
+    assertRegularSingleLinkStat(fdStat, label, options.maxBytes, allowEmpty);
+    if (fdStat.dev !== preStat.dev || fdStat.ino !== preStat.ino) {
+      throw new ConfinedFileConcurrentReplaceError(label);
+    }
+    verifyLinuxFdConfinementSync(fd, expectedCanonicalFilePath, {
+      mode: options.linuxFdMode,
+      label,
+      ...options.linuxFdCheck,
+    });
+    verifyParentAndRootSync(
+      parentDir,
+      pinnedParent,
       options.confinedRoot,
       label,
     );
+    const postStat = lstatBigIntSync(resolvedPath);
+    assertRegularSingleLinkStat(postStat, label, options.maxBytes, allowEmpty);
+    if (postStat.dev !== fdStat.dev || postStat.ino !== fdStat.ino) {
+      throw new Error(`${label} identity changed after open`);
+    }
+    verifyParentAndRootSync(
+      parentDir,
+      pinnedParent,
+      options.confinedRoot,
+      label,
+    );
+    keep = true;
+    return { fd, stat: fdStat, pinnedParent };
+  } finally {
+    if (!keep) closeFdBestEffortSync(fd);
   }
-  return { stat, pinnedParent };
+}
+
+/**
+ * Synchronously verifies that `filePath` is a confined, symlink-free,
+ * single-link regular file by opening with `O_RDONLY | O_NOFOLLOW |
+ * O_NONBLOCK`, checking `fstat` and Linux `/proc/self/fd` canonical path
+ * confinement, and always closing the descriptor in `finally`.
+ */
+export function verifyConfinedRegularFileSync(
+  filePath: string,
+  options: VerifyConfinedRegularFileSyncOptions = {},
+): ConfinedStatResult {
+  const { fd, stat, pinnedParent } = openVerifiedRegularFileSync(filePath, {
+    ...options,
+    linuxFdMode: "exclusive_write",
+  });
+  try {
+    return { stat, pinnedParent };
+  } finally {
+    closeFdBestEffortSync(fd);
+  }
 }
 
 /**
@@ -174,6 +292,18 @@ export function statConfinedRegularFileSync(
  * parity before and after open, Linux `/proc/self/fd` dentry confinement, and
  * a bounded byte cap (`maxBytes + 1`).
  */
+async function verifyParentAndRootAsync(
+  parentDir: string,
+  pinnedParent: PinnedParentDir,
+  confinedRoot: PinnedParentDir | undefined,
+  label: string,
+): Promise<void> {
+  await verifyParentConfinement(parentDir, pinnedParent, label);
+  if (confinedRoot && pinnedParent !== confinedRoot) {
+    await verifyParentConfinement(confinedRoot.parentDir, confinedRoot, label);
+  }
+}
+
 export async function readConfinedRegularFileBuffer(
   filePath: string,
   options: ReadConfinedFileOptions,
@@ -187,20 +317,17 @@ export async function readConfinedRegularFileBuffer(
   let baseName: string;
   let pinnedParent: PinnedParentDir;
   if (options.confinedRoot) {
-    const resolved = await resolveConfinedFileUnderRoot(
-      filePath,
-      options.confinedRoot,
-      label,
-    );
-    resolvedPath = resolved.resolvedPath;
-    parentDir = resolved.parentDir;
-    baseName = resolved.baseName;
-    pinnedParent = resolved.pinnedParent;
+    ({ resolvedPath, parentDir, baseName, pinnedParent } =
+      await resolveConfinedFileUnderRoot(
+        filePath,
+        options.confinedRoot,
+        label,
+      ));
   } else {
-    const parsed = parseConfinedFilePath(filePath, label);
-    resolvedPath = parsed.resolvedPath;
-    parentDir = parsed.parentDir;
-    baseName = parsed.baseName;
+    ({ resolvedPath, parentDir, baseName } = parseConfinedFilePath(
+      filePath,
+      label,
+    ));
     if (options.pinnedParent) {
       await verifyParentConfinement(parentDir, options.pinnedParent, label);
       pinnedParent = options.pinnedParent;
@@ -212,7 +339,6 @@ export async function readConfinedRegularFileBuffer(
     pinnedParent.canonicalPath,
     baseName,
   );
-
   const preStat = await lstat(resolvedPath, { bigint: true });
   assertRegularSingleLinkStat(preStat, label, options.maxBytes, allowEmpty);
 
@@ -228,56 +354,35 @@ export async function readConfinedRegularFileBuffer(
 
   try {
     const fdStat = await handle.stat({ bigint: true });
-    if (!fdStat.isFile()) {
-      throw new Error(`${label} must be a regular file`);
-    }
     if (fdStat.nlink === 0n) {
       throw new ConfinedFileConcurrentReplaceError(label);
     }
-    if (fdStat.nlink !== 1n) {
-      throw new Error(`${label} must not be hard-linked`);
-    }
-    if (fdStat.size > BigInt(options.maxBytes)) {
-      throw new ConfinedFileTooLargeError(
-        label,
-        Number(fdStat.size),
-        options.maxBytes,
-      );
-    }
-    if (!allowEmpty && fdStat.size <= 0n) {
-      throw new Error(`${label} must not be empty`);
-    }
+    assertRegularSingleLinkStat(fdStat, label, options.maxBytes, allowEmpty);
     if (fdStat.dev !== preStat.dev || fdStat.ino !== preStat.ino) {
       throw new ConfinedFileConcurrentReplaceError(label);
     }
-
     await verifyLinuxFdConfinement(handle.fd, expectedCanonicalFilePath, {
       mode: "read",
       label,
       ...options.linuxFdCheck,
     });
-    await verifyParentConfinement(parentDir, pinnedParent, label);
-    if (options.confinedRoot && pinnedParent !== options.confinedRoot) {
-      await verifyParentConfinement(
-        options.confinedRoot.parentDir,
-        options.confinedRoot,
-        label,
-      );
-    }
-
+    await verifyParentAndRootAsync(
+      parentDir,
+      pinnedParent,
+      options.confinedRoot,
+      label,
+    );
     const postStat = await lstat(resolvedPath, { bigint: true });
     assertRegularSingleLinkStat(postStat, label, options.maxBytes, allowEmpty);
     if (postStat.dev !== fdStat.dev || postStat.ino !== fdStat.ino) {
       throw new Error(`${label} identity changed after open`);
     }
-    await verifyParentConfinement(parentDir, pinnedParent, label);
-    if (options.confinedRoot && pinnedParent !== options.confinedRoot) {
-      await verifyParentConfinement(
-        options.confinedRoot.parentDir,
-        options.confinedRoot,
-        label,
-      );
-    }
+    await verifyParentAndRootAsync(
+      parentDir,
+      pinnedParent,
+      options.confinedRoot,
+      label,
+    );
 
     const readLimit = options.maxBytes + 1;
     const chunkSize = Math.min(readLimit, DEFAULT_READ_CHUNK_BYTES);
@@ -287,9 +392,7 @@ export async function readConfinedRegularFileBuffer(
       const toRead = Math.min(chunkSize, readLimit - totalRead);
       const buf = Buffer.allocUnsafe(toRead);
       const { bytesRead } = await handle.read(buf, 0, toRead, totalRead);
-      if (bytesRead === 0) {
-        break;
-      }
+      if (bytesRead === 0) break;
       chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
       totalRead += bytesRead;
       if (totalRead > options.maxBytes) {
@@ -340,100 +443,16 @@ export function readConfinedRegularFileSync(
   const allowEmpty = options.allowEmpty ?? true;
   assertValidMaxBytes(options.maxBytes, label);
 
-  let resolvedPath: string;
-  let parentDir: string;
-  let baseName: string;
-  let pinnedParent: PinnedParentDir;
-  if (options.confinedRoot) {
-    const resolved = resolveConfinedFileUnderRootSync(
-      filePath,
-      options.confinedRoot,
-      label,
-    );
-    resolvedPath = resolved.resolvedPath;
-    parentDir = resolved.parentDir;
-    baseName = resolved.baseName;
-    pinnedParent = resolved.pinnedParent;
-  } else {
-    const parsed = parseConfinedFilePath(filePath, label);
-    resolvedPath = parsed.resolvedPath;
-    parentDir = parsed.parentDir;
-    baseName = parsed.baseName;
-    if (options.pinnedParent) {
-      verifyParentConfinementSync(parentDir, options.pinnedParent, label);
-      pinnedParent = options.pinnedParent;
-    } else {
-      pinnedParent = pinParentDirSync(parentDir, label);
-    }
-  }
-  const expectedCanonicalFilePath = path.join(
-    pinnedParent.canonicalPath,
-    baseName,
-  );
-
-  const preStat = lstatSync(resolvedPath, { bigint: true });
-  assertRegularSingleLinkStat(preStat, label, options.maxBytes, allowEmpty);
-
-  let fd: number;
-  try {
-    fd = openSync(resolvedPath, OPEN_READ_FLAGS);
-  } catch (error) {
-    if (isNodeError(error, "ELOOP")) {
-      throw new Error(`${label} must not be a symlink`, { cause: error });
-    }
-    throw error;
-  }
+  const {
+    fd,
+    stat: fdStat,
+    pinnedParent,
+  } = openVerifiedRegularFileSync(filePath, {
+    ...options,
+    linuxFdMode: "read",
+  });
 
   try {
-    const fdStat = fstatSync(fd, { bigint: true });
-    if (!fdStat.isFile()) {
-      throw new Error(`${label} must be a regular file`);
-    }
-    if (fdStat.nlink !== 1n) {
-      throw new Error(`${label} must not be hard-linked`);
-    }
-    if (fdStat.size > BigInt(options.maxBytes)) {
-      throw new ConfinedFileTooLargeError(
-        label,
-        Number(fdStat.size),
-        options.maxBytes,
-      );
-    }
-    if (!allowEmpty && fdStat.size <= 0n) {
-      throw new Error(`${label} must not be empty`);
-    }
-    if (fdStat.dev !== preStat.dev || fdStat.ino !== preStat.ino) {
-      throw new ConfinedFileConcurrentReplaceError(label);
-    }
-
-    verifyLinuxFdConfinementSync(fd, expectedCanonicalFilePath, {
-      mode: "read",
-      label,
-      ...options.linuxFdCheck,
-    });
-    verifyParentConfinementSync(parentDir, pinnedParent, label);
-    if (options.confinedRoot && pinnedParent !== options.confinedRoot) {
-      verifyParentConfinementSync(
-        options.confinedRoot.parentDir,
-        options.confinedRoot,
-        label,
-      );
-    }
-
-    const postStat = lstatSync(resolvedPath, { bigint: true });
-    assertRegularSingleLinkStat(postStat, label, options.maxBytes, allowEmpty);
-    if (postStat.dev !== fdStat.dev || postStat.ino !== fdStat.ino) {
-      throw new Error(`${label} identity changed after open`);
-    }
-    verifyParentConfinementSync(parentDir, pinnedParent, label);
-    if (options.confinedRoot && pinnedParent !== options.confinedRoot) {
-      verifyParentConfinementSync(
-        options.confinedRoot.parentDir,
-        options.confinedRoot,
-        label,
-      );
-    }
-
     const readLimit = options.maxBytes + 1;
     const chunkSize = Math.min(readLimit, DEFAULT_READ_CHUNK_BYTES);
     const chunks: Buffer[] = [];
@@ -460,10 +479,6 @@ export function readConfinedRegularFileSync(
       pinnedParent,
     };
   } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // Ignore close failure while unwinding.
-    }
+    closeFdBestEffortSync(fd);
   }
 }

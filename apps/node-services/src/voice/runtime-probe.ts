@@ -1,7 +1,12 @@
-import { existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  isCanonicalPathStrictlyInsideRoot,
+  pinParentDirSync,
+  verifyConfinedRegularFileSync,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
 import { hasAsciiControlChars } from "./voice-hardening-lingerx.js";
 
 export const VOICE_RUNTIME_PACKAGE = "@linger/voice-runtime";
@@ -137,21 +142,48 @@ function candidateOptionalVoicePackDirs(
   return dirs;
 }
 
-function defaultIsRegularFile(filePath: string): boolean {
+function defaultIsConfinedRegularFile(
+  filePath: string,
+  confinedRoot?: PinnedParentDir,
+): boolean {
   if (!filePath || hasAsciiControlChars(filePath)) return false;
   try {
-    return statSync(filePath).isFile();
+    verifyConfinedRegularFileSync(filePath, {
+      allowEmpty: true,
+      label: "Voice runtime entrypoint",
+      ...(confinedRoot ? { confinedRoot } : {}),
+    });
+    return true;
   } catch {
     return false;
   }
 }
 
-function defaultPathExists(filePath: string): boolean {
-  if (!filePath || hasAsciiControlChars(filePath)) return false;
+function defaultIsConfinedDirectory(
+  dirPath: string,
+  confinedRoot: PinnedParentDir,
+): boolean {
+  if (!dirPath || hasAsciiControlChars(dirPath)) return false;
   try {
-    return existsSync(filePath);
+    const pinned = pinParentDirSync(dirPath, "Voice optional pack directory");
+    return isCanonicalPathStrictlyInsideRoot(
+      confinedRoot.canonicalPath,
+      pinned.canonicalPath,
+    );
   } catch {
     return false;
+  }
+}
+
+function tryPinVoiceRootDir(
+  dirPath: string,
+  label: string,
+): PinnedParentDir | undefined {
+  if (!dirPath || hasAsciiControlChars(dirPath)) return undefined;
+  try {
+    return pinParentDirSync(dirPath, label);
+  } catch {
+    return undefined;
   }
 }
 
@@ -172,7 +204,10 @@ export function resolveVoiceRuntime(
 ): ResolvedVoiceRuntime | undefined {
   const resolveSpecifier =
     options.resolveSpecifier ?? ((spec: string) => import.meta.resolve(spec));
-  const checkEntryFile = (filePath: string): boolean => {
+  const checkEntryFile = (
+    filePath: string,
+    confinedRoot?: PinnedParentDir,
+  ): boolean => {
     if (!filePath || hasAsciiControlChars(filePath)) return false;
     if (options.fileExists) {
       try {
@@ -181,18 +216,22 @@ export function resolveVoiceRuntime(
         return false;
       }
     }
-    return defaultIsRegularFile(filePath);
+    return defaultIsConfinedRegularFile(filePath, confinedRoot);
   };
-  const checkPathExists = (filePath: string): boolean => {
-    if (!filePath || hasAsciiControlChars(filePath)) return false;
+  const checkConfinedDirExists = (
+    dirPath: string,
+    confinedRoot?: PinnedParentDir,
+  ): boolean => {
+    if (!dirPath || hasAsciiControlChars(dirPath)) return false;
     if (options.fileExists) {
       try {
-        return options.fileExists(filePath);
+        return options.fileExists(dirPath);
       } catch {
         return false;
       }
     }
-    return defaultPathExists(filePath);
+    if (!confinedRoot) return false;
+    return defaultIsConfinedDirectory(dirPath, confinedRoot);
   };
   const resolveHomeDir = (): string | undefined => {
     if (options.homeDir !== undefined) {
@@ -220,8 +259,14 @@ export function resolveVoiceRuntime(
   const explicitRuntimeDir = safeTrimmedEnvPath(env.LINGER_VOICE_RUNTIME_DIR);
   if (explicitRuntimeDir) {
     const resolvedDir = path.resolve(explicitRuntimeDir);
+    const pinnedRuntimeDir = options.fileExists
+      ? undefined
+      : tryPinVoiceRootDir(resolvedDir, "Voice runtime directory");
     const candidate = path.join(resolvedDir, "dist", "main.js");
-    if (checkEntryFile(candidate)) {
+    if (
+      (options.fileExists || pinnedRuntimeDir) &&
+      checkEntryFile(candidate, pinnedRuntimeDir)
+    ) {
       return {
         workerEntry: candidate,
         source: "env_dir",
@@ -231,10 +276,16 @@ export function resolveVoiceRuntime(
   }
 
   for (const packDir of candidateOptionalVoicePackDirs(env, resolveHomeDir)) {
+    const pinnedPackDir = options.fileExists
+      ? undefined
+      : tryPinVoiceRootDir(packDir, "Voice optional pack directory");
+    if (!options.fileExists && !pinnedPackDir) {
+      continue;
+    }
     const packNodeModules = path.join(packDir, "node_modules");
     const packageDir = path.join(packNodeModules, "@linger", "voice-runtime");
     const packagedEntry = path.join(packageDir, "dist", "main.js");
-    if (checkEntryFile(packagedEntry)) {
+    if (checkEntryFile(packagedEntry, pinnedPackDir)) {
       return {
         workerEntry: packagedEntry,
         source: "optional_pack",
@@ -244,12 +295,12 @@ export function resolveVoiceRuntime(
     }
     const flatDir = path.join(packDir, "voice-runtime");
     const flatEntry = path.join(flatDir, "dist", "main.js");
-    if (checkEntryFile(flatEntry)) {
+    if (checkEntryFile(flatEntry, pinnedPackDir)) {
       return {
         workerEntry: flatEntry,
         source: "optional_pack",
         voiceRuntimeDir: flatDir,
-        ...(checkPathExists(packNodeModules)
+        ...(checkConfinedDirExists(packNodeModules, pinnedPackDir)
           ? { extraNodePath: packNodeModules }
           : {}),
       };
