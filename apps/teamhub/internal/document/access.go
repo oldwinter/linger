@@ -287,8 +287,8 @@ type documentActorPair struct {
 // invalidateDocumentsActorsAccess batches access invalidation across all
 // deduplicated (documentID, actorID) combinations in constant SQL roundtrips:
 // one txid lookup, one lifecycle-event batch insert per document, one
-// permission-count batch update per document, and one set-based write-access
-// check across all pairs.
+// permission-count batch update per document, one set-based write-access
+// check across all pairs, and batched transactional River disconnect enqueues.
 func invalidateDocumentsActorsAccess(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -320,14 +320,7 @@ func invalidateDocumentsActorsAccess(
 	if err != nil {
 		return err
 	}
-	for _, pair := range disconnects {
-		if err := insertRuntimeDisconnectWithTxID(
-			ctx, tx, pair.documentID, pair.actorID, transactionID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return insertRuntimeDisconnectsWithTxID(ctx, tx, disconnects, transactionID)
 }
 
 func sortedUniqueNonEmpty(values []string) []string {

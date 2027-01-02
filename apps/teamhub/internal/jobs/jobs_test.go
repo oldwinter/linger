@@ -114,3 +114,69 @@ func TestQueueConfigsPollOnTheClientInterval(t *testing.T) {
 		t.Fatalf("River rejects the production intervals: %v", err)
 	}
 }
+
+func TestInsertManyTxEmptySliceIsNoOp(t *testing.T) {
+	if err := InsertManyTx(t.Context(), nil, nil); err != nil {
+		t.Fatalf("InsertManyTx(nil): %v", err)
+	}
+	if err := InsertManyTx(t.Context(), nil, []river.InsertManyParams{}); err != nil {
+		t.Fatalf("InsertManyTx(empty): %v", err)
+	}
+}
+
+func TestInsertManyTxChunkedBoundariesAndError(t *testing.T) {
+	makeParams := func(n int) []river.InsertManyParams {
+		params := make([]river.InsertManyParams, n)
+		for i := range params {
+			params[i] = river.InsertManyParams{Args: countedArgs{}}
+		}
+		return params
+	}
+
+	cases := []struct {
+		name       string
+		total      int
+		chunkSize  int
+		wantChunks []int
+	}{
+		{name: "empty", total: 0, chunkSize: 3, wantChunks: nil},
+		{name: "single", total: 1, chunkSize: 3, wantChunks: []int{1}},
+		{name: "exact boundary", total: 3, chunkSize: 3, wantChunks: []int{3}},
+		{name: "boundary plus one", total: 4, chunkSize: 3, wantChunks: []int{3, 1}},
+		{name: "multiple chunks", total: 7, chunkSize: 3, wantChunks: []int{3, 3, 1}},
+		{name: "non-positive chunk size falls back to default", total: 2, chunkSize: 0, wantChunks: []int{2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotChunks []int
+			err := insertManyTxChunked(t.Context(), makeParams(tc.total), tc.chunkSize, func(_ context.Context, chunk []river.InsertManyParams) error {
+				gotChunks = append(gotChunks, len(chunk))
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("insertManyTxChunked returned error: %v", err)
+			}
+			if !slices.Equal(gotChunks, tc.wantChunks) {
+				t.Fatalf("chunks = %v, want %v", gotChunks, tc.wantChunks)
+			}
+		})
+	}
+
+	t.Run("stops on first chunk error", func(t *testing.T) {
+		wantErr := errors.New("chunk failed")
+		calls := 0
+		err := insertManyTxChunked(t.Context(), makeParams(7), 3, func(_ context.Context, _ []river.InsertManyParams) error {
+			calls++
+			if calls == 2 {
+				return wantErr
+			}
+			return nil
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+	})
+}
