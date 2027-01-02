@@ -65,7 +65,7 @@ Verbatim reference extracted from `apps/teamhub/AGENTS.md` covering `internal/ap
   phone's grant, decision preference and presence until it sends a
   content-free verification alert or the request ends. A desktop left
   open defers the alert for at most 30 seconds. Notification handles
-  never contain Run or takeover IDs. See `docs/mobile.md` for the protocol.
+  never contain Run or takeover IDs. See `mobile/README.md` for the protocol.
 - Mobile Gateway (`internal/mobilegateway`) runs whenever `LINGER_SECRET_SEED`
   supplies a static key secret (without one, pairing and relay endpoints answer
   `503 MOBILE_UNAVAILABLE`). It keeps one Relay control link per
@@ -76,7 +76,7 @@ Verbatim reference extracted from `apps/teamhub/AGENTS.md` covering `internal/ap
   After any list or master-switch change call `syncMobileRelays`, which hands
   the enabled nodes (or an empty list when the master switch is off) to
   `Gateway.SetRelays`; unchanged links stay up. `TEAMHUB_MOBILE_RELAY_URL` set
-  empty keeps no Relay link. docs/mobile.md and docs/adr/0005 describe the
+  empty keeps no Relay link. `mobile/README.md` and docs/adr/0005 describe the
   protocol.
 - Session retention detaches expired or revoked device Sessions before deleting
   unreferenced Sessions. It skips locked phones until a later sweep. Approval and
