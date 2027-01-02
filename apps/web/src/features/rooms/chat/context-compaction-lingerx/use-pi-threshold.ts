@@ -3,6 +3,8 @@ import { useIsMutating, useQuery } from "@tanstack/react-query";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRoomAgentContextTelemetry } from "@/features/teamhub/teamhub-types";
 
+import { parseStrictContextCompactResult } from "./context-compact-guard";
+
 export function compactionKeys(
   tenantId: string,
   room: string,
@@ -40,7 +42,7 @@ export function usePiThreshold(
     queryKey: inspectKey,
     queryFn: async () => {
       if (!eligible || !entry.model) return null;
-      const { data, response } = await client.api.POST(
+      const { data: rawData, response } = await client.api.POST(
         "/v0/rooms/{roomId}/context-compact",
         {
           params: { path: { roomId: room } },
@@ -51,11 +53,13 @@ export function usePiThreshold(
           },
         },
       );
+      const parsed = parseStrictContextCompactResult(rawData);
+      if (!parsed) return null;
       const ms = Number(
         response.headers.get("X-Linger-Compaction-Cooldown-Ms"),
       );
       return {
-        ...data,
+        ...parsed,
         cooldownUntil:
           Number.isSafeInteger(ms) && ms > 0 && ms <= 300000
             ? Date.now() + ms
@@ -69,8 +73,11 @@ export function usePiThreshold(
   });
   if (
     eligible &&
-    data?.compaction_threshold_tokens &&
-    data.threshold_percent != null
+    typeof data?.compaction_threshold_tokens === "number" &&
+    Number.isFinite(data.compaction_threshold_tokens) &&
+    data.compaction_threshold_tokens > 0 &&
+    typeof data.threshold_percent === "number" &&
+    Number.isFinite(data.threshold_percent)
   ) {
     return {
       entry: {
