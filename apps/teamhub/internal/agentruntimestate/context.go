@@ -71,7 +71,32 @@ func DecodeContextKey(key string) (ContextRef, error) {
 // A Task work Room is not a per-Room Meta: an existing Context there is
 // terminated so store sync stops activating it.
 func EnsurePerRoomMetaContexts(ctx context.Context, queries *store.Queries, agentActorID string) error {
-	_, err := ensurePerRoomMetaContexts(ctx, queries, agentActorID)
+	_, err := ensurePerRoomMetaContexts(ctx, queries, agentActorID, nil)
+	return err
+}
+
+// EnsurePerRoomMetaContextsForRooms materializes missing per-Room meta
+// Contexts strictly for roomIDs without touching unrelated Rooms or retiring
+// work-room Contexts outside the caller's held Room lock set.
+func EnsurePerRoomMetaContextsForRooms(
+	ctx context.Context,
+	queries *store.Queries,
+	agentActorID string,
+	roomIDs []string,
+) error {
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	scope := make(map[string]struct{}, len(roomIDs))
+	for _, roomID := range roomIDs {
+		if trimmed := strings.TrimSpace(roomID); trimmed != "" {
+			scope[trimmed] = struct{}{}
+		}
+	}
+	if len(scope) == 0 {
+		return nil
+	}
+	_, err := ensurePerRoomMetaContexts(ctx, queries, agentActorID, scope)
 	return err
 }
 
@@ -79,12 +104,15 @@ func ensurePerRoomMetaContexts(
 	ctx context.Context,
 	queries *store.Queries,
 	agentActorID string,
+	roomScope map[string]struct{},
 ) ([]EnsureContextResult, error) {
 	if queries == nil || strings.TrimSpace(agentActorID) == "" {
 		return nil, ErrInvalid
 	}
-	if err := retireWorkRoomPerRoomMetaContexts(ctx, queries, agentActorID); err != nil {
-		return nil, err
+	if roomScope == nil {
+		if err := retireWorkRoomPerRoomMetaContexts(ctx, queries, agentActorID); err != nil {
+			return nil, err
+		}
 	}
 	candidates, err := queries.ListAgentPerRoomMetaContextCandidates(ctx, agentActorID)
 	if err != nil {
@@ -92,6 +120,11 @@ func ensurePerRoomMetaContexts(
 	}
 	results := make([]EnsureContextResult, 0, len(candidates))
 	for _, candidate := range candidates {
+		if roomScope != nil {
+			if _, ok := roomScope[candidate.RoomID]; !ok {
+				continue
+			}
+		}
 		if !candidate.AgentManagementID.Valid {
 			return nil, ErrConflict
 		}
@@ -443,7 +476,7 @@ func ensureRegistrationMetaContexts(
 	if err != nil {
 		return nil, err
 	}
-	return ensurePerRoomMetaContexts(ctx, queries, registration.ActorID)
+	return ensurePerRoomMetaContexts(ctx, queries, registration.ActorID, nil)
 }
 
 func (s *Service) ReconcileMetaContexts(

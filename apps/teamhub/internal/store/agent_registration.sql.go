@@ -1282,6 +1282,7 @@ func (q *Queries) ListAgentAvatarImageVersions(ctx context.Context, arg ListAgen
 const listAgentRoomIDsForDeletion = `-- name: ListAgentRoomIDsForDeletion :many
 SELECT membership.room_id
 FROM room_members membership
+JOIN rooms r ON r.id = membership.room_id
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
   AND NOT EXISTS (
     SELECT 1 FROM rooms direct
@@ -1297,7 +1298,9 @@ WHERE membership.tenant_id=$1 AND membership.actor_id=$2
         )
       )
   )
-ORDER BY membership.room_id
+ORDER BY (r.side_chat_of_room_id IS NULL AND r.parent_room_id IS NULL) DESC,
+         (r.parent_room_id IS NULL) DESC,
+         membership.room_id ASC
 `
 
 type ListAgentRoomIDsForDeletionParams struct {
@@ -1328,8 +1331,11 @@ func (q *Queries) ListAgentRoomIDsForDeletion(ctx context.Context, arg ListAgent
 const listAgentRoomIDsForPendingDecisionCheck = `-- name: ListAgentRoomIDsForPendingDecisionCheck :many
 SELECT membership.room_id
 FROM room_members membership
+JOIN rooms r ON r.id = membership.room_id
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
-ORDER BY membership.room_id
+ORDER BY (r.side_chat_of_room_id IS NULL AND r.parent_room_id IS NULL) DESC,
+         (r.parent_room_id IS NULL) DESC,
+         membership.room_id ASC
 `
 
 type ListAgentRoomIDsForPendingDecisionCheckParams struct {

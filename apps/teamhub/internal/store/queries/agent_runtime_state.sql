@@ -165,6 +165,20 @@ JOIN active_room_members membership
 WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
   AND registration.agent_management_id IS NOT NULL
   AND registration.status='active'
+  AND room_actor_participating(membership.room_id, membership.actor_id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.room_members owner_member
+      JOIN public.room_member_states owner_state
+        ON owner_state.room_id = owner_member.room_id
+       AND owner_state.actor_id = owner_member.actor_id
+       AND owner_state.participation_epoch_id = owner_member.membership_epoch_id
+       AND owner_state.left_at IS NOT NULL
+      WHERE registration.agent_type = 'anotherme'
+        AND owner_member.room_id = membership.room_id
+        AND owner_member.tenant_id = membership.tenant_id
+        AND owner_member.actor_id = registration.represented_human_actor_id
+  )
   AND NOT EXISTS (
       SELECT 1
       FROM work_item_room_links work_link

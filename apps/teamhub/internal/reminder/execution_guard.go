@@ -45,21 +45,29 @@ func occurrenceMatches(r store.RoomReminder, due time.Time) bool {
 	return r.Enabled && r.NextRunAt.Valid && r.NextRunAt.Time.Equal(due)
 }
 
-// Match the Room writer lock order before locking the Routine. Threads
-// inherit membership and effective archive state from their parent.
+// Match the Room writer lock order before locking the Routine. Threads and
+// Side Chats inherit membership and effective archive state from their parent,
+// and LockMemberships enforces the global parent -> child lock hierarchy.
 func lockExecutionRoom(ctx context.Context, q *store.Queries, roomID string) error {
 	room, err := q.GetRoomByID(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	parent := room.ParentRoomID.String
-	if parent == "" {
-		parent = room.SideChatOfRoomID.String
+	lockIDs := make([]string, 0, 3)
+	if room.ParentRoomID.Valid && room.ParentRoomID.String != "" {
+		parentRoom, parentErr := q.GetRoomByID(ctx, room.ParentRoomID.String)
+		if parentErr != nil {
+			return parentErr
+		}
+		if parentRoom.SideChatOfRoomID.Valid && parentRoom.SideChatOfRoomID.String != "" {
+			lockIDs = append(lockIDs, parentRoom.SideChatOfRoomID.String)
+		}
+		lockIDs = append(lockIDs, parentRoom.ID)
+	} else if room.SideChatOfRoomID.Valid && room.SideChatOfRoomID.String != "" {
+		lockIDs = append(lockIDs, room.SideChatOfRoomID.String)
 	}
-	if parent == "" {
-		parent = roomID
-	}
-	if err := roomcreation.LockMemberships(ctx, q, roomID, parent); err != nil {
+	lockIDs = append(lockIDs, roomID)
+	if err := roomcreation.LockMemberships(ctx, q, lockIDs...); err != nil {
 		return err
 	}
 	return q.AcquireRoomMutationFence(ctx, roomID)
