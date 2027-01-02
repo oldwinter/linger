@@ -1,0 +1,25 @@
+id: no-dangerously-set-inner-html
+valid:
+  - |
+    // Never use dangerouslySetInnerHTML in markdown renderers.
+    export function SafeView({ text }: { text: string }) {
+      const note = "dangerouslySetInnerHTML is forbidden";
+      return <div data-note={note}>{text}</div>;
+    }
+  - |
+    export interface LegacyHtmlConfig {
+      dangerouslySetInnerHTML?: { __html: string };
+    }
+  - |
+    export function SafeMarkdown({ children }: { children: string }) {
+      return <article>{children}</article>;
+    }
+invalid:
+  - |
+    export function UnsafeDiv({ html }: { html: string }) {
+      return <div dangerouslySetInnerHTML={{ __html: html }} />;
+    }
+  - |
+    export function UnsafeSection({ markup }: { markup: { __html: string } }) {
+      return <section className="prose" dangerouslySetInnerHTML={markup} />;
+    }

@@ -1,0 +1,25 @@
+id: no-wait-for-timeout-in-tests
+language: TypeScript
+severity: error
+message: Avoid fixed Playwright waitForTimeout() sleeps in tests; wait for deterministic UI, network, or state assertions instead.
+note: Hard-coded timeouts flake under busy CI load and inflate suite duration.
+files:
+  - "**/*.test.*"
+  - "**/*.spec.*"
+  - "**/e2e/**"
+  - "**/__tests__/**"
+rule:
+  pattern: $TARGET.waitForTimeout($$$)
+---
+id: no-wait-for-timeout-in-tests-tsx
+language: Tsx
+severity: error
+message: Avoid fixed Playwright waitForTimeout() sleeps in tests; wait for deterministic UI, network, or state assertions instead.
+note: Hard-coded timeouts flake under busy CI load and inflate suite duration.
+files:
+  - "**/*.test.*"
+  - "**/*.spec.*"
+  - "**/e2e/**"
+  - "**/__tests__/**"
+rule:
+  pattern: $TARGET.waitForTimeout($$$)

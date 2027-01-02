@@ -11,6 +11,7 @@ verifyDepsBeforeRun: error
 enableGlobalVirtualStore: true
 autoInstallPeers: false
 allowBuilds:
+  "@ast-grep/cli": true
   "@google/genai": false
   "@livekit/local-inference": true
   "@scarf/scarf": false

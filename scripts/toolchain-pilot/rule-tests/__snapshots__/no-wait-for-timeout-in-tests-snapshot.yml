@@ -1,0 +1,20 @@
+id: no-wait-for-timeout-in-tests
+snapshots:
+  "await alice.page.waitForTimeout(600);\n":
+    labels:
+      - source: alice.page.waitForTimeout(600)
+        style: primary
+        start: 6
+        end: 36
+  "await frame.waitForTimeout(100);\n":
+    labels:
+      - source: frame.waitForTimeout(100)
+        style: primary
+        start: 6
+        end: 31
+  "await page.waitForTimeout(500);\n":
+    labels:
+      - source: page.waitForTimeout(500)
+        style: primary
+        start: 6
+        end: 30

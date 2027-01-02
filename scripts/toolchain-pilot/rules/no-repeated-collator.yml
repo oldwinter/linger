@@ -1,0 +1,51 @@
+id: no-repeated-collator
+language: TypeScript
+severity: warning
+message: Avoid allocating Intl.Collator or calling localeCompare with options inside .sort()/.toSorted() callbacks; hoist one Intl.Collator instance outside the comparator.
+note: Creating a collator inside an O(N log N) sort comparator repeats ICU setup on every comparison.
+rule:
+  any:
+    - pattern: new Intl.Collator($$$)
+    - pattern: $LEFT.localeCompare($RIGHT, $LOCALE, $OPTIONS)
+  inside:
+    any:
+      - kind: arrow_function
+      - kind: function_expression
+    stopBy: end
+    inside:
+      kind: arguments
+      inside:
+        kind: call_expression
+        has:
+          field: function
+          kind: member_expression
+          has:
+            field: property
+            kind: property_identifier
+            regex: ^(?:sort|toSorted)$
+---
+id: no-repeated-collator-tsx
+language: Tsx
+severity: warning
+message: Avoid allocating Intl.Collator or calling localeCompare with options inside .sort()/.toSorted() callbacks; hoist one Intl.Collator instance outside the comparator.
+note: Creating a collator inside an O(N log N) sort comparator repeats ICU setup on every comparison.
+rule:
+  any:
+    - pattern: new Intl.Collator($$$)
+    - pattern: $LEFT.localeCompare($RIGHT, $LOCALE, $OPTIONS)
+  inside:
+    any:
+      - kind: arrow_function
+      - kind: function_expression
+    stopBy: end
+    inside:
+      kind: arguments
+      inside:
+        kind: call_expression
+        has:
+          field: function
+          kind: member_expression
+          has:
+            field: property
+            kind: property_identifier
+            regex: ^(?:sort|toSorted)$

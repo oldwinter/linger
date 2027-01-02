@@ -1,0 +1,29 @@
+id: no-wait-for-timeout-in-tests
+valid:
+  - |
+    await expect(page.getByRole("button", { name: "Save" })).toBeVisible();
+  - |
+    await page.waitForSelector("[data-ready='true']");
+  - |
+    // Never call page.waitForTimeout(500) in E2E specs.
+    const doc = "page.waitForTimeout(300)";
+invalid:
+  - |
+    await page.waitForTimeout(500);
+  - |
+    await alice.page.waitForTimeout(600);
+  - |
+    await frame.waitForTimeout(100);
+---
+id: no-wait-for-timeout-in-tests-tsx
+valid:
+  - |
+    export function Harness() {
+      return <div>ready</div>;
+    }
+invalid:
+  - |
+    export async function waitStep(page: { waitForTimeout(ms: number): Promise<void> }) {
+      await page.waitForTimeout(250);
+      return <div />;
+    }

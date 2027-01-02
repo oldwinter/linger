@@ -1,0 +1,22 @@
+id: no-dangerously-set-inner-html
+snapshots:
+  "export function UnsafeDiv({ html }: { html: string }) {\n  return <div dangerouslySetInnerHTML={{ __html: html }} />;\n}\n":
+    labels:
+      - source: "dangerouslySetInnerHTML={{ __html: html }}"
+        style: primary
+        start: 70
+        end: 112
+      - source: dangerouslySetInnerHTML
+        style: secondary
+        start: 70
+        end: 93
+  "export function UnsafeSection({ markup }: { markup: { __html: string } }) {\n  return <section className=\"prose\" dangerouslySetInnerHTML={markup} />;\n}\n":
+    labels:
+      - source: dangerouslySetInnerHTML={markup}
+        style: primary
+        start: 112
+        end: 144
+      - source: dangerouslySetInnerHTML
+        style: secondary
+        start: 112
+        end: 135
