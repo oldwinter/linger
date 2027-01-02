@@ -150,6 +150,22 @@ describe("CI outputs", () => {
       "evolution/guards/run-tear-suite.mjs",
       "apps/computer/src/nested/deep/model.tear.ts",
     ],
+    formal: [
+      ".agents/skills/document-durability/DocumentDurability.tla",
+      ".agents/skills/quiet-wake-delivery/QuietWakeDelivery.cfg",
+      ".agents/skills/inferencepool-quotamath-gobra/mutations.json",
+      "scripts/formal/formal-gate.mjs",
+      "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+      "evolution/guards/run-tear-suite.mjs",
+      "apps/node-services/src/document/realtime-admission.tear.ts",
+      "apps/web/src/features/rooms/chat/example.system.ts",
+      "apps/computer/local-daemon/internal/privacy/proxy.go",
+      "apps/teamhub/internal/enterprise/inferencepool/quotamath/quotamath.go",
+      "apps/teamhub/internal/reminder/quiet_wake.go",
+      "apps/computer/local-daemon/internal/runcommunication/client.go",
+      "apps/node-services/src/agent/runner-gateway/model-queue.ts",
+      "apps/web/src/features/library/use-my-documents-uploads.ts",
+    ],
   };
   const nodeEverything = [
     "package.json",
@@ -182,6 +198,7 @@ describe("CI outputs", () => {
     expect([...CI_KEYS].sort()).toEqual(
       [
         ...nodeKeys,
+        "formal",
         "relay",
         "companion-cloud",
         "teamhub",
@@ -395,9 +412,10 @@ describe("local plan", () => {
     }
   });
 
-  it("never runs the CI-only computer Go or tear targets locally", () => {
+  it("never runs the CI-only computer Go, tear, or formal targets locally", () => {
     expect(allLocal).not.toContain("check-computer-go");
     expect(allLocal).not.toContain("check-tear");
+    expect(allLocal).not.toContain("check-formal");
     expect(local(["apps/computer/local-daemon/go.mod"])).toContain(
       "check-computer",
     );
@@ -484,6 +502,75 @@ describe("local plan", () => {
       "check-scripts-fast",
     ]);
     expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
+  });
+});
+
+describe("formal CI routing", () => {
+  it("selects formal for TLA+ specs, formal harness, tear/system models, and modeled state machines", () => {
+    const formalHits = [
+      ".agents/skills/cross-tenant-account-cache-isolation/CrossTenantAccountCacheIsolation.tla",
+      ".agents/skills/document-durability/crosscheck/TraceDocumentDurability.tla",
+      ".agents/skills/privacy-airlock-strict/PrivacyAirlockStrict.tla",
+      ".agents/skills/quiet-wake-delivery/scripts/check.mjs",
+      ".agents/skills/run-communication-safety/mutations.json",
+      ".agents/skills/runner-operation-lifecycle/RunnerOperationLifecycle.cfg",
+      ".agents/skills/inferencepool-quotamath-gobra/SKILL.md",
+      ".agents/skills/future-formal-model/NewModel.tla",
+      "scripts/formal/formal-gate.manifest.json",
+      "scripts/formal/tlc-runner.mjs",
+      "scripts/formal/tla-ts/models/retryDismiss.tla.ts",
+      "scripts/formal-gate.test.ts",
+      "scripts/formal-gobra-trust-gate.test.ts",
+      "evolution/guards/run-tear-suite.mjs",
+      "apps/web/src/features/rooms/files/artifact-preview-cache.tear.ts",
+      "apps/web/src/features/rooms/files/widget.tear.tsx",
+      "apps/node-services/src/agent/runner-gateway/model.system.ts",
+      "apps/computer/local-daemon/internal/provider/quota_cooldown.go",
+      "apps/computer/local-daemon/internal/provider/antigravity_lkg_cache.go",
+      "apps/computer/local-daemon/internal/provider/account_cache_isolation_formal_trace_test.go",
+      "apps/node-services/src/document/document-changes.ts",
+      "apps/teamhub/internal/enterprise/inferencepool/quotamath/quotamath.go",
+      "apps/teamhub/internal/enterprise/service/inference_pool_service.go",
+      "apps/computer/local-daemon/internal/privacy/strict.go",
+      "apps/computer/local-daemon/internal/localmodels/byok_proxy.go",
+      "apps/computer/local-daemon/internal/localmodels/external_gateway_proxy.go",
+      "apps/teamhub/internal/reminder/quiet_wake.go",
+      "apps/teamhub/internal/store/queries/quiet_wake.sql",
+      "apps/teamhub/internal/store/queries/reminder.sql",
+      "apps/teamhub/internal/store/queries/thread_room.sql",
+      "apps/computer/local-daemon/internal/runcommunication/client.go",
+      "apps/computer/local-daemon/internal/provider/native/codex_communication.go",
+      "apps/computer/local-daemon/internal/provider/native/codex_events.go",
+      "apps/computer/local-daemon/internal/permission/reviewer.go",
+      "apps/node-services/src/agent/runner-gateway/host-admission.ts",
+      "apps/computer/local-daemon/internal/daemon/operations.go",
+      "apps/web/src/features/library/library-folder-listing.tsx",
+      "apps/web/src/features/library/use-my-documents-uploads.ts",
+    ];
+    for (const file of formalHits) {
+      expect(ci([file]).formal, file).toBe("true");
+    }
+  });
+
+  it("skips formal for unrelated app, docs, and non-formal skill paths", () => {
+    const formalMisses = [
+      "README.md",
+      "docs/index.md",
+      "apps/web/src/main.tsx",
+      "apps/web/src/features/rooms/chat/composer.tsx",
+      "apps/teamhub/internal/app/app.go",
+      "apps/desktop/src/main/index.ts",
+      "apps/node-services/src/main.ts",
+      "apps/relay/internal/push/push.go",
+      "apps/computer/local-daemon/internal/computerconfig/config.go",
+      "apps/computer/local-daemon/internal/localmodels/manager.go",
+      "evolution/policy.json",
+      ".agents/skills/verify/scripts/verify-linger.mjs",
+      ".agents/skills/linger-perf-audit/scripts/perf-scan.mjs",
+    ];
+    for (const file of formalMisses) {
+      expect(ci([file]).formal, file).toBe("false");
+    }
   });
 });
 
