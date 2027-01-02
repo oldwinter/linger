@@ -2,11 +2,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  computeHandoffLaneGeometry,
-  evalQuadBezier,
-  routeHandoffLaneAroundCards,
-} from "./handoff-lanes";
+import { routeHandoffLaneAroundCards } from "./handoff-lane-routing";
+import { computeHandoffLaneGeometry, evalQuadBezier } from "./handoff-lanes";
 import { StudioHandoffOverlay } from "./studio-handoff-overlay";
 import { StudioViewSwitcher } from "./studio-view-switcher";
 import type { LiveStudioHandoffEdge } from "./types";

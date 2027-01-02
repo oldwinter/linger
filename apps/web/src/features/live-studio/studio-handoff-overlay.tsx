@@ -11,16 +11,18 @@ import { Link } from "react-router";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  routeHandoffLaneAroundCards,
+  type HandoffObstacleRect,
+} from "./handoff-lane-routing";
+import {
   computeHandoffHeat,
   computeHandoffLaneGeometry,
   evalQuadBezier,
   evalQuadBezierTangentRad,
   formatHandoffRelativeTime,
   formatPrivacySafeHandoffLabel,
-  routeHandoffLaneAroundCards,
   type HandoffLaneGeometry,
   type HandoffLaneMode,
-  type HandoffObstacleRect,
   type HandoffPoint,
 } from "./handoff-lanes";
 import { liveStudioMessages as m } from "./live-studio.messages";
