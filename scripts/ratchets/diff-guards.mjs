@@ -30,6 +30,7 @@ import {
 } from "../file-size-ratchet.mjs";
 import {
   EXTRA_EXEMPT_FILE_PATTERN,
+  isJsxFilePath,
   JS_SOURCE_EXTENSIONS,
   stripGoSource,
   stripJsSource,
@@ -50,19 +51,20 @@ const JS_FAKE_TIMERS_RE = /\buseFakeTimers\s*\(/;
 const JS_VI_MOCK_RE = /\bvi\.mock\s*\(/g;
 const GO_TIME_SLEEP_RE = /\btime\.Sleep\s*\(/;
 
-const JS_TIME_CONTEXT_RE =
-  /\b(?:Date\.now|performance\.now|hrtime|elapsed(?:Ms|Time)?|duration(?:Ms)?|latency(?:Ms)?|took(?:Ms)?|runtime(?:Ms)?|wall(?:Clock|Time)?|timing|timeMs|msElapsed|startTime|startedAt|startMs|endMs|millis|milliseconds|ms|ttft|delay(?:Ms)?|wait(?:Ms|Time)?)\b/i;
+const JS_TIME_CLOCK_RE = /\b(?:Date\.now|performance\.now|hrtime)\b/;
+const JS_WALL_CLOCK_SUBJECT_RE =
+  /expect\s*\([^)]*\b(?:elapsed(?:Ms|Time)?|durationMs|latency(?:Ms)?|took(?:Ms)?|wall(?:Clock|Time)(?:Ms)?|timeMs|msElapsed|ttft(?:Ms)?)\b[^)]*\)/i;
 const JS_NON_TIME_SUBJECT_RE =
   /expect\s*\([^)]*\b(?:length|byteLength|size|count|index|indexOf|offset|lines|chars|entries|width|height)\b[^)]*\)/i;
-const JS_BOUND_MATCHER_RE =
-  /\.\s*(?:toBeLessThan(?:OrEqual)?|toBeGreaterThan(?:OrEqual)?)\s*\(\s*(\d[\d_]*(?:\s*\*\s*\d[\d_]*)?)\s*\)/;
+const JS_UPPER_BOUND_MATCHER_RE =
+  /\.\s*toBeLessThan(?:OrEqual)?\s*\(\s*(\d[\d_]*(?:\s*\*\s*\d[\d_]*)?)\s*\)/;
 const JS_DIRECT_CLOCK_CMP_RE =
   /(?:Date\.now\s*\(\s*\)|performance\.now\s*\(\s*\))\s*-\s*[^,;)\n]+(?:<|<=|>|>=|\.\s*toBeLessThan|\.\s*toBeGreaterThan)/;
 
 const GO_DURATION_CMP_RE =
   /(?:(?:<|<=|>|>=)\s*(?:\d[\d_.]*\s*\*\s*)?time\.(?:Millisecond|Second|Microsecond)\b|\btime\.(?:Millisecond|Second|Microsecond)\s*(?:<|<=|>|>=)|\btime\.Since\s*\([^)]*\)\s*(?:<|<=|>|>=)|\.(?:Milliseconds|Microseconds|Seconds)\s*\(\s*\)\s*(?:<|<=|>|>=)\s*\d)/;
 
-const JS_CONTROL_KEYWORDS = new Set([
+const JS_NON_METHOD_KEYWORDS = new Set([
   "if",
   "for",
   "while",
@@ -73,6 +75,33 @@ const JS_CONTROL_KEYWORDS = new Set([
   "else",
   "do",
   "try",
+  "function",
+  "class",
+  "new",
+  "throw",
+  "await",
+  "yield",
+  "delete",
+  "typeof",
+  "void",
+  "case",
+  "import",
+  "export",
+]);
+const TS_TYPE_OBJ_PRE_TOKENS = new Set([
+  ":",
+  "|",
+  "&",
+  "=>",
+  "?",
+  ",",
+  "readonly",
+  "is",
+  "extends",
+  "infer",
+  "keyof",
+  "typeof",
+  "unique",
 ]);
 
 const GIT_BASE_ARGS = [
@@ -189,43 +218,374 @@ function findMatchingBraceLine(codeLines, startLineIdx, startCol) {
   return -1;
 }
 
-function findOpeningBraceForSignature(codeLines, startIdx, maxLookahead = 12) {
+function parsePositiveNumericExpr(expr) {
+  const parts = expr
+    .split("*")
+    .map((s) => Number(s.replaceAll("_", "").trim()));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  return parts.reduce((acc, n) => acc * n, 1);
+}
+
+function findGoFuncBodyBrace(codeLines, startIdx, startCol, maxLookahead = 25) {
   const endIdx = Math.min(codeLines.length, startIdx + maxLookahead);
   let parenDepth = 0;
-  let seenParen = false;
+  let bracketDepth = 0;
+  let typeBraceDepth = 0;
+  let seenParams = false;
+  let prevIdent = "";
+
   for (let i = startIdx; i < endIdx; i += 1) {
     const text = codeLines[i];
-    for (let col = 0; col < text.length; col += 1) {
+    const from = i === startIdx ? startCol : 0;
+    for (let col = from; col < text.length; col += 1) {
       const ch = text[col];
+      if (typeBraceDepth > 0) {
+        if (ch === "{") typeBraceDepth += 1;
+        else if (ch === "}") typeBraceDepth -= 1;
+        prevIdent = "";
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let end = col + 1;
+        while (end < text.length && /\w/.test(text[end])) end += 1;
+        prevIdent = text.slice(col, end);
+        col = end - 1;
+        continue;
+      }
       if (ch === "(") {
         parenDepth += 1;
-        seenParen = true;
+        seenParams = true;
+        prevIdent = "";
       } else if (ch === ")") {
         parenDepth = Math.max(0, parenDepth - 1);
-      } else if (ch === ";" && parenDepth === 0) {
-        return null;
-      } else if (ch === "{" && parenDepth === 0 && seenParen) {
-        return { lineIdx: i, col };
+        prevIdent = "";
+      } else if (ch === "[") {
+        bracketDepth += 1;
+        prevIdent = "";
+      } else if (ch === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+        prevIdent = "";
+      } else if (ch === "{") {
+        if (parenDepth === 0 && bracketDepth === 0 && seenParams) {
+          if (prevIdent === "interface" || prevIdent === "struct") {
+            typeBraceDepth = 1;
+            prevIdent = "";
+            continue;
+          }
+          return { lineIdx: i, col };
+        }
+        prevIdent = "";
+      } else if (!/\s/.test(ch)) {
+        prevIdent = "";
       }
     }
   }
   return null;
 }
 
-function findArrowOpeningBrace(codeLines, startIdx, maxLookahead = 12) {
+function findTsFuncBodyBrace(codeLines, startIdx, startCol, maxLookahead = 25) {
   const endIdx = Math.min(codeLines.length, startIdx + maxLookahead);
-  let seenArrow = false;
+  let state = "before_params";
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let typeBraceDepth = 0;
+  let prevToken = "";
+
   for (let i = startIdx; i < endIdx; i += 1) {
     const text = codeLines[i];
-    for (let col = 0; col < text.length; col += 1) {
-      if (!seenArrow) {
-        if (text[col] === "=" && text[col + 1] === ">") {
-          seenArrow = true;
-          col += 1;
+    const from = i === startIdx ? startCol : 0;
+    for (let col = from; col < text.length; col += 1) {
+      const ch = text[col];
+      const next = text[col + 1] ?? "";
+
+      if (state === "before_params") {
+        if (/\s/.test(ch)) continue;
+        if (angleDepth > 0) {
+          if (ch === "=" && next === ">") {
+            col += 1;
+            continue;
+          }
+          if (ch === "<") angleDepth += 1;
+          else if (ch === ">") angleDepth -= 1;
+          else if (ch === "{") typeBraceDepth += 1;
+          else if (ch === "}") typeBraceDepth = Math.max(0, typeBraceDepth - 1);
+          else if (ch === "(") parenDepth += 1;
+          else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+          continue;
+        }
+        if (ch === "<") {
+          angleDepth = 1;
+          continue;
+        }
+        if (ch === "(") {
+          parenDepth = 1;
+          state = "in_params";
+          continue;
+        }
+        return null;
+      }
+
+      if (state === "in_params") {
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")") {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            state = "after_params";
+            prevToken = ")";
+          }
         }
         continue;
       }
+
+      if (state === "after_params") {
+        if (/\s/.test(ch)) continue;
+        if (ch === "{") return { lineIdx: i, col };
+        if (ch === ":") {
+          state = "in_return_type";
+          prevToken = ":";
+          continue;
+        }
+        return null;
+      }
+
+      // state === "in_return_type"
+      if (typeBraceDepth > 0) {
+        if (ch === "{") typeBraceDepth += 1;
+        else if (ch === "}") {
+          typeBraceDepth -= 1;
+          if (typeBraceDepth === 0) prevToken = "}";
+        }
+        continue;
+      }
+      if (/\s/.test(ch)) continue;
+      if (ch === "=" && next === ">") {
+        prevToken = "=>";
+        col += 1;
+        continue;
+      }
+      if (ch === "(") {
+        parenDepth += 1;
+        prevToken = "(";
+      } else if (ch === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        prevToken = ")";
+      } else if (ch === "[") {
+        bracketDepth += 1;
+        prevToken = "[";
+      } else if (ch === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+        prevToken = "]";
+      } else if (ch === "<") {
+        angleDepth += 1;
+        prevToken = "<";
+      } else if (ch === ">") {
+        angleDepth = Math.max(0, angleDepth - 1);
+        prevToken = ">";
+      } else if (
+        ch === ";" &&
+        parenDepth === 0 &&
+        bracketDepth === 0 &&
+        angleDepth === 0
+      ) {
+        return null;
+      } else if (ch === "{") {
+        if (parenDepth > 0 || bracketDepth > 0 || angleDepth > 0) {
+          typeBraceDepth = 1;
+          continue;
+        }
+        if (TS_TYPE_OBJ_PRE_TOKENS.has(prevToken)) {
+          typeBraceDepth = 1;
+          continue;
+        }
+        return { lineIdx: i, col };
+      } else if (/[A-Za-z_$]/.test(ch)) {
+        let end = col + 1;
+        while (end < text.length && /[\w$]/.test(text[end])) end += 1;
+        prevToken = text.slice(col, end);
+        col = end - 1;
+      } else {
+        prevToken = ch;
+      }
+    }
+  }
+  return null;
+}
+
+function findTsArrowBodyBrace(
+  codeLines,
+  startIdx,
+  afterIdentCol,
+  maxLookahead = 25,
+) {
+  const endIdx = Math.min(codeLines.length, startIdx + maxLookahead);
+  let phase = "find_eq";
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let angleDepth = 0;
+
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const text = codeLines[i];
+    const from = i === startIdx ? afterIdentCol : 0;
+    for (let col = from; col < text.length; col += 1) {
       const ch = text[col];
+      const next = text[col + 1] ?? "";
+
+      if (phase === "find_eq") {
+        if (ch === "=" && next === ">") {
+          col += 1;
+          continue;
+        }
+        if (ch === "=" && next === "=") {
+          col += 1;
+          continue;
+        }
+        if ((ch === "!" || ch === "<" || ch === ">") && next === "=") {
+          col += 1;
+          continue;
+        }
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === "[") bracketDepth += 1;
+        else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === "<") angleDepth += 1;
+        else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1);
+        else if (
+          ch === ";" &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          braceDepth === 0 &&
+          angleDepth === 0
+        ) {
+          return null;
+        } else if (
+          ch === "=" &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          braceDepth === 0 &&
+          angleDepth === 0
+        ) {
+          phase = "after_eq";
+        }
+        continue;
+      }
+
+      if (phase === "after_eq") {
+        if (/\s/.test(ch)) continue;
+        if (/[A-Za-z_$]/.test(ch)) {
+          let end = col + 1;
+          while (end < text.length && /[\w$]/.test(text[end])) end += 1;
+          const word = text.slice(col, end);
+          col = end - 1;
+          if (word === "async") continue;
+          // Single-parameter unparenthesized arrow: `const f = x => { ... }`
+          phase = "after_single_param";
+          continue;
+        }
+        if (ch === "<") {
+          angleDepth = 1;
+          phase = "in_arrow_generics";
+          continue;
+        }
+        if (ch === "(") {
+          parenDepth = 1;
+          phase = "in_arrow_params";
+          continue;
+        }
+        return null;
+      }
+
+      if (phase === "after_single_param") {
+        if (/\s/.test(ch)) continue;
+        if (ch === "=" && next === ">") {
+          col += 1;
+          phase = "after_arrow";
+          continue;
+        }
+        return null;
+      }
+
+      if (phase === "in_arrow_generics") {
+        if (ch === "=" && next === ">") {
+          col += 1;
+          continue;
+        }
+        if (ch === "<") angleDepth += 1;
+        else if (ch === ">") {
+          angleDepth -= 1;
+          if (angleDepth === 0) phase = "expect_arrow_paren";
+        } else if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === "(") parenDepth += 1;
+        else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+        continue;
+      }
+
+      if (phase === "expect_arrow_paren") {
+        if (/\s/.test(ch)) continue;
+        if (ch === "(") {
+          parenDepth = 1;
+          phase = "in_arrow_params";
+          continue;
+        }
+        return null;
+      }
+
+      if (phase === "in_arrow_params") {
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")") {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            bracketDepth = 0;
+            braceDepth = 0;
+            angleDepth = 0;
+            phase = "find_arrow";
+          }
+        }
+        continue;
+      }
+
+      if (phase === "find_arrow") {
+        if (
+          ch === "=" &&
+          next === ">" &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          braceDepth === 0 &&
+          angleDepth === 0
+        ) {
+          col += 1;
+          phase = "after_arrow";
+          continue;
+        }
+        if (ch === "=" && next === ">") {
+          col += 1;
+          continue;
+        }
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+        else if (ch === "[") bracketDepth += 1;
+        else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+        else if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === "<") angleDepth += 1;
+        else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1);
+        else if (
+          ch === ";" &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          braceDepth === 0 &&
+          angleDepth === 0
+        ) {
+          return null;
+        }
+        continue;
+      }
+
+      // phase === "after_arrow"
       if (/\s/.test(ch)) continue;
       if (ch === "{") return { lineIdx: i, col };
       return null;
@@ -235,12 +595,15 @@ function findArrowOpeningBrace(codeLines, startIdx, maxLookahead = 12) {
 }
 
 /**
- * Extracts function/method spans from Go or JS/TS source using stripped code
- * (comments, strings, and regexes blanked) so brace matching is line-exact.
+ * Extracts function/method spans from Go or JS/TS/JSX/TSX source using stripped
+ * code (comments, strings, regexes, and JSX text blanked) so brace matching is
+ * line-exact.
  */
 export function extractFunctions(source, relPath) {
   const isGo = normalizeRepoPath(relPath).endsWith(".go");
-  const { code } = isGo ? stripGoSource(source) : stripJsSource(source);
+  const { code } = isGo
+    ? stripGoSource(source)
+    : stripJsSource(source, { isJsx: isJsxFilePath(relPath) });
   const codeLines = code.split(/\r?\n/);
   const functions = [];
 
@@ -252,7 +615,8 @@ export function extractFunctions(source, relPath) {
           line,
         );
       if (!match) continue;
-      const brace = findOpeningBraceForSignature(codeLines, i);
+      const openParenCol = match.index + match[0].length - 1;
+      const brace = findGoFuncBodyBrace(codeLines, i, openParenCol);
       if (!brace) continue;
       const endLine = findMatchingBraceLine(
         codeLines,
@@ -276,28 +640,38 @@ export function extractFunctions(source, relPath) {
     let brace = null;
 
     const fnDecl =
-      /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/.exec(
+      /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?=[<(])/.exec(
         line,
       );
     if (fnDecl) {
       name = fnDecl[1];
-      brace = findOpeningBraceForSignature(codeLines, i);
+      brace = findTsFuncBodyBrace(
+        codeLines,
+        i,
+        fnDecl.index + fnDecl[0].length,
+      );
     } else {
-      const arrowDecl =
-        /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\(|[A-Za-z_$][\w$]*\s*=>)/.exec(
-          line,
+      const varDecl =
+        /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+      if (varDecl) {
+        name = varDecl[1];
+        brace = findTsArrowBodyBrace(
+          codeLines,
+          i,
+          varDecl.index + varDecl[0].length,
         );
-      if (arrowDecl) {
-        name = arrowDecl[1];
-        brace = findArrowOpeningBrace(codeLines, i);
       } else {
         const methodDecl =
-          /^\s*(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{/.exec(
+          /^\s*(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?=[<(])/.exec(
             line,
           );
-        if (methodDecl && !JS_CONTROL_KEYWORDS.has(methodDecl[1])) {
+        if (methodDecl && !JS_NON_METHOD_KEYWORDS.has(methodDecl[1])) {
           name = methodDecl[1];
-          brace = { lineIdx: i, col: line.indexOf("{") };
+          brace = findTsFuncBodyBrace(
+            codeLines,
+            i,
+            methodDecl.index + methodDecl[0].length,
+          );
         }
       }
     }
@@ -320,7 +694,11 @@ export function analyzeProductionDiffFile(relPath, content, addedLines) {
   if (!isProductionDiffTarget(relPath) || hasGeneratedHeader(content)) {
     return [];
   }
-  const rawLines = content.split(/\r?\n/);
+  const isGo = normalizeRepoPath(relPath).endsWith(".go");
+  const { comments } = isGo
+    ? stripGoSource(content)
+    : stripJsSource(content, { isJsx: isJsxFilePath(relPath) });
+  const commentLines = comments.split(/\r?\n/);
   const violations = [];
   for (const fn of extractFunctions(content, relPath)) {
     if (fn.length <= MAX_NEW_FUNCTION_LINES) continue;
@@ -332,7 +710,7 @@ export function analyzeProductionDiffFile(relPath, content, addedLines) {
       addedLines.has(fn.startLine) && addedInFn / fn.length >= 0.5;
     const addedOverLimit = addedInFn > MAX_NEW_FUNCTION_LINES;
     if (!isNewFunction && !addedOverLimit) continue;
-    if (hasRatchetOk(rawLines, fn.startLine, { lookback: 2 })) continue;
+    if (hasRatchetOk(commentLines, fn.startLine, { lookback: 2 })) continue;
     violations.push({
       rule: "diff-oversized-function",
       path: relPath,
@@ -348,10 +726,12 @@ export function analyzeProductionDiffFile(relPath, content, addedLines) {
 
 export function analyzeTestDiffFile(relPath, content, addedLines) {
   if (!isTestDiffTarget(relPath) || addedLines.size === 0) return [];
-  const rawLines = content.split(/\r?\n/);
   const isGo = normalizeRepoPath(relPath).endsWith(".go");
-  const { code } = isGo ? stripGoSource(content) : stripJsSource(content);
+  const { code, comments } = isGo
+    ? stripGoSource(content)
+    : stripJsSource(content, { isJsx: isJsxFilePath(relPath) });
   const codeLines = code.split(/\r?\n/);
+  const commentLines = comments.split(/\r?\n/);
   const sortedAdded = [...addedLines].sort((a, b) => a - b);
   const violations = [];
 
@@ -360,7 +740,7 @@ export function analyzeTestDiffFile(relPath, content, addedLines) {
       const text = codeLines[ln - 1] ?? "";
       if (
         GO_TIME_SLEEP_RE.test(text) &&
-        !hasRatchetOk(rawLines, ln, { lookback: 1 })
+        !hasRatchetOk(commentLines, ln, { lookback: 1 })
       ) {
         violations.push({
           rule: "test-go-time-sleep",
@@ -372,7 +752,7 @@ export function analyzeTestDiffFile(relPath, content, addedLines) {
       }
       if (
         GO_DURATION_CMP_RE.test(text) &&
-        !hasRatchetOk(rawLines, ln, { lookback: 1 })
+        !hasRatchetOk(commentLines, ln, { lookback: 1 })
       ) {
         violations.push({
           rule: "test-wall-clock-assertion",
@@ -407,7 +787,7 @@ export function analyzeTestDiffFile(relPath, content, addedLines) {
       !/\bfunction\s+sleep\s*\(/.test(text);
     if (
       (isWaitForTimeout || isUnfakedSleep) &&
-      !hasRatchetOk(rawLines, ln, { lookback: 1 })
+      !hasRatchetOk(commentLines, ln, { lookback: 1 })
     ) {
       violations.push({
         rule: "test-real-sleep",
@@ -424,7 +804,7 @@ export function analyzeTestDiffFile(relPath, content, addedLines) {
       !reportedViMock &&
       totalViMocks > MAX_VI_MOCK_PER_FILE &&
       /\bvi\.mock\s*\(/.test(text) &&
-      !hasRatchetOk(rawLines, ln, { lookback: 1, allowFileHeader: true })
+      !hasRatchetOk(commentLines, ln, { lookback: 1, allowFileHeader: true })
     ) {
       reportedViMock = true;
       violations.push({
@@ -437,17 +817,23 @@ export function analyzeTestDiffFile(relPath, content, addedLines) {
       });
     }
 
-    // 3) Wall-clock millisecond assertions
-    const contextWindow = codeLines.slice(Math.max(0, ln - 3), ln).join("\n");
+    // 3) Wall-clock millisecond upper-bound assertions (avoid flagging positive > 0
+    // checks or deterministic business fields like duration/runtime/delayMs/wait).
+    const clockWindow = codeLines.slice(Math.max(0, ln - 4), ln).join("\n");
     const hasDirectClockCmp = JS_DIRECT_CLOCK_CMP_RE.test(text);
-    const boundMatch = JS_BOUND_MATCHER_RE.exec(text);
-    const hasTimedBound =
-      Boolean(boundMatch) &&
-      JS_TIME_CONTEXT_RE.test(contextWindow) &&
-      !JS_NON_TIME_SUBJECT_RE.test(text);
+    const upperBoundMatch = JS_UPPER_BOUND_MATCHER_RE.exec(text);
+    const boundValue = upperBoundMatch
+      ? parsePositiveNumericExpr(upperBoundMatch[1])
+      : 0;
+    const hasWallClockUpperBound =
+      Boolean(upperBoundMatch) &&
+      boundValue >= 10 &&
+      !JS_NON_TIME_SUBJECT_RE.test(text) &&
+      (JS_WALL_CLOCK_SUBJECT_RE.test(text) ||
+        JS_TIME_CLOCK_RE.test(clockWindow));
     if (
-      (hasDirectClockCmp || hasTimedBound) &&
-      !hasRatchetOk(rawLines, ln, { lookback: 1 })
+      (hasDirectClockCmp || hasWallClockUpperBound) &&
+      !hasRatchetOk(commentLines, ln, { lookback: 1 })
     ) {
       violations.push({
         rule: "test-wall-clock-assertion",

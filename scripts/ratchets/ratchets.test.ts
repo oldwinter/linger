@@ -27,6 +27,7 @@ import {
   analyzeProductionDiffFile,
   analyzeTestDiffFile,
   checkDiffGuards,
+  extractFunctions,
   hasRatchetOk,
   parseUnifiedDiffAddedLines,
 } from "./diff-guards.mjs";
@@ -244,6 +245,27 @@ describe("sync-io-ratchet", () => {
     );
     expect(dynCounts.processSync).toBe(1);
 
+    // [N1] Windows CRLF semicolon-less import must not swallow spawnSync on the next line.
+    const crlfCounts = countSyncIoInSource(
+      'import { foo } from "bar"\r\nspawnSync("ls")\r\n',
+      "apps/desktop/src/main/crlf.ts",
+    );
+    expect(crlfCounts.processSync).toBe(1);
+    expect(crlfCounts.total).toBe(1);
+
+    // [N1] Namespace access (`cp.spawnSync`) and destructuring alias (`const { spawnSync: run } = cp`)
+    // are caught in strict process-sync paths while type-only signatures stay ignored.
+    const nsRefCounts = countSyncIoInSource(
+      [
+        'import * as cp from "node:child_process";',
+        "export interface Opts { readonly spawnSync?: typeof cp.spawnSync; }",
+        "export const runner = cp.spawnSync;",
+        "export const { spawnSync: aliasedRun } = cp;",
+      ].join("\n"),
+      "apps/node-services/src/ns-alias.ts",
+    );
+    expect(nsRefCounts.processSync).toBe(2);
+
     expect(() =>
       pruneSyncIoBaseline({ rootDir: dir, baselinePath, allowIncrease: true }),
     ).toThrow(/--allow-increase cannot be used with --prune/);
@@ -360,6 +382,39 @@ describe("code-health-ratchet", () => {
     );
     expect(goCounts.goNolint).toBe(2);
     expect(goCounts.tsAny).toBe(0);
+
+    // [B5] JSX text apostrophe must not swallow `{useAppStore()}` on the same line.
+    const jsxApostropheStore = analyzeCodeHealthSource(
+      [
+        "export function Banner({ ok }: { ok: boolean }) {",
+        "  return <div>{ok && <p>It's fine</p>} {useAppStore()}</div>;",
+        "}",
+      ].join("\n"),
+      "apps/web/src/banner.tsx",
+    );
+    expect(jsxApostropheStore.zeroArgStore).toBe(1);
+
+    // [N3] Explanatory prose comments mentioning eslint-disable/@ts-ignore are not directives,
+    // and interface/type method signatures (`useAppStore(): State;`) are not zero-arg calls.
+    const anchoredCounts = analyzeCodeHealthSource(
+      [
+        "// Avoid adding eslint-disable comments in new modules",
+        "/* Do not use @ts-ignore to hide real type errors */",
+        "/* eslint-disable no-console */",
+        "/* @ts-ignore legacy shim */",
+        "export interface StoreHooks {",
+        "  useAppStore(): State;",
+        "}",
+        "export type StoreMap = { useOtherStore(): number };",
+        "export function read(cond: boolean) {",
+        "  return cond ? useAppStore() : null;",
+        "}",
+      ].join("\n"),
+      "apps/web/src/anchored.ts",
+    );
+    expect(anchoredCounts.eslintDisable).toBe(1);
+    expect(anchoredCounts.tsIgnore).toBe(1);
+    expect(anchoredCounts.zeroArgStore).toBe(1);
   });
 
   it("blocks regressions per metric and tightens baselines monotonically via --prune", () => {
@@ -491,6 +546,206 @@ describe("diff-guards", () => {
       rule: "diff-oversized-function",
       name: "MassiveHandler",
     });
+
+    // [N2] String literal containing "// ratchet-ok: ..." must NOT bypass production guard.
+    const fakeOkBigTs = [
+      'const fake = "// ratchet-ok: bypass attempt";',
+      bigTs,
+    ].join("\n");
+    const fakeOkLines = new Set(
+      Array.from({ length: fakeOkBigTs.split("\n").length }, (_, i) => i + 1),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/fake-ok.ts",
+        fakeOkBigTs,
+        fakeOkLines,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("handles JSX apostrophes accurately in short and oversized TSX components (B5)", () => {
+    const shortWithApostrophe = [
+      "export const ShortBanner = ({ ok }: { ok: boolean }) => {",
+      "  return <div>{ok && <p>It's fine</p>}</div>;",
+      "};",
+      "export const After = () => {",
+      makeFunctionBody(10, "  const x = 1;"),
+      "  return <span />;",
+      "};",
+    ].join("\n");
+    const shortFns = extractFunctions(
+      shortWithApostrophe,
+      "apps/web/src/short.tsx",
+    );
+    expect(shortFns[0]).toEqual({
+      name: "ShortBanner",
+      startLine: 1,
+      endLine: 3,
+      length: 3,
+    });
+    const allShortLines = new Set(
+      Array.from(
+        { length: shortWithApostrophe.split("\n").length },
+        (_, i) => i + 1,
+      ),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/short.tsx",
+        shortWithApostrophe,
+        allShortLines,
+      ),
+    ).toEqual([]);
+
+    // 148-line TSX component containing JSX apostrophes must be caught.
+    const bigTsx = [
+      "export const GiantPanel = ({ ok }: { ok: boolean }) => {",
+      "  let total = 0;",
+      makeFunctionBody(142),
+      "  return (",
+      "    <div>{ok && <p>It's fine and don't break</p>} {total}</div>",
+      "  );",
+      "};",
+    ].join("\n");
+    expect(bigTsx.split("\n").length).toBe(148);
+    const allBigLines = new Set(
+      Array.from({ length: bigTsx.split("\n").length }, (_, i) => i + 1),
+    );
+    const bigFindings = analyzeProductionDiffFile(
+      "apps/web/src/giant-panel.tsx",
+      bigTsx,
+      allBigLines,
+    );
+    expect(bigFindings).toHaveLength(1);
+    expect(bigFindings[0]).toMatchObject({
+      rule: "diff-oversized-function",
+      name: "GiantPanel",
+      length: 148,
+    });
+  });
+
+  it("extracts and blocks >120 LOC functions across complex TS/Go return types, arrows, and class methods (B6)", () => {
+    const body150 = makeFunctionBody(150);
+    const goBody150 = makeFunctionBody(150, "  total++");
+
+    // 1) TS inline object return types (Promise<{...}> and plain :{...})
+    const tsInlineReturn = [
+      "export async function fetchPayload(x: string): Promise<{ ok: boolean; v: string }> {",
+      "  let total = x.length;",
+      body150,
+      "  return { ok: total > 0, v: x };",
+      "}",
+    ].join("\n");
+    const tsInlineLines = new Set(
+      Array.from(
+        { length: tsInlineReturn.split("\n").length },
+        (_, i) => i + 1,
+      ),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/inline-ret.ts",
+        tsInlineReturn,
+        tsInlineLines,
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        rule: "diff-oversized-function",
+        name: "fetchPayload",
+        length: 154,
+      }),
+    ]);
+
+    // 2) Go functions returning map[string]interface{} and chan struct{}
+    const goComplexReturn = [
+      "package demo",
+      "func BuildMap() map[string]interface{} {",
+      "  total := 0",
+      goBody150,
+      "  return map[string]interface{}{}",
+      "}",
+      "func BuildChan() chan struct{} {",
+      "  total := 0",
+      goBody150,
+      "  return make(chan struct{})",
+      "}",
+    ].join("\n");
+    const goLines = new Set(
+      Array.from(
+        { length: goComplexReturn.split("\n").length },
+        (_, i) => i + 1,
+      ),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/teamhub/internal/demo/complex.go",
+        goComplexReturn,
+        goLines,
+      ).map((v) => [v.name, v.length]),
+    ).toEqual([
+      ["BuildMap", 154],
+      ["BuildChan", 154],
+    ]);
+
+    // 3) TS arrow functions with callback parameter types and explicit function type annotations
+    const tsArrows = [
+      "export const withCallback = (cb: (x: number) => string) => {",
+      "  let total = cb(1).length;",
+      body150,
+      "  return total;",
+      "};",
+      "export const typedArrow: (a: number) => number = (a) => {",
+      "  let total = a;",
+      body150,
+      "  return total;",
+      "};",
+    ].join("\n");
+    const tsArrowLines = new Set(
+      Array.from({ length: tsArrows.split("\n").length }, (_, i) => i + 1),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/arrows.ts",
+        tsArrows,
+        tsArrowLines,
+      ).map((v) => [v.name, v.length]),
+    ).toEqual([
+      ["withCallback", 154],
+      ["typedArrow", 154],
+    ]);
+
+    // 4) TS class methods with destructured parameters and multiline signatures
+    const tsMethods = [
+      "export class Handler {",
+      "  handle({ id, name }: { id: string; name: string }) {",
+      "    let total = id.length + name.length;",
+      body150,
+      "    return total;",
+      "  }",
+      "  async multilineMethod(",
+      "    a: string,",
+      "    b: number,",
+      "  ): Promise<{ ok: boolean }> {",
+      "    let total = a.length + b;",
+      body150,
+      "    return { ok: total > 0 };",
+      "  }",
+      "}",
+    ].join("\n");
+    const tsMethodLines = new Set(
+      Array.from({ length: tsMethods.split("\n").length }, (_, i) => i + 1),
+    );
+    expect(
+      analyzeProductionDiffFile(
+        "apps/web/src/methods.ts",
+        tsMethods,
+        tsMethodLines,
+      ).map((v) => [v.name, v.length]),
+    ).toEqual([
+      ["handle", 154],
+      ["multilineMethod", 157],
+    ]);
   });
 
   it("blocks anti-slop test additions (real sleep, Go time.Sleep, >= 5 vi.mock, wall-clock assertions) while allowing fake timers and // ratchet-ok", () => {
@@ -539,14 +794,32 @@ describe("diff-guards", () => {
       "vi.useFakeTimers();",
       "setTimeout(() => {}, 50);",
       "expect(elapsedMs).toBeLessThan(3000); // ratchet-ok: budget test with controlled stub",
+      // [N2] Deterministic non-empty checks & business fields must NOT trigger wall-clock guard.
+      "expect(result.durationMs).toBeGreaterThan(0);",
+      "expect(audio.duration).toBeLessThan(60);",
+      "expect(retry.delayMs).toBeLessThan(5000);",
+      "expect(runtimeState).toBeLessThan(10);",
+      "expect(waitSlots).toBeLessThan(5);",
     ].join("\n");
     expect(
       analyzeTestDiffFile(
         "apps/web/src/clean.test.ts",
         cleanTsTest,
-        new Set([1, 2, 3, 4, 5]),
+        new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
       ),
     ).toEqual([]);
+
+    // [N2] String literal containing "// ratchet-ok: ..." must NOT bypass test diff-guards.
+    const stringBypassTest = [
+      'const msg = "// ratchet-ok: fake comment in string"; setTimeout(() => {}, 50);',
+    ].join("\n");
+    expect(
+      analyzeTestDiffFile(
+        "apps/web/src/bypass.test.ts",
+        stringBypassTest,
+        new Set([1]),
+      ),
+    ).toEqual([expect.objectContaining({ rule: "test-real-sleep", line: 1 })]);
 
     // Go test guard: blocks time.Sleep and wall-clock < 500 * time.Millisecond, ignores timeout assignment.
     const goTest = [
@@ -808,7 +1081,12 @@ describe("unified run-ratchets.mjs orchestrator & live repository checks", () =>
         {
           if?: string;
           "runs-on"?: string;
-          steps?: Array<{ run?: string; env?: Record<string, string> }>;
+          steps?: Array<{
+            uses?: string;
+            with?: Record<string, unknown>;
+            run?: string;
+            env?: Record<string, string>;
+          }>;
         }
       >;
     }
@@ -829,6 +1107,14 @@ describe("unified run-ratchets.mjs orchestrator & live repository checks", () =>
     const job = wf.jobs?.["code-ratchets"];
     expect(job?.["runs-on"]).toBe("ubuntu-slim");
     expect(job?.if).toBe("github.event.pull_request.draft != true");
+    const checkoutStep = job?.steps?.find((s) =>
+      String(s.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(checkoutStep?.with).toEqual({
+      "fetch-depth": 0,
+      filter: "blob:none",
+      "persist-credentials": false,
+    });
     const runStep = job?.steps?.find((s) =>
       String(s.run ?? "").includes("scripts/ratchets/run-ratchets.mjs"),
     );

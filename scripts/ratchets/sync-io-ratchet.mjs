@@ -113,6 +113,14 @@ export const STRICT_PROCESS_SYNC_METHODS = Object.freeze([
   "spawnSync",
 ]);
 
+export const JSX_SOURCE_EXTENSIONS = new Set([".tsx", ".jsx"]);
+
+export function isJsxFilePath(filePath) {
+  return JSX_SOURCE_EXTENSIONS.has(
+    path.posix.extname(normalizeRepoPath(filePath)),
+  );
+}
+
 const SYNC_IO_CALL_RE = new RegExp(
   `(?<![\\w$])(?:${SYNC_IO_METHODS.join("|")})\\s*\\(`,
   "g",
@@ -122,7 +130,7 @@ const STRICT_PROC_CALL_RE = new RegExp(
   "g",
 );
 const STRICT_PROC_IDENT_RE = new RegExp(
-  `(?<![\\w$.])(?:${STRICT_PROCESS_SYNC_METHODS.join("|")})(?![\\w$])`,
+  `(?<![\\w$])(?:${STRICT_PROCESS_SYNC_METHODS.join("|")})(?![\\w$])`,
   "g",
 );
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -164,6 +172,40 @@ const REGEX_PRE_CHARS = new Set([
   "<",
   ">",
 ]);
+const JSX_PRE_TOKENS = new Set([
+  "",
+  "(",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "=",
+  "!",
+  "?",
+  "&",
+  "|",
+  "^",
+  "~",
+  "+",
+  "-",
+  "*",
+  "%",
+  "=>",
+  "return",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "else",
+  "do",
+  "default",
+]);
 
 const SYNC_FAST_RE = /Sync\b/;
 
@@ -171,7 +213,7 @@ const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));
 
 function blankPreservingNewlines(text) {
-  return text.replace(/[^\n]/g, " ");
+  return text.replace(/[^\r\n]/g, " ");
 }
 
 function isIdentStartCode(ch) {
@@ -221,17 +263,77 @@ function tryScanRegexLiteral(source, start) {
   return -1;
 }
 
+function isJsxTagNameChar(ch) {
+  return isIdentPartCode(ch) || ch === 46 || ch === 45;
+}
+
+function looksLikeJsxOpenTag(source, ltIdx) {
+  const len = source.length;
+  if (ltIdx + 1 >= len) return null;
+  const first = source.charCodeAt(ltIdx + 1);
+  // JSX fragment `<>`
+  if (first === 62) return { isFragment: true, nameEnd: ltIdx + 2 };
+  if (!isIdentStartCode(first)) return null;
+  let j = ltIdx + 2;
+  while (j < len && isJsxTagNameChar(source.charCodeAt(j))) j += 1;
+  const nameEnd = j;
+  while (
+    j < len &&
+    (source.charCodeAt(j) === 32 || source.charCodeAt(j) === 9)
+  ) {
+    j += 1;
+  }
+  if (j >= len) return null;
+  const ch = source.charCodeAt(j);
+  // TS generic arrows/types: `<T,>`, `<T = U>`, `<T extends U>`
+  if (ch === 44 || ch === 61) return null;
+  if (
+    source.startsWith("extends", j) &&
+    j + 7 < len &&
+    isWhitespaceCode(source.charCodeAt(j + 7))
+  ) {
+    return null;
+  }
+  if (ch === 62) {
+    // Disambiguate `<T>(x: T) => ...` function types from JSX `<p>(text)</p>`.
+    let k = j + 1;
+    while (
+      k < len &&
+      (source.charCodeAt(k) === 32 || source.charCodeAt(k) === 9)
+    ) {
+      k += 1;
+    }
+    if (k < len && source.charCodeAt(k) === 40) {
+      const nl = source.indexOf("\n", k);
+      const rest = source.slice(k, nl === -1 ? len : nl);
+      if (rest.includes("=>") && !rest.includes("</")) return null;
+    }
+    return { isFragment: false, nameEnd };
+  }
+  if (
+    ch === 60 ||
+    ch === 10 ||
+    ch === 13 ||
+    ch === 123 ||
+    isIdentStartCode(ch) ||
+    (ch === 47 && j + 1 < len && source.charCodeAt(j + 1) === 62)
+  ) {
+    return { isFragment: false, nameEnd };
+  }
+  return null;
+}
+
 /**
- * Splits JS/TS source into same-length, newline-preserving `code` (comments,
- * string/template text, and regex literals blanked) and `comments` (only
- * comment bodies preserved). Expressions inside `${...}` stay in `code`.
+ * Splits JS/TS/JSX/TSX source into same-length, newline-preserving `code`
+ * (comments, string/template text, regex literals, and JSX text nodes blanked)
+ * and `comments` (only comment bodies preserved). Expressions inside `${...}`
+ * and JSX `{...}` stay in `code`.
  */
-export function stripJsSource(source) {
+export function stripJsSource(source, { isJsx = false } = {}) {
   const len = source.length;
   const code = [];
   const comments = [];
-  const templateBraceDepths = [];
-  let inTemplateStatic = false;
+  const stack = [{ mode: "js", braceDepth: 0 }];
   let prevToken = "";
   let i = 0;
   let segStart = 0;
@@ -245,7 +347,9 @@ export function stripJsSource(source) {
   };
 
   while (i < len) {
-    if (inTemplateStatic) {
+    const frame = stack[stack.length - 1];
+
+    if (frame.mode === "template") {
       const staticStart = i;
       while (i < len) {
         const ch = source.charCodeAt(i);
@@ -255,14 +359,13 @@ export function stripJsSource(source) {
         }
         if (ch === 96) {
           i += 1;
-          inTemplateStatic = false;
+          stack.pop();
           prevToken = "`";
           break;
         }
         if (ch === 36 && source.charCodeAt(i + 1) === 123) {
           i += 2;
-          templateBraceDepths.push(0);
-          inTemplateStatic = false;
+          stack.push({ mode: "js", braceDepth: 0 });
           prevToken = "{";
           break;
         }
@@ -271,6 +374,71 @@ export function stripJsSource(source) {
       const blank = blankPreservingNewlines(source.slice(staticStart, i));
       code.push(blank);
       comments.push(blank);
+      segStart = i;
+      continue;
+    }
+
+    if (frame.mode === "jsx-text") {
+      const textStart = i;
+      let action = null;
+      while (i < len) {
+        const ch = source.charCodeAt(i);
+        if (ch === 123) {
+          action = "expr";
+          break;
+        }
+        if (ch === 60) {
+          const next = i + 1 < len ? source.charCodeAt(i + 1) : 0;
+          if (next === 47) {
+            action = "close";
+            break;
+          }
+          const open = looksLikeJsxOpenTag(source, i);
+          if (open) {
+            action = open;
+            break;
+          }
+        }
+        i += 1;
+      }
+      if (i > textStart) {
+        const blank = blankPreservingNewlines(source.slice(textStart, i));
+        code.push(blank);
+        comments.push(blank);
+      }
+      if (action === "expr") {
+        code.push("{");
+        comments.push(" ");
+        stack.push({ mode: "js", braceDepth: 0 });
+        prevToken = "{";
+        i += 1;
+      } else if (action === "close") {
+        let end = i + 2;
+        while (end < len && source.charCodeAt(end) !== 62) {
+          if (source.charCodeAt(end) === 10) break;
+          end += 1;
+        }
+        if (end < len && source.charCodeAt(end) === 62) end += 1;
+        const blank = blankPreservingNewlines(source.slice(i, end));
+        code.push(blank);
+        comments.push(blank);
+        stack.pop();
+        prevToken = ">";
+        i = end;
+      } else if (action && action.isFragment) {
+        const blank = blankPreservingNewlines(source.slice(i, action.nameEnd));
+        code.push(blank);
+        comments.push(blank);
+        stack.push({ mode: "jsx-text" });
+        i = action.nameEnd;
+      } else if (action) {
+        const openChunk = source.slice(i, action.nameEnd);
+        code.push(openChunk);
+        comments.push(blankPreservingNewlines(openChunk));
+        stack.push({ mode: "jsx-tag", typeArgAngleDepth: 0 });
+        prevToken = openChunk.slice(1);
+        i = action.nameEnd;
+      }
       segStart = i;
       continue;
     }
@@ -304,7 +472,7 @@ export function stripJsSource(source) {
       continue;
     }
 
-    // Single or double quoted string literal
+    // Single or double quoted string literal (valid in JS and JSX tag attributes)
     if (ch === 34 || ch === 39) {
       flushCode(i);
       let end = i + 1;
@@ -330,15 +498,98 @@ export function stripJsSource(source) {
       continue;
     }
 
+    if (frame.mode === "jsx-tag") {
+      if (ch === 123) {
+        flushCode(i + 1);
+        stack.push({ mode: "js", braceDepth: 0 });
+        prevToken = "{";
+        i += 1;
+        segStart = i;
+        continue;
+      }
+      if (ch === 60) {
+        frame.typeArgAngleDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === 61 && next === 62) {
+        prevToken = "=>";
+        i += 2;
+        continue;
+      }
+      if (ch === 47 && next === 62 && frame.typeArgAngleDepth === 0) {
+        flushCode(i);
+        code.push("  ");
+        comments.push("  ");
+        stack.pop();
+        prevToken = ">";
+        i += 2;
+        segStart = i;
+        continue;
+      }
+      if (ch === 62) {
+        if (frame.typeArgAngleDepth > 0) {
+          frame.typeArgAngleDepth -= 1;
+          i += 1;
+          continue;
+        }
+        flushCode(i + 1);
+        stack[stack.length - 1] = { mode: "jsx-text" };
+        prevToken = ">";
+        i += 1;
+        segStart = i;
+        continue;
+      }
+      if (ch === 59 && frame.typeArgAngleDepth === 0) {
+        flushCode(i);
+        stack.pop();
+        segStart = i;
+        continue;
+      }
+      if (isIdentStartCode(ch)) {
+        let end = i + 1;
+        while (end < len && isIdentPartCode(source.charCodeAt(end))) end += 1;
+        prevToken = source.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (!isWhitespaceCode(ch)) prevToken = source[i];
+      i += 1;
+      continue;
+    }
+
     // Template literal open `` ` ``
     if (ch === 96) {
       flushCode(i);
       code.push(" ");
       comments.push(" ");
-      inTemplateStatic = true;
+      stack.push({ mode: "template" });
       i += 1;
       segStart = i;
       continue;
+    }
+
+    // JSX opening tag or fragment from JS expression context
+    if (isJsx && ch === 60 && JSX_PRE_TOKENS.has(prevToken)) {
+      const open = looksLikeJsxOpenTag(source, i);
+      if (open) {
+        flushCode(i);
+        if (open.isFragment) {
+          const blank = blankPreservingNewlines(source.slice(i, open.nameEnd));
+          code.push(blank);
+          comments.push(blank);
+          stack.push({ mode: "jsx-text" });
+        } else {
+          const openChunk = source.slice(i, open.nameEnd);
+          code.push(openChunk);
+          comments.push(blankPreservingNewlines(openChunk));
+          stack.push({ mode: "jsx-tag", typeArgAngleDepth: 0 });
+          prevToken = openChunk.slice(1);
+        }
+        i = open.nameEnd;
+        segStart = i;
+        continue;
+      }
     }
 
     // Possible regex literal `/`
@@ -361,23 +612,23 @@ export function stripJsSource(source) {
       }
     }
 
-    // Track braces for template literal `${...}` resumption
-    if (templateBraceDepths.length > 0) {
+    // Track braces for nested JS inside template `${...}` or JSX `{...}`
+    if (stack.length > 1) {
       if (ch === 123) {
-        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+        frame.braceDepth += 1;
       } else if (ch === 125) {
-        const top = templateBraceDepths[templateBraceDepths.length - 1];
-        if (top === 0) {
+        if (frame.braceDepth === 0) {
           flushCode(i);
-          templateBraceDepths.pop();
-          code.push(" ");
+          stack.pop();
+          const parentMode = stack[stack.length - 1].mode;
+          code.push(parentMode === "template" ? " " : "}");
           comments.push(" ");
-          inTemplateStatic = true;
+          prevToken = "}";
           i += 1;
           segStart = i;
           continue;
         }
-        templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
+        frame.braceDepth -= 1;
       }
     }
 
@@ -511,9 +762,9 @@ export function isStrictProcessSyncPath(filePath) {
 }
 
 function stripImportStatements(code) {
-  // Blank multi-line and single-line static ES import statements (never `import(` or `import.meta`).
+  // Blank multi-line and single-line static ES import statements (CRLF-safe; never `import(` or `import.meta`).
   return code.replace(
-    /(?:^|\n)[ \t]*import(?=[ \t]+(?:[{*A-Za-z_$]|;|\n))[\s\S]*?(?:from[ \t]*(?:;|\n)|;)/g,
+    /(?:^|\r?\n)[ \t]*import(?=[ \t]+(?:[{*A-Za-z_$]|;|\r?\n))[\s\S]*?(?:from[ \t]*(?:;|\r?\n)|;)/g,
     (match) => blankPreservingNewlines(match),
   );
 }
@@ -522,7 +773,7 @@ export function countSyncIoInSource(source, relPath) {
   if (!SYNC_FAST_RE.test(source)) {
     return { total: 0, processSync: 0 };
   }
-  const { code } = stripJsSource(source);
+  const { code } = stripJsSource(source, { isJsx: isJsxFilePath(relPath) });
   let total = 0;
   for (const match of code.matchAll(SYNC_IO_CALL_RE)) {
     const before = code.slice(Math.max(0, match.index - 24), match.index);
@@ -543,20 +794,27 @@ export function countSyncIoInSource(source, relPath) {
       seenOffsets.add(match.index);
       processSync += 1;
     }
-    // Also catch uninvoked runtime references (e.g. `const run = opts?.spawn ?? spawnSync;`)
-    // while ignoring `typeof spawnSync` type annotations.
+    // Also catch uninvoked runtime references, namespace access (`cp.spawnSync`),
+    // and destructuring aliases (`const { spawnSync: run } = cp`), while
+    // ignoring `typeof spawnSync` and interface/type property signatures.
     for (const match of withoutImports.matchAll(STRICT_PROC_IDENT_RE)) {
       if (seenOffsets.has(match.index)) continue;
       const before = withoutImports.slice(
         Math.max(0, match.index - 24),
         match.index,
       );
-      if (/\b(?:typeof|type|interface|function)\s+$/.test(before)) continue;
+      if (
+        /\b(?:typeof\s+(?:[\w$]+\.)*|(?:type|interface|function|readonly)\s+)$/.test(
+          before,
+        )
+      ) {
+        continue;
+      }
       const after = withoutImports.slice(
         match.index + match[0].length,
-        match.index + match[0].length + 4,
+        match.index + match[0].length + 24,
       );
-      if (/^\s*:/.test(after)) continue;
+      if (/^\s*\??\s*:\s*(?:typeof\b|\()/.test(after)) continue;
       processSync += 1;
     }
   }

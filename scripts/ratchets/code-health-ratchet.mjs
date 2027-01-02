@@ -29,6 +29,7 @@ import {
 } from "../file-size-ratchet.mjs";
 import {
   EXTRA_EXEMPT_FILE_PATTERN,
+  isJsxFilePath,
   JS_SOURCE_EXTENSIONS,
   stripGoSource,
   stripJsSource,
@@ -55,10 +56,11 @@ const SOURCE_EXTENSIONS = new Set([".go", ...JS_SOURCE_EXTENSIONS]);
 const TS_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-const ESLINT_DISABLE_RE = /\beslint-disable(?:-next-line|-line)?\b/g;
+const ESLINT_DISABLE_RE =
+  /(?:\/\/|\/\*)[ \t]*eslint-disable(?:-next-line|-line)?\b/g;
 const GO_NOLINT_RE = /\/\/\s*nolint\b/g;
 const TS_ANY_RE = /(?:\bas\s+any\b|(?<!:):\s*any(?=\s*(?:[,;)=|&>}[\]{]|$)))/g;
-const TS_IGNORE_RE = /@ts-(?:ignore|expect-error)\b/g;
+const TS_IGNORE_RE = /(?:\/\/+|\/\*)[ \t]*@ts-(?:ignore|expect-error)\b/g;
 const ZERO_ARG_STORE_RE = /\buse[A-Z][A-Za-z0-9_]*Store\s*\(\s*\)/g;
 const DANGEROUS_HTML_RE = /\bdangerouslySetInnerHTML\b/g;
 const JS_CODE_HEALTH_FAST_RE =
@@ -109,7 +111,9 @@ export function analyzeCodeHealthSource(source, relPath) {
   if (!JS_CODE_HEALTH_FAST_RE.test(source)) {
     return counts;
   }
-  const { code, comments } = stripJsSource(source);
+  const { code, comments } = stripJsSource(source, {
+    isJsx: isJsxFilePath(relPath),
+  });
   counts.eslintDisable = countMatches(comments, ESLINT_DISABLE_RE);
   counts.dangerouslySetInnerHTML = countMatches(code, DANGEROUS_HTML_RE);
 
@@ -117,6 +121,19 @@ export function analyzeCodeHealthSource(source, relPath) {
     const before = code.slice(Math.max(0, match.index - 24), match.index);
     // Exclude hook function declarations (`export function useFooStore() { ... }`).
     if (/\bfunction\s+$/.test(before)) continue;
+    const after = code.slice(
+      match.index + match[0].length,
+      match.index + match[0].length + 12,
+    );
+    // Exclude class method bodies (`useFooStore() {`) and interface/type method
+    // signatures (`useFooStore(): State;`) while preserving ternary calls
+    // (`cond ? useFooStore() : fallback`).
+    if (/^\s*\{/.test(after)) continue;
+    if (/^\s*:/.test(after)) {
+      const lineStart = code.lastIndexOf("\n", match.index) + 1;
+      const beforeOnLine = code.slice(lineStart, match.index);
+      if (!beforeOnLine.includes("?")) continue;
+    }
     counts.zeroArgStore += 1;
   }
 
