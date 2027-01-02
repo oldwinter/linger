@@ -1,7 +1,22 @@
 import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
 import type { Message } from "@/i18n/messages";
 
+import {
+  normalizeCallCountdownPayload,
+  normalizeCallDetectorEvent,
+  normalizeDetectedMeetingApp,
+  safeBridgeInvoke,
+  safeBridgeSubscribe,
+} from "./bridge-resilience";
 import { dictationCallCaptureMessages as m } from "./dictation-call-capture-copy";
+
+export {
+  normalizeCallCountdownPayload,
+  normalizeCallDetectorEvent,
+  normalizeDetectedMeetingApp,
+  safeBridgeInvoke,
+  safeBridgeSubscribe,
+};
 
 export const GLOBAL_DICTATION_MAX_DURATION_MS = 300_000;
 export const DEFAULT_GLOBAL_DICTATION_ACCELERATOR =
@@ -544,10 +559,42 @@ export function normalizeCallDetectorState(
   raw: unknown,
 ): MeetingCallDetectorStateSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
-  const snapshot = raw as MeetingCallDetectorStateSnapshot;
+  const snapshot = raw as Partial<MeetingCallDetectorStateSnapshot>;
+  const countdown = normalizeCallCountdownPayload(snapshot.countdown);
+  const detectedApp = normalizeDetectedMeetingApp(snapshot.detected_app);
+  const rawCap = snapshot.platformCapability;
+  const platformCapability: MeetingCallDetectorPlatformCapability | undefined =
+    rawCap &&
+    typeof rawCap === "object" &&
+    typeof rawCap.supported === "boolean"
+      ? {
+          supported: rawCap.supported,
+          platform:
+            typeof rawCap.platform === "string" && rawCap.platform.trim()
+              ? rawCap.platform
+              : detectUiPlatform(),
+          mode: rawCap.mode ?? "unsupported",
+          ...(typeof rawCap.reason === "string"
+            ? { reason: rawCap.reason }
+            : {}),
+        }
+      : undefined;
   return {
-    ...snapshot,
+    ...(snapshot as MeetingCallDetectorStateSnapshot),
     settings: normalizeCallDetectorSettings(snapshot.settings),
+    ...(platformCapability
+      ? { platformCapability }
+      : {
+          platformCapability:
+            undefined as unknown as MeetingCallDetectorPlatformCapability,
+        }),
+    detected_app: detectedApp,
+    countdown,
+    countdown_seconds: countdown ? countdown.countdown_seconds : null,
+    providerLabel:
+      typeof snapshot.providerLabel === "string"
+        ? snapshot.providerLabel.trim()
+        : "",
   };
 }
 

@@ -1,4 +1,3 @@
-import { Alert02Icon, Mic01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   useEffect,
@@ -8,18 +7,18 @@ import {
   useState,
 } from "react";
 
-import { Button } from "@/components/ui/button";
-import { Icon } from "@/components/ui/icon";
 import { openRecordingWindow } from "@/features/rooms/voice-control/recording-window-store";
 import { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { voiceSettingsQueryOptions } from "@/features/voice-settings/voice-settings-queries";
-import { cn } from "@/lib/cn";
 
+import { CountdownBannerCard } from "./countdown-banner-card";
 import {
-  MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS,
   desktopMeetingCallDetector,
+  normalizeCallDetectorEvent,
   normalizeCallDetectorState,
+  safeBridgeInvoke,
+  safeBridgeSubscribe,
   type DesktopMeetingCallDetectorBridge,
   type MeetingCallCountdownPayload,
   type MeetingCallDetectorTranscriptionDestination,
@@ -71,9 +70,11 @@ function reportContext(
   if (!note && !reported?.meetingId && reported?.isRecording === isRecording)
     return;
   session.reported = payload;
-  void bridge.reportMeetingNoteContext(payload).catch(() => {
-    if (session.reported === payload) session.reported = null;
-  });
+  void safeBridgeInvoke(() => bridge.reportMeetingNoteContext(payload)).catch(
+    () => {
+      if (session.reported === payload) session.reported = null;
+    },
+  );
 }
 
 function suppressCountdown(
@@ -215,43 +216,48 @@ function MeetingCallCountdownBannerActive({
       setCountdown(next?.meetingId === meetingId ? next : null);
     }
 
-    const offEvents = bridge.subscribeEvents((event) => {
-      if (!mountedRef.current) return;
-      if (
-        event.kind === "countdown_started" ||
-        event.kind === "countdown_tick"
-      ) {
-        if (event.countdown.meetingId !== meetingId) return;
-        applySnapshot(event.countdown);
-        return;
-      }
-      if (
-        event.kind === "countdown_cancelled" ||
-        event.kind === "auto_capture_triggered"
-      ) {
+    const offEvents = safeBridgeSubscribe(() =>
+      bridge.subscribeEvents((rawEvent) => {
+        if (!mountedRef.current) return;
+        const event = normalizeCallDetectorEvent(rawEvent);
+        if (!event) return;
         if (
-          event.kind === "auto_capture_triggered" &&
-          event.meetingId !== meetingId
-        )
+          event.kind === "countdown_started" ||
+          event.kind === "countdown_tick"
+        ) {
+          if (event.countdown.meetingId !== meetingId) return;
+          applySnapshot(event.countdown);
           return;
-        if (!suppressCountdown(bridge, event.countdownId)) return;
-        setCountdown((current) =>
-          current?.countdownId === event.countdownId ? null : current,
-        );
-        if (event.kind === "auto_capture_triggered") startCapture();
-      }
-    });
+        }
+        if (
+          event.kind === "countdown_cancelled" ||
+          event.kind === "auto_capture_triggered"
+        ) {
+          if (
+            event.kind === "auto_capture_triggered" &&
+            event.meetingId !== meetingId
+          )
+            return;
+          if (!suppressCountdown(bridge, event.countdownId)) return;
+          setCountdown((current) =>
+            current?.countdownId === event.countdownId ? null : current,
+          );
+          if (event.kind === "auto_capture_triggered") startCapture();
+        }
+      }),
+    );
 
-    const offState = bridge.subscribeState((rawState) => {
-      const normalized = normalizeCallDetectorState(rawState);
-      if (!mountedRef.current || !normalized) return;
-      applySnapshot(normalized.countdown);
-    });
+    const offState = safeBridgeSubscribe(() =>
+      bridge.subscribeState((rawState) => {
+        const normalized = normalizeCallDetectorState(rawState);
+        if (!mountedRef.current || !normalized) return;
+        applySnapshot(normalized.countdown);
+      }),
+    );
 
-    void bridge
-      .getState()
+    void safeBridgeInvoke(() => bridge.getState())
       .then((rawInitial) => {
-        if (ignoreInitialState) return;
+        if (ignoreInitialState || !mountedRef.current) return;
         applySnapshot(normalizeCallDetectorState(rawInitial)?.countdown);
       })
       .catch(() => undefined);
@@ -276,10 +282,10 @@ function MeetingCallCountdownBannerActive({
     setStartingId(countdownId);
     setFailedId(null);
     try {
-      const result = await bridge.startNow(countdownId);
+      const result = await safeBridgeInvoke(() => bridge.startNow(countdownId));
       if (
-        !result.ok &&
-        result.state?.countdown?.countdownId === countdownId &&
+        !result?.ok &&
+        result?.state?.countdown?.countdownId === countdownId &&
         mountedRef.current
       ) {
         setFailedId(countdownId);
@@ -300,7 +306,9 @@ function MeetingCallCountdownBannerActive({
       current?.countdownId === countdownId ? null : current,
     );
     // A failed IPC request cannot revoke the user's decision to skip this call.
-    void bridge.skipCurrentCall(countdownId).catch(() => undefined);
+    void safeBridgeInvoke(() => bridge.skipCurrentCall(countdownId)).catch(
+      () => undefined,
+    );
   }
 
   return (
@@ -314,156 +322,53 @@ function MeetingCallCountdownBannerActive({
   );
 }
 
-function CountdownBannerCard({
-  actionError,
-  starting,
-  countdown,
-  onSkipCall,
-  onStartNow,
-}: {
-  readonly actionError: boolean;
-  readonly starting: boolean;
-  readonly countdown: MeetingCallCountdownPayload;
-  readonly onSkipCall: () => void;
-  readonly onStartNow: () => void;
-}) {
-  const t = useDictationT();
-  const totalSeconds =
-    countdown.total_countdown_seconds ||
-    MEETING_CALL_DETECTOR_COUNTDOWN_SECONDS;
-  const clampedSeconds = Math.min(
-    totalSeconds,
-    Math.max(0, countdown.countdown_seconds),
-  );
-  const progressRatio = totalSeconds > 0 ? clampedSeconds / totalSeconds : 0;
-  const isCloud = countdown.transcription_destination === "cloud";
-  const providerDisplay = countdown.providerLabel || "Cloud";
-
-  return (
-    <div className="mx-auto w-full max-w-3xl px-4 pt-4 md:px-6">
-      <div
-        aria-live={isCloud ? "assertive" : "polite"}
-        className={cn(
-          "overflow-hidden rounded-2xl border shadow-outline",
-          isCloud
-            ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-foreground"
-            : "border-border bg-card text-foreground",
-        )}
-        data-countdown-destination={countdown.transcription_destination}
-        data-testid="meeting-call-countdown-banner"
-        role={isCloud ? "alert" : "status"}
-      >
-        <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <Icon
-              className={cn(
-                "mt-0.5 shrink-0",
-                isCloud ? "text-app-warning" : "text-foreground/80",
-              )}
-              icon={isCloud ? Alert02Icon : Mic01Icon}
-              size={18}
-            />
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <p className="text-sm font-medium text-foreground">
-                  {t(m.countdownTitle, {
-                    app: countdown.detected_app.name,
-                  })}
-                </p>
-                {!isCloud ? (
-                  <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                    {t(m.countdownLocalBadge)}
-                  </span>
-                ) : null}
-              </div>
-
-              <p
-                className="text-xs text-muted-foreground tabular-nums"
-                data-testid="meeting-call-countdown-seconds"
-              >
-                {t(m.countdownSecondsHint, { seconds: clampedSeconds })}
-              </p>
-
-              {isCloud ? (
-                <p
-                  className="text-xs font-medium text-app-warning"
-                  data-testid="meeting-call-countdown-cloud-warning"
-                >
-                  {t(m.countdownCloudAlert, { provider: providerDisplay })}
-                </p>
-              ) : null}
-
-              {actionError ? (
-                <p className="text-xs text-app-danger" role="alert">
-                  {t(m.countdownActionFailed)}
-                </p>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Button
-              data-testid="meeting-call-countdown-start-now"
-              disabled={starting}
-              loading={starting}
-              onClick={onStartNow}
-              size="compact"
-              tone="primary"
-            >
-              {t(m.countdownStartNow)}
-            </Button>
-            <Button
-              data-testid="meeting-call-countdown-skip"
-              data-voice-risk="never"
-              disabled={starting}
-              onClick={onSkipCall}
-              size="compact"
-              tone="secondary"
-            >
-              {t(m.countdownSkipCall)}
-            </Button>
-          </div>
-        </div>
-
-        <div
-          aria-label={t(m.countdownProgressAria)}
-          aria-valuemax={totalSeconds}
-          aria-valuemin={0}
-          aria-valuenow={clampedSeconds}
-          className="h-[3px] w-full overflow-hidden bg-muted"
-          role="progressbar"
-        >
-          <div
-            className={cn(
-              "h-full w-full origin-left transition-transform duration-300 motion-reduce:transition-none",
-              isCloud ? "bg-app-warning" : "bg-primary",
-            )}
-            data-testid="meeting-call-countdown-progress"
-            style={{ transform: `scaleX(${progressRatio})` }}
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export default MeetingCallCountdownBanner;
 
 export interface RecordingCallAutoStopNoticeProps {
+  readonly canEndRecording?: boolean;
   readonly onEndRecording: () => void;
 }
 
 export function RecordingCallAutoStopNotice({
+  canEndRecording = true,
   onEndRecording,
 }: RecordingCallAutoStopNoticeProps) {
   const t = useDictationT();
   const bridge = desktopMeetingCallDetector();
   const [grace, setGrace] = useState<{
-    readonly appName: string;
+    readonly appName: string | null;
     readonly seconds: number;
   } | null>(null);
   const handledSessionsRef = useRef(new Set<string>());
+  const pendingAutoStopSessionRef = useRef<string | null>(null);
+  const canEndRecordingRef = useRef(canEndRecording);
+  useLayoutEffect(() => {
+    canEndRecordingRef.current = canEndRecording;
+  }, [canEndRecording]);
   const endRecording = useEffectEvent(onEndRecording);
+
+  const tryExecuteAutoStop = useEffectEvent((sessionId: string) => {
+    if (handledSessionsRef.current.has(sessionId)) {
+      if (pendingAutoStopSessionRef.current === sessionId) {
+        pendingAutoStopSessionRef.current = null;
+      }
+      return;
+    }
+    if (!canEndRecordingRef.current) {
+      pendingAutoStopSessionRef.current = sessionId;
+      return;
+    }
+    pendingAutoStopSessionRef.current = null;
+    handledSessionsRef.current.add(sessionId);
+    endRecording();
+  });
+
+  useEffect(() => {
+    if (!canEndRecording) return;
+    const pendingSessionId = pendingAutoStopSessionRef.current;
+    if (!pendingSessionId) return;
+    tryExecuteAutoStop(pendingSessionId);
+  }, [canEndRecording]);
 
   useEffect(() => {
     if (!bridge) return;
@@ -479,21 +384,41 @@ export function RecordingCallAutoStopNotice({
 
   useEffect(() => {
     if (!bridge) return;
-    return bridge.subscribeEvents((event) => {
-      if (event.kind === "auto_stop_pending") {
-        setGrace({
-          appName: event.detected_app.name,
-          seconds: event.graceSecondsRemaining,
-        });
-      } else if (event.kind === "auto_stop_cancelled") {
-        setGrace(null);
-      } else if (event.kind === "auto_stop_triggered") {
-        setGrace(null);
-        if (handledSessionsRef.current.has(event.sessionId)) return;
-        handledSessionsRef.current.add(event.sessionId);
-        endRecording();
-      }
-    });
+    const offEvents = safeBridgeSubscribe(() =>
+      bridge.subscribeEvents((rawEvent) => {
+        const event = normalizeCallDetectorEvent(rawEvent);
+        if (!event) return;
+        if (event.kind === "auto_stop_pending") {
+          if (pendingAutoStopSessionRef.current === event.sessionId) {
+            pendingAutoStopSessionRef.current = null;
+          }
+          const appName =
+            typeof event.detected_app?.name === "string" &&
+            event.detected_app.name.trim()
+              ? event.detected_app.name.trim()
+              : null;
+          setGrace({
+            appName,
+            seconds: event.graceSecondsRemaining,
+          });
+        } else if (event.kind === "auto_stop_cancelled") {
+          setGrace(null);
+          if (
+            !event.sessionId ||
+            pendingAutoStopSessionRef.current === event.sessionId
+          ) {
+            pendingAutoStopSessionRef.current = null;
+          }
+        } else if (event.kind === "auto_stop_triggered") {
+          setGrace(null);
+          tryExecuteAutoStop(event.sessionId);
+        }
+      }),
+    );
+    return () => {
+      pendingAutoStopSessionRef.current = null;
+      offEvents();
+    };
   }, [bridge]);
 
   if (!bridge || !grace) return null;
@@ -505,7 +430,7 @@ export function RecordingCallAutoStopNotice({
       role="status"
     >
       {t(m.autoStopGraceNotice, {
-        app: grace.appName,
+        app: grace.appName ?? t(m.unknownMeetingApp),
         seconds: grace.seconds,
       })}
     </div>

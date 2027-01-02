@@ -14,6 +14,10 @@ export const dictationCallCaptureMessages = defineMessages(namespace, {
   dictationHeading: "Cross-app global dictation",
   dictationDescription:
     "Press a shortcut in any app to speak and insert transcribed text into the active input field.",
+  dictationDescriptionCloud:
+    "Press a shortcut in any app to speak and insert cloud-transcribed text into the active input field.",
+  cloudProviderFallback: "Cloud",
+  unknownMeetingApp: "a meeting app",
   dictationEnableLabel: "Enable cross-app global dictation",
   dictationEnableDescription:
     "Off by default. Turning it off immediately clears any saved fallback dictation text.",
@@ -191,6 +195,10 @@ export const dictationCallCaptureZh = {
   dictationHeading: "\u8de8\u5e94\u7528\u5168\u5c40\u542c\u5199",
   dictationDescription:
     "\u5728\u4efb\u610f\u5e94\u7528\u91cc\u6309\u4e0b\u5feb\u6377\u952e\u8bf4\u8bdd\uff0c\u79bb\u7ebf\u8f6c\u5199\u540e\u81ea\u52a8\u586b\u5165\u5f53\u524d\u8f93\u5165\u6846\u3002",
+  dictationDescriptionCloud:
+    "\u5728\u4efb\u610f\u5e94\u7528\u91cc\u6309\u4e0b\u5feb\u6377\u952e\u8bf4\u8bdd\uff0c\u4e91\u7aef\u8f6c\u5199\u540e\u81ea\u52a8\u586b\u5165\u5f53\u524d\u8f93\u5165\u6846\u3002",
+  cloudProviderFallback: "\u4e91\u7aef\u670d\u52a1",
+  unknownMeetingApp: "\u4f1a\u8bae\u5e94\u7528",
   dictationEnableLabel:
     "\u5f00\u542f\u8de8\u5e94\u7528\u5168\u5c40\u542c\u5199",
   dictationEnableDescription:

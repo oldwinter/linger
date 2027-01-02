@@ -22,6 +22,8 @@ import {
   detectUiPlatform,
   normalizeGlobalDictationSettings,
   normalizeGlobalDictationState,
+  safeBridgeInvoke,
+  safeBridgeSubscribe,
   type DesktopGlobalDictationBridge,
   type GlobalDictationMode,
   type GlobalDictationSettingsPatch,
@@ -108,6 +110,7 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
   const [clearPending, setClearPending] = useState(false);
 
   const mountedRef = useRef(true);
+  const mutationRevisionRef = useRef(0);
   const settingsLockRef = useRef(false);
   const permissionLockRef = useRef(false);
   const testLockRef = useRef(false);
@@ -116,27 +119,39 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
 
   useEffect(() => {
     mountedRef.current = true;
+    let cancelled = false;
     let receivedPush = false;
+    const hydrationRevision = mutationRevisionRef.current;
 
-    const unsubscribe = bridge.subscribeState((nextRaw) => {
-      const next = normalizeGlobalDictationState(nextRaw);
-      if (!mountedRef.current || !next) return;
-      receivedPush = true;
-      setSnapshot(next);
-      if (!next.enabled) {
-        setTestTranscript(null);
-        setCopiedChars(null);
-      }
-      if (!next.hasLastDictation) {
-        setCopiedChars(null);
-      }
-    });
+    const unsubscribe = safeBridgeSubscribe(() =>
+      bridge.subscribeState((nextRaw) => {
+        const next = normalizeGlobalDictationState(nextRaw);
+        if (cancelled || !mountedRef.current || !next) return;
+        receivedPush = true;
+        mutationRevisionRef.current += 1;
+        setSnapshot(next);
+        if (!next.enabled) {
+          setTestTranscript(null);
+          setCopiedChars(null);
+        }
+        if (!next.hasLastDictation) {
+          setCopiedChars(null);
+        }
+      }),
+    );
 
     void Promise.all([
-      bridge.getState().catch(() => null),
-      bridge.getSettings().catch(() => null),
+      safeBridgeInvoke(() => bridge.getState()).catch(() => null),
+      safeBridgeInvoke(() => bridge.getSettings()).catch(() => null),
     ]).then(([initialStateRaw, initialSettingsRaw]) => {
-      if (!mountedRef.current || receivedPush) return;
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        receivedPush ||
+        mutationRevisionRef.current !== hydrationRevision
+      ) {
+        return;
+      }
       const normalizedState = normalizeGlobalDictationState(initialStateRaw);
       if (normalizedState) {
         setSnapshot(normalizedState);
@@ -154,6 +169,7 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     });
 
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       unsubscribe();
     };
@@ -172,9 +188,12 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
       setSaving(true);
       setSaveError(false);
       try {
-        const updatedRaw = await bridge.updateSettings(patch);
+        const updatedRaw = await safeBridgeInvoke(() =>
+          bridge.updateSettings(patch),
+        );
         const updated = normalizeGlobalDictationSettings(updatedRaw);
         if (!mountedRef.current) return;
+        mutationRevisionRef.current += 1;
         setSnapshot((prev) => ({
           ...prev,
           enabled: updated.enabled,
@@ -201,7 +220,7 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
         if (mountedRef.current) setSaveError(true);
       } finally {
         settingsLockRef.current = false;
-        setSaving(false);
+        if (mountedRef.current) setSaving(false);
       }
     },
     [bridge],
@@ -224,17 +243,20 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setPermissionPending(true);
     setPermissionNotice(null);
     try {
-      const result = await bridge.openAccessibilitySettings();
+      const result = await safeBridgeInvoke(() =>
+        bridge.openAccessibilitySettings(),
+      );
       if (!mountedRef.current) return;
-      if (result.permissions) {
+      if (result?.permissions) {
+        mutationRevisionRef.current += 1;
         setSnapshot((prev) => ({ ...prev, permissions: result.permissions }));
       }
-      setPermissionNotice(result.ok && result.opened ? "opened" : "failed");
+      setPermissionNotice(result?.ok && result.opened ? "opened" : "failed");
     } catch {
       if (mountedRef.current) setPermissionNotice("failed");
     } finally {
       permissionLockRef.current = false;
-      setPermissionPending(false);
+      if (mountedRef.current) setPermissionPending(false);
     }
   }
 
@@ -245,16 +267,19 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setTestError(false);
     setTestTranscript(null);
     try {
-      const result = await bridge.startTestSession();
+      const result = await safeBridgeInvoke(() => bridge.startTestSession());
       if (!mountedRef.current) return;
-      const next = normalizeGlobalDictationState(result.state);
-      if (next) setSnapshot(next);
-      if (!result.ok && !result.blockedReason) setTestError(true);
+      const next = normalizeGlobalDictationState(result?.state);
+      if (next) {
+        mutationRevisionRef.current += 1;
+        setSnapshot(next);
+      }
+      if (!result?.ok && !result?.blockedReason) setTestError(true);
     } catch {
       if (mountedRef.current) setTestError(true);
     } finally {
       testLockRef.current = false;
-      setTestPending(false);
+      if (mountedRef.current) setTestPending(false);
     }
   }
 
@@ -264,19 +289,22 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setTestPending(true);
     setTestError(false);
     try {
-      const result = await bridge.stopTestSession();
+      const result = await safeBridgeInvoke(() => bridge.stopTestSession());
       if (!mountedRef.current) return;
-      const next = normalizeGlobalDictationState(result.state);
-      if (next) setSnapshot(next);
-      if (typeof result.testTranscript === "string" && result.testTranscript) {
+      const next = normalizeGlobalDictationState(result?.state);
+      if (next) {
+        mutationRevisionRef.current += 1;
+        setSnapshot(next);
+      }
+      if (typeof result?.testTranscript === "string" && result.testTranscript) {
         setTestTranscript(result.testTranscript);
       }
-      if (!result.ok && !result.blockedReason) setTestError(true);
+      if (!result?.ok && !result?.blockedReason) setTestError(true);
     } catch {
       if (mountedRef.current) setTestError(true);
     } finally {
       testLockRef.current = false;
-      setTestPending(false);
+      if (mountedRef.current) setTestPending(false);
     }
   }
 
@@ -286,16 +314,19 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setTestPending(true);
     setTestError(false);
     try {
-      const result = await bridge.cancelSession();
+      const result = await safeBridgeInvoke(() => bridge.cancelSession());
       if (!mountedRef.current) return;
-      const next = normalizeGlobalDictationState(result.state);
-      if (next) setSnapshot(next);
+      const next = normalizeGlobalDictationState(result?.state);
+      if (next) {
+        mutationRevisionRef.current += 1;
+        setSnapshot(next);
+      }
       setTestTranscript(null);
     } catch {
       if (mountedRef.current) setTestError(true);
     } finally {
       testLockRef.current = false;
-      setTestPending(false);
+      if (mountedRef.current) setTestPending(false);
     }
   }
 
@@ -305,9 +336,9 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setCopyPending(true);
     setCopyError(false);
     try {
-      const result = await bridge.copyLastDictation();
+      const result = await safeBridgeInvoke(() => bridge.copyLastDictation());
       if (!mountedRef.current) return;
-      if (result.ok) {
+      if (result?.ok) {
         setCopiedChars(result.copiedChars);
       } else {
         setCopyError(true);
@@ -316,7 +347,7 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
       if (mountedRef.current) setCopyError(true);
     } finally {
       copyLockRef.current = false;
-      setCopyPending(false);
+      if (mountedRef.current) setCopyPending(false);
     }
   }
 
@@ -327,14 +358,17 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
     setCopiedChars(null);
     setCopyError(false);
     try {
-      const nextRaw = await bridge.clearLastDictation();
+      const nextRaw = await safeBridgeInvoke(() => bridge.clearLastDictation());
       const next = normalizeGlobalDictationState(nextRaw);
-      if (mountedRef.current && next) setSnapshot(next);
+      if (mountedRef.current && next) {
+        mutationRevisionRef.current += 1;
+        setSnapshot(next);
+      }
     } catch {
       if (mountedRef.current) setSaveError(true);
     } finally {
       clearLockRef.current = false;
-      setClearPending(false);
+      if (mountedRef.current) setClearPending(false);
     }
   }
 
@@ -432,12 +466,18 @@ export function GlobalDictationSection({
   const blockedMessage = snapshot.blockedReason
     ? t(BLOCKED_REASON_MESSAGES[snapshot.blockedReason])
     : null;
-  const providerDisplay = snapshot.providerLabel || "Cloud";
+  const providerDisplay =
+    snapshot.providerLabel.trim() || t(m.cloudProviderFallback);
+  const sectionDescription = t(
+    snapshot.transcriptionDestination === "cloud"
+      ? m.dictationDescriptionCloud
+      : m.dictationDescription,
+  );
 
   return (
     <SettingsSection
       data-testid="global-dictation-section"
-      description={t(m.dictationDescription)}
+      description={sectionDescription}
       title={t(m.dictationHeading)}
     >
       <DictationStatusAlerts

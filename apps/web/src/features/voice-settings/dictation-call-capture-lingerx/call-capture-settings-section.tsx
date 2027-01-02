@@ -27,6 +27,8 @@ import {
   normalizeCallDetectorState,
   normalizeExcludedAppEntry,
   normalizeExcludedApps,
+  safeBridgeInvoke,
+  safeBridgeSubscribe,
   type DesktopMeetingCallDetectorBridge,
   type MeetingCallDetectorPlatformCapability,
   type MeetingCallDetectorSettings,
@@ -168,6 +170,7 @@ function useCallCaptureSettingsController(
   const [saveError, setSaveError] = useState(false);
 
   const mountedRef = useRef(true);
+  const mutationRevisionRef = useRef(0);
   const saveLockRef = useRef(false);
   const draggingDelayRef = useRef(false);
   const draftDelayRef = useRef(draftDelay);
@@ -179,67 +182,85 @@ function useCallCaptureSettingsController(
 
   useEffect(() => {
     mountedRef.current = true;
+    let cancelled = false;
     let receivedPush = false;
+    const hydrationRevision = mutationRevisionRef.current;
 
-    const unsubscribe = bridge.subscribeState((nextRaw) => {
-      const next = normalizeCallDetectorState(nextRaw);
-      if (!mountedRef.current || !next) return;
-      receivedPush = true;
-      setSettings(next.settings);
-      if (!draggingDelayRef.current) {
-        setDraftDelay(next.settings.detectDelaySeconds);
-      }
-      if (next.platformCapability) {
-        setCapability(next.platformCapability);
-      }
-    });
+    const unsubscribe = safeBridgeSubscribe(() =>
+      bridge.subscribeState((nextRaw) => {
+        const next = normalizeCallDetectorState(nextRaw);
+        if (cancelled || !mountedRef.current || !next) return;
+        receivedPush = true;
+        mutationRevisionRef.current += 1;
+        setSettings(next.settings);
+        if (!draggingDelayRef.current) {
+          setDraftDelay(next.settings.detectDelaySeconds);
+        }
+        if (next.platformCapability) {
+          setCapability(next.platformCapability);
+        }
+      }),
+    );
 
     void Promise.all([
-      bridge.getSettings().catch(() => null),
-      bridge.getCapability().catch(() => null),
-      bridge.getState().catch(() => null),
+      safeBridgeInvoke(() => bridge.getSettings()).catch(() => null),
+      safeBridgeInvoke(() => bridge.getCapability()).catch(() => null),
+      safeBridgeInvoke(() => bridge.getState()).catch(() => null),
     ]).then(([initialSettingsRaw, initialCap, initialStateRaw]) => {
-      if (!mountedRef.current || receivedPush) return;
+      if (cancelled || !mountedRef.current || receivedPush) return;
       const normalizedState = normalizeCallDetectorState(initialStateRaw);
+      if (
+        initialCap &&
+        typeof initialCap === "object" &&
+        typeof initialCap.supported === "boolean"
+      ) {
+        setCapability(initialCap);
+      } else if (normalizedState?.platformCapability) {
+        setCapability(normalizedState.platformCapability);
+      }
+      if (mutationRevisionRef.current !== hydrationRevision) return;
       const nextSettings = initialSettingsRaw
         ? normalizeCallDetectorSettings(initialSettingsRaw)
         : normalizedState?.settings;
       if (nextSettings) {
         setSettings(nextSettings);
-        setDraftDelay(nextSettings.detectDelaySeconds);
-      }
-      if (initialCap) {
-        setCapability(initialCap);
-      } else if (normalizedState?.platformCapability) {
-        setCapability(normalizedState.platformCapability);
+        if (!draggingDelayRef.current) {
+          setDraftDelay(nextSettings.detectDelaySeconds);
+        }
       }
     });
 
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       unsubscribe();
     };
   }, [bridge]);
 
   const applyPatch = useCallback(
-    async (patch: MeetingCallDetectorSettingsPatch) => {
-      if (saveLockRef.current) return;
+    async (patch: MeetingCallDetectorSettingsPatch): Promise<boolean> => {
+      if (saveLockRef.current) return false;
       saveLockRef.current = true;
       setSaving(true);
       setSaveError(false);
       try {
-        const updatedRaw = await bridge.updateSettings(patch);
+        const updatedRaw = await safeBridgeInvoke(() =>
+          bridge.updateSettings(patch),
+        );
         const updated = normalizeCallDetectorSettings(updatedRaw);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current) return false;
+        mutationRevisionRef.current += 1;
         setSettings(updated);
         if (!draggingDelayRef.current) {
           setDraftDelay(updated.detectDelaySeconds);
         }
+        return true;
       } catch {
         if (mountedRef.current) setSaveError(true);
+        return false;
       } finally {
         saveLockRef.current = false;
-        setSaving(false);
+        if (mountedRef.current) setSaving(false);
       }
     },
     [bridge],
@@ -263,7 +284,7 @@ function useCallCaptureSettingsController(
   const unsupported = !capability.supported;
   const controlsDisabled = saving || unsupported;
 
-  function handleAddExcluded() {
+  async function handleAddExcluded() {
     if (controlsDisabled || saveLockRef.current) return;
     setExcludedError(null);
     const normalized = normalizeExcludedAppEntry(excludedInput);
@@ -279,8 +300,12 @@ function useCallCaptureSettingsController(
       setExcludedError("limit");
       return;
     }
-    setExcludedInput("");
-    void applyPatch({ excludedApps: [...normalizedExcluded, normalized] });
+    const ok = await applyPatch({
+      excludedApps: [...normalizedExcluded, normalized],
+    });
+    if (ok && mountedRef.current) {
+      setExcludedInput("");
+    }
   }
 
   function handleRemoveExcluded(target: string) {
@@ -464,7 +489,7 @@ export function CallCaptureSettingsSection({
           excludedInput={excludedInput}
           isComposingRef={isComposingRef}
           normalizedExcluded={normalizedExcluded}
-          onAddExcluded={handleAddExcluded}
+          onAddExcluded={() => void handleAddExcluded()}
           onInputChange={(nextValue) => {
             setExcludedInput(nextValue);
             if (excludedError) setExcludedError(null);
@@ -508,11 +533,21 @@ export function CallCaptureSettingsSection({
               value={String(settings.autoStopGraceSeconds)}
               variant="pill"
             >
-              {AUTO_STOP_GRACE_OPTIONS.map((seconds) => (
-                <SelectItem key={seconds} value={String(seconds)}>
-                  {t(m.callCaptureSecondsValue, { seconds })}
-                </SelectItem>
-              ))}
+              {AUTO_STOP_GRACE_OPTIONS.includes(
+                settings.autoStopGraceSeconds as (typeof AUTO_STOP_GRACE_OPTIONS)[number],
+              )
+                ? AUTO_STOP_GRACE_OPTIONS.map((seconds) => (
+                    <SelectItem key={seconds} value={String(seconds)}>
+                      {t(m.callCaptureSecondsValue, { seconds })}
+                    </SelectItem>
+                  ))
+                : [...AUTO_STOP_GRACE_OPTIONS, settings.autoStopGraceSeconds]
+                    .sort((a, b) => a - b)
+                    .map((seconds) => (
+                      <SelectItem key={seconds} value={String(seconds)}>
+                        {t(m.callCaptureSecondsValue, { seconds })}
+                      </SelectItem>
+                    ))}
             </Select>
           </div>
         </SettingRow>

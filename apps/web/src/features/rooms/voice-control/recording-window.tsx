@@ -321,6 +321,7 @@ export default function RecordingWindow({
     >
       {status === "recording" || status === "starting" ? (
         <RecordingCallAutoStopNotice
+          canEndRecording={status === "recording"}
           onEndRecording={() => {
             const latestVoice = voiceRef.current;
             if (latestVoice?.captureState.status === "recording") {

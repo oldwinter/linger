@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -35,21 +35,36 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   const [grantingAccess, setGrantingAccess] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+  const selectSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const devices = voiceControl?.devices.length
     ? voiceControl.devices
     : localDevices;
   const selectedDeviceId =
-    voiceControl?.boundDevice?.deviceId ??
-    voiceControl?.selectedDeviceId ??
+    voiceControl?.boundDevice?.deviceId ||
+    voiceControl?.selectedDeviceId ||
     storedDeviceId;
 
   const refreshDeviceList = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     if (!navigator.mediaDevices?.enumerateDevices) {
-      setLocalDevices([]);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
+        setLocalDevices([]);
+      }
       return;
     }
     try {
       const raw = await navigator.mediaDevices.enumerateDevices();
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       const audioInputs = raw.filter((device) => device.kind === "audioinput");
       const hasLabeled = audioInputs.some(
         (device) =>
@@ -65,9 +80,12 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
       }
       setPermissionNeeded(false);
       const listed = await listVoiceMicrophones(navigator.mediaDevices);
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setLocalDevices(listed);
     } catch {
-      setLocalDevices([]);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
+        setLocalDevices([]);
+      }
     }
   }, []);
 
@@ -83,27 +101,35 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
   }, [refreshDeviceList]);
 
   async function handleGrantAccess() {
+    const seq = ++refreshSeqRef.current;
     setDeviceError(null);
     setGrantingAccess(true);
     try {
       if (voiceControl?.discoverDevices) {
         const discovered = await voiceControl.discoverDevices();
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return;
         setLocalDevices(discovered);
       } else {
         const result = await discoverVoiceMicrophones({
           preferredDeviceId: selectedDeviceId || undefined,
         });
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return;
         setLocalDevices(result.devices);
       }
       setPermissionNeeded(false);
     } catch (cause) {
-      setDeviceError(describeVoiceMediaError(cause));
+      if (mountedRef.current && seq === refreshSeqRef.current) {
+        setDeviceError(describeVoiceMediaError(cause));
+      }
     } finally {
-      setGrantingAccess(false);
+      if (mountedRef.current) {
+        setGrantingAccess(false);
+      }
     }
   }
 
   async function handleSelectDevice(nextValue: string) {
+    const seq = ++selectSeqRef.current;
     setDeviceError(null);
     if (nextValue === SYSTEM_DEFAULT_DEVICE_VALUE) {
       setStoredDeviceId("");
@@ -113,14 +139,18 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
     }
     const chosen = devices.find((item) => item.deviceId === nextValue);
     if (!chosen) return;
-    setStoredDeviceId(chosen.deviceId);
     if (voiceControl?.selectDevice) {
       try {
         await voiceControl.selectDevice(chosen.deviceId, { manual: true });
+        if (!mountedRef.current || seq !== selectSeqRef.current) return;
+        setStoredDeviceId(chosen.deviceId);
+        setDeviceError(null);
       } catch (cause) {
+        if (!mountedRef.current || seq !== selectSeqRef.current) return;
         setDeviceError(describeVoiceMediaError(cause));
       }
     } else {
+      setStoredDeviceId(chosen.deviceId);
       writeStorage(
         deviceStorageKey(tenantId),
         JSON.stringify({ ...chosen, manual: true }),
