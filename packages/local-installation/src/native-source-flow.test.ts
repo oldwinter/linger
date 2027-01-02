@@ -227,7 +227,10 @@ vi.mock("./native-process.js", () => {
     },
   };
 });
-vi.mock("./native-database.js", () => ({ prepareNativeDatabase: vi.fn() }));
+vi.mock("./native-database.js", async (original) => ({
+  ...(await original<typeof import("./native-database.js")>()),
+  prepareNativeDatabase: vi.fn(),
+}));
 vi.mock("./source-computer.js", () => ({ prepareSourceComputer: vi.fn() }));
 vi.mock("./computer.js", () => ({
   connectComputer: vi.fn(async () => ({
@@ -1455,17 +1458,20 @@ test("a stopped TeamHub never stops node-services up front", async () => {
   );
 });
 
-test("a running node-services stops before TeamHub restarts and services start concurrently without pre-stopping web", async () => {
+test("a running node-services stops before TeamHub stops and restarts, and services start concurrently without pre-stopping web", async () => {
   const f = await fixture();
   for (const name of ["teamhub", "node-services", "web"]) f.running.add(name);
   vi.mocked(nativeConfigurationChanged).mockImplementation(
     async (options) => options.name === "teamhub",
   );
   let nodeServicesStopped = false;
+  let teamhubStopped = false;
   const baseStop = vi.mocked(stopNativeProcess).getMockImplementation()!;
   vi.mocked(stopNativeProcess).mockImplementation(async (root, name) => {
+    if (name === "teamhub") expect(nodeServicesStopped).toBe(true);
     const result = await baseStop(root, name);
     if (name === "node-services") nodeServicesStopped = true;
+    if (name === "teamhub") teamhubStopped = true;
     return result;
   });
   const baseStart = vi.mocked(startNativeProcess).getMockImplementation()!;
@@ -1481,6 +1487,7 @@ test("a running node-services stops before TeamHub restarts and services start c
       options.name === "web"
     ) {
       expect(nodeServicesStopped).toBe(true);
+      expect(teamhubStopped).toBe(true);
       entered.add(options.name);
       if (entered.size === 3) releaseAll();
       await allEntered;
@@ -1490,15 +1497,19 @@ test("a running node-services stops before TeamHub restarts and services start c
   await runFlow(f);
   expect(
     vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
-  ).toEqual(["node-services"]);
+  ).toEqual(["node-services", "teamhub"]);
   expect(entered).toEqual(new Set(["teamhub", "node-services", "web"]));
   const teamHubStart = vi
     .mocked(startNativeProcess)
     .mock.calls.findIndex(([options]) => options.name === "teamhub");
   expect(vi.mocked(stopNativeProcess).mock.invocationCallOrder[0]).toBeLessThan(
+    vi.mocked(stopNativeProcess).mock.invocationCallOrder[1]!,
+  );
+  expect(vi.mocked(stopNativeProcess).mock.invocationCallOrder[1]).toBeLessThan(
     vi.mocked(startNativeProcess).mock.invocationCallOrder[teamHubStart]!,
   );
   expect(f.running.has("node-services")).toBe(true);
+  expect(f.running.has("teamhub")).toBe(true);
   expect(f.running.has("web")).toBe(true);
 });
 
@@ -1511,16 +1522,18 @@ test("a failure after pre-stopping keeps pre-existing teamhub, node-services, an
   );
   vi.mocked(startNativeProcess).mockImplementation(async (options) => {
     if (options.name === "teamhub") throw new Error("teamhub failed");
+    const alreadyRunning = f.running.has(options.name);
     f.running.add(options.name);
-    return { running: true, pid: 100 };
+    if (!alreadyRunning) options.onStarted?.();
+    return { running: true, pid: 100, launched: !alreadyRunning };
   });
   const result = await runFlow(f);
   expect(result.code).toBe(1);
-  // Only the node-services pre-stop ran; rollback must not stop pre-existing web, node-services, or teamhub.
+  // Only the pre-drain stops ran; rollback must not stop pre-existing web, node-services, or teamhub.
   expect(
     vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
-  ).toEqual(["node-services"]);
-  expect(vi.mocked(stopNativeProcess)).toHaveBeenCalledTimes(1);
+  ).toEqual(["node-services", "teamhub"]);
+  expect(vi.mocked(stopNativeProcess)).toHaveBeenCalledTimes(2);
   expect(f.running.has("node-services")).toBe(true);
   expect(f.running.has("web")).toBe(true);
 });
@@ -1549,25 +1562,27 @@ test("a failure after the restart settles concurrent starts and keeps the node-s
       await allEntered;
     }
     if (options.name === "web") throw new Error("web failed");
+    const alreadyRunning = f.running.has(options.name);
     f.running.add(options.name);
+    if (!alreadyRunning) options.onStarted?.();
     settled.add(options.name);
-    return { running: true, pid: 100 };
+    return { running: true, pid: 100, launched: !alreadyRunning };
   });
   const result = await runFlow(f);
   expect(result.code).toBe(1);
   expect(entered).toEqual(new Set(["teamhub", "node-services", "web"]));
   expect(settled).toEqual(new Set(["teamhub", "node-services"]));
-  // The pre-stop hands in-flight Runs back; web never acquired a new lease
-  // before failing, so rollback neither stops unstarted web nor touches the
-  // node-services or TeamHub that were already running.
+  // The pre-drain stops node-services -> teamhub before migrate; web never
+  // acquired a new lease before failing, so rollback neither stops unstarted
+  // web nor touches the node-services or TeamHub that were already running.
   expect(
     vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
-  ).toEqual(["node-services"]);
+  ).toEqual(["node-services", "teamhub"]);
   expect(f.running.has("teamhub")).toBe(true);
   expect(f.running.has("node-services")).toBe(true);
 });
 
-test("when both TeamHub and web configs change, node-services and web pre-stop concurrently and stay untracked on rollback", async () => {
+test("when both TeamHub and web configs change, node-services and web pre-stop concurrently before TeamHub and stay untracked on rollback", async () => {
   const f = await fixture();
   for (const name of ["postgres", "teamhub", "node-services", "web"])
     f.running.add(name);
@@ -1590,26 +1605,27 @@ test("when both TeamHub and web configs change, node-services and web pre-stop c
   });
   vi.mocked(startNativeProcess).mockImplementation(async (options) => {
     if (options.name === "teamhub") throw new Error("teamhub restart failed");
+    const alreadyRunning = f.running.has(options.name);
     f.running.add(options.name);
-    return { running: true, pid: 100 };
+    if (!alreadyRunning) options.onStarted?.();
+    return { running: true, pid: 100, launched: !alreadyRunning };
   });
   const result = await runFlow(f);
   expect(result.code).toBe(1);
-  // Both node-services and web entered pre-stop concurrently before teamhub started.
+  // Both node-services and web entered pre-stop concurrently before teamhub stopped.
   expect(enteredStop).toEqual(new Set(["node-services", "web"]));
+  const stopNames = vi
+    .mocked(stopNativeProcess)
+    .mock.calls.map((call) => call[1]);
+  expect(stopNames.slice(0, 2).sort()).toEqual(["node-services", "web"]);
+  expect(stopNames[2]).toBe("teamhub");
   // Rollback must not stop previously running web, node-services, or teamhub.
-  expect(
-    vi
-      .mocked(stopNativeProcess)
-      .mock.calls.map((call) => call[1])
-      .sort(),
-  ).toEqual(["node-services", "web"]);
-  expect(vi.mocked(stopNativeProcess)).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(stopNativeProcess)).toHaveBeenCalledTimes(3);
   expect(f.running.has("node-services")).toBe(true);
   expect(f.running.has("web")).toBe(true);
 });
 
-test("abort before pre-stop leaves running node-services and web untouched", async () => {
+test("abort before pre-stop leaves running node-services, teamhub, and web untouched", async () => {
   const f = await fixture();
   const name = "native-flow-prestop-abort";
   vi.mocked(prepareRuntime).mockResolvedValue({
@@ -1632,56 +1648,29 @@ test("abort before pre-stop leaves running node-services and web untouched", asy
   vi.mocked(stopNativeProcess).mockClear();
   vi.mocked(startNativeProcess).mockClear();
 
-  let preStopInspectEntered!: () => void;
-  const onPreStopInspectEntered = new Promise<void>((resolve) => {
-    preStopInspectEntered = resolve;
-  });
-  let sharedSignal: AbortSignal | undefined;
-  let signalReady!: () => void;
-  const onSignalReady = new Promise<void>((resolve) => {
-    signalReady = resolve;
-  });
-
+  const abortController = new AbortController();
   vi.mocked(nativeConfigurationChanged).mockImplementation(async (options) => {
     if (options.name === "teamhub") return true;
     if (options.name === "web") {
-      preStopInspectEntered();
-      await onSignalReady;
-      await new Promise<void>((resolve) => {
-        if (sharedSignal?.aborted) resolve();
-        else
-          sharedSignal?.addEventListener("abort", () => resolve(), {
-            once: true,
-          });
-      });
+      abortController.abort();
       return true;
     }
     return false;
   });
-  vi.mocked(prepareFoundationServices).mockImplementationOnce(
-    async (_current, _choice, options) => {
-      sharedSignal = options.signal;
-      signalReady();
-      await onPreStopInspectEntered;
-      throw new Error("foundation failed");
-    },
-  );
 
   const outcome = await installNativeSource({
     ...f,
     repo: next,
     name,
     externalComputer: true,
-    signal: new AbortController().signal,
+    signal: abortController.signal,
     onEvent: () => {},
   });
 
   expect(outcome).toMatchObject({
-    code: 1,
-    state: "failed",
-    details: { stage: "runtime" },
+    code: 130,
+    state: "cancelled",
   });
-  expect(outcome.message).toContain("foundation failed");
   expect(stopNativeProcess).not.toHaveBeenCalled();
   expect(startNativeProcess).not.toHaveBeenCalled();
   expect(f.running.has("teamhub")).toBe(true);
@@ -7497,4 +7486,448 @@ test("never rolls back or stops an existing PostgreSQL when identity inspection 
     "postgres",
   );
   expect(f.running.has("postgres")).toBe(true);
+});
+
+test("in-app upgrade drains node-services then teamhub strictly before Postgres restart, migrate, LiveKit restart, and new service starts (#3556)", async () => {
+  const f = await fixture();
+  for (const name of ["postgres", "livekit", "teamhub", "node-services", "web"])
+    f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  const actualLiveKit = await vi.importActual<
+    typeof import("./native-livekit.js")
+  >("./native-livekit.js");
+  vi.mocked(readLiveKitSettings).mockImplementation(
+    actualLiveKit.readLiveKitSettings,
+  );
+  vi.mocked(prepareNativeVoiceTools).mockResolvedValue({
+    bin: path.join(f.home, "voice"),
+    livekit: path.join(f.home, "voice", "livekit-server"),
+  });
+  vi.mocked(nativeConfigurationChanged).mockImplementation(
+    async (options) =>
+      options.name === "postgres" ||
+      options.name === "livekit" ||
+      options.name === "teamhub" ||
+      options.name === "node-services",
+  );
+
+  const order: string[] = [];
+  const baseStop = vi.mocked(stopNativeProcess).getMockImplementation()!;
+  vi.mocked(stopNativeProcess).mockImplementation(async (root, name) => {
+    order.push(`stop:${name}`);
+    return baseStop(root, name);
+  });
+  const baseDb = vi.mocked(prepareNativeDatabase).getMockImplementation()!;
+  vi.mocked(prepareNativeDatabase).mockImplementation(async (options) => {
+    expect(f.running.has("node-services")).toBe(false);
+    expect(f.running.has("teamhub")).toBe(false);
+    order.push("postgres:restart");
+    return baseDb(options);
+  });
+  const baseRun = vi.mocked(runProcess).getMockImplementation()!;
+  vi.mocked(runProcess).mockImplementation(async (command, args, options) => {
+    if (args.includes("migrate")) {
+      expect(f.running.has("node-services")).toBe(false);
+      expect(f.running.has("teamhub")).toBe(false);
+      order.push("migrate");
+    }
+    return baseRun(command, args, options);
+  });
+  vi.mocked(startNativeLiveKit).mockImplementationOnce(async () => {
+    expect(f.running.has("node-services")).toBe(false);
+    expect(f.running.has("teamhub")).toBe(false);
+    order.push("livekit:restart");
+    f.running.add("livekit");
+  });
+  const baseStart = vi.mocked(startNativeProcess).getMockImplementation()!;
+  vi.mocked(startNativeProcess).mockImplementation(async (options) => {
+    order.push(`start:${options.name}`);
+    return baseStart(options);
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-upgrade-drain-order",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  expect(order.slice(0, 5)).toEqual([
+    "stop:node-services",
+    "stop:teamhub",
+    "postgres:restart",
+    "migrate",
+    "livekit:restart",
+  ]);
+  expect(new Set(order.slice(5))).toEqual(
+    new Set(["start:teamhub", "start:node-services", "start:web"]),
+  );
+  // Pre-stopped services must never be stopped a second time.
+  expect(
+    vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+  ).toEqual(["node-services", "teamhub"]);
+});
+
+test("no-op resume with unchanged Postgres, LiveKit, and services never stops running services (#3556)", async () => {
+  const f = await fixture();
+  const name = "native-noop-resume";
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  const actualLiveKit = await vi.importActual<
+    typeof import("./native-livekit.js")
+  >("./native-livekit.js");
+  vi.mocked(readLiveKitSettings).mockImplementation(
+    actualLiveKit.readLiveKitSettings,
+  );
+  vi.mocked(prepareNativeVoiceTools).mockResolvedValue({
+    bin: path.join(f.home, "voice"),
+    livekit: path.join(f.home, "voice", "livekit-server"),
+  });
+  vi.mocked(startNativeLiveKit).mockImplementation(async () => {
+    f.running.add("livekit");
+  });
+
+  const initial = await installNativeSource({
+    ...f,
+    name,
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+  expect(initial.code, initial.message).toBe(0);
+  expect(f.running).toEqual(
+    new Set(["postgres", "livekit", "teamhub", "node-services", "web"]),
+  );
+
+  vi.mocked(stopNativeProcess).mockClear();
+  vi.mocked(nativeConfigurationChanged).mockResolvedValue(false);
+
+  const resumed = await installNativeSource({
+    ...f,
+    name,
+    externalComputer: true,
+    resume: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+  expect(resumed.code, resumed.message).toBe(0);
+  expect(stopNativeProcess).not.toHaveBeenCalled();
+  expect(f.running).toEqual(
+    new Set(["postgres", "livekit", "teamhub", "node-services", "web"]),
+  );
+});
+
+test("LiveKit-only or node-services-only config change drains node-services then teamhub before migrate and LiveKit restart (#3556)", async () => {
+  for (const changedService of ["livekit", "node-services"] as const) {
+    vi.mocked(stopNativeProcess).mockClear();
+    const f = await fixture();
+    for (const name of [
+      "postgres",
+      "livekit",
+      "teamhub",
+      "node-services",
+      "web",
+    ])
+      f.running.add(name);
+    vi.mocked(prepareRuntime).mockResolvedValue({
+      code: 0,
+      state: "ready",
+      message: "ready",
+    });
+    const actualLiveKit = await vi.importActual<
+      typeof import("./native-livekit.js")
+    >("./native-livekit.js");
+    vi.mocked(readLiveKitSettings).mockImplementation(
+      actualLiveKit.readLiveKitSettings,
+    );
+    vi.mocked(prepareNativeVoiceTools).mockResolvedValue({
+      bin: path.join(f.home, "voice"),
+      livekit: path.join(f.home, "voice", "livekit-server"),
+    });
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === changedService,
+    );
+
+    const order: string[] = [];
+    const baseDb = vi.mocked(prepareNativeDatabase).getMockImplementation()!;
+    vi.mocked(prepareNativeDatabase).mockImplementation(async (options) => {
+      // Postgres did not change, so backend services remain up until after runtime.
+      expect(f.running.has("node-services")).toBe(true);
+      expect(f.running.has("teamhub")).toBe(true);
+      order.push("postgres:reuse");
+      return baseDb(options);
+    });
+    const baseStop = vi.mocked(stopNativeProcess).getMockImplementation()!;
+    vi.mocked(stopNativeProcess).mockImplementation(async (root, name) => {
+      order.push(`stop:${name}`);
+      return baseStop(root, name);
+    });
+    const baseRun = vi.mocked(runProcess).getMockImplementation()!;
+    vi.mocked(runProcess).mockImplementation(async (command, args, options) => {
+      if (args.includes("migrate")) order.push("migrate");
+      return baseRun(command, args, options);
+    });
+    vi.mocked(startNativeLiveKit).mockImplementationOnce(async () => {
+      order.push("livekit:bind");
+      f.running.add("livekit");
+    });
+
+    const outcome = await installNativeSource({
+      ...f,
+      name: `native-drain-${changedService}`,
+      setupChoice: "pi",
+      externalComputer: true,
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+    expect(outcome.code, outcome.message).toBe(0);
+    expect(order).toEqual([
+      "postgres:reuse",
+      "stop:node-services",
+      "stop:teamhub",
+      "migrate",
+      "livekit:bind",
+    ]);
+  }
+});
+
+test("Gate 1 Postgres-restart drain preserves shouldTrackRollback across partial running states and downstream failure (#3556)", async () => {
+  // Partial state: only teamhub (plus postgres) was running before upgrade.
+  const f = await fixture();
+  f.running.add("postgres");
+  f.running.add("teamhub");
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(nativeConfigurationChanged).mockImplementation(
+    async (options) => options.name === "postgres",
+  );
+  const baseStart = vi.mocked(startNativeProcess).getMockImplementation()!;
+  vi.mocked(startNativeProcess).mockImplementation(async (options) => {
+    if (options.name === "web") throw new Error("web start failed");
+    return baseStart(options);
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-partial-teamhub",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code).toBe(1);
+  // Pre-drain stopped only teamhub before Postgres restart; rollback stopped
+  // newly started node-services while leaving pre-existing teamhub running.
+  expect(
+    vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+  ).toEqual(["teamhub", "node-services"]);
+  expect(f.running.has("teamhub")).toBe(true);
+  expect(f.running.has("node-services")).toBe(false);
+});
+
+test("failures in prepareNativeDatabase, migrate, or bindLiveKit after pre-drain roll back safely without double-stopping (#3556)", async () => {
+  for (const failingStep of ["database", "migrate", "livekit"] as const) {
+    const f = await fixture();
+    for (const name of ["postgres", "livekit", "teamhub", "node-services"])
+      f.running.add(name);
+    vi.mocked(prepareRuntime).mockResolvedValue({
+      code: 0,
+      state: "ready",
+      message: "ready",
+    });
+    const actualLiveKit = await vi.importActual<
+      typeof import("./native-livekit.js")
+    >("./native-livekit.js");
+    vi.mocked(readLiveKitSettings).mockImplementation(
+      actualLiveKit.readLiveKitSettings,
+    );
+    vi.mocked(prepareNativeVoiceTools).mockResolvedValue({
+      bin: path.join(f.home, "voice"),
+      livekit: path.join(f.home, "voice", "livekit-server"),
+    });
+    vi.mocked(nativeConfigurationChanged).mockImplementation(
+      async (options) => options.name === "postgres",
+    );
+
+    if (failingStep === "database") {
+      vi.mocked(prepareNativeDatabase).mockImplementationOnce(async () => {
+        throw new Error("postgres restart failed");
+      });
+    } else if (failingStep === "migrate") {
+      const baseRun = vi.mocked(runProcess).getMockImplementation()!;
+      vi.mocked(runProcess).mockImplementation(
+        async (command, args, options) => {
+          if (args.includes("migrate")) {
+            return { code: 2, stdout: "", stderr: "migration failed" };
+          }
+          return baseRun(command, args, options);
+        },
+      );
+    } else {
+      vi.mocked(startNativeLiveKit).mockImplementationOnce(async (options) => {
+        options.onStarted?.();
+        throw new Error("livekit readiness failed");
+      });
+    }
+
+    const outcome = await installNativeSource({
+      ...f,
+      name: `native-drain-fail-${failingStep}`,
+      setupChoice: "pi",
+      externalComputer: true,
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.details).toMatchObject({ stage: "services" });
+    const stopped = vi
+      .mocked(stopNativeProcess)
+      .mock.calls.map((call) => call[1]);
+    if (failingStep === "livekit") {
+      // LiveKit fired onStarted before failing, so rollback stops livekit only.
+      expect(stopped).toEqual(["node-services", "teamhub", "livekit"]);
+    } else {
+      // Pre-stopped node-services and teamhub are never stopped twice.
+      expect(stopped).toEqual(["node-services", "teamhub"]);
+    }
+    vi.mocked(stopNativeProcess).mockClear();
+  }
+});
+
+test("RustXNG fallback that changes teamhubSettings drains running backend services before TeamHub restarts (#3556)", async () => {
+  const f = await fixture();
+  for (const name of ["postgres", "teamhub", "node-services", "web"])
+    f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(hasNativeSearchToolsForHost).mockReturnValueOnce(true);
+  const searchBin = path.join(f.home, "search", "bin");
+  vi.mocked(prepareNativeSearchTools).mockResolvedValueOnce({
+    bin: searchBin,
+    rustxng: path.join(searchBin, "rustxng"),
+    settingsPath: path.join(f.home, "search", "settings.toml"),
+  });
+  vi.mocked(readRustXNGSettings).mockResolvedValueOnce({ httpPort: 29483 });
+  vi.mocked(startNativeRustXNG).mockRejectedValueOnce(
+    new Error("rustxng failed"),
+  );
+  vi.mocked(nativeConfigurationChanged).mockImplementation(async (options) => {
+    if (options.name !== "teamhub" || !options.settings) return false;
+    const parsed = JSON.parse(options.settings) as { search?: string };
+    return parsed.search === undefined;
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-rustxng-fallback",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  expect(
+    vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+  ).toEqual(["node-services", "teamhub"]);
+});
+
+test("partial running node-services only stops node-services before Postgres restart and tracks newly started teamhub for rollback (#3556)", async () => {
+  const f = await fixture();
+  f.running.add("postgres");
+  f.running.add("node-services");
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(nativeConfigurationChanged).mockImplementation(
+    async (options) => options.name === "postgres",
+  );
+  const baseStart = vi.mocked(startNativeProcess).getMockImplementation()!;
+  vi.mocked(startNativeProcess).mockImplementation(async (options) => {
+    if (options.name === "web") throw new Error("web start failed");
+    return baseStart(options);
+  });
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-partial-node-services",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code).toBe(1);
+  // Pre-drain stopped only node-services before Postgres restart; rollback
+  // stopped newly started teamhub while keeping pre-existing node-services up.
+  expect(
+    vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+  ).toEqual(["node-services", "teamhub"]);
+  expect(f.running.has("node-services")).toBe(true);
+  expect(f.running.has("teamhub")).toBe(false);
+});
+
+test("dedicated preview port revalidation after Gate 1 pre-stop does not stop teamhub twice (#3556)", async () => {
+  const f = await fixture();
+  await mkdir(path.join(f.repo, "apps", "teamhub", "internal", "config"), {
+    recursive: true,
+  });
+  await writeFile(
+    path.join(f.repo, "apps", "teamhub", "internal", "config", "config.go"),
+    'const key = "TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS"\n',
+  );
+  for (const name of ["postgres", "teamhub", "node-services", "web"])
+    f.running.add(name);
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(nativeConfigurationChanged).mockImplementation(
+    async (options) =>
+      options.name === "postgres" || options.name === "teamhub",
+  );
+
+  const outcome = await installNativeSource({
+    ...f,
+    name: "native-drain-preview-idempotent",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+
+  expect(outcome.code, outcome.message).toBe(0);
+  // TeamHub was stopped once at Gate 1 and never stopped a second time for preview revalidation.
+  expect(
+    vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
+  ).toEqual(["node-services", "teamhub"]);
+  const teamhubLaunch = vi
+    .mocked(startNativeProcess)
+    .mock.calls.map(([options]) => options)
+    .find((options) => options.name === "teamhub");
+  expect(teamhubLaunch?.env.TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS).toMatch(
+    /^127\.0\.0\.1:\d+$/,
+  );
 });

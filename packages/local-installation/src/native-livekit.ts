@@ -194,6 +194,23 @@ export async function liveKitReady(
     return false;
   }
 }
+/**
+ * Stable process configuration used both to start native LiveKit and to detect
+ * whether an already-running LiveKit server will restart.
+ */
+export function nativeLiveKitProcessConfiguration(options: {
+  root: string;
+  executable: string;
+  settings: LiveKitSettings;
+}) {
+  return {
+    root: options.root,
+    name: "livekit" as const,
+    executable: options.executable,
+    args: ["--config-body", liveKitConfig(options.settings)],
+    cwd: path.join(options.root, "native"),
+  };
+}
 /** Starts (or keeps) the instance's LiveKit and waits until it is healthy. */
 export async function startNativeLiveKit(options: {
   root: string;
@@ -205,11 +222,7 @@ export async function startNativeLiveKit(options: {
 }) {
   const { settings } = options;
   await startNativeProcess({
-    root: options.root,
-    name: "livekit",
-    executable: options.executable,
-    args: ["--config-body", liveKitConfig(settings)],
-    cwd: path.join(options.root, "native"),
+    ...nativeLiveKitProcessConfiguration(options),
     // Only what a program needs to run, and the keys, never in its arguments.
     env: {
       PATH: process.env.PATH,

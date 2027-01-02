@@ -35,6 +35,50 @@ export function postgresProgram(
   return path.join(bin, platform === "win32" ? `${name}.exe` : name);
 }
 
+/**
+ * Stable process configuration used both to start native PostgreSQL and to
+ * detect whether an already-running PostgreSQL cluster will restart.
+ */
+export function nativeDatabaseProcessConfiguration(options: {
+  instance: Instance;
+  postgresBin: string;
+  postgresConfigurationExecutable?: string;
+}) {
+  if (!options.instance.source || options.instance.mode !== "source-native")
+    throw new Error("Native database needs a native source instance");
+  const data = path.join(options.instance.root, "native/postgres-data");
+  return {
+    root: options.instance.root,
+    name: "postgres" as const,
+    executable: postgresProgram(options.postgresBin, "postgres"),
+    ...(options.postgresConfigurationExecutable
+      ? { configurationExecutable: options.postgresConfigurationExecutable }
+      : {}),
+    args: [
+      "-D",
+      data,
+      "-h",
+      "127.0.0.1",
+      "-p",
+      String(options.instance.source.ports.postgres),
+      "-k",
+      "",
+      "-c",
+      "max_connections=100",
+      "-c",
+      "shared_buffers=128MB",
+      "-c",
+      "jit=off",
+      "-c",
+      `log_line_prefix=${POSTGRES_LOG_PREFIX}`,
+      // The supervisor bounds retries, including crash recovery after a PANIC.
+      "-c",
+      "restart_after_crash=off",
+    ],
+    cwd: options.instance.root,
+  };
+}
+
 // postgres.exe refuses to run with an elevated token ("Run as administrator",
 // the built-in Administrator, or an administrator account with UAC off), so
 // such a token starts it with Administrators disabled, as pg_ctl does.
@@ -197,32 +241,12 @@ export async function prepareNativeDatabase(options: {
       await renameRetrying(pending, data, { signal });
     }
     await startNativeProcess({
-      root: instance.root,
-      name: "postgres",
-      executable: postgresProgram(postgresBin, "postgres"),
-      configurationExecutable: options.postgresConfigurationExecutable,
-      args: [
-        "-D",
-        data,
-        "-h",
-        "127.0.0.1",
-        "-p",
-        String(port),
-        "-k",
-        "",
-        "-c",
-        "max_connections=100",
-        "-c",
-        "shared_buffers=128MB",
-        "-c",
-        "jit=off",
-        "-c",
-        `log_line_prefix=${POSTGRES_LOG_PREFIX}`,
-        // The supervisor bounds retries, including crash recovery after a PANIC.
-        "-c",
-        "restart_after_crash=off",
-      ],
-      cwd: instance.root,
+      ...nativeDatabaseProcessConfiguration({
+        instance,
+        postgresBin,
+        postgresConfigurationExecutable:
+          options.postgresConfigurationExecutable,
+      }),
       env,
       signal,
       redactions: [password],

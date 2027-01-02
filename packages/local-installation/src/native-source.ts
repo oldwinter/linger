@@ -80,6 +80,13 @@ import {
   type RegionResolutionInfo,
 } from "./region.js";
 import { prepareNativeDatabase } from "./native-database.js";
+import {
+  createNativeDrainState,
+  drainBeforeDatabasePreparation,
+  drainBeforeMigrateAndLiveKit,
+  drainRunningBackendServices,
+  shouldTrackServiceRollback,
+} from "./native-source-drain.js";
 import { diskFullOutcome, isDiskFullError } from "./postgres-space.js";
 import {
   inspectNativeListeners,
@@ -2469,26 +2476,165 @@ async function runNativeSource(
             ...(localMediaGatewayFile ? { localMediaGatewayFile } : {}),
           });
         let teamhubSettings = buildTeamhubSettings();
+        const activeBundleRelease = existsSync(
+          path.join(home, "state", "current.json"),
+        )
+          ? await resolveBundleReleaseDescriptor(home).catch(() => undefined)
+          : undefined;
+        const webControlToken =
+          env.LINGER_WEB_CONTROL_TOKEN?.trim() ||
+          process.env.LINGER_WEB_CONTROL_TOKEN?.trim();
+        const webControlEnv: Record<string, string> = {
+          LINGER_ALLOWED_WEB_ROOT: path.join(
+            path.resolve(home),
+            "store",
+            "web",
+          ),
+          ...(webControlToken
+            ? { LINGER_WEB_CONTROL_TOKEN: webControlToken }
+            : {}),
+        };
+        const webSettings = webControlToken
+          ? JSON.stringify({
+              base: settings,
+              webControlTokenHash: createHash("sha256")
+                .update(webControlToken)
+                .digest("hex")
+                .slice(0, 16),
+            })
+          : settings;
+        const resolveServiceLaunch = (
+          name: "teamhub" | "node-services" | "web",
+          baseServiceEnv?: NodeJS.ProcessEnv,
+        ) => {
+          const baseSettings =
+            name === "teamhub"
+              ? teamhubSettings
+              : name === "node-services"
+                ? nodeServicesSettings
+                : webSettings;
+          if (
+            activeBundleRelease &&
+            hasBundleServiceArtifacts(home, activeBundleRelease, name)
+          ) {
+            const fallbackNodeDepsDir =
+              name === "node-services"
+                ? resolveFallbackNodeDepsDir(current.source?.repo)
+                : undefined;
+            const planned = planBundleNativeCommand(
+              name,
+              home,
+              activeBundleRelease,
+              {
+                baseEnv: baseServiceEnv ?? {},
+                ...(fallbackNodeDepsDir ? { fallbackNodeDepsDir } : {}),
+                ...(name === "web" && webControlToken
+                  ? { webControlToken }
+                  : {}),
+              },
+            );
+            const executable =
+              name === "teamhub"
+                ? planned.command
+                : existsSync(planned.command)
+                  ? planned.command
+                  : process.execPath;
+            const webHost =
+              name === "web"
+                ? resolveWebHostScript(
+                    resolveSafeHomePath(
+                      home,
+                      activeBundleRelease.modules.web.path,
+                    ),
+                    current.source?.repo,
+                  )
+                : undefined;
+            return {
+              root: current.root,
+              name,
+              executable,
+              args:
+                name === "web" && webHost
+                  ? [webHost.script]
+                  : [...planned.args],
+              cwd: name === "web" && webHost ? webHost.cwd : planned.cwd,
+              env: baseServiceEnv
+                ? { ...baseServiceEnv, ...planned.env }
+                : undefined,
+              settings: JSON.stringify({
+                base: baseSettings,
+                release: activeBundleRelease.appVersion,
+                artifactId:
+                  name === "web"
+                    ? activeBundleRelease.modules.web.artifactId
+                    : activeBundleRelease.modules.backend.artifactId,
+                nodeDeps: activeBundleRelease.infra.nodeDeps,
+              }),
+              releaseVersion: activeBundleRelease.appVersion,
+            };
+          }
+          return {
+            root: current.root,
+            name,
+            executable: process.execPath,
+            args: [
+              path.join(current.source!.repo, "scripts/source-native.mjs"),
+              name,
+            ],
+            cwd: current.source!.repo,
+            env: baseServiceEnv,
+            settings: baseSettings,
+            releaseVersion: activeBundleRelease?.appVersion ?? "baseline",
+          };
+        };
         const storedBefore = await loadInstance({ name: current.name, home });
         const switchingCheckout = Boolean(
           storedBefore?.source &&
           storedBefore.releaseDir !== current.releaseDir,
         );
-        const [teamhubState, nodeServicesState, webState] =
-          await inspectNativeProcesses(current.root, [
-            "teamhub",
-            "node-services",
-            "web",
-            "postgres",
-          ]);
+        const [
+          teamhubState,
+          nodeServicesState,
+          webState,
+          postgresState,
+          livekitState,
+        ] = await inspectNativeProcesses(current.root, [
+          "teamhub",
+          "node-services",
+          "web",
+          "postgres",
+          "livekit",
+        ]);
+        const runningServices = {
+          teamhub: Boolean(teamhubState?.running),
+          nodeServices: Boolean(nodeServicesState?.running),
+          web: Boolean(webState?.running),
+          postgres: Boolean(postgresState?.running),
+          livekit: Boolean(livekitState?.running),
+        };
         const anyServiceRunning = Boolean(
-          teamhubState?.running ||
-          nodeServicesState?.running ||
-          webState?.running,
+          runningServices.teamhub ||
+          runningServices.nodeServices ||
+          runningServices.web,
         );
+        const drainState = createNativeDrainState();
+        let teamhubSettingsCheckedBeforeServices: string | undefined;
         const recordStarted = (name: NativeService) => {
           if (!started.includes(name)) started.push(name);
         };
+        // Drain running node-services -> teamhub before PostgreSQL restarts
+        // for a configuration or supervisor change so clients never observe
+        // SQLSTATE 57P01 connection termination during in-app upgrades.
+        await drainBeforeDatabasePreparation({
+          instance: current,
+          postgresBin: tools.postgresBin,
+          postgresConfigurationExecutable:
+            tools.postgresConfigurationExecutable,
+          signal,
+          state: drainState,
+          running: runningServices,
+          webConfiguration: () => resolveServiceLaunch("web"),
+        });
         // Record PostgreSQL for rollback strictly if startNativeProcess
         // actually launches a brand-new lease in this run, never based on a
         // speculative pre-check that could misclassify an already-running DB.
@@ -2624,39 +2770,12 @@ async function runNativeSource(
         const startAndAwaitServices = async (
           ends: Awaited<ReturnType<typeof logEnds>>,
         ) => {
-          const activeBundleRelease = existsSync(
-            path.join(home, "state", "current.json"),
-          )
-            ? await resolveBundleReleaseDescriptor(home).catch(() => undefined)
-            : undefined;
           const teamhubPreviewSupport =
             await detectColdStartTeamHubPreviewSupport({
               home,
               activeBundleRelease,
               repo: current.source?.repo,
             });
-          const webControlToken =
-            env.LINGER_WEB_CONTROL_TOKEN?.trim() ||
-            process.env.LINGER_WEB_CONTROL_TOKEN?.trim();
-          const webControlEnv: Record<string, string> = {
-            LINGER_ALLOWED_WEB_ROOT: path.join(
-              path.resolve(home),
-              "store",
-              "web",
-            ),
-            ...(webControlToken
-              ? { LINGER_WEB_CONTROL_TOKEN: webControlToken }
-              : {}),
-          };
-          const webSettings = webControlToken
-            ? JSON.stringify({
-                base: settings,
-                webControlTokenHash: createHash("sha256")
-                  .update(webControlToken)
-                  .digest("hex")
-                  .slice(0, 16),
-              })
-            : settings;
           const serviceOptions = (
             name: "teamhub" | "node-services" | "web",
           ) => {
@@ -2705,157 +2824,42 @@ async function runNativeSource(
                         : {}),
                     }
                   : { ...env, ...webControlEnv };
-            const baseSettings =
-              name === "teamhub"
-                ? teamhubSettings
-                : name === "node-services"
-                  ? nodeServicesSettings
-                  : webSettings;
-            if (
-              activeBundleRelease &&
-              hasBundleServiceArtifacts(home, activeBundleRelease, name)
-            ) {
-              const fallbackNodeDepsDir =
-                name === "node-services"
-                  ? resolveFallbackNodeDepsDir(current.source?.repo)
-                  : undefined;
-              const planned = planBundleNativeCommand(
-                name,
-                home,
-                activeBundleRelease,
-                {
-                  baseEnv: baseServiceEnv,
-                  ...(fallbackNodeDepsDir ? { fallbackNodeDepsDir } : {}),
-                  ...(name === "web" && webControlToken
-                    ? { webControlToken }
-                    : {}),
-                },
-              );
-              const executable =
-                name === "teamhub"
-                  ? planned.command
-                  : existsSync(planned.command)
-                    ? planned.command
-                    : process.execPath;
-              const webHost =
-                name === "web"
-                  ? resolveWebHostScript(
-                      resolveSafeHomePath(
-                        home,
-                        activeBundleRelease.modules.web.path,
-                      ),
-                      current.source?.repo,
-                    )
-                  : undefined;
-              const args =
-                name === "web" && webHost
-                  ? [webHost.script]
-                  : [...planned.args];
-              const cwd = name === "web" && webHost ? webHost.cwd : planned.cwd;
-              return {
-                root: current.root,
-                name,
-                executable,
-                args,
-                cwd,
-                env: { ...baseServiceEnv, ...planned.env },
-                signal,
-                redactions: secrets,
-                settings: JSON.stringify({
-                  base: baseSettings,
-                  release: activeBundleRelease.appVersion,
-                  artifactId:
-                    name === "web"
-                      ? activeBundleRelease.modules.web.artifactId
-                      : activeBundleRelease.modules.backend.artifactId,
-                  nodeDeps: activeBundleRelease.infra.nodeDeps,
-                }),
-                restartOnConfigurationChange: true,
-                // Its supervisor brings it back when it exits unasked, so the
-                // window does not wait on a dead port until the next launch.
-                restartOnExit: SERVICE_RESTART_POLICY,
-                releaseVersion: activeBundleRelease.appVersion,
-              };
-            }
+            const launch = resolveServiceLaunch(name, baseServiceEnv);
             return {
-              root: current.root,
-              name,
-              executable: process.execPath,
-              args: [
-                path.join(current.source!.repo, "scripts/source-native.mjs"),
-                name,
-              ],
-              cwd: current.source!.repo,
-              env: baseServiceEnv,
+              ...launch,
+              env: launch.env ?? baseServiceEnv,
               signal,
               redactions: secrets,
-              // A changed user.env, port, credential, voice tool or system
-              // proxy restarts it.
-              settings: baseSettings,
               restartOnConfigurationChange: true,
               // Its supervisor brings it back when it exits unasked, so the
               // window does not wait on a dead port until the next launch.
               restartOnExit: SERVICE_RESTART_POLICY,
-              releaseVersion: activeBundleRelease?.appVersion ?? "baseline",
             };
           };
-          // Stop the Agent Service before TeamHub restarts for a changed
-          // configuration, so it can requeue in-flight Runs while TeamHub is
-          // still up. When web's configuration also changed, stop it
-          // concurrently alongside node-services so all three services then
-          // start concurrently via Promise.allSettled (unchanged web stays up).
-          // Pre-stopped node-services and web, like pre-existing teamhub, stay
-          // untracked in `started` so rollback does not stop previously running
-          // services. When TeamHub is not running or not changing,
-          // node-services is left alone so it can reconnect.
-          let preStopped = false;
-          let webPreStop = false;
-          let teamhubPreStop = false;
-          if (await nativeConfigurationChanged(serviceOptions("teamhub"))) {
-            const [teamhubCurrentState, nodeServicesState, webState] =
-              await inspectNativeProcesses(current.root, [
-                "teamhub",
-                "node-services",
-                "web",
-              ]);
-            teamhubPreStop = Boolean(teamhubCurrentState?.running);
-            preStopped = Boolean(nodeServicesState?.running);
-            webPreStop =
-              preStopped &&
-              Boolean(webState?.running) &&
-              (await nativeConfigurationChanged(serviceOptions("web")));
-          }
-          signal.throwIfAborted();
-          if (preStopped) {
-            if (webPreStop) {
-              if (process.platform === "win32") {
-                await stopNativeProcesses(current.root, [
-                  "node-services",
-                  "web",
-                ]);
-              } else {
-                const stopped = await Promise.allSettled([
-                  stopNativeProcess(current.root, "node-services"),
-                  stopNativeProcess(current.root, "web"),
-                ]);
-                const stopFailed = stopped.find(
-                  (result) => result.status === "rejected",
-                );
-                if (stopFailed) throw stopFailed.reason;
-              }
-            } else {
-              await stopNativeProcess(current.root, "node-services");
-            }
-          }
-          // When upgrading a running TeamHub (for example a legacy backend
-          // that did not bind the saved preview port while another program took
-          // it), stop the old TeamHub first and revalidate the preview port
-          // before starting the replacement backend.
+          // If an optional sidecar fallback (such as RustXNG startup failure)
+          // mutated `teamhubSettings` after the pre-migration drain gate, drain
+          // any still-running backend services before restarting TeamHub.
           if (
-            teamhubPreStop &&
+            runningServices.teamhub &&
+            !drainState.teamhubPreStopped &&
+            teamhubSettingsCheckedBeforeServices !== teamhubSettings &&
+            (await nativeConfigurationChanged(resolveServiceLaunch("teamhub")))
+          ) {
+            await drainRunningBackendServices({
+              root: current.root,
+              signal,
+              state: drainState,
+              running: runningServices,
+              webConfiguration: () => resolveServiceLaunch("web"),
+            });
+          }
+          await finalizeServiceRegion();
+          // When a running TeamHub was stopped for replacement, revalidate the
+          // dedicated preview port before starting the replacement backend.
+          if (
+            drainState.teamhubPreStopped &&
             teamhubPreviewSupport.supportsDedicatedPreview
           ) {
-            await stopNativeProcess(current.root, "teamhub");
             const revalidatedPreview = await ensureAvailableDocumentPreviewEnv(
               current,
               env,
@@ -2867,13 +2871,6 @@ async function runNativeSource(
               revalidatedPreview.TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN;
           }
           const serviceNames = ["teamhub", "node-services", "web"] as const;
-          const shouldTrackRollback = (
-            name: (typeof serviceNames)[number],
-          ): boolean =>
-            !(teamhubPreStop && name === "teamhub") &&
-            !(preStopped && name === "node-services") &&
-            !(webPreStop && name === "web");
-          await finalizeServiceRegion();
           // Settle every start before rollback so only processes confirmed to
           // have acquired a new lease in this run enter the rollback list.
           const results = await Promise.allSettled(
@@ -2881,7 +2878,8 @@ async function runNativeSource(
               startNativeProcess({
                 ...serviceOptions(name),
                 onStarted: () => {
-                  if (shouldTrackRollback(name)) recordStarted(name);
+                  if (shouldTrackServiceRollback(drainState, name))
+                    recordStarted(name);
                 },
               }),
             ),
@@ -2891,7 +2889,7 @@ async function runNativeSource(
             if (
               result.status === "fulfilled" &&
               result.value?.launched === true &&
-              shouldTrackRollback(name)
+              shouldTrackServiceRollback(drainState, name)
             ) {
               recordStarted(name);
             }
@@ -3172,6 +3170,23 @@ async function runNativeSource(
             state: "running",
             message: "Applying database migrations…",
           });
+          // Drain still-running node-services -> teamhub strictly before
+          // schema migrations and LiveKit restart/stop so old backend services
+          // never race migrations or drop active LiveKit connections.
+          await drainBeforeMigrateAndLiveKit({
+            root: current.root,
+            signal,
+            state: drainState,
+            running: runningServices,
+            switchingCheckout,
+            voiceDeferred,
+            ...(voice ? { livekitExecutable: voice.livekit } : {}),
+            teamhubConfiguration: () => resolveServiceLaunch("teamhub"),
+            nodeServicesConfiguration: () =>
+              resolveServiceLaunch("node-services"),
+            webConfiguration: () => resolveServiceLaunch("web"),
+          });
+          teamhubSettingsCheckedBeforeServices = teamhubSettings;
           await migrate("services");
           const ends = await beginServices();
           await bindLiveKit();
