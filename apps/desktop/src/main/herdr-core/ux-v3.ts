@@ -35,7 +35,11 @@ import {
 } from "../companion/workspace-path-guard.js";
 import {
   assertSafeUxV3GitControlFiles,
+  detectReftableBaseRefAsync,
+  isReftableRepoAsync,
   isValidGitRefName,
+  readHeadBranchReftableAsync,
+  resolveRefReftableAsync,
   resolveSafeUxV3GitDirs,
   UX_V3_GIT_EXEC_BASE,
 } from "./ux-v3-git-guard.js";
@@ -2620,12 +2624,16 @@ export class HerdrCoreUxV3Service {
       );
       for (const entry of entries) {
         if (entry.name === ".git") continue;
-        if (
-          entry.name === ".gitattributes" &&
-          (entry.isSymbolicLink() || !entry.isFile())
-        ) {
+        const foldedEntryName =
+          process.platform === "win32" || process.platform === "darwin"
+            ? entry.name.toLowerCase()
+            : entry.name;
+        const isGitControlFile =
+          foldedEntryName === ".gitattributes" ||
+          foldedEntryName === ".gitignore";
+        if (isGitControlFile && (entry.isSymbolicLink() || !entry.isFile())) {
           throw new Error(
-            "Refusing to run Git: .gitattributes must be a regular non-symlink file",
+            `Refusing to run Git: ${foldedEntryName} must be a regular single-link non-symlink file`,
           );
         }
         if (entry.isSymbolicLink()) continue;
@@ -2641,6 +2649,11 @@ export class HerdrCoreUxV3Service {
           isHardlinkedRegularFile(linfo) ||
           !isValidPreOpenRegularFileIdentity(linfo)
         ) {
+          if (isGitControlFile) {
+            throw new Error(
+              `Refusing to run Git: ${foldedEntryName} must be a regular single-link non-symlink file`,
+            );
+          }
           continue;
         }
         const tracked = trackedSet.has(relSlash);
@@ -2697,11 +2710,28 @@ export class HerdrCoreUxV3Service {
       absRepo,
       hasContainedRegularFile,
     );
-    const branchName = branch?.trim() || (await readHeadBranchAsync(gitDir));
+    const probeSession = createGitHardeningSession();
+    const isReftable = await isReftableRepoAsync(gitDir, commonDir);
+    const branchName =
+      branch?.trim() ||
+      (isReftable
+        ? await readHeadBranchReftableAsync(absRepo, probeSession)
+        : await readHeadBranchAsync(gitDir));
     const baseName =
-      base?.trim() || (await detectBaseRefAsync(gitDir, commonDir));
-    const branchOid = await resolveRefAsync(gitDir, commonDir, branchName);
-    const baseOid = await resolveRefAsync(gitDir, commonDir, baseName);
+      base?.trim() ||
+      (await detectBaseRefAsync(
+        absRepo,
+        gitDir,
+        commonDir,
+        isReftable,
+        probeSession,
+      ));
+    const branchOid = isReftable
+      ? await resolveRefReftableAsync(absRepo, branchName, probeSession)
+      : await resolveRefAsync(gitDir, commonDir, branchName);
+    const baseOid = isReftable
+      ? await resolveRefReftableAsync(absRepo, baseName, probeSession)
+      : await resolveRefAsync(gitDir, commonDir, baseName);
     const key = `${absRepo}|${baseOid}|${branchOid}`;
     const cached = this.#landedCache.get(key);
     if (cached) {
@@ -2712,7 +2742,6 @@ export class HerdrCoreUxV3Service {
     let landed = false;
     let conflictFiles: string[] | undefined;
 
-    const probeSession = createGitHardeningSession();
     if (
       branchOid === baseOid ||
       (await isGitAncestorAsync(absRepo, branchOid, baseOid, probeSession))
@@ -3101,9 +3130,15 @@ async function readHeadBranchAsync(gitDir: string): Promise<string> {
 }
 
 async function detectBaseRefAsync(
+  absRepo: string,
   gitDir: string,
   commonDir: string,
+  isReftable: boolean,
+  probeSession: GitHardeningSession,
 ): Promise<string> {
+  if (isReftable) {
+    return detectReftableBaseRefAsync(absRepo, probeSession);
+  }
   for (const cand of ["main", "master"]) {
     try {
       await resolveRefAsync(gitDir, commonDir, cand);

@@ -23,6 +23,10 @@ import {
   validateGitDirInternals,
 } from "./git-hardening-internals.js";
 import {
+  readStrictGitDirPointerAsync,
+  readStrictPathPointerAsync,
+} from "./git-hardening-metadata.js";
+import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   isDisallowedPosixSystemPath,
@@ -116,22 +120,6 @@ export function isMalformedPathLiteral(
   );
 }
 
-export async function readSafePointerText(
-  filePath: string,
-): Promise<string | undefined> {
-  const readRes = await readConfinedRegularFileAsync(
-    filePath,
-    MAX_GITDIR_FILE_BYTES,
-  );
-  if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
-    return undefined;
-  }
-  return readRes.bytes
-    .toString("utf8")
-    .replace(/\r?\n$/u, "")
-    .trim();
-}
-
 /**
  * Reports whether `targetPath` names a disallowed OS, home, temp root, or
  * sensitive credential/metadata directory for a worktree root or redirect.
@@ -222,7 +210,10 @@ async function hasGitObjectAndRefDirs(
 }
 
 async function hasValidHeadFile(dirReal: string): Promise<boolean> {
-  const head = await readSafePointerText(path.join(dirReal, "HEAD"));
+  const head = await readStrictPathPointerAsync(
+    path.join(dirReal, "HEAD"),
+    MAX_GITDIR_FILE_BYTES,
+  );
   return head !== undefined && GIT_HEAD_CONTENT_RE.test(head);
 }
 
@@ -369,7 +360,10 @@ export async function readSafeCommonDir(
       "Refusing to run Git: repository commondir pointer is invalid or unsafe.",
     );
   }
-  const target = await readSafePointerText(commonDirFile);
+  const target = await readStrictPathPointerAsync(
+    commonDirFile,
+    MAX_GITDIR_FILE_BYTES,
+  );
   if (target === undefined || isMalformedPathLiteral(target, platform)) {
     return fail(
       "Refusing to run Git: repository commondir pointer is unreadable or malformed.",
@@ -458,7 +452,10 @@ async function verifyLinkedWorktreeOwnership(
     );
   }
 
-  const backRaw = await readSafePointerText(pathApi.join(gitDirReal, "gitdir"));
+  const backRaw = await readStrictPathPointerAsync(
+    pathApi.join(gitDirReal, "gitdir"),
+    MAX_GITDIR_FILE_BYTES,
+  );
   if (backRaw === undefined || isMalformedPathLiteral(backRaw, platform)) {
     return fail(
       "Refusing to run Git: linked worktree gitdir back-pointer is missing or unsafe.",
@@ -557,8 +554,9 @@ async function verifySubmoduleParentBoundaries(
           );
         }
       } else if (parentCommon === "present") {
-        const backRaw = await readSafePointerText(
+        const backRaw = await readStrictPathPointerAsync(
           pathApi.join(parent, "gitdir"),
+          MAX_GITDIR_FILE_BYTES,
         );
         if (!backRaw || isMalformedPathLiteral(backRaw, platform)) {
           return fail(
@@ -782,11 +780,13 @@ async function inspectDotGitEntry(
       "Refusing to run Git: .git must be a directory or a single-link regular gitdir file.",
     );
   }
-  const raw = await readSafePointerText(dotGit);
-  if (!raw?.startsWith("gitdir:")) {
+  const target = await readStrictGitDirPointerAsync(
+    dotGit,
+    MAX_GITDIR_FILE_BYTES,
+  );
+  if (target === undefined) {
     return unsafe("Refusing to run Git: invalid .git gitdir pointer file.");
   }
-  const target = raw.slice("gitdir:".length).trim();
   if (isMalformedPathLiteral(target, platform)) {
     return unsafe("Refusing to run Git: malformed .git gitdir pointer target.");
   }

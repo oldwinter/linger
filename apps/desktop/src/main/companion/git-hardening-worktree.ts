@@ -1,4 +1,4 @@
-import type { BigIntStats, Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 
 import {
@@ -23,6 +23,10 @@ import {
 import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
 import { validateGitDirInternals } from "./git-hardening-internals.js";
 import {
+  checkNonBlockingRegularOrAbsent,
+  validateWorkspaceGitControlFiles,
+} from "./git-hardening-metadata.js";
+import {
   KNOWN_GIT_CONFIG_SCOPES,
   MAX_DYNAMIC_GIT_DRIVERS,
   REPO_LOCAL_CONFIG_SCOPES,
@@ -32,7 +36,6 @@ import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
   isHardlinkedRegularFile,
-  isValidPreOpenRegularFileIdentity,
 } from "./workspace-path-guard.js";
 
 export {
@@ -566,44 +569,11 @@ export async function validateRepoLocalCoreWorktree(
     : fail("Refusing to run Git: local core.worktree missing on validation.");
 }
 
-async function checkNonBlockingRegularOrAbsent(
-  filePath: string,
-  label: string,
-): Promise<CoreWorktreeValidationResult> {
-  let lst: BigIntStats;
-  try {
-    lst = await fsp.lstat(filePath, { bigint: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    return code === "ENOENT" || code === "ENOTDIR"
-      ? { ok: true }
-      : {
-          ok: false,
-          reason: `Refusing to run Git: unable to inspect ${label}.`,
-        };
-  }
-  if (
-    lst.isSymbolicLink() ||
-    lst.isFIFO() ||
-    lst.isSocket() ||
-    lst.isBlockDevice() ||
-    lst.isCharacterDevice() ||
-    !lst.isFile() ||
-    isHardlinkedRegularFile(lst) ||
-    !isValidPreOpenRegularFileIdentity(lst)
-  ) {
-    return {
-      ok: false,
-      reason: `Refusing to run Git: ${label} must be a regular single-link non-symlink file.`,
-    };
-  }
-  return { ok: true };
-}
-
 /**
  * Unconditional pure-FS pre-flight check invoked before spawning `git config`
  * probes: enforces `.git` non-symlink/non-hardlink/bidirectional ownership,
- * bans `.git/` directory `commondir` files, validates internal directories,
+ * bans `.git/` directory `commondir` files, validates workspace `.gitattributes`
+ * and `.gitignore` control files (root and nested), internal directories,
  * single-link control files, `worktrees/`, `objects/info/alternates`, and
  * confined repo-local `[include]` targets.
  */
@@ -632,6 +602,16 @@ export async function validateRepoDotGitBoundary(
         ".gitattributes",
       );
       if (!attrRes.ok) return attrRes;
+      const ignoreRes = await checkNonBlockingRegularOrAbsent(
+        pathApi.join(boundary.repoRootReal, ".gitignore"),
+        ".gitignore",
+      );
+      if (!ignoreRes.ok) return ignoreRes;
+      const wsControlRes = await validateWorkspaceGitControlFiles(
+        boundary.repoRootReal,
+        platform,
+      );
+      if (!wsControlRes.ok) return wsControlRes;
     }
     const internals = await validateGitDirInternals(
       boundary.gitDirReal,
