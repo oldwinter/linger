@@ -2,6 +2,7 @@ package relaytransport
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+const wsCloseWriteTimeout = 50 * time.Millisecond
 
 // WebSocket close codes shared by apps/relay and mobilegateway (docs/mobile.md).
 const (
@@ -108,6 +111,7 @@ func ConnectURL(baseURL, hostID string) (string, error) {
 type WSWire struct {
 	conn          *websocket.Conn
 	writeMu       sync.Mutex
+	closed        atomic.Bool
 	closeOnce     sync.Once
 	peerCloseErr  atomic.Pointer[CloseError]
 	peerCloseSeen chan struct{}
@@ -249,16 +253,29 @@ func (w *WSWire) Write(ctx context.Context, message []byte) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
+	if w.closed.Load() {
+		return net.ErrClosed
+	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
+	}
+	if w.closed.Load() {
+		return net.ErrClosed
 	}
 	_, hasDeadline := ctx.Deadline()
 	if d, ok := ctx.Deadline(); ok {
 		_ = w.conn.SetWriteDeadline(d)
 	} else {
 		_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	}
+	if w.closed.Load() {
+		_ = w.conn.SetWriteDeadline(time.Now())
+		if nc := w.conn.NetConn(); nc != nil {
+			_ = nc.SetWriteDeadline(time.Now())
+		}
+		return net.ErrClosed
 	}
 	afterDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -267,12 +284,11 @@ func (w *WSWire) Write(ctx context.Context, message []byte) error {
 			_ = nc.SetWriteDeadline(time.Now())
 		}
 	})
-	defer func() {
-		if !stop() {
-			<-afterDone
-		}
-	}()
-	if err := w.conn.WriteMessage(websocket.BinaryMessage, message); err != nil {
+	err := w.conn.WriteMessage(websocket.BinaryMessage, message)
+	if !stop() {
+		<-afterDone
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
@@ -282,17 +298,96 @@ func (w *WSWire) Write(ctx context.Context, message []byte) error {
 		}
 		return err
 	}
+	// Clear the per-write deadline on both gorilla/websocket and the underlying
+	// net.Conn/tls.Conn so an expired write deadline never breaks idle TLS 1.3
+	// control writes (such as KeyUpdate) triggered during subsequent reads.
+	if ctx.Err() == nil && !w.closed.Load() {
+		_ = w.conn.SetWriteDeadline(time.Time{})
+		if nc := w.conn.NetConn(); nc != nil {
+			_ = nc.SetWriteDeadline(time.Time{})
+		}
+		if w.closed.Load() {
+			_ = w.conn.SetWriteDeadline(time.Now())
+			if nc := w.conn.NetConn(); nc != nil {
+				_ = nc.SetWriteDeadline(time.Now())
+			}
+		}
+	}
 	return nil
+}
+
+func underlyingTLSConn(c net.Conn) *tls.Conn {
+	type netConnUnwrapper interface {
+		NetConn() net.Conn
+	}
+	for c != nil {
+		if tc, ok := c.(*tls.Conn); ok {
+			return tc
+		}
+		u, ok := c.(netConnUnwrapper)
+		if !ok {
+			return nil
+		}
+		next := u.NetConn()
+		if next == c {
+			return nil
+		}
+		c = next
+	}
+	return nil
+}
+
+func closeWSConn(conn *websocket.Conn, graceful bool) {
+	if conn == nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now())
+	tc := underlyingTLSConn(conn.NetConn())
+	if tc == nil {
+		_ = conn.Close()
+		return
+	}
+	nc := tc.NetConn()
+	if !graceful {
+		// Bypass tls.Conn.closeNotify's hardcoded 5-second write deadline when
+		// the peer is already stalled or a write is blocked in-flight.
+		if nc != nil {
+			_ = nc.Close()
+		}
+		_ = conn.Close()
+		return
+	}
+	timerDone := make(chan struct{})
+	timer := time.AfterFunc(wsCloseWriteTimeout, func() {
+		defer close(timerDone)
+		if nc != nil {
+			_ = nc.Close()
+		}
+	})
+	_ = conn.Close()
+	if !timer.Stop() {
+		<-timerDone
+	}
 }
 
 // Close sends a WebSocket close control frame once and closes the socket.
 func (w *WSWire) Close(code int, reason string) {
 	w.closeOnce.Do(func() {
-		_ = w.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason),
-			time.Now().Add(time.Second),
-		)
-		_ = w.conn.Close()
+		w.closed.Store(true)
+		graceful := false
+		if w.writeMu.TryLock() {
+			writeErr := w.conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(code, reason),
+				time.Now().Add(wsCloseWriteTimeout),
+			)
+			graceful = writeErr == nil
+			w.writeMu.Unlock()
+		} else if nc := w.conn.NetConn(); nc != nil {
+			// Write holds writeMu (possibly stalled on a blackholed socket): expire
+			// the write deadline immediately instead of blocking in WriteControl.
+			_ = nc.SetWriteDeadline(time.Now())
+		}
+		closeWSConn(w.conn, graceful)
 	})
 }

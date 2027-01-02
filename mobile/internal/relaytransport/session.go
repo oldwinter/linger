@@ -1337,11 +1337,40 @@ func (s *Session) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (s *Session) sendRequestBody(reqCtx context.Context, st *clientStream, body io.ReadCloser) {
-	defer func() { _ = body.Close() }()
+	var closeOnce sync.Once
+	closeBody := func() {
+		closeOnce.Do(func() {
+			_ = body.Close()
+		})
+	}
+	defer closeBody()
+
+	if st.ctx.Err() != nil || (reqCtx != nil && reqCtx.Err() != nil) {
+		return
+	}
+
+	// Close req.Body deterministically whenever the stream or request context
+	// terminates early so a blocked body.Read unblocks promptly instead of
+	// leaking the upload goroutine. sync.Once prevents double-close and ensures
+	// Close completes before sendRequestBody returns.
+	stopStream := context.AfterFunc(st.ctx, closeBody)
+	defer stopStream()
+
+	if reqCtx != nil {
+		stopReq := context.AfterFunc(reqCtx, closeBody)
+		defer stopReq()
+	}
+
 	buf := make([]byte, DataChunk)
 	for {
+		if st.ctx.Err() != nil || (reqCtx != nil && reqCtx.Err() != nil) {
+			return
+		}
 		n, readErr := body.Read(buf)
 		if n > 0 {
+			if st.ctx.Err() != nil || (reqCtx != nil && reqCtx.Err() != nil) {
+				return
+			}
 			chunk := buf[:n]
 			for len(chunk) > 0 {
 				allowed, err := st.takeWindow(reqCtx, len(chunk))
@@ -1359,11 +1388,13 @@ func (s *Session) sendRequestBody(reqCtx context.Context, st *clientStream, body
 			}
 		}
 		if readErr == io.EOF {
-			_ = s.enqueue(st.ctx, s.out, FrameEnd, st.id, nil)
+			if st.ctx.Err() == nil && (reqCtx == nil || reqCtx.Err() == nil) {
+				_ = s.enqueue(st.ctx, s.out, FrameEnd, st.id, nil)
+			}
 			return
 		}
 		if readErr != nil {
-			if st.ctx.Err() == nil {
+			if st.ctx.Err() == nil && (reqCtx == nil || reqCtx.Err() == nil) {
 				s.sendResetAsync(st.id, "BODY_READ_ERROR")
 			}
 			return
