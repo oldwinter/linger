@@ -230,28 +230,37 @@ func TestSecurity3713F2RemoveFromRoomVsUpdateMetadataTrashNoDeadlock(t *testing.
 // TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock
 // hammers concurrent DeleteRoom against UpdateMetadata, Trash, and valid HTTP
 // 201 CreateThread across 64 rounds, asserting zero PG17 SQLSTATE 40P01
-// deadlocks, zero HTTP 400s, and zero HTTP 500s.
+// deadlocks, zero HTTP 400s, zero HTTP 500s, and a strong count of real HTTP
+// 201 CreateThread commits racing DeleteRoomInTx.
 func TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	env, alice := newRoomDocumentRealtimeEnv(t)
-	_ = seedPeerHuman(t, env)
+	bob := seedPeerHuman(t, env)
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
 
 	deadlocksBefore := currentDatabaseDeadlocks3511(t, env)
+	var http400Count atomic.Int64
 	var http500Count atomic.Int64
 	var deleteRoomOKCount atomic.Int64
+	var primingCreatedCount atomic.Int64
 	var commentCreatedCount atomic.Int64
+	var commentNotFoundCount atomic.Int64
 
-	// Verify baseline CreateThread returns HTTP 201 with this exact payload so
-	// concurrent rounds truly exercise CommentService lock acquisition.
+	// Verify baseline CreateThread as Room member Bob returns HTTP 201 with
+	// this exact payload so concurrent rounds truly exercise CommentService
+	// lock acquisition (rooms -> documents -> lock_document_event_scopes) and
+	// fail with 404 NOT_FOUND (never 400 INVALID_REQUEST) if DeleteRoom wins.
 	baselineRoomID := createPrivateRoom(t, env, alice, "F3 Baseline "+suffix, "f3-base-"+suffix)
+	if code, body := putRoomMember(t, env, alice, baselineRoomID, "actor_acme_bob", "member"); code != http.StatusOK {
+		t.Fatalf("add Bob to F3 baseline room: %d %s", code, body)
+	}
 	stBase, _, rawBase := env.request(alice, http.MethodPost, "/v0/rooms/"+baselineRoomID+"/documents", map[string]any{}, "f3-base-doc-"+suffix)
 	if stBase != http.StatusCreated {
 		t.Fatalf("create F3 baseline doc: %d %s", stBase, rawBase)
 	}
 	var baseDoc roomDocumentResponse
 	decode(t, rawBase, &baseDoc)
-	baseCode, _, baseBody := env.request(alice, http.MethodPost, "/v0/documents/"+baseDoc.ID+"/comment-threads", map[string]any{
+	baseCode, _, baseBody := env.request(bob, http.MethodPost, "/v0/documents/"+baseDoc.ID+"/comment-threads", map[string]any{
 		"current_context": map[string]any{"binding_kind": "room", "context_id": baselineRoomID},
 		"anchor": map[string]any{
 			"quoted_text":    "f3 baseline probe",
@@ -265,6 +274,36 @@ func TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock(t *
 	}, "f3-base-cm-"+suffix)
 	if baseCode != http.StatusCreated {
 		t.Fatalf("baseline CreateThread expected HTTP 201, got %d: %s", baseCode, baseBody)
+	}
+
+	recordCreateThreadOutcome := func(label string, code int, body []byte, isPriming bool) {
+		switch {
+		case code == http.StatusCreated:
+			if isPriming {
+				primingCreatedCount.Add(1)
+			} else {
+				commentCreatedCount.Add(1)
+			}
+		case code == http.StatusNotFound:
+			var errResp struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(body, &errResp); err != nil || errResp.Error.Code != "NOT_FOUND" {
+				t.Errorf("CreateThread(%s) HTTP 404 unexpected error payload: %s", label, body)
+				return
+			}
+			commentNotFoundCount.Add(1)
+		case code == http.StatusBadRequest:
+			http400Count.Add(1)
+			t.Errorf("CreateThread(%s) returned unexpected HTTP 400: %s", label, body)
+		case code >= 500:
+			http500Count.Add(1)
+			t.Errorf("CreateThread(%s) returned HTTP %d: %s", label, code, body)
+		default:
+			t.Errorf("CreateThread(%s) returned unexpected HTTP %d: %s", label, code, body)
+		}
 	}
 
 	for round := 0; round < 64; round++ {
@@ -283,38 +322,76 @@ func TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock(t *
 		var nativeDoc roomDocumentResponse
 		decode(t, raw, &nativeDoc)
 
+		// Fire two concurrent Bob CreateThread requests on the same Room lock
+		// first; the instant the winner commits and closes deleteGate, the
+		// queued second CreateThread is in-flight on LockTenantDeliveryRooms /
+		// documents FOR KEY SHARE right as DeleteRoom, UpdateMetadata, Trash,
+		// and a third CreateThread collide with it inside PostgreSQL.
 		start := make(chan struct{})
+		deleteGate := make(chan struct{})
+		var triggerDelete sync.Once
+		var ready sync.WaitGroup
 		var wg sync.WaitGroup
-		wg.Add(4)
+		ready.Add(6)
+		wg.Add(6)
+
+		for worker := 0; worker < 2; worker++ {
+			wTag := fmt.Sprintf("%s-w%d", tag, worker)
+			go func() {
+				defer wg.Done()
+				defer triggerDelete.Do(func() { close(deleteGate) })
+				ready.Done()
+				<-start
+				code, _, body := env.request(bob, http.MethodPost, "/v0/documents/"+nativeDoc.ID+"/comment-threads", map[string]any{
+					"current_context": map[string]any{"binding_kind": "room", "context_id": roomID},
+					"anchor": map[string]any{
+						"quoted_text":    "f3 lock order probe",
+						"block_id":       "blk-" + wTag,
+						"context_before": "",
+						"context_after":  "",
+					},
+					"initial_comment": map[string]any{
+						"segments": []map[string]any{{"type": "text", "content": "f3 comment " + wTag}},
+					},
+				}, "f3-cm-"+wTag)
+				isPriming := false
+				triggerDelete.Do(func() {
+					isPriming = true
+					close(deleteGate)
+				})
+				recordCreateThreadOutcome(wTag, code, body, isPriming)
+			}()
+		}
+
 		go func() {
 			defer wg.Done()
-			<-start
-			code, _, body := env.request(alice, http.MethodPost, "/v0/documents/"+nativeDoc.ID+"/comment-threads", map[string]any{
-				"current_context": map[string]any{"binding_kind": "room", "context_id": roomID},
-				"anchor": map[string]any{
-					"quoted_text":    "f3 lock order probe",
-					"block_id":       "blk-" + tag,
-					"context_before": "",
-					"context_after":  "",
-				},
-				"initial_comment": map[string]any{
-					"segments": []map[string]any{{"type": "text", "content": "f3 comment " + tag}},
-				},
-			}, "f3-cm-"+tag)
-			if code == http.StatusCreated {
-				commentCreatedCount.Add(1)
-			} else if code >= 500 {
+			ready.Done()
+			<-deleteGate
+			code, _, body := env.request(alice, http.MethodDelete, "/v0/rooms/"+roomID, nil, "")
+			switch {
+			case code == http.StatusNoContent || code == http.StatusOK:
+				deleteRoomOKCount.Add(1)
+			case code == http.StatusBadRequest:
+				http400Count.Add(1)
+				t.Errorf("DeleteRoom(%s) HTTP 400: %s", tag, body)
+			case code >= 500:
 				http500Count.Add(1)
-				t.Errorf("CreateThread(%s) returned HTTP %d: %s", tag, code, body)
+				t.Errorf("DeleteRoom(%s) HTTP %d: %s", tag, code, body)
+			default:
+				t.Errorf("DeleteRoom(%s) unexpected HTTP %d: %s", tag, code, body)
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
+			ready.Done()
+			<-deleteGate
 			code, _, body := env.request(alice, http.MethodPatch, "/v0/documents/"+metaDocID, map[string]any{
 				"title": "F3 Renamed " + tag,
 			}, "")
 			if code >= 500 || code == http.StatusBadRequest {
+				if code == http.StatusBadRequest {
+					http400Count.Add(1)
+				}
 				if code >= 500 {
 					http500Count.Add(1)
 				}
@@ -323,9 +400,13 @@ func TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock(t *
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
+			ready.Done()
+			<-deleteGate
 			code, _, body := env.request(alice, http.MethodDelete, "/v0/documents/"+trashDocID, nil, "")
 			if code >= 500 || code == http.StatusBadRequest {
+				if code == http.StatusBadRequest {
+					http400Count.Add(1)
+				}
 				if code >= 500 {
 					http500Count.Add(1)
 				}
@@ -334,31 +415,54 @@ func TestSecurity3713F3DeleteRoomVsUpdateMetadataTrashCreateThreadNoDeadlock(t *
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
-			code, _, body := env.request(alice, http.MethodDelete, "/v0/rooms/"+roomID, nil, "")
-			if code == http.StatusNoContent || code == http.StatusOK {
-				deleteRoomOKCount.Add(1)
-			} else if code >= 500 || code == http.StatusBadRequest {
-				if code >= 500 {
-					http500Count.Add(1)
-				}
-				t.Errorf("DeleteRoom(%s) HTTP %d: %s", tag, code, body)
-			}
+			ready.Done()
+			<-deleteGate
+			wTag := tag + "-w2"
+			code, _, body := env.request(bob, http.MethodPost, "/v0/documents/"+nativeDoc.ID+"/comment-threads", map[string]any{
+				"current_context": map[string]any{"binding_kind": "room", "context_id": roomID},
+				"anchor": map[string]any{
+					"quoted_text":    "f3 lock order probe",
+					"block_id":       "blk-" + wTag,
+					"context_before": "",
+					"context_after":  "",
+				},
+				"initial_comment": map[string]any{
+					"segments": []map[string]any{{"type": "text", "content": "f3 comment " + wTag}},
+				},
+			}, "f3-cm-"+wTag)
+			recordCreateThreadOutcome(wTag, code, body, false)
 		}()
+
+		ready.Wait()
 		close(start)
 		wg.Wait()
 	}
 
 	deadlocksAfter := currentDatabaseDeadlocks3511(t, env)
+	deadlocksDelta := deadlocksAfter - deadlocksBefore
+	t.Logf("F3 storm completed 64 rounds: deleteRoomOK=%d commentCreated201=%d commentPriming201=%d commentNotFound404=%d http400=%d http500=%d deadlocksDelta=%d",
+		deleteRoomOKCount.Load(), commentCreatedCount.Load(), primingCreatedCount.Load(), commentNotFoundCount.Load(), http400Count.Load(), http500Count.Load(), deadlocksDelta)
+	if got := http400Count.Load(); got != 0 {
+		t.Fatalf("F3 storm expected 0 HTTP 400s, got %d", got)
+	}
 	if got := http500Count.Load(); got != 0 {
 		t.Fatalf("F3 storm expected 0 HTTP 500s, got %d", got)
 	}
 	if deleteRoomOKCount.Load() != 64 {
 		t.Fatalf("F3 storm expected 64 DeleteRoom successes, got %d", deleteRoomOKCount.Load())
 	}
-	t.Logf("F3 storm completed 64 rounds: deleteRoomOK=%d commentCreated201=%d deadlocksDelta=%d", deleteRoomOKCount.Load(), commentCreatedCount.Load(), deadlocksAfter-deadlocksBefore)
-	if delta := deadlocksAfter - deadlocksBefore; delta != 0 {
-		t.Fatalf("F3 storm pg_stat_database.deadlocks delta=%d (before=%d after=%d), want 0", delta, deadlocksBefore, deadlocksAfter)
+	if got := primingCreatedCount.Load(); got != 64 {
+		t.Fatalf("F3 storm expected 64 priming CreateThread HTTP 201s, got %d", got)
+	}
+	if total := commentCreatedCount.Load() + commentNotFoundCount.Load(); total != 128 {
+		t.Fatalf("F3 storm expected 128 accounted concurrent CreateThread outcomes (201+404), got %d (201=%d 404=%d)",
+			total, commentCreatedCount.Load(), commentNotFoundCount.Load())
+	}
+	if got := commentCreatedCount.Load(); got < 16 {
+		t.Fatalf("F3 storm expected concurrent commentCreated201 >= 16 out of 64 rounds, got %d (commentNotFound404=%d)", got, commentNotFoundCount.Load())
+	}
+	if deadlocksDelta != 0 {
+		t.Fatalf("F3 storm pg_stat_database.deadlocks delta=%d (before=%d after=%d), want 0", deadlocksDelta, deadlocksBefore, deadlocksAfter)
 	}
 }
 
