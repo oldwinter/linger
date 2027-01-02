@@ -3,7 +3,7 @@ import path from "node:path";
 import type postgres from "postgres";
 import { isNodeError } from "@linger/service-kit";
 import { memoryDatabase } from "./database.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import {
   fetchTeamHubDocumentVersionContent,
   TeamHubContentHttpError,
@@ -312,28 +312,33 @@ export async function loadMessageAttachments(
 ): Promise<Map<string, RoomMessage["attachments"]>> {
   const result = new Map<string, RoomMessage["attachments"]>();
   if (messageIds.length === 0) return result;
-  const rows = await sql<MessageAttachmentRow[]>`
-    SELECT message_id, tenant_id, document_version_id, document_id, filename,
-      representation_format, media_type, size_bytes, sha256
-    FROM memory_source.subject_message_attachments
-    WHERE agent_management_id = ${agentManagementId}
-      AND represented_human_actor_id = ${representedHumanActorId}
-      AND message_id IN ${sql(messageIds)}
-      AND NOT is_recording_transcript
-    ORDER BY message_id, position
-  `.catch((error: unknown) => {
-    // During a rolling upgrade TeamHub may not have installed the view yet.
-    if (!isNodeError(error, "42P01")) throw error;
-    return sql<MessageAttachmentRow[]>`
+  let rows: MessageAttachmentRow[];
+  try {
+    rows = await sql<MessageAttachmentRow[]>`
       SELECT message_id, tenant_id, document_version_id, document_id, filename,
         representation_format, media_type, size_bytes, sha256
-      FROM memory_source.message_attachments
-      WHERE message_id IN ${sql(messageIds)}
+      FROM memory_source.subject_message_attachments
+      WHERE agent_management_id = ${agentManagementId}
+        AND represented_human_actor_id = ${representedHumanActorId}
+        AND message_id IN ${sql(messageIds)}
         AND NOT is_recording_transcript
-        AND memory_source.human_can_read_document(${representedHumanActorId}, tenant_id, document_id)
       ORDER BY message_id, position
     `;
-  });
+  } catch (error: unknown) {
+    // Fail closed during a rolling upgrade before migration 01065 installs
+    // memory_source.subject_message_attachments rather than falling back to
+    // the unscoped legacy view.
+    if (!isNodeError(error, "42P01")) throw error;
+    memoryLogger().log(
+      "warn",
+      "memory.subject_message_attachments_unavailable",
+      {
+        code: "42P01",
+        message_count: messageIds.length,
+      },
+    );
+    return result;
+  }
   let teamHub = contentAccess;
   for (const row of rows) {
     if (
