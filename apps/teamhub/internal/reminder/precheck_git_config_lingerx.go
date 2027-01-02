@@ -229,6 +229,9 @@ func streamInspectGitConfigScopeKeysWithPolicy(
 }
 
 func isBlockedRepoGitConfigKey(lowerName string) bool {
+	if lowerName == "extensions.submodulepathconfig" {
+		return true
+	}
 	if subkey, ok := strings.CutPrefix(lowerName, "extensions."); ok {
 		return !isAllowedRepoGitExtensionKey(subkey)
 	}
