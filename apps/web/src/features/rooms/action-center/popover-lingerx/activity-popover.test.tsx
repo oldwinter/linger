@@ -748,8 +748,9 @@ describe("Activity Center Interactive Popover (Phase 1)", () => {
       ]),
     );
 
-    // 7. Open Schedule tab -> click App Listener automation (previously disabled!) + Suggestion
-    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    // 7. Open Schedule view via Filter popover -> click App Listener automation + Suggestion
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(screen.getByTestId("live-center-filter-view-schedule"));
     const listenerRow = await screen.findByTestId(
       "live-center-routine-rt-listener",
     );

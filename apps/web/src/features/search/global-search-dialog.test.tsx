@@ -882,7 +882,12 @@ describe("Global search dialog", () => {
   it("steps into a scope from its card, browses Members, and closes with Escape", async () => {
     const harness = await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    // The Messages card is active first; Tab steps into it.
+    // Action-first zero-state opens on Quick actions; stepping to the Messages
+    // scope card lets Tab enter the Messages scope.
+    const scopeCards = within(
+      screen.getByRole("region", { name: "Search in" }),
+    ).getAllByRole("option");
+    moveToOption(input, scopeCards[0]!);
     fireEvent.keyDown(input, { key: "Tab" });
     expect(
       screen.getByRole("button", { name: "Remove Messages scope" }),
@@ -890,7 +895,10 @@ describe("Global search dialog", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Search messages");
     fireEvent.keyDown(input, { key: "Backspace" });
     // Enter on the Members card browses every member before a word is typed.
-    fireEvent.keyDown(input, { key: "ArrowDown" });
+    const refreshedScopes = within(
+      screen.getByRole("region", { name: "Search in" }),
+    ).getAllByRole("option");
+    moveToOption(input, refreshedScopes[1]!);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(
       screen.getByRole("button", { name: "Remove Members scope" }),
@@ -905,6 +913,10 @@ describe("Global search dialog", () => {
   it("consumes only plain Tab that changes scope and otherwise allows native focus movement", async () => {
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
+    const messagesCard = within(
+      screen.getByRole("region", { name: "Search in" }),
+    ).getAllByRole("option")[0]!;
+    moveToOption(input, messagesCard);
     for (const modifiers of [
       { shiftKey: true },
       { altKey: true },
@@ -931,13 +943,9 @@ describe("Global search dialog", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 4; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
-    expect(results().getByRole("option", { name: "deploy" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    const deployOption = results().getByRole("option", { name: "deploy" });
+    moveToOption(input, deployOption);
+    expect(deployOption).toHaveAttribute("aria-selected", "true");
 
     expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
     expect(
@@ -948,28 +956,39 @@ describe("Global search dialog", () => {
   it("drops the highlight when the pointer leaves the list and keeps Enter on the active row", async () => {
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    const cards = results().getAllByRole("option");
+    const cards = within(
+      screen.getByRole("region", { name: "Search in" }),
+    ).getAllByRole("option");
     await hover(cards[1]!);
     expect(cards[1]).toHaveClass("bg-app-hover");
-    fireEvent.mouseLeave(screen.getByRole("listbox").parentElement!);
+    fireEvent.mouseLeave(screen.getByRole("listbox"));
     expect(cards[1]).not.toHaveClass("bg-app-hover");
     // Still the Enter target while unhighlighted.
     expect(input).toHaveAttribute("aria-activedescendant", cards[1]!.id);
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(cards[2]).toHaveClass("bg-app-hover");
-    fireEvent.mouseLeave(screen.getByRole("listbox").parentElement!);
+    fireEvent.mouseLeave(screen.getByRole("listbox"));
     fireEvent.keyDown(input, { key: "Enter" });
     expect(
       screen.getByRole("button", { name: "Remove Docs scope" }),
     ).toBeVisible();
   });
 
-  it("shows recent searches for an empty query", async () => {
+  it("shows recent searches after action-first sections for an empty query", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
     expect(screen.getByText("Recent")).toBeVisible();
     expect(screen.queryByText("Frequently used")).not.toBeInTheDocument();
+    const regions = within(screen.getByRole("listbox"))
+      .getAllByRole("region")
+      .map((region) => region.getAttribute("aria-label"));
+    expect(regions).toEqual([
+      "Quick actions",
+      "Search in",
+      "Recent",
+      "Quick navigation",
+    ]);
     const rows = results().getAllByRole("option");
     const recentRows = within(
       screen.getByRole("region", { name: "Recent" }),
@@ -979,26 +998,22 @@ describe("Global search dialog", () => {
       expect.stringContaining("freeze"),
     ]);
     // Recent queries are single-line rows with the query glyph.
-    expect(rows[4]).toHaveClass("h-10");
+    expect(recentRows[0]).toHaveClass("h-10");
     expect(
-      rows[4]!.querySelector("svg.global-search-query-glyph"),
+      recentRows[0]!.querySelector("svg.global-search-query-glyph"),
     ).not.toBeNull();
 
-    // Arrow keys walk across the scope cards and the Recent rows.
+    // Arrow keys walk across action-first sections into the Recent rows.
     expect(input).toHaveAttribute("aria-activedescendant", rows[0]!.id);
-    for (let step = 0; step < 5; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
-    expect(input).toHaveAttribute("aria-activedescendant", rows[5]!.id);
+    moveToOption(input, recentRows[1]!);
+    expect(input).toHaveAttribute("aria-activedescendant", recentRows[1]!.id);
   });
 
   it("re-runs a recent search from its row and clears the list on request", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     const harness = await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 5; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
+    moveToOption(input, results().getByRole("option", { name: "freeze" }));
     fireEvent.keyDown(input, { key: "Enter" });
     expect(input).toHaveValue("freeze");
     expect(harness.onClose).not.toHaveBeenCalled();
@@ -1059,13 +1074,9 @@ describe("Global search dialog", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 4; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
-    expect(input).toHaveAttribute(
-      "aria-activedescendant",
-      results().getAllByRole("option")[4]!.id,
-    );
+    const deployRow = results().getByRole("option", { name: "deploy" });
+    moveToOption(input, deployRow);
+    expect(input).toHaveAttribute("aria-activedescendant", deployRow.id);
     expect(screen.getByText(translate(m.legendRemoveRecent))).toBeVisible();
 
     fireEvent.keyDown(input, { key: "Delete" });
@@ -1133,19 +1144,24 @@ describe("Global search dialog", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 4; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
-    expect(results().getAllByRole("option")[4]).toHaveTextContent("deploy");
+    const deployRow = results().getByRole("option", { name: "deploy" });
+    const deployIndex = results().getAllByRole("option").indexOf(deployRow);
+    moveToOption(input, deployRow);
+    expect(results().getAllByRole("option")[deployIndex]).toHaveTextContent(
+      "deploy",
+    );
 
     fireEvent.keyDown(input, { key: "Delete" });
 
     const options = results().getAllByRole("option");
-    expect(options[4]).toHaveTextContent("freeze");
+    expect(options[deployIndex]).toHaveTextContent("freeze");
     // The highlight follows the row that moved up, rather than resetting to the
-    // first scope card.
-    expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
-    expect(options[4]).toHaveAttribute("aria-selected", "true");
+    // first option.
+    expect(input).toHaveAttribute(
+      "aria-activedescendant",
+      options[deployIndex]!.id,
+    );
+    expect(options[deployIndex]).toHaveAttribute("aria-selected", "true");
 
     fireEvent.keyDown(input, { key: "Enter" });
     expect(input).toHaveValue("freeze");
@@ -1155,9 +1171,9 @@ describe("Global search dialog", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 4; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
+    const deployRow = results().getByRole("option", { name: "deploy" });
+    const deployIndex = results().getAllByRole("option").indexOf(deployRow);
+    moveToOption(input, deployRow);
 
     fireEvent.keyDown(input, { key: "Delete" });
     fireEvent.keyDown(input, { key: "Delete" });
@@ -1167,8 +1183,11 @@ describe("Global search dialog", () => {
     const options = results().getAllByRole("option");
     expect(results().getByText("Start a temporary chat")).toBeVisible();
     expect(options).toHaveLength(21);
-    // The highlight advances onto the next option (first quick navigation item).
-    expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
+    // The highlight advances onto the next option (first Quick navigation item).
+    expect(input).toHaveAttribute(
+      "aria-activedescendant",
+      options[deployIndex]!.id,
+    );
   });
 
   it("leaves Delete to the field while it holds text", async () => {
@@ -1176,9 +1195,7 @@ describe("Global search dialog", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    for (let step = 0; step < 4; step += 1) {
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-    }
+    moveToOption(input, results().getByRole("option", { name: "deploy" }));
 
     // Recent rows stay on screen while the typed query is still settling.
     fireEvent.change(input, { target: { value: "deploy" } });
@@ -1470,18 +1487,21 @@ describe("Global search dialog", () => {
     }
   });
 
-  it("reaches empty-state quick navigation and quick actions via keyboard without trapping Tab", async () => {
+  it("reaches empty-state quick actions and quick navigation via keyboard without trapping Tab", async () => {
     const themeListener = vi.fn();
     window.addEventListener("linger:cycle-theme", themeListener);
     try {
       const harness = await renderDialog();
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
 
-      // 4 scope cards (0..3) come first, then Quick navigation starts at index 4 (Library).
-      for (let step = 0; step < 4; step += 1) {
-        fireEvent.keyDown(input, { key: "ArrowDown" });
-      }
+      // Action-first zero-state starts with Quick actions active at index 0.
+      const quickActionOptions = within(
+        screen.getByRole("region", { name: "Quick actions" }),
+      ).getAllByRole("option");
+      expect(quickActionOptions[0]).toHaveAttribute("aria-selected", "true");
+
       const libraryOption = results().getByRole("option", { name: "Library" });
+      moveToOption(input, libraryOption);
       expect(libraryOption).toHaveAttribute("aria-selected", "true");
       // Tab on a start-view quick command does not hijack into Places scope.
       expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
@@ -1498,33 +1518,102 @@ describe("Global search dialog", () => {
       );
       expect(harness.onClose).toHaveBeenCalledTimes(1);
 
-      // ArrowUp from the top wraps directly into Quick actions.
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-      // Reset to index 0 by walking back to Messages, then ArrowUp twice hits Toggle appearance.
-      const allOptions = results().getAllByRole("option");
-      const toggleIndex = allOptions.findIndex((el) =>
-        /Toggle appearance \(Dark \/ Light \/ Black\)/.test(
-          el.textContent ?? "",
-        ),
-      );
-      expect(toggleIndex).toBeGreaterThan(4);
-      const currentSelected = allOptions.findIndex(
-        (el) => el.getAttribute("aria-selected") === "true",
-      );
-      const steps =
-        (toggleIndex - currentSelected + allOptions.length) % allOptions.length;
-      for (let step = 0; step < steps; step += 1) {
-        fireEvent.keyDown(input, { key: "ArrowDown" });
-      }
-      expect(
-        results().getByRole("option", {
-          name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
-        }),
-      ).toHaveAttribute("aria-selected", "true");
+      const toggleOption = results().getByRole("option", {
+        name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
+      });
+      moveToOption(input, toggleOption);
+      expect(toggleOption).toHaveAttribute("aria-selected", "true");
       fireEvent.keyDown(input, { key: "Enter" });
       expect(themeListener).toHaveBeenCalledTimes(1);
     } finally {
       window.removeEventListener("linger:cycle-theme", themeListener);
+    }
+  });
+
+  it("renders full-width zero-state without Peek, opens lazy Peek on search results, and opens secondary tab on Web Cmd+Enter", async () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const harness = await renderDialog();
+    const { message } = await harness.samples();
+    harness.searchMessages.mockReturnValue({
+      items: [
+        messageHit(message, "Deploy checklist ready for staging", {
+          id: "room-all",
+          kind: "room",
+          name: "All hands",
+        }),
+      ],
+      page: { has_more: false },
+    });
+
+    // Zero-state omits the Peek split so Quick actions stay untruncated and Search in stays visible.
+    expect(screen.queryByTestId("global-search-peek")).toBeNull();
+
+    const input = screen.getByRole("combobox", { name: INPUT_NAME });
+    fireEvent.change(input, { target: { value: "Deploy" } });
+    await results().findByRole("option", {
+      name: /Deploy checklist ready for staging/,
+    });
+
+    const peek = await screen.findByTestId("global-search-peek");
+    expect(peek).toHaveAttribute("data-peek-kind", "message");
+    expect(peek).toHaveTextContent("Deploy checklist ready for staging");
+    expect(peek).toHaveTextContent("#All hands");
+    expect(within(peek).getByRole("button", { name: "New tab" })).toBeVisible();
+    expect(screen.getByTestId("global-search-kbd-footer")).toHaveTextContent(
+      "New tab",
+    );
+
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(openSpy).toHaveBeenCalledWith(
+      `/t/${TENANT}/rooms/room-all/chat?message=${message.id}&highlight=Deploy`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+    expect(harness.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("omits New tab UI and falls back Cmd+Enter to in-app navigation on Desktop", async () => {
+    const desktop = window as { lingerDesktop?: unknown };
+    desktop.lingerDesktop = {};
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const harness = await renderDialog();
+      const { message } = await harness.samples();
+      harness.searchMessages.mockReturnValue({
+        items: [
+          messageHit(message, "Desktop deploy checklist", {
+            id: "room-all",
+            kind: "room",
+            name: "All hands",
+          }),
+        ],
+        page: { has_more: false },
+      });
+
+      const input = screen.getByRole("combobox", { name: INPUT_NAME });
+      fireEvent.change(input, { target: { value: "Desktop" } });
+      await results().findByRole("option", {
+        name: /Desktop deploy checklist/,
+      });
+
+      const peek = await screen.findByTestId("global-search-peek");
+      expect(
+        within(peek).queryByRole("button", { name: "New tab" }),
+      ).toBeNull();
+      expect(
+        screen.getByTestId("global-search-kbd-footer"),
+      ).not.toHaveTextContent("New tab");
+
+      fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `/t/${TENANT}/rooms/room-all/chat?message=${message.id}&highlight=Desktop`,
+        ),
+      );
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(harness.onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      delete desktop.lingerDesktop;
     }
   });
 
@@ -1718,6 +1807,23 @@ function messageHit(
     },
     room,
   };
+}
+
+/** Move keyboard selection to a specific option via ArrowDown steps. */
+function moveToOption(input: HTMLElement, target: Element) {
+  const options = results().getAllByRole("option");
+  const targetIndex = options.indexOf(target as HTMLElement);
+  if (targetIndex < 0) {
+    throw new Error("Target option not found in listbox");
+  }
+  const currentIndex = Math.max(
+    0,
+    options.findIndex((el) => el.getAttribute("aria-selected") === "true"),
+  );
+  const steps = (targetIndex - currentIndex + options.length) % options.length;
+  for (let step = 0; step < steps; step += 1) {
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+  }
 }
 
 /** Rest the pointer on a row long enough for it to become the active row. */

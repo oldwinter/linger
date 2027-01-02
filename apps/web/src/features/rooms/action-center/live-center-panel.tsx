@@ -94,6 +94,7 @@ import {
   LiveCenterFilterPopover,
   LiveCenterLoadingSkeleton,
   LiveCenterRecentlyCompletedSection,
+  type LiveCenterSecondaryViewOption,
   LiveCenterTabBar,
   type LiveCenterTabItem,
 } from "./live-center-controls";
@@ -1263,57 +1264,43 @@ export function LiveCenterPanel({
     [nowMs, rooms, routinesQuery.data?.items],
   );
 
-  const tabs: readonly LiveCenterTabItem[] = isEveryday
-    ? [
-        {
-          count: resolveAllTabCount({
-            live: model.counts.live,
-            needsYou: model.counts.needsYou,
-            totalOpen: model.counts.totalOpen,
-          }),
-          id: "all",
-          label: t(m.viewAll),
-        },
-        {
-          count: model.counts.needsYou,
-          id: "needs-you",
-          label: t(m.viewNeedsYou),
-        },
-        {
-          count: model.counts.live,
-          id: "live",
-          label: t(m.viewLive),
-          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
-        },
-      ]
+  const tabs: readonly LiveCenterTabItem[] = [
+    {
+      count: model.counts.needsYou,
+      id: "needs-you",
+      label: t(m.viewNeedsYou),
+    },
+    {
+      count: model.counts.live,
+      id: "live",
+      label: t(m.viewLive),
+      liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+    },
+    {
+      count: resolveAllTabCount({
+        live: model.counts.live,
+        needsYou: model.counts.needsYou,
+        totalOpen: model.counts.totalOpen,
+      }),
+      id: "all",
+      label: t(m.viewAll),
+    },
+  ];
+  const secondaryViews: readonly LiveCenterSecondaryViewOption[] = isEveryday
+    ? []
     : [
-        {
-          count: resolveAllTabCount({
-            live: model.counts.live,
-            needsYou: model.counts.needsYou,
-            totalOpen: model.counts.totalOpen,
-          }),
-          id: "all",
-          label: t(m.viewAll),
-        },
-        {
-          count: model.counts.needsYou,
-          id: "needs-you",
-          label: t(m.viewNeedsYou),
-        },
         {
           count: unreadsModel.badgeCount,
           id: "unreads",
           label: t(um.viewUnreads),
         },
         {
-          count: model.counts.live,
-          id: "live",
-          label: t(m.viewLive),
-          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+          count: automationsCount,
+          id: "schedule",
+          label: t(m.viewSchedule),
         },
-        { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
       ];
+  const hasSecondaryViewFilter = view === "unreads" || view === "schedule";
 
   const activeAgentCount = model.agentOptions.filter(
     (agent) => agent.count > 0,
@@ -1470,10 +1457,15 @@ export function LiveCenterPanel({
         <button
           aria-expanded={filterOpen}
           aria-haspopup="dialog"
-          aria-label={t(filterActive ? m.filterButtonActive : m.filterButton)}
+          aria-label={t(
+            filterActive || hasSecondaryViewFilter
+              ? m.filterButtonActive
+              : m.filterButton,
+          )}
           className={cn(
             LIVE_CENTER_TOOLBAR_ICON_BTN,
-            (filterOpen || filterActive) && "bg-accent text-foreground",
+            (filterOpen || filterActive || hasSecondaryViewFilter) &&
+              "bg-accent text-foreground",
           )}
           data-testid="live-center-filter-button"
           onClick={() => setFilterOpen((open) => !open)}
@@ -1482,7 +1474,7 @@ export function LiveCenterPanel({
           type="button"
         >
           <Icon icon={ListFilterIcon} size={14} />
-          {filterActive ? (
+          {filterActive || hasSecondaryViewFilter ? (
             <span
               aria-hidden="true"
               className="absolute top-1 right-1 size-1.5 rounded-full bg-foreground"
@@ -1492,12 +1484,18 @@ export function LiveCenterPanel({
 
         {filterOpen ? (
           <LiveCenterFilterPopover
+            activeView={view}
             agentOptions={model.agentOptions}
             anchorRef={filterTriggerRef}
             counts={model.counts}
             filter={filter}
             filterActive={filterActive}
+            onSelectView={(nextView) => {
+              handleSelectView(nextView);
+              setFilterOpen(false);
+            }}
             popoverRef={filterPopoverRef}
+            secondaryViews={secondaryViews}
             setFilter={setFilter}
           />
         ) : null}
@@ -1829,7 +1827,7 @@ export function LiveCenterPanel({
         </header>
       )}
 
-      <div className="flex shrink-0 flex-col gap-2 border-b border-border/75 px-3 pb-2.5">
+      <div className="flex shrink-0 flex-col gap-2 px-3">
         <div className="relative">
           <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
             <Icon icon={Search01Icon} size={13} />
@@ -1877,8 +1875,14 @@ export function LiveCenterPanel({
           view={view}
         />
 
-        {filterActive ? (
-          <div className="flex flex-wrap items-center gap-1">
+        {filterActive || hasSecondaryViewFilter ? (
+          <div className="flex flex-wrap items-center gap-1 pb-2">
+            {hasSecondaryViewFilter ? (
+              <LiveCenterFilterChip
+                label={t(view === "unreads" ? um.viewUnreads : m.viewSchedule)}
+                onRemove={() => handleSelectView("all")}
+              />
+            ) : null}
             {filter.status !== "all" ? (
               <LiveCenterFilterChip
                 label={t(GROUP_LABEL_MESSAGES[filter.status])}
@@ -1998,6 +2002,7 @@ export function LiveCenterPanel({
 
             {!hasAllViewContent && !actionHomeActive ? (
               <LiveCenterEmptyState
+                avatarSeed={accountId ?? tenantId}
                 description={
                   filterActive
                     ? t(m.emptyFilteredDescription)
@@ -2008,7 +2013,8 @@ export function LiveCenterPanel({
                     ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
                     : undefined
                 }
-                title={filterActive ? t(m.emptyFilteredTitle) : t(m.emptyTitle)}
+                quiet={!filterActive}
+                title={filterActive ? t(m.emptyFilteredTitle) : undefined}
               />
             ) : null}
             {historicalFailureDistribution}
@@ -2075,6 +2081,7 @@ export function LiveCenterPanel({
                     ? t(m.viewRunningTab)
                     : undefined
                 }
+                avatarSeed={accountId ?? tenantId}
                 description={
                   filterActive
                     ? t(m.emptyFilteredDescription)
@@ -2082,11 +2089,11 @@ export function LiveCenterPanel({
                       ? t(m.emptyNeedsYouRunningDescription, {
                           count: model.counts.live,
                         })
-                      : t(m.emptyDescription)
+                      : undefined
                 }
                 onAction={
                   model.counts.live > 0 && !filterActive
-                    ? () => setView("live")
+                    ? () => handleSelectView("live")
                     : undefined
                 }
                 onClearFilter={
@@ -2094,10 +2101,13 @@ export function LiveCenterPanel({
                     ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
                     : undefined
                 }
+                quiet={!filterActive && model.counts.live === 0}
                 title={
                   filterActive
                     ? t(m.emptyFilteredTitle)
-                    : t(m.emptyNeedsYouTitle)
+                    : model.counts.live > 0
+                      ? t(m.emptyNeedsYouTitle)
+                      : undefined
                 }
               />
             ) : null}
@@ -2136,6 +2146,7 @@ export function LiveCenterPanel({
 
             {!hasLiveViewContent ? (
               <LiveCenterEmptyState
+                avatarSeed={accountId ?? tenantId}
                 description={
                   filterActive
                     ? t(m.emptyFilteredDescription)
@@ -2146,6 +2157,7 @@ export function LiveCenterPanel({
                     ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
                     : undefined
                 }
+                quiet={!filterActive && model.counts.needsYou === 0}
                 title={
                   filterActive
                     ? t(m.emptyFilteredTitle)

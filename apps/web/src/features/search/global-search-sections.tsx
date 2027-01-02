@@ -8,17 +8,20 @@ import {
 import {
   useMemo,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { navInboxLingerxMessages as nim } from "@/features/rooms/nav-inbox-lingerx.messages";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatSafeUiError } from "@/lib/safe-error-detail";
+import { searchShortcutLabel } from "./search-shortcut";
 
 import type { ResultKindOption } from "./global-search-kind-filter";
 import {
@@ -270,6 +273,7 @@ export function GlobalSearchResultList({
   onListScroll,
   onRemoveRecent,
   openResult,
+  peek,
   roomScoped,
   scope,
   sections,
@@ -290,6 +294,7 @@ export function GlobalSearchResultList({
   onListScroll: () => void;
   onRemoveRecent: (text: string) => void;
   openResult: (result: SearchResult) => Promise<void>;
+  peek?: ReactNode;
   roomScoped: boolean;
   scope: Scope | undefined;
   sections: ResultSection[];
@@ -305,15 +310,17 @@ export function GlobalSearchResultList({
   let rowIndex = 0;
   return (
     <div
-      onMouseLeave={onListLeave}
-      className="grid h-[min(520px,calc(100dvh-160px))] min-h-0 flex-1"
+      className="global-search-split min-h-0"
+      data-peek={peek ? "true" : undefined}
     >
       <div
         className="workspace-scrollbar relative min-h-0 overflow-y-auto p-2 pb-4 scroll-pb-3"
         id="global-search-results"
+        onMouseLeave={onListLeave}
         onScroll={onListScroll}
         ref={listRef}
         role="listbox"
+        tabIndex={-1}
       >
         <div
           aria-hidden
@@ -467,6 +474,7 @@ export function GlobalSearchResultList({
           </>
         )}
       </div>
+      {peek}
     </div>
   );
 }
@@ -517,54 +525,71 @@ export function GlobalSearchFooter({
   onOpenJumpPage,
   openError,
   recentSelected,
+  showSecondaryHint = true,
 }: {
   jumpHref?: string;
   onOpenJumpPage?: () => void;
   openError: string | null;
   /** The active row is a recent search, so Delete can forget it. */
   recentSelected: boolean;
+  /** Hide the browser New tab shortcut on Desktop where window.open leaves the app. */
+  showSecondaryHint?: boolean;
 }) {
   const t = useT();
   const inRouter = useInRouterContext();
+  const modifierGlyph = searchShortcutLabel().includes("⌘") ? "⌘" : "Ctrl";
   return (
     <>
       {openError ? (
         <p
-          className="px-5 py-2 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          className="px-4 py-1.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
           {formatSafeUiError({ message: openError }, t(m.openFailedUnknown))}
         </p>
       ) : null}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-4 border-t border-app-border/60 px-5 text-xs text-app-subtle">
-        <div className="hidden items-center gap-4 sm:flex">
-          <span className="flex items-center gap-2">
-            <span className="flex gap-0.5">
+      <div
+        className="flex h-8 shrink-0 items-center justify-between gap-3 border-t border-app-border/60 px-4 text-[11px] leading-4 text-app-subtle"
+        data-testid="global-search-kbd-footer"
+      >
+        <div className="hidden min-w-0 items-center gap-3 sm:flex">
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <span className="inline-flex gap-0.5">
               <ShortcutKey>↑</ShortcutKey>
               <ShortcutKey>↓</ShortcutKey>
             </span>
-            {t(m.legendNavigate)}
+            <span>{t(m.legendNavigate)}</span>
           </span>
-          <span className="flex items-center gap-2">
+          <span className="inline-flex shrink-0 items-center gap-1.5">
             <ShortcutKey>
-              <Icon icon={ArrowTurnBackwardIcon} size={12} />
+              <Icon icon={ArrowTurnBackwardIcon} size={11} />
             </ShortcutKey>
-            {t(m.legendOpen)}
+            <span>{t(m.legendOpen)}</span>
           </span>
-          <span className="flex items-center gap-2">
+          {showSecondaryHint ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5">
+              <ShortcutKey>{modifierGlyph}↵</ShortcutKey>
+              <span>{t(nim.searchLegendSecondaryOpen)}</span>
+            </span>
+          ) : null}
+          <span className="inline-flex shrink-0 items-center gap-1.5">
             <ShortcutKey>Tab</ShortcutKey>
-            {t(m.legendScope)}
+            <span>{t(m.legendScope)}</span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <ShortcutKey>Esc</ShortcutKey>
+            <span>{t(nim.searchLegendClose)}</span>
           </span>
           {recentSelected ? (
-            <span className="flex items-center gap-2">
-              <ShortcutKey>Delete</ShortcutKey>
-              {t(m.legendRemoveRecent)}
+            <span className="inline-flex shrink-0 items-center gap-1.5">
+              <ShortcutKey>Del</ShortcutKey>
+              <span>{t(m.legendRemoveRecent)}</span>
             </span>
           ) : null}
         </div>
         {jumpHref && inRouter ? (
           <Link
-            className="ml-auto font-medium text-app-muted underline-offset-2 hover:text-app-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="ml-auto shrink-0 font-medium text-app-muted underline-offset-2 hover:text-app-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={onOpenJumpPage}
             to={jumpHref}
           >

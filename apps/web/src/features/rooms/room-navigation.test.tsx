@@ -25,15 +25,22 @@ import {
 } from "./room-navigation.fixtures";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
-const DEFAULT_PRIMARY_NAV_LABELS = ["Messages", "Library"];
+const DEFAULT_PRIMARY_NAV_LABELS = [
+  "Messages",
+  "Library",
+  "Tasks",
+  "Automations",
+  "Settings",
+];
 const EXPANDED_LABELS = [
   "Messages",
   "Library",
-  "Pulse",
-  "Wiki",
   "Tasks",
   "Automations",
+  "Pulse",
+  "Wiki",
   "Connectors",
+  "Settings",
 ];
 
 describe("Room navigation", () => {
@@ -617,7 +624,7 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(7);
+    ).toHaveLength(8);
     for (const label of EXPANDED_LABELS) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
@@ -688,9 +695,10 @@ describe("Room navigation", () => {
     expect(
       screen.queryByRole("navigation", { name: "Room navigation" }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("link", { name: "Settings" }),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute(
+      "href",
+      `/t/${fixture.tenant.id}/settings/general`,
+    );
     expect(
       screen.getByRole("navigation", { name: "Primary navigation" }),
     ).toContainElement(
@@ -869,8 +877,6 @@ describe("Room navigation", () => {
 
     renderNavigation(fixture, new QueryClient());
 
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Tasks" }));
     const dashboardLink = screen.getByRole("link", { name: "Tasks" });
     expect(dashboardLink).toHaveAttribute(
       "href",
@@ -902,7 +908,14 @@ describe("Room navigation", () => {
     const railItems = Array.from(
       primary.querySelectorAll<HTMLElement>("[data-rail-item]"),
     ).map((node) => node.dataset.railItem);
-    expect(railItems.slice(0, 2)).toEqual(["messages", "action-center"]);
+    expect(railItems.slice(0, 6)).toEqual([
+      "messages",
+      "action-center",
+      "library",
+      "dashboard",
+      "routines",
+      "settings",
+    ]);
 
     const trigger = await within(primary).findByRole("button", {
       name: /^Action Center/,
@@ -1394,7 +1407,14 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Live Studio"]);
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Tasks",
+      "Automations",
+      "Live Studio",
+      "Settings",
+    ]);
     window.localStorage.clear();
   });
 

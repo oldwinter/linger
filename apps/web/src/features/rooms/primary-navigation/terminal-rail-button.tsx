@@ -14,6 +14,7 @@ import {
   hasNestedOpenModalDialog,
   hasOpenModalDialog,
 } from "@/lib/modal-presence";
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { navigationMessages } from "../room-navigation.messages";
 
 const railButton =
@@ -143,17 +144,15 @@ export function TerminalRailButton({
             {t(navigationMessages.terminal)}
           </span>
           {pending ? (
-            <span
-              aria-hidden="true"
+            <CalmStatusDot
               className={
                 expanded
-                  ? "ml-auto mr-2.5 grid size-4 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
-                  : "room-rail-badge pointer-events-none absolute top-1 right-1 grid size-3.5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
+                  ? "ml-auto mr-2.5"
+                  : "room-rail-badge pointer-events-none absolute top-1.5 right-1.5"
               }
               data-testid="terminal-waiting-badge"
-            >
-              !
-            </span>
+              tone="attention"
+            />
           ) : null}
         </button>
       )}
