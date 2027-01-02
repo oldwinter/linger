@@ -593,35 +593,6 @@ func extractPosixDeclareSpecialMutations(segArgv []string) (tainted []string, ne
 	return tainted, newNamerefs, taintAll, mutHome, true
 }
 
-// extractPosixDefaultAssignVarNames finds `${VAR:=...}` or `${VAR=...}`
-// side-effecting assignments in rawSeg so outer static bindings for VAR are
-// invalidated.
-func extractPosixDefaultAssignVarNames(rawSeg string) []string {
-	if !strings.Contains(rawSeg, "${") || !strings.ContainsRune(rawSeg, '=') {
-		return nil
-	}
-	var names []string
-	for i := 0; i+3 < len(rawSeg); i++ {
-		if rawSeg[i] != '$' || rawSeg[i+1] != '{' {
-			continue
-		}
-		j := i + 2
-		for j < len(rawSeg) && isASCIIIdentChar(rawSeg[j]) {
-			j++
-		}
-		if j == i+2 || j >= len(rawSeg) {
-			continue
-		}
-		if rawSeg[j] == '=' || (rawSeg[j] == ':' && j+1 < len(rawSeg) && rawSeg[j+1] == '=') {
-			name := rawSeg[i+2 : j]
-			if isValidPosixVarName(name) {
-				names = append(names, name)
-			}
-		}
-	}
-	return names
-}
-
 // extractPosixArrayElemAssignName extracts the base variable name from a bash
 // indexed/associative array element assignment such as `a[0]=1Pass` or
 // `a[0]+=word` so stale `$a` bindings are invalidated.
