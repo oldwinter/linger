@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +25,60 @@ const (
 	defaultManagerPipeDrainTimeout   = time.Second
 	defaultManagerPostKillWaitBudget = 2 * time.Second
 	maxManagerAsyncJSONLLineBytes    = 2 << 20
+
+	winErrorAccessDenied     = syscall.Errno(5)
+	winErrorSharingViolation = syscall.Errno(32)
 )
+
+var windowsStagingCleanupRetryDelays = []time.Duration{
+	15 * time.Millisecond,
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+}
+
+func isTransientWindowsFSErrorForOS(goos string, err error) bool {
+	if goos != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == winErrorAccessDenied || errno == winErrorSharingViolation
+	}
+	return false
+}
+
+func removeAllWithRetry(
+	path string,
+	removeFn func(string) error,
+	isRetryable func(error) bool,
+	delays []time.Duration,
+	sleepFn func(time.Duration),
+) error {
+	for attempt := 0; ; attempt++ {
+		err := removeFn(path)
+		if err == nil {
+			return nil
+		}
+		if !isRetryable(err) || attempt >= len(delays) {
+			return err
+		}
+		sleepFn(delays[attempt])
+	}
+}
+
+func removeAllWithPlatformRetry(path string) error {
+	return removeAllWithRetry(
+		path,
+		os.RemoveAll,
+		func(err error) bool {
+			return isTransientWindowsFSErrorForOS(runtime.GOOS, err)
+		},
+		windowsStagingCleanupRetryDelays,
+		time.Sleep,
+	)
+}
 
 func errManagerClosed() *ManagerActionError {
 	return &ManagerActionError{
@@ -461,6 +517,7 @@ func (m *Manager) watchAsyncJobStream(
 				}
 				if ev.Event == "progress" && ev.DoneBytes > lastDoneBytes {
 					lastDoneBytes = ev.DoneBytes
+					job.lastDoneBytes.Store(ev.DoneBytes)
 				}
 				if !sentAck && ev.Event != "transfer_summary" {
 					sentAck = true

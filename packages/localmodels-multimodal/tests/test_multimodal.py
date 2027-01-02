@@ -2978,6 +2978,104 @@ class MultimodalManagerTests(unittest.TestCase):
         finally:
             srv_fail.close()
 
+    def test_download_model_emits_stdout_progress_at_chunk_boundaries_without_extra_disk_writes(self) -> None:
+        from localmodels_multimodal import models as models_mod
+
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        total_bytes = 512 * 1024
+        payload = b"W" * total_bytes
+        srv = MockHFServer({"model.safetensors": payload}, spec.repo_id)
+        events: List[Dict[str, Any]] = []
+        disk_writes: List[int] = []
+        orig_write_job = models_mod.write_job_record
+
+        def spy_write_job(paths_arg: RuntimePaths, ttype: str, tid: str, record: Dict[str, Any]) -> None:
+            if record.get("phase") == "download":
+                disk_writes.append(int(record.get("done_bytes") or 0))
+            orig_write_job(paths_arg, ttype, tid, record)
+
+        try:
+            with mock.patch.object(models_mod, "write_job_record", side_effect=spy_write_job):
+                res = download_model(
+                    spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    events.append,
+                    hf_endpoint=srv.url,
+                )
+            self.assertEqual(res["state"], "installed")
+            download_progress = [
+                int(ev.get("done_bytes") or 0)
+                for ev in events
+                if ev.get("event") == "progress" and ev.get("step") == "download"
+            ]
+            self.assertTrue(
+                any(256 * 1024 <= b < total_bytes for b in download_progress),
+                f"expected mid-download progress >= 256 KiB before completion, got {download_progress}",
+            )
+            self.assertIn(total_bytes, download_progress)
+            # Disk writes stay throttled to initial 0 + first 16 KiB tick (not every chunk).
+            self.assertLess(len(disk_writes), len(download_progress))
+        finally:
+            srv.close()
+
+    def test_replace_path_retries_transient_windows_permission_errors(self) -> None:
+        from localmodels_multimodal.state import replace_path
+
+        src = Path(self._tmp.name) / "src.tmp"
+        dst = Path(self._tmp.name) / "dst.json"
+        src.write_text("ok", encoding="utf-8")
+
+        def make_win_perm(winerror: int) -> PermissionError:
+            err = PermissionError(13, "Access is denied", str(src), winerror, str(dst))
+            err.winerror = winerror  # type: ignore[attr-defined]
+            return err
+
+        attempts = 0
+        sleeps: List[float] = []
+
+        def flaky_replace(a: Path, b: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise make_win_perm(5)
+            if attempts == 2:
+                raise make_win_perm(32)
+            os.replace(a, b)
+
+        replace_path(src, dst, replace_fn=flaky_replace, sleep_fn=sleeps.append, os_name="nt")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(dst.read_text(encoding="utf-8"), "ok")
+
+        # Non-Windows never retries PermissionError even if winerror attribute is spoofed.
+        posix_attempts = 0
+        posix_sleeps: List[float] = []
+
+        def always_perm(_a: Path, _b: Path) -> None:
+            nonlocal posix_attempts
+            posix_attempts += 1
+            raise make_win_perm(5)
+
+        with self.assertRaises(PermissionError):
+            replace_path(src, dst, replace_fn=always_perm, sleep_fn=posix_sleeps.append, os_name="posix")
+        self.assertEqual(posix_attempts, 1)
+        self.assertEqual(posix_sleeps, [])
+
+        # Unrelated Windows winerror (e.g. 2) fails closed immediately without sleeping.
+        unrelated_attempts = 0
+        unrelated_sleeps: List[float] = []
+
+        def unrelated_perm(_a: Path, _b: Path) -> None:
+            nonlocal unrelated_attempts
+            unrelated_attempts += 1
+            raise make_win_perm(2)
+
+        with self.assertRaises(PermissionError):
+            replace_path(src, dst, replace_fn=unrelated_perm, sleep_fn=unrelated_sleeps.append, os_name="nt")
+        self.assertEqual(unrelated_attempts, 1)
+        self.assertEqual(unrelated_sleeps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

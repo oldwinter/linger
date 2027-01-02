@@ -221,6 +221,46 @@ def safe_rmtree(target: Path, allowed_root: Path) -> None:
     shutil.rmtree(target)
 
 
+_WINDOWS_TRANSIENT_WINERRORS = frozenset({5, 32})
+_WINDOWS_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16)
+
+
+def _is_windows_transient_replace_error(
+    exc: BaseException,
+    *,
+    os_name: Optional[str] = None,
+) -> bool:
+    if (os_name if os_name is not None else os.name) != "nt":
+        return False
+    if not isinstance(exc, PermissionError):
+        return False
+    return getattr(exc, "winerror", None) in _WINDOWS_TRANSIENT_WINERRORS
+
+
+def replace_path(
+    src: Path,
+    dst: Path,
+    *,
+    replace_fn: Optional[Callable[[Path, Path], None]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    os_name: Optional[str] = None,
+) -> None:
+    """Atomically replace dst with src, retrying brief Windows AV or reader locks."""
+    fn = replace_fn if replace_fn is not None else os.replace
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    for attempt in range(len(_WINDOWS_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            fn(src, dst)
+            return
+        except PermissionError as exc:
+            if attempt >= len(_WINDOWS_REPLACE_RETRY_DELAYS) or not _is_windows_transient_replace_error(
+                exc,
+                os_name=os_name,
+            ):
+                raise
+            sleeper(_WINDOWS_REPLACE_RETRY_DELAYS[attempt])
+
+
 def recover_interrupted_swap(
     final_dir: Path,
     trusted_root: Path,
@@ -251,7 +291,7 @@ def recover_interrupted_swap(
     candidate = backups[0]
     try:
         assert_no_symlink_in_tree(candidate, trusted_root)
-        os.replace(candidate, final_dir)
+        replace_path(candidate, final_dir)
         return True
     except (OSError, ValueError):
         return False
@@ -297,9 +337,9 @@ def atomic_swap_directory(
     propagating = False
     try:
         if had_existing:
-            os.replace(final_dir, backup_dir)
+            replace_path(final_dir, backup_dir)
             moved_to_backup = True
-        os.replace(staging_dir, final_dir)
+        replace_path(staging_dir, final_dir)
         activated = True
         if on_committed is not None:
             on_committed()
@@ -307,7 +347,7 @@ def atomic_swap_directory(
         propagating = True
         if moved_to_backup and backup_dir.exists() and not final_dir.exists():
             try:
-                os.replace(backup_dir, final_dir)
+                replace_path(backup_dir, final_dir)
             except OSError:
                 pass
         raise
@@ -376,7 +416,7 @@ def atomic_write_json(
             os.fsync(handle.fileno())
         if trusted_root is not None:
             assert_no_symlink_in_tree(path, trusted_root)
-        os.replace(tmp_path, path)
+        replace_path(tmp_path, path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
