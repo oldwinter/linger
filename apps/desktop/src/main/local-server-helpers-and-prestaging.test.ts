@@ -2509,6 +2509,111 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
     }
   });
 
+  it("sanitizes non-finite, non-positive, and unsafe contextWindow values in checkByok and listByokModels", async () => {
+    const f = fixture(withCheckout, {}, checkout);
+    writeFileSync(
+      path.join(f.root, "installer", "installer.js"),
+      String.raw`
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("--check-byok")) {
+  const byok = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+  const rawByModel = {
+    "cw-inf": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-inf","contextWindow":1e309}',
+    "cw-neg-inf": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-neg-inf","contextWindow":-1e309}',
+    "cw-zero": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-zero","contextWindow":0}',
+    "cw-neg": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-neg","contextWindow":-4096}',
+    "cw-frac-zero": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-frac-zero","contextWindow":0.5}',
+    "cw-unsafe": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-unsafe","contextWindow":1e20}',
+    "cw-valid": '{"ok":true,"protocol":"openai-chat","url":"https://byok.example/v1/chat/completions","modelId":"cw-valid","contextWindow":200000}',
+  };
+  process.stdout.write((rawByModel[byok.modelId] || '{"ok":false}') + "\n");
+  process.exit(0);
+}
+if (args.includes("--list-byok-models")) {
+  process.stdout.write(
+    '{"url":"https://byok.example/v1/models","models":[' +
+      '{"id":"m-inf","contextWindow":1e309},' +
+      '{"id":"m-neg-inf","contextWindow":-1e309},' +
+      '{"id":"m-zero","contextWindow":0},' +
+      '{"id":"m-neg","contextWindow":-1},' +
+      '{"id":"m-frac-zero","contextWindow":0.5},' +
+      '{"id":"m-unsafe","contextWindow":1e20},' +
+      '{"id":"m-valid","name":"Valid","contextWindow":200000}' +
+    ']}\n',
+  );
+  process.exit(0);
+}
+process.exit(0);
+`,
+    );
+    await f.host.start();
+    try {
+      for (const modelId of [
+        "cw-inf",
+        "cw-neg-inf",
+        "cw-zero",
+        "cw-neg",
+        "cw-frac-zero",
+        "cw-unsafe",
+      ]) {
+        await f.module.checkByok({
+          runtime: "pi",
+          baseUrl: "https://byok.example",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          modelId,
+          protocol: "openai-chat",
+        });
+        expect(f.module.status().byokCheck).toEqual({
+          state: "ready",
+          protocol: "openai-chat",
+          url: "https://byok.example/v1/chat/completions",
+          modelId,
+          contextWindow: 131_072,
+        });
+      }
+
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "cw-valid",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokCheck).toEqual({
+        state: "ready",
+        protocol: "openai-chat",
+        url: "https://byok.example/v1/chat/completions",
+        modelId: "cw-valid",
+        contextWindow: 200_000,
+      });
+
+      await f.module.listByokModels({
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokModels).toEqual({
+        state: "ready",
+        url: "https://byok.example/v1/models",
+        models: [
+          { id: "m-inf" },
+          { id: "m-neg-inf" },
+          { id: "m-zero" },
+          { id: "m-neg" },
+          { id: "m-frac-zero" },
+          { id: "m-unsafe" },
+          { id: "m-valid", name: "Valid", contextWindow: 200_000 },
+        ],
+      });
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
   it("triggers early prewarmAssets once when services succeed without preloading authenticated window before enroll, and overlaps installer_runtime with sign_in_as", async () => {
     const info = vi.spyOn(silentLog, "info");
     let releaseRuntime!: () => void;
