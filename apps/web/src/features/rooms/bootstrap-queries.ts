@@ -443,7 +443,7 @@ function requireTenantAgentPageScope(
   const rawItems = Array.isArray(page.items) ? page.items : [];
   const items = rawItems.filter(
     (agent): agent is (typeof rawItems)[number] =>
-      Boolean(agent) && typeof agent === "object" && !Array.isArray(agent),
+      Boolean(agent) && typeof agent === "object",
   );
   let runtimeNormalized = false;
   for (let i = 0; i < items.length; i += 1) {

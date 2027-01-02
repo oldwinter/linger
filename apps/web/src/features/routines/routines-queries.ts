@@ -5,17 +5,20 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { collectTeamHubCursorPages as collectCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
-import { isPlainRecord, nonEmptyString } from "@/lib/payload-records";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+} from "@/lib/payload-records";
 
 function normalizeRoutineListItem(raw: unknown): TeamHubRoutine | null {
   if (!isPlainRecord(raw)) return null;
   const id = nonEmptyString(raw.id);
   if (!id) return null;
-  const name = nonEmptyString(raw.name) ?? id;
   return {
     ...raw,
     id,
-    name,
+    name: safeString(raw.name),
   } as TeamHubRoutine;
 }
 

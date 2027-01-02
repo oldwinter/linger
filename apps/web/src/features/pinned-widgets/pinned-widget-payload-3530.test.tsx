@@ -1163,6 +1163,7 @@ describe("pinned widget malformed payloads (#3530)", () => {
         null,
         { id: null, name: "missing-id" },
         { id: "rt_bad", name: { bad: 1 } },
+        { id: "rt_null", name: null },
         { id: "rt_ok", name: "Morning Brief" },
       ],
       page: { has_more: false },
@@ -1173,7 +1174,8 @@ describe("pinned widget malformed payloads (#3530)", () => {
       tenantRoutinesQueryOptions(runtime.client, tenantId),
     );
     expect(normalizedRoutines.items.map((r) => [r.id, r.name])).toEqual([
-      ["rt_bad", "rt_bad"],
+      ["rt_bad", ""],
+      ["rt_null", ""],
       ["rt_ok", "Morning Brief"],
     ]);
 
@@ -1246,6 +1248,7 @@ describe("pinned widget malformed payloads (#3530)", () => {
     );
 
     expect(await screen.findByText("rm_obj")).toBeTruthy();
+    expect(screen.getAllByText(/rt_raw_obj/).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toContain("[object Object]");
   });
 
