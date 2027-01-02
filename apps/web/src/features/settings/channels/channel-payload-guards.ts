@@ -10,6 +10,8 @@ import type {
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 type IMChannelPairingChallengeResponse =
   components["schemas"]["IMChannelPairingChallengeResponse"];
+type IMChannelPairingComponent =
+  components["schemas"]["IMChannelPairingComponent"];
 type IMChannelPairingSession = components["schemas"]["IMChannelPairingSession"];
 type IMChannelPlugin = components["schemas"]["IMChannelPlugin"];
 type IMChannelTestResponse = components["schemas"]["IMChannelTestResponse"];
@@ -73,15 +75,55 @@ export interface BuildPairedChannelTargetsOptions {
   ) => boolean;
 }
 
+const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<
+  IMChannelPairingSession["status"]
+> = new Set(["waiting", "waiting_scan", "scanned", "waiting_browser"]);
+
+/** Returns true while the pairing dialog should continue polling the server. */
+export function awaitingPairingConfirmation(
+  status: IMChannelPairingSession["status"] | undefined,
+): boolean {
+  return status !== undefined && AWAITING_CONFIRMATION_STATUSES.has(status);
+}
+
+const CHALLENGE_REQUIRED_PAIRING_STATUSES: ReadonlySet<
+  IMChannelPairingSession["status"]
+> = new Set([
+  "waiting",
+  "waiting_action",
+  "waiting_browser",
+  "waiting_scan",
+  "need_verify_code",
+]);
+
 /** Returns a trimmed string when the wire value is a string, else empty string. */
 export function normalizeTrimmedString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function nonEmptyString(value: unknown): string | undefined {
+/** Returns the original string when it contains non-whitespace characters. */
+export function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0
     ? value
     : undefined;
+}
+
+/** Validates PATCH /v0/channels/{provider} IMChannelBinding response contract. */
+export function isValidChannelBinding(raw: unknown): raw is IMChannelBinding {
+  return (
+    isRecord(raw) &&
+    nonEmptyString(raw.id) !== undefined &&
+    nonEmptyString(raw.provider) !== undefined &&
+    typeof raw.enabled === "boolean"
+  );
+}
+
+/** Returns a validated IMChannelBinding or throws on malformed PATCH payloads. */
+export function assertValidChannelBinding(raw: unknown): IMChannelBinding {
+  if (!isValidChannelBinding(raw)) {
+    throw new Error("Invalid channel binding response");
+  }
+  return raw;
 }
 
 /** Validates POST /v0/channels/{provider}/test response contract. */
@@ -114,16 +156,104 @@ export function isValidChannelRefreshCodeResponse(
   return isRecord(raw) && nonEmptyString(raw.pairing_code) !== undefined;
 }
 
+function hasPartText(part: IMChannelPairingComponent): boolean {
+  if (nonEmptyString(part.label) !== undefined) return true;
+  if (!isRecord(part.translations)) return false;
+  return Object.values(part.translations).some(
+    (entry) => nonEmptyString(entry) !== undefined,
+  );
+}
+
+function hasValidPartOptions(options: unknown): boolean {
+  return (
+    Array.isArray(options) &&
+    options.some((opt) => isRecord(opt) && typeof opt.value === "string")
+  );
+}
+
+function isRenderablePairingPart(part: IMChannelPairingComponent): boolean {
+  switch (part.type) {
+    case "qr":
+      return nonEmptyString(part.value) !== undefined;
+    case "link":
+      return (
+        part.value !== undefined &&
+        part.value !== null &&
+        (typeof part.value !== "string" || part.value.trim().length > 0)
+      );
+    case "input":
+      return true;
+    case "select":
+      return hasValidPartOptions(part.options);
+    case "confirm":
+      return (
+        hasPartText(part) ||
+        nonEmptyString(part.value) !== undefined ||
+        hasValidPartOptions(part.options)
+      );
+    case "notice":
+      return hasPartText(part) || nonEmptyString(part.value) !== undefined;
+    default:
+      return false;
+  }
+}
+
+/** Extracts displayable pairing components from view, legacy challenge, or verify-code sessions. */
+export function pairingPartsFor(
+  session: IMChannelPairingSession,
+): IMChannelPairingComponent[] {
+  if (!isRecord(session)) return [];
+  const { challenge, status } = session;
+  if (isRecord(challenge) && challenge.type === "view") {
+    if (!Array.isArray(challenge.components)) return [];
+    return challenge.components.filter(
+      (item): item is IMChannelPairingComponent =>
+        isRecord(item) && typeof item.type === "string",
+    );
+  }
+  const parts: IMChannelPairingComponent[] = [];
+  const qr =
+    isRecord(challenge) && challenge.type === "qr"
+      ? challenge.value
+      : session.qr_code_url;
+  if (nonEmptyString(qr) !== undefined) parts.push({ type: "qr", value: qr });
+  if (
+    isRecord(challenge) &&
+    challenge.type === "url" &&
+    challenge.value !== undefined &&
+    challenge.value !== null &&
+    (typeof challenge.value !== "string" || challenge.value.trim().length > 0)
+  ) {
+    parts.push({ type: "link", value: challenge.value });
+  }
+  if (status === "need_verify_code") parts.push({ type: "input" });
+  return parts;
+}
+
+/** Returns true when a pairing session exposes at least one renderable challenge part. */
+export function hasRenderablePairingChallenge(
+  session: IMChannelPairingSession,
+): boolean {
+  return pairingPartsFor(session).some(isRenderablePairingPart);
+}
+
 /** Validates IMChannelPairingSession payloads across init, polling, and verify-code. */
 export function isValidChannelPairingSession(
   raw: unknown,
 ): raw is IMChannelPairingSession {
-  return (
-    isRecord(raw) &&
-    nonEmptyString(raw.pairing_id) !== undefined &&
-    typeof raw.status === "string" &&
-    VALID_PAIRING_STATUSES.has(raw.status as IMChannelPairingSession["status"])
-  );
+  if (
+    !isRecord(raw) ||
+    nonEmptyString(raw.pairing_id) === undefined ||
+    typeof raw.status !== "string" ||
+    !VALID_PAIRING_STATUSES.has(raw.status as IMChannelPairingSession["status"])
+  ) {
+    return false;
+  }
+  const session = raw as unknown as IMChannelPairingSession;
+  if (CHALLENGE_REQUIRED_PAIRING_STATUSES.has(session.status)) {
+    return hasRenderablePairingChallenge(session);
+  }
+  return true;
 }
 
 /** Extracts an active pairing code record when both binding ID and code are valid. */

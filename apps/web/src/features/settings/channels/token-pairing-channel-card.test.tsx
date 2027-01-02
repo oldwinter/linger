@@ -586,4 +586,64 @@ describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
       view.unmount();
     }
   });
+
+  it("keeps card expanded, preserves displayed pairing code, and shows an alert when PATCH returns empty, null, or malformed binding", async () => {
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const binding = {
+      id: "imc_tg_patch_guard",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      pairing_active: true,
+      pairing_expires_at: expiresAt,
+      runtime_status: "connected",
+    };
+
+    for (const malformedPatch of [
+      {},
+      null,
+      { id: "imc_tg_patch_guard", provider: "telegram" },
+    ]) {
+      const api = {
+        POST: vi.fn(async () => ({
+          data: {
+            binding,
+            pairing_code: "XYZ789",
+            pairing_expires_at: expiresAt,
+          },
+        })),
+        PUT: vi.fn(),
+        PATCH: vi
+          .fn()
+          .mockResolvedValueOnce({ data: malformedPatch })
+          .mockResolvedValueOnce({ data: { ...binding, enabled: false } }),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderCard(api, binding);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Generate new code" }),
+      );
+      expect(
+        await screen.findByTestId("telegram-pairing-code"),
+      ).toHaveTextContent("XYZ 789");
+
+      const toggle = screen.getByRole("switch", { name: "Use Telegram" });
+      fireEvent.click(toggle);
+
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(screen.getByTestId("telegram-pairing-code")).toHaveTextContent(
+        "XYZ 789",
+      );
+      expect(screen.getByTestId("telegram-pairing-panel")).toBeVisible();
+
+      // A subsequent valid PATCH collapses the card and clears the active code.
+      fireEvent.click(toggle);
+      await waitFor(() => expect(api.PATCH).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(screen.queryByTestId("telegram-pairing-code")).toBeNull(),
+      );
+      view.unmount();
+    }
+  });
 });

@@ -336,4 +336,201 @@ describe("useDesktopIMessage bridge and snapshot resilience", () => {
 
     view.unmount();
   });
+
+  it("applies authoritative set() result when onStatus arrives mid-flight and honors subsequent onStatus pushes", async () => {
+    let push: ((next: unknown) => void) | undefined;
+    let resolveSet!: (value: {
+      ok: true;
+      status: DesktopIMessageStatus;
+    }) => void;
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn((cb: (next: unknown) => void) => {
+        push = cb;
+        return () => {
+          push = undefined;
+        };
+      }),
+      set: vi.fn(
+        () =>
+          new Promise<{ ok: true; status: DesktopIMessageStatus }>(
+            (resolve) => {
+              resolveSet = resolve;
+            },
+          ),
+      ),
+      act: vi.fn(async () => CONNECTED_STATUS),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+    let setPromise!: Promise<boolean>;
+    act(() => {
+      setPromise = latest!.set({ enabled: false });
+    });
+    expect(latest?.pending).toBe(true);
+
+    // Earlier queued onStatus push arrives while set({ enabled: false }) is pending.
+    act(() => {
+      push?.({
+        ...CONNECTED_STATUS,
+        enabled: true,
+        bridge: "starting",
+        ready: false,
+      });
+    });
+    expect(latest?.status?.bridge).toBe("starting");
+
+    // Authoritative set() result MUST still be applied.
+    let setOk = false;
+    await act(async () => {
+      resolveSet({
+        ok: true,
+        status: {
+          ...CONNECTED_STATUS,
+          enabled: false,
+          bridge: "stopped",
+          ready: false,
+        },
+      });
+      setOk = await setPromise;
+    });
+    expect(setOk).toBe(true);
+    expect(latest?.pending).toBe(false);
+    expect(latest?.status?.enabled).toBe(false);
+    expect(latest?.status?.bridge).toBe("stopped");
+
+    // A later onStatus push after set() settles applies normally.
+    act(() => {
+      push?.({
+        ...CONNECTED_STATUS,
+        enabled: true,
+        bridge: "running",
+        ready: true,
+      });
+    });
+    expect(latest?.status?.enabled).toBe(true);
+    expect(latest?.status?.bridge).toBe("running");
+
+    view.unmount();
+  });
+
+  it("applies authoritative set() result when a concurrent act() rejects or returns malformed data", async () => {
+    let resolveSet!: (value: {
+      ok: true;
+      status: DesktopIMessageStatus;
+    }) => void;
+    let rejectAct!: (reason?: unknown) => void;
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn(() => () => {}),
+      set: vi.fn(
+        () =>
+          new Promise<{ ok: true; status: DesktopIMessageStatus }>(
+            (resolve) => {
+              resolveSet = resolve;
+            },
+          ),
+      ),
+      act: vi.fn(
+        () =>
+          new Promise<unknown>((_resolve, reject) => {
+            rejectAct = reject;
+          }),
+      ),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() =>
+      expect(latest?.status?.handles).toEqual(["+14155550100"]),
+    );
+
+    let setPromise!: Promise<boolean>;
+    let actPromise!: Promise<void>;
+    act(() => {
+      setPromise = latest!.set({ handles: [] });
+      actPromise = latest!.act("retry_install");
+    });
+
+    await act(async () => {
+      rejectAct(new Error("retry failed"));
+      await actPromise;
+    });
+    expect(latest?.error).toBe("failed");
+
+    let setOk = false;
+    await act(async () => {
+      resolveSet({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: [] },
+      });
+      setOk = await setPromise;
+    });
+    expect(setOk).toBe(true);
+    expect(latest?.status?.handles).toEqual([]);
+
+    view.unmount();
+  });
+
+  it("keeps pending true across overlapping set() calls and honors the newer set() when responses arrive out of order", async () => {
+    const resolvers: Array<
+      (value: { ok: true; status: DesktopIMessageStatus }) => void
+    > = [];
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn(() => () => {}),
+      set: vi.fn(
+        () =>
+          new Promise<{ ok: true; status: DesktopIMessageStatus }>(
+            (resolve) => {
+              resolvers.push(resolve);
+            },
+          ),
+      ),
+      act: vi.fn(async () => CONNECTED_STATUS),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+    let p1!: Promise<boolean>;
+    let p2!: Promise<boolean>;
+    act(() => {
+      p1 = latest!.set({ handles: ["+15550001"] });
+      p2 = latest!.set({ handles: ["+15550001", "+15550002"] });
+    });
+    expect(resolvers).toHaveLength(2);
+    expect(latest?.pending).toBe(true);
+
+    // Newer set2 resolves first -> applied, pending stays true while set1 is still in-flight.
+    await act(async () => {
+      resolvers[1]!({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: ["+15550001", "+15550002"] },
+      });
+      await p2;
+    });
+    expect(latest?.status?.handles).toEqual(["+15550001", "+15550002"]);
+    expect(latest?.pending).toBe(true);
+
+    // Older set1 resolves second -> must NOT clobber set2, pending becomes false.
+    await act(async () => {
+      resolvers[0]!({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: ["+15550001"] },
+      });
+      await p1;
+    });
+    expect(latest?.status?.handles).toEqual(["+15550001", "+15550002"]);
+    expect(latest?.pending).toBe(false);
+
+    view.unmount();
+  });
 });

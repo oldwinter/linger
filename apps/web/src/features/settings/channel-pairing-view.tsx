@@ -9,6 +9,7 @@ import { wikiGardenShareMessages } from "@/features/wiki/wiki-share-url.messages
 import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
+import { pairingPartsFor } from "./channels/channel-payload-guards";
 import { channelsMessages as messages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 
@@ -41,35 +42,6 @@ function safeOptions(options: unknown): NonNullable<Part["options"]> {
     (option): option is NonNullable<Part["options"]>[number] =>
       isRecord(option) && typeof option.value === "string",
   );
-}
-
-// Previous servers expose a single challenge or only the legacy QR field.
-function partsFor(session: Session): Part[] {
-  if (!isRecord(session)) return [];
-  const { challenge, status } = session;
-  if (isRecord(challenge) && challenge.type === "view") {
-    if (!Array.isArray(challenge.components)) return [];
-    return challenge.components.filter(
-      (item): item is Part => isRecord(item) && typeof item.type === "string",
-    );
-  }
-  const parts: Part[] = [];
-  const qr =
-    isRecord(challenge) && challenge.type === "qr"
-      ? challenge.value
-      : session.qr_code_url;
-  if (typeof qr === "string" && qr) parts.push({ type: "qr", value: qr });
-  if (
-    isRecord(challenge) &&
-    challenge.type === "url" &&
-    challenge.value !== undefined &&
-    challenge.value !== null &&
-    challenge.value !== ""
-  ) {
-    parts.push({ type: "link", value: challenge.value });
-  }
-  if (status === "need_verify_code") parts.push({ type: "input" });
-  return parts;
 }
 
 function PairingQr({ name, value }: { name: string; value: string }) {
@@ -215,7 +187,7 @@ function PairingField({
 export function ChannelPairingView({ session, ...actions }: ViewProps) {
   const { name, busy, submit, error } = actions;
   const { language, t } = useTranslation();
-  const parts = partsFor(session);
+  const parts = pairingPartsFor(session);
   const hasNotice = parts.some((p) => p.type === "notice");
   return (
     <>

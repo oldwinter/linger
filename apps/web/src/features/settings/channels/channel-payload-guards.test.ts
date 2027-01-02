@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  assertValidChannelBinding,
   buildPairedChannelTargets,
+  hasRenderablePairingChallenge,
+  isValidChannelBinding,
   isValidChannelConfigureResponse,
+  isValidChannelPairingSession,
   normalizeCapabilities,
   normalizeChannelBindings,
   normalizeChannelPlugins,
@@ -193,5 +197,170 @@ describe("channel-payload-guards", () => {
         true,
       ),
     ).toBe(false);
+  });
+
+  it("validates PATCH IMChannelBinding payloads strictly", () => {
+    const valid = {
+      id: "imc_1",
+      provider: "discord",
+      enabled: false,
+      runtime_status: "disconnected",
+    };
+    expect(isValidChannelBinding(valid)).toBe(true);
+    expect(assertValidChannelBinding(valid)).toEqual(valid);
+    expect(
+      isValidChannelBinding({ id: "imc_2", provider: "wechat", enabled: true }),
+    ).toBe(true);
+
+    for (const invalid of [
+      null,
+      undefined,
+      {},
+      [],
+      "imc_1",
+      { id: "   ", provider: "discord", enabled: false },
+      { id: "imc_1", provider: "   ", enabled: false },
+      { id: "imc_1", provider: "discord" },
+      { id: "imc_1", provider: "discord", enabled: "false" },
+      { id: "imc_1", provider: "discord", enabled: 0 },
+    ]) {
+      expect(isValidChannelBinding(invalid)).toBe(false);
+      expect(() => assertValidChannelBinding(invalid)).toThrow(
+        "Invalid channel binding response",
+      );
+    }
+  });
+
+  it("rejects waiting pairing sessions lacking renderable challenge content while accepting valid sessions", () => {
+    for (const malformed of [
+      { pairing_id: "p1", provider: "wechat", status: "waiting_action" },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: null,
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {},
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: { type: "view", components: [] },
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            null,
+            { type: "qr", value: "   " },
+            { type: "notice" },
+            { type: "select", options: [] },
+            { type: "unknown" },
+          ],
+        },
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_browser",
+        challenge: null,
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_browser",
+        challenge: { type: "url", value: "   " },
+      },
+      { pairing_id: "p1", provider: "wechat", status: "waiting" },
+      { pairing_id: "p1", provider: "wechat", status: "waiting_scan" },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "waiting_scan",
+        qr_code_url: "   ",
+      },
+      {
+        pairing_id: "p1",
+        provider: "wechat",
+        status: "need_verify_code",
+        challenge: { type: "view", components: [] },
+      },
+    ]) {
+      expect(isValidChannelPairingSession(malformed)).toBe(false);
+    }
+
+    for (const valid of [
+      {
+        pairing_id: "p_qr",
+        provider: "wechat",
+        status: "waiting_scan",
+        qr_code_url: "https://example.org/qr",
+      },
+      {
+        pairing_id: "p_url",
+        provider: "sample",
+        status: "waiting_browser",
+        challenge: { type: "url", value: "https://example.org/login" },
+      },
+      {
+        pairing_id: "p_view",
+        provider: "sample",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [{ type: "input", label: "Code" }],
+        },
+      },
+      {
+        pairing_id: "p_notice",
+        provider: "sample",
+        status: "waiting",
+        challenge: {
+          type: "view",
+          components: [{ type: "notice", label: "Waiting" }],
+        },
+      },
+      {
+        pairing_id: "p_verify_legacy",
+        provider: "wechat",
+        status: "need_verify_code",
+      },
+      { pairing_id: "p_scanned", provider: "wechat", status: "scanned" },
+      { pairing_id: "p_confirmed", provider: "wechat", status: "confirmed" },
+      { pairing_id: "p_expired", provider: "wechat", status: "expired" },
+      { pairing_id: "p_failed", provider: "wechat", status: "failed" },
+      {
+        pairing_id: "p_blocked",
+        provider: "wechat",
+        status: "verify_code_blocked",
+      },
+    ]) {
+      expect(isValidChannelPairingSession(valid)).toBe(true);
+    }
+
+    expect(
+      hasRenderablePairingChallenge({
+        pairing_id: "p_ok",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "confirm",
+              options: [{ label: "Allow", value: "allow" }],
+            },
+          ],
+        },
+      } as never),
+    ).toBe(true);
   });
 });

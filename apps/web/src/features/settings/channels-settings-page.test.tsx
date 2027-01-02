@@ -1178,4 +1178,291 @@ describe("ChannelsSettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify" }));
     await waitFor(() => expect(verifyAttempts).toBe(2));
   });
+
+  it("keeps PairedChannelCard expanded and shows an alert when PATCH returns 200 {} or null", async () => {
+    for (const malformedPatch of [{}, null]) {
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [
+              {
+                id: "imc_wc_patch",
+                provider: "wechat",
+                enabled: true,
+                runtime_status: "connected",
+                remote_user_id: "u_patch@im.wechat",
+              },
+            ],
+          },
+        })),
+        POST: vi.fn(),
+        PATCH: vi
+          .fn()
+          .mockResolvedValueOnce({ data: malformedPatch })
+          .mockResolvedValueOnce({
+            data: {
+              id: "imc_wc_patch",
+              provider: "wechat",
+              enabled: false,
+              runtime_status: "disconnected",
+              remote_user_id: "u_patch@im.wechat",
+            },
+          }),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderPage(api);
+      expect(await screen.findByText("Connected")).toBeVisible();
+      fireEvent.click(
+        screen.getAllByRole("button", { name: /WeChat/i, expanded: false })[0]!,
+      );
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+
+      const toggle = screen.getByRole("switch", { name: "Use WeChat" });
+      fireEvent.click(toggle);
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not update channel. Try again.",
+      );
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+
+      // A subsequent valid PATCH collapses the card cleanly.
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(
+          screen.getAllByRole("button", { name: /WeChat/i, expanded: false }),
+        ).not.toHaveLength(0),
+      );
+      view.unmount();
+    }
+  });
+
+  it("shows error and Refresh instead of a blank dead-end modal when pairing init returns waiting statuses without a renderable challenge", async () => {
+    const malformedInitPayloads = [
+      {
+        pairing_id: "p_wa_missing",
+        provider: "wechat",
+        status: "waiting_action",
+      },
+      {
+        pairing_id: "p_wa_empty_view",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: { type: "view", components: [] },
+      },
+      {
+        pairing_id: "p_wb_null",
+        provider: "wechat",
+        status: "waiting_browser",
+        challenge: null,
+      },
+      { pairing_id: "p_w_missing", provider: "wechat", status: "waiting" },
+    ];
+
+    for (const malformedInit of malformedInitPayloads) {
+      let postCount = 0;
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [],
+          },
+        })),
+        POST: vi.fn(async () => {
+          postCount += 1;
+          if (postCount === 1) return { data: malformedInit };
+          return {
+            data: {
+              pairing_id: "pair_recovered_challenge",
+              provider: "wechat",
+              status: "waiting_scan",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/recovered",
+            },
+          };
+        }),
+      };
+
+      const view = renderPage(api);
+      const weChatSwitch = await screen.findByRole("switch", {
+        name: "Use WeChat",
+      });
+      await waitFor(() => expect(weChatSwitch).toBeEnabled());
+      fireEvent.click(weChatSwitch);
+
+      expect(
+        await screen.findByText(
+          "Pairing failed. Refresh the QR code to try again.",
+        ),
+      ).toBeVisible();
+      const refreshBtn = screen.getByRole("button", {
+        name: "Refresh QR code",
+      });
+      expect(refreshBtn).toBeVisible();
+
+      fireEvent.click(refreshBtn);
+      expect(
+        await screen.findByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+      view.unmount();
+    }
+  });
+
+  it("preserves live QR on malformed waiting_action polls without challenge and fails after 5 consecutive malformed polls", async () => {
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const api = {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/channels/pairings/{pairingId}") {
+            pollCount += 1;
+            return {
+              data: {
+                pairing_id: "pair_poll_empty_challenge",
+                provider: "wechat",
+                status: "waiting_action",
+              },
+            };
+          }
+          return {
+            data: {
+              available: true,
+              supported_providers: ["wechat"],
+              plugins: [
+                {
+                  id: "wechat",
+                  name: "WeChat",
+                  pairing_hint: "scan",
+                  capabilities: ["text"],
+                  max_text_chars: 3800,
+                },
+              ],
+              bindings: [],
+            },
+          };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            pairing_id: "pair_poll_empty_challenge",
+            provider: "wechat",
+            status: "waiting_scan",
+            qr_code_url: "https://ilinkai.weixin.qq.com/qr/live",
+          },
+        })),
+      };
+
+      renderPage(api);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      // First malformed waiting_action poll keeps the live QR visible.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(pollCount).toBe(1);
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+      }
+      expect(pollCount).toBe(5);
+      expect(
+        screen.getByText("Pairing failed. Refresh the QR code to try again."),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Refresh QR code" }),
+      ).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves verify-code form and shows error when verify-code returns waiting_action without challenge", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(async (path: string) => {
+        if (path === "/v0/channels/{provider}/pairings") {
+          return {
+            data: {
+              pairing_id: "pair_verify_missing_challenge",
+              provider: "wechat",
+              status: "need_verify_code",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/verify",
+            },
+          };
+        }
+        return {
+          data: {
+            pairing_id: "pair_verify_missing_challenge",
+            provider: "wechat",
+            status: "waiting_action",
+          },
+        };
+      }),
+    };
+
+    renderPage(api);
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+    fireEvent.click(weChatSwitch);
+
+    const input = await screen.findByPlaceholderText("Verification code");
+    fireEvent.change(input, { target: { value: "246810" } });
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+
+    expect(
+      await screen.findByText("Could not update channel. Try again."),
+    ).toBeVisible();
+    expect(input).toBeVisible();
+    expect(input).toHaveValue("246810");
+  });
 });
