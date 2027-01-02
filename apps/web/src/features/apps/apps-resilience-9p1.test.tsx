@@ -248,7 +248,9 @@ describe("Apps and connectors resilience (9-group P1)", () => {
     fireEvent.change(within(setupDialog).getByLabelText("Composio API key"), {
       target: { value: "cmp_live_test_key_123" },
     });
-    fireEvent.click(within(setupDialog).getByRole("button", { name: "Save key" }));
+    fireEvent.click(
+      within(setupDialog).getByRole("button", { name: "Save key" }),
+    );
     const confirmDialog = await screen.findByRole("dialog", {
       name: "Connect Custom App",
     });

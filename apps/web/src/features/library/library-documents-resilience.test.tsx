@@ -746,7 +746,10 @@ describe("Documents & Library resilience (timeline, rename, copy lock, trash red
       }),
     );
 
-    const makeDoc = (id: string, title: string): TeamHubDocumentTreeSummary => ({
+    const makeDoc = (
+      id: string,
+      title: string,
+    ): TeamHubDocumentTreeSummary => ({
       can_edit_native_content: true,
       capabilities: {
         comment: true,
