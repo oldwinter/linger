@@ -919,4 +919,177 @@ describe("RelayChainCard disable/remove offline-device impact warning", () => {
     resolvePreview({ ok: true, preview });
     await screen.findByTestId("relay-impact-warning");
   });
+
+  it("releases inFlightKeyRef and opens fail-closed warning when previewRelayImpact throws synchronously (#3813 R2 P2)", async () => {
+    const baseSnapshot: RelayChainSnapshot = {
+      activeRelayId: "relay_1",
+      enabledCount: 2,
+      failbackCooldownSec: 30,
+      maxEnabledRelays: 5,
+      maxStoredRelays: 8,
+      perHostTimeoutMs: 15_000,
+      relays: [
+        {
+          active: true,
+          bareIp: false,
+          connected: true,
+          enabled: true,
+          hasAuthToken: false,
+          health: "healthy",
+          id: "relay_1",
+          label: "Home Primary",
+          pinned: false,
+          priority: 0,
+          rttMs: 18,
+          url: "wss://relay1.example.test",
+        },
+        {
+          active: false,
+          bareIp: false,
+          connected: true,
+          enabled: true,
+          hasAuthToken: false,
+          health: "healthy",
+          id: "relay_2",
+          label: "Tokyo Backup",
+          pinned: false,
+          priority: 1,
+          rttMs: 42,
+          url: "wss://relay2.example.test",
+        },
+      ],
+      selectionPolicy: "priority",
+      storedCount: 2,
+    };
+
+    const preview: RelayImpactPreview = {
+      action: "disable",
+      affectedCount: 1,
+      affectedDevices: [
+        {
+          connectedViaRelay: true,
+          deviceId: "phone_1",
+          deviceName: "My Phone",
+          remoteOnlyRisk: false,
+        },
+      ],
+      connectedViaRelayCount: 1,
+      relayId: "relay_1",
+      relayLabel: "Home Primary",
+      remainingEnabledRelays: 1,
+      wouldLeaveNoEnabledRelays: false,
+    };
+
+    const previewRelayImpact = vi
+      .fn<DesktopDeviceAuditBridge["previewRelayImpact"]>()
+      .mockImplementationOnce(() => {
+        throw new Error("sync IPC bridge fault");
+      })
+      .mockResolvedValueOnce({ ok: true, preview });
+
+    const auditBridge: DesktopDeviceAuditBridge = {
+      get: vi.fn(
+        async (): Promise<DeviceAuditResult> => ({
+          ok: true,
+          snapshot: sampleAuditSnapshot(),
+        }),
+      ),
+      previewRelayImpact,
+      sweep: vi.fn(
+        async (): Promise<DeviceAuditSweepResult> => ({
+          ok: true,
+          revokedCount: 0,
+          snapshot: sampleAuditSnapshot(),
+        }),
+      ),
+    };
+    const relayBridge: DesktopRelayChainBridge = {
+      add: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      get: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      probe: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      remove: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      reorder: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      setEnabled: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      setPolicy: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+      updateEndpoint: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: baseSnapshot,
+        }),
+      ),
+    };
+
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { deviceAudit: auditBridge, relayChain: relayBridge },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RelayChainCard
+          airGapped={false}
+          localClient
+          pairedDevices={[]}
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Home Primary");
+    const enableSwitch = screen.getByRole("switch", {
+      name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
+    });
+
+    // First click throws synchronously: must not leak exception and must open conservative fail-closed warning.
+    expect(() => fireEvent.click(enableSwitch)).not.toThrow();
+    const warning = await screen.findByTestId("relay-impact-warning");
+    expect(warning.textContent).toContain(m.impactDisableUnavailable);
+    expect(previewRelayImpact).toHaveBeenCalledTimes(1);
+
+    // Subsequent click after cancel must NOT be deadlocked by a stuck inFlightKeyRef.
+    fireEvent.click(
+      screen.getByRole("button", { name: `${m.cancelAction} Home Primary` }),
+    );
+    fireEvent.click(enableSwitch);
+    await waitFor(() => expect(previewRelayImpact).toHaveBeenCalledTimes(2));
+    const recoveredWarning = await screen.findByTestId("relay-impact-warning");
+    expect(recoveredWarning.textContent).toContain("My Phone");
+  });
 });

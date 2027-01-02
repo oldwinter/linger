@@ -12,6 +12,7 @@ import {
   type DeviceAuditResult,
   type PairedDeviceLite,
   type RelayImpactPreview,
+  type RelayImpactResult,
 } from "./device-audit-bridge";
 import { deviceAuditLingerxMessages as m } from "./device-audit.messages";
 
@@ -165,18 +166,28 @@ export function useRelayImpactConfirm({
       }
     };
 
+    const releaseInFlight = () => {
+      if (inFlightKeyRef.current === requestKey) {
+        inFlightKeyRef.current = null;
+      }
+    };
     inFlightKeyRef.current = requestKey;
-    void auditBridge
-      .previewRelayImpact({ action, relayId: entry.id })
+    let previewPromise: Promise<RelayImpactResult>;
+    try {
+      previewPromise = Promise.resolve(
+        auditBridge.previewRelayImpact({ action, relayId: entry.id }),
+      );
+    } catch {
+      releaseInFlight();
+      settle(fallback, true);
+      return;
+    }
+    void previewPromise
       .then((res) =>
-        res.ok ? settle(res.preview, false) : settle(fallback, true),
+        res && res.ok ? settle(res.preview, false) : settle(fallback, true),
       )
       .catch(() => settle(fallback, true))
-      .finally(() => {
-        if (inFlightKeyRef.current === requestKey) {
-          inFlightKeyRef.current = null;
-        }
-      });
+      .finally(releaseInFlight);
   }
 
   return {

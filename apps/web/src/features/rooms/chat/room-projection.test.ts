@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import type {
   TeamHubMessage,
+  TeamHubRoom,
   TeamHubRoomEvent,
+  TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
 import { presentTeamHubMessageAttachments } from "@/features/teamhub/teamhub-runtime";
 import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-queries";
@@ -17,12 +19,15 @@ import {
   roomMessageQueryKey,
   roomMessageQueryOptions,
   roomMessagesQueryKey,
+  roomQueryKey,
   roomTeamMdQueryKey,
   routineRunsQueryPrefix,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
+  tenantRoomsQueryKey,
 } from "../room-queries";
+import { activityTimestamp } from "../sidebar-organization/sidebar-organization";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
   TeamHubTestServer,
@@ -1214,6 +1219,131 @@ describe("Room projection", () => {
       stopAvailability();
       stopActors();
     }
+  });
+
+  it("normalizes malformed room.updated SSE payloads before writing to room and tenant rooms caches (#3813 R2 P1)", async () => {
+    const queryClient = new QueryClient();
+    const tenantId = "tenant-1";
+    const roomId = "room-1";
+    const actor = {
+      display_name: "Owner",
+      id: "actor-owner",
+      kind: "human" as const,
+      tenant_id: tenantId,
+    };
+    queryClient.setQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId), {
+      items: [
+        {
+          created_at: "2026-12-01T00:00:00Z",
+          created_by: actor,
+          id: roomId,
+          kind: "room",
+          latest_room_seq: 1,
+          name: "General",
+          read_through_room_seq: 1,
+          tenant_id: tenantId,
+          unread_mention_count: 0,
+          unread_message_count: 0,
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        {
+          created_at: "2026-12-01T00:00:00Z",
+          created_by: actor,
+          id: "thread-child-1",
+          kind: "thread",
+          latest_room_seq: 1,
+          name: "Child Thread",
+          parent_room_id: roomId,
+          read_through_room_seq: 1,
+          tenant_id: tenantId,
+          unread_mention_count: 0,
+          unread_message_count: 0,
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+      page: { has_more: false },
+    });
+
+    const projection = createRoomProjection({
+      queryClient,
+      roomId,
+      tenantId,
+    });
+
+    const badObj = { toString: null };
+    await projection.applyEvent({
+      event_id: "event-room-updated-malformed",
+      event_type: "room.updated",
+      occurred_at: "2026-12-02T00:00:00Z",
+      payload: {
+        kind: "room.updated",
+        room: {
+          archived_at: badObj,
+          created_at: badObj,
+          created_by: actor,
+          id: roomId,
+          kind: "room",
+          latest_message: {
+            author: {
+              display_name: { bad: 1 },
+              id: "actor-agent",
+              kind: "agent",
+              tenant_id: tenantId,
+            },
+            created_at: badObj,
+            id: "msg-bad",
+            raw_message: { bad: 2 },
+            room_seq: 2,
+          },
+          name: { bad: 1 },
+          tenant_id: tenantId,
+          updated_at: badObj,
+        },
+      },
+      room_id: roomId,
+      room_seq: 1,
+      tenant_id: tenantId,
+    } as unknown as TeamHubRoomEvent);
+
+    const cachedDetail = queryClient.getQueryData<TeamHubRoom>(
+      roomQueryKey(tenantId, roomId),
+    );
+    expect(cachedDetail?.name).toBe(roomId);
+    expect(cachedDetail?.created_at).toBe("");
+    expect(cachedDetail?.archived_at).toBeUndefined();
+
+    const cachedPage = queryClient.getQueryData<TeamHubRoomPage>(
+      tenantRoomsQueryKey(tenantId),
+    );
+    const cachedRoom = cachedPage?.items.find((item) => item.id === roomId);
+    expect(cachedRoom).toBeDefined();
+    expect(cachedRoom?.name).toBe(roomId);
+    expect(cachedRoom?.created_at).toBe("");
+    expect(cachedRoom?.archived_at).toBeUndefined();
+    expect(cachedRoom?.latest_message?.created_at).toBe("");
+    expect(cachedRoom?.latest_message?.raw_message).toBe("");
+    expect(cachedRoom?.latest_message?.author.display_name).toBe("actor-agent");
+    expect(() => activityTimestamp(cachedRoom!)).not.toThrow();
+    expect(() =>
+      Date.parse(cachedRoom?.latest_message?.created_at ?? ""),
+    ).not.toThrow();
+
+    // Non-record payload.room must be ignored without throwing or corrupting cache.
+    await projection.applyEvent({
+      event_id: "event-room-updated-null",
+      event_type: "room.updated",
+      occurred_at: "2026-12-02T00:01:00Z",
+      payload: {
+        kind: "room.updated",
+        room: null,
+      },
+      room_id: roomId,
+      room_seq: 2,
+      tenant_id: tenantId,
+    } as unknown as TeamHubRoomEvent);
+    expect(
+      queryClient.getQueryData<TeamHubRoom>(roomQueryKey(tenantId, roomId))?.id,
+    ).toBe(roomId);
   });
 });
 
