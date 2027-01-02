@@ -6664,11 +6664,22 @@
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
           : safeSetupError(answer, "noAnswer");
+      const isPlainSetupObject = (value) =>
+        Boolean(value) && typeof value === "object" && !Array.isArray(value);
+      const isValidSetupState = (next) =>
+        isPlainSetupObject(next) &&
+        isPlainSetupObject(next.localServer) &&
+        isPlainSetupObject(next.localServer.localModels) &&
+        Array.isArray(next.localServer.steps) &&
+        isPlainSetupObject(next.localServer.location);
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (!isValidSetupState(next))
+            return { state: "failed", message: t("noAnswer") };
+          state = next;
           return (
             state.localServer[field] ?? {
               state: "failed",
@@ -9209,6 +9220,7 @@
           setup
             .run({ op: "local.model.check", model: library })
             .then((next) => {
+              if (!isValidSetupState(next)) return;
               state = next;
               render();
             })
@@ -10244,6 +10256,10 @@
         const phase = send?.phase ?? "idle";
         $("send-modal").hidden = phase === "idle";
         if (phase === "idle") return;
+        const sendFiles = Array.isArray(send.files)
+          ? send.files.filter((file) => typeof file === "string")
+          : [];
+        const sendBytes = Number.isFinite(send.bytes) ? send.bytes : 0;
         const title = {
           preparing: "sendPreparing",
           confirm: "sendConfirm",
@@ -10260,8 +10276,8 @@
           lead.textContent =
             phase === "confirm"
               ? t("sendConfirmLead", {
-                  count: send.files.length,
-                  size: fileSize(send.bytes),
+                  count: sendFiles.length,
+                  size: fileSize(sendBytes),
                   host: send.host,
                 })
               : phase === "sending"
@@ -10275,19 +10291,19 @@
                   ? t("sendSentLead")
                   : "";
         const files = $("send-files");
-        files.hidden = phase !== "confirm";
+        files.hidden = phase !== "confirm" || sendFiles.length === 0;
         if (
           phase === "confirm" &&
-          files.dataset.shown !== send.files.join("\n")
+          files.dataset.shown !== sendFiles.join("\n")
         ) {
           files.replaceChildren(
-            ...send.files.map((file) => {
+            ...sendFiles.map((file) => {
               const item = document.createElement("li");
               item.textContent = file;
               return item;
             }),
           );
-          files.dataset.shown = send.files.join("\n");
+          files.dataset.shown = sendFiles.join("\n");
         }
         $("send-track").hidden = phase !== "sending";
         if (phase === "sending")
@@ -10329,7 +10345,8 @@
         else if (errorId) $(errorId).textContent = "";
         render();
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (isValidSetupState(next)) state = next;
           return true;
         } catch (error) {
           if (errorId === "runtime-signin-error")
@@ -11009,15 +11026,7 @@
           render();
       });
       setup.onState((next) => {
-        if (
-          !next ||
-          typeof next !== "object" ||
-          Array.isArray(next) ||
-          !next.localServer ||
-          typeof next.localServer !== "object" ||
-          Array.isArray(next.localServer)
-        )
-          return;
+        if (!isValidSetupState(next)) return;
         const signedInNow = next.signedIn && !state?.signedIn;
         const localReady =
           next.localServer.phase === "ready" &&
@@ -11029,15 +11038,7 @@
         else render();
       });
       setup.getState().then((initial) => {
-        if (
-          !initial ||
-          typeof initial !== "object" ||
-          Array.isArray(initial) ||
-          !initial.localServer ||
-          typeof initial.localServer !== "object" ||
-          Array.isArray(initial.localServer)
-        )
-          return;
+        if (!isValidSetupState(initial)) return;
         state = initial;
         const phase = initial.localServer.phase;
         show(

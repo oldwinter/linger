@@ -2718,3 +2718,131 @@ describe("#3600 setup error boundary contract", () => {
     },
   );
 });
+
+describe("#3672 nested malformed setup state and diagnosticsSend hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects incomplete localServer states before mutating state and guards missing diagnosticsSend.files (%s)",
+    async (language) => {
+      const mounted = await openPage(state("idle"), "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+
+      const incompletePayloads = [
+        { localServer: {} },
+        { localServer: { localModels: null, steps: [], location: {} } },
+        { localServer: { localModels: {}, steps: "bad", location: {} } },
+        { localServer: { localModels: {}, steps: [], location: null } },
+      ];
+      for (const bad of incompletePayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Clicking Continue on welcome must still advance cleanly to settings.
+      expect(() => $("source-continue").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("settings");
+
+      // A run() resolution returning an incomplete state must not pollute state.
+      mounted.run.mockResolvedValueOnce({
+        localServer: {},
+      } as unknown as SetupState);
+      $("location-reset").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("choose");
+
+      // Missing diagnosticsSend.files must render confirm modal cleanly with #send-files hidden.
+      const installingWithIncompleteSend = {
+        ...state("installing"),
+        diagnosticsSend: {
+          phase: "confirm",
+          host: "h.local",
+          bytes: 100,
+        },
+      } as unknown as SetupState;
+      expect(() => mounted.push(installingWithIncompleteSend)).not.toThrow();
+      expect($("send-modal").hidden).toBe(false);
+      expect($("send-title").textContent).toContain("h.local");
+      expect($("send-lead").textContent).toContain("1 KB");
+      expect($("send-files").hidden).toBe(true);
+      expect($("send-files").children.length).toBe(0);
+      expect($("send-primary").hidden).toBe(false);
+      expect($("send-close").hidden).toBe(false);
+
+      // Empty or non-string-only diagnosticsSend.files must keep #send-files hidden.
+      for (const badFiles of [[], [123, null, { bad: true }]]) {
+        mounted.push({
+          ...state("installing"),
+          diagnosticsSend: {
+            phase: "confirm",
+            host: "h.local",
+            files: badFiles,
+            bytes: 100,
+          },
+        } as unknown as SetupState);
+        expect($("send-files").hidden).toBe(true);
+        expect($("send-files").children.length).toBe(0);
+      }
+
+      // Valid string filenames show #send-files and drop any non-string entries.
+      mounted.push({
+        ...state("installing"),
+        diagnosticsSend: {
+          phase: "confirm",
+          host: "h.local",
+          files: ["desktop.log", 42, "daemon.log", null],
+          bytes: 2048,
+        },
+      } as unknown as SetupState);
+      expect($("send-files").hidden).toBe(false);
+      expect(
+        [...$("send-files").querySelectorAll("li")].map((li) => li.textContent),
+      ).toEqual(["desktop.log", "daemon.log"]);
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards byokAsk against malformed probe and model-list IPC responses without corrupting state (%s)",
+    async (language) => {
+      const mounted = await openPage(welcome(small), "welcome", language);
+      open("byok");
+      const setField = (id: string, value: string) => {
+        const input = $(id) as HTMLInputElement;
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      setField("byok-url", "https://api.example.com");
+      setField("byok-key", "sk-test");
+      setField("byok-model", "demo-model");
+
+      const expectedNoAnswer =
+        language === "zh-CN" ? zhCN.setup.noAnswer : "LingerX did not answer.";
+
+      // Malformed { localServer: {} } from byok probe must not overwrite global state.
+      mounted.run.mockResolvedValueOnce({
+        localServer: {},
+      } as unknown as SetupState);
+      $("byok-test").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(expectedNoAnswer),
+      );
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+
+      // Non-object response from byok model list must also degrade safely without locking renders.
+      open("byok");
+      mounted.run.mockResolvedValueOnce(null as unknown as SetupState);
+      $("byok-list").click();
+      await vi.waitFor(() =>
+        expect($("byok-status").textContent).toBe(expectedNoAnswer),
+      );
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+    },
+  );
+});

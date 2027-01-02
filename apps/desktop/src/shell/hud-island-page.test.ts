@@ -1414,3 +1414,146 @@ describe("#3600 HUD error surface sanitization", () => {
     },
   );
 });
+
+describe("#3672 nested malformed HUD dropTargets and worldRadio hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "guards non-string dropTargets[].label and worldRadio string fields without throwing (%s)",
+    async (language) => {
+      const hud = mountHudIsland({
+        language,
+        initialSnapshot: defaultSnapshot({
+          state: "ambient",
+          worldRadio: {
+            enabled: true,
+            playing: true,
+            buffering: false,
+            muted: false,
+            countryCode: "JP",
+            city: "Tokyo",
+            localTime: "10:15",
+            stationName: "Shibuya FM",
+            sourceMode: "world-radio",
+          },
+        } as unknown as Partial<HudSnapshot>),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      document.getElementById("toggle-expand-btn")!.click();
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({
+            state: "drop_hungry",
+            dropTargets: [
+              { roomId: "room-num", label: 12345, isDefault: true },
+              { roomId: "room-obj", label: { bad: true } },
+              { roomId: "room-ok", label: "Studio" },
+            ] as unknown as HudSnapshot["dropTargets"],
+            worldRadio: {
+              enabled: true,
+              playing: true,
+              buffering: false,
+              muted: false,
+              countryCode: "JP",
+              city: 123,
+              localTime: 456,
+              stationName: 789,
+              sourceMode: "local-ambient",
+            },
+          } as unknown as Partial<HudSnapshot>),
+        ),
+      ).not.toThrow();
+
+      const pills = [
+        ...document.querySelectorAll<HTMLButtonElement>(".drop-target-pill"),
+      ];
+      expect(pills.map((pill) => pill.title)).toEqual([
+        "Another Me",
+        "Another Me",
+        "Studio",
+      ]);
+      expect(
+        pills.map(
+          (pill) => pill.querySelector(".drop-target-pill-name")?.textContent,
+        ),
+      ).toEqual(["Another Me", "Another Me", "Studio"]);
+      expect(
+        pills.map(
+          (pill) => pill.querySelector(".drop-target-pill-avatar")?.textContent,
+        ),
+      ).toEqual(["A", "A", "S"]);
+
+      expect(() =>
+        hud.pushState(
+          defaultSnapshot({
+            state: "ambient",
+            dropTargets: [
+              { roomId: "room-num", label: 12345, isDefault: true },
+            ] as unknown as HudSnapshot["dropTargets"],
+            worldRadio: {
+              enabled: true,
+              playing: true,
+              buffering: false,
+              muted: false,
+              countryCode: "JP",
+              city: 123,
+              localTime: 456,
+              stationName: 789,
+              sourceMode: "local-ambient",
+            },
+          } as unknown as Partial<HudSnapshot>),
+        ),
+      ).not.toThrow();
+
+      expect(() =>
+        document.getElementById("toggle-expand-btn")!.click(),
+      ).not.toThrow();
+
+      const expectedFallback =
+        language === "zh-CN"
+          ? zhCN.hudIsland.radioSourceLocalAmbient
+          : "Local Ambient";
+      expect(document.getElementById("radio-card-station")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-city") as HTMLElement).hidden,
+      ).toBe(true);
+      expect(document.getElementById("pill-primary")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-clock-weather") as HTMLElement)
+          .hidden,
+      ).toBe(true);
+
+      // When stationName differs from the Local Ambient city label, radio-card-city stays visible.
+      hud.pushState(
+        defaultSnapshot({
+          state: "ambient",
+          worldRadio: {
+            enabled: true,
+            playing: true,
+            buffering: false,
+            muted: false,
+            countryCode: "JP",
+            city: 123,
+            localTime: 456,
+            stationName: "Rain on Cedar",
+            sourceMode: "local-ambient",
+          },
+        } as unknown as Partial<HudSnapshot>),
+      );
+      expect(document.getElementById("radio-card-station")?.textContent).toBe(
+        "Rain on Cedar",
+      );
+      expect(document.getElementById("radio-card-city")?.textContent).toBe(
+        expectedFallback,
+      );
+      expect(
+        (document.getElementById("radio-card-city") as HTMLElement).hidden,
+      ).toBe(false);
+    },
+  );
+});

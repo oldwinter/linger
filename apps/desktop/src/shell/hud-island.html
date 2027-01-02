@@ -2688,7 +2688,7 @@
         /Mac/i.test(navigator.platform || navigator.userAgent);
 
       const initialsFor = (label) => {
-        const trimmed = (label || "A").trim();
+        const trimmed = typeof label === "string" ? label.trim() : "";
         return (trimmed[0] || "A").toUpperCase();
       };
 
@@ -2776,10 +2776,13 @@
       };
 
       const renderRadioPillLine = (radio) => {
-        const city = (radio.city || "").trim();
-        const time = (radio.localTime || "").trim();
+        const city = typeof radio.city === "string" ? radio.city.trim() : "";
+        const time =
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "";
         const station =
-          (radio.stationName || "").trim() ||
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : t("radioBuffering"));
@@ -2926,15 +2929,22 @@
           radio.sourceMode,
         );
         const cityText =
-          (radio.city || "").trim() ||
+          (typeof radio.city === "string" ? radio.city.trim() : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : "");
+        const stationText =
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
+          (radio.buffering
+            ? t("radioBuffering")
+            : t("radioSourceLocalAmbient"));
         radioCardCity.textContent = cityText;
-        radioCardCity.hidden = !cityText;
+        radioCardCity.hidden = !cityText || cityText === stationText;
 
         const clockWeather = [
-          (radio.localTime || "").trim(),
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "",
           formatRadioWeatherLabel(radio.weatherLabel),
         ]
           .filter(Boolean)
@@ -2942,11 +2952,7 @@
         radioCardClockWeather.textContent = clockWeather;
         radioCardClockWeather.hidden = !clockWeather;
 
-        radioCardStation.textContent =
-          (radio.stationName || "").trim() ||
-          (radio.buffering
-            ? t("radioBuffering")
-            : t("radioSourceLocalAmbient"));
+        radioCardStation.textContent = stationText;
         applyRadioWaveState(radioCardWave, radio);
 
         const icy =
@@ -3062,10 +3068,16 @@
       };
 
       const syncDropTargets = () => {
-        const targets = validObjectList(snapshot.dropTargets).slice(
-          0,
-          MAX_DROP_TARGET_PILLS,
-        );
+        const targets = validObjectList(snapshot.dropTargets)
+          .slice(0, MAX_DROP_TARGET_PILLS)
+          .map((target) => ({
+            ...target,
+            roomId: typeof target.roomId === "string" ? target.roomId : "",
+            label:
+              typeof target.label === "string" && target.label.trim()
+                ? target.label.trim()
+                : "Another Me",
+          }));
         const list =
           targets.length > 0
             ? targets
