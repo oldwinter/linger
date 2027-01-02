@@ -335,8 +335,16 @@ func isSimpleStructuredIdentToken3378(tok string) bool {
 // CSV, code, URLs, timestamps, logs, Markdown tables, inline code, and English
 // contractions/possessives zero-FP and incurring zero allocations when none of
 // those delimiters appear.
-func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || (!containsAnyASCIIByteSIMD3432(raw, delimOrWrapPrefilter3502) && !hasNonASCIIWrapOrPunctByte3595(raw)) {
+func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
+	if len(raw) < 13 {
+		return
+	}
+	mask := firstByteMask3668(masks)
+	if mask != nil {
+		if !mask.hasAnyDelimOrWrap() && !mask.hasNonASCIIWrapOrPunct() {
+			return
+		}
+	} else if !containsAnyASCIIByteSIMD3432(raw, delimOrWrapPrefilter3502) && !hasNonASCIIWrapOrPunctByte3595(raw) {
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
@@ -656,8 +664,8 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		budgetExhausted = true
 		recordStrictFastAbort3464(trusted, strictEncodingDepthRecordKind, "encoding_depth_exceeded", len(raw))
 	}
-	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded, slots)
+	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded, mask, slots)
 	if !budgetExhausted && (trusted == nil || !trusted(strictDoSAbortedQueryKind, "")) {
-		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, trusted, flushWithTrim, slots)
+		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, trusted, flushWithTrim, mask, slots)
 	}
 }

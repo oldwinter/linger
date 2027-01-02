@@ -232,6 +232,7 @@ type textSlot struct {
 	set              func(string) // nil for decoded views that cannot update their parent
 	jsonStringEscape bool
 	structuredOnly   bool
+	mask             *bytePresenceMask3668
 }
 
 // collectResponseSlots extracts mutable text references inside non-streaming JSON

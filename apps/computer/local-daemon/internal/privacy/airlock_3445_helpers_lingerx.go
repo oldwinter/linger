@@ -647,7 +647,7 @@ func skipBenignLowerSlashLineMixed3595(raw string, i int) int {
 					var qPack uint32
 					got, quanta, needCont := 0, 0, 0
 					mayDecode := true
-					for k := firstNonWord; k < lineEnd-1 && quanta < 2; k++ {
+					for k := firstNonWord; k < lineEnd-1 && quanta < 8; k++ {
 						ch := raw[k]
 						if ch == '/' || ch == '_' || ch == '-' || ch == '.' {
 							continue

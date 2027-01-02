@@ -295,10 +295,50 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 }
 
 func looksLikeJSONContainerOrString(s string) bool {
-	if len(s) > 4096 && strings.IndexByte(s, '{') < 0 && strings.IndexByte(s, '[') < 0 && strings.IndexByte(s, '"') < 0 {
+	n := len(s)
+	i := 0
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			i++
+			continue
+		}
+		break
+	}
+	if n-i < 2 {
 		return false
 	}
-	trimmed := strings.TrimSpace(s)
+	first := s[i]
+	if first < 0x80 {
+		switch first {
+		case '{', '[':
+			end := n
+			for end > i && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r' || s[end-1] == '\v' || s[end-1] == '\f') {
+				end--
+			}
+			return end-i >= 2
+		case '"':
+			trimmed := strings.TrimSpace(s[i:])
+			if len(trimmed) < 2 {
+				return false
+			}
+			// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
+			// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
+			// no hidden JSON structure beyond what raw/wrapped scanners inspect,
+			// whereas running json.NewDecoder on 70k string literals amplifies CPU.
+			if len(trimmed) > 4096 &&
+				strings.IndexByte(trimmed, '\\') < 0 &&
+				strings.IndexByte(trimmed, '{') < 0 &&
+				strings.IndexByte(trimmed, '[') < 0 &&
+				strings.IndexByte(trimmed[1:len(trimmed)-1], '"') >= 0 {
+				return false
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	trimmed := strings.TrimSpace(s[i:])
 	if len(trimmed) < 2 {
 		return false
 	}
@@ -306,10 +346,6 @@ func looksLikeJSONContainerOrString(s string) bool {
 	case '{', '[':
 		return true
 	case '"':
-		// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
-		// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
-		// no hidden JSON structure beyond what raw/wrapped scanners inspect,
-		// whereas running json.NewDecoder on 70k string literals amplifies CPU.
 		if len(trimmed) > 4096 &&
 			strings.IndexByte(trimmed, '\\') < 0 &&
 			strings.IndexByte(trimmed, '{') < 0 &&

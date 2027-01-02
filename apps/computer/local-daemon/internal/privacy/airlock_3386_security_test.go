@@ -9,7 +9,6 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -617,17 +616,7 @@ func TestAirlockIssue3386StressTimingBudget(t *testing.T) {
 		{"fp23_600kib_plain_data_uri_double_zz_failclosed", plain600KiBDoubleZZ, http.StatusForbidden, 50 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime.GC()
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			start := time.Now()
-			handler.ServeHTTP(rec, req)
-			elapsed := time.Since(start)
-			t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
-			if rec.Code != tc.want || elapsed > tc.maxBudget {
-				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=%v", tc.name, rec.Code, elapsed, tc.want, tc.maxBudget)
-			}
+			assertAirlockStressTimingBudget3668(t, handler, tc.name, tc.body, tc.want, tc.maxBudget)
 		})
 	}
 

@@ -6,11 +6,15 @@ import "strings"
 // prose4Stream3464 (16+64 token windows, O(1) period 1..32 SIMD repeat),
 // fast-skip of non-opener ASCII bytes, and SIMD skip of consecutive identical
 // no-op lines and break-delimited 1-token units (such as repeated "a[b]").
-func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool, onDepthExceeded func(), slots ...*[]textSlot) {
+func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool, onDepthExceeded func(), mask *bytePresenceMask3668, slots ...*[]textSlot) {
 	if *stop {
 		return
 	}
-	if !containsAnyASCIIByteSIMD3432(raw, "([<{`\"'*~") &&
+	if mask != nil {
+		if !mask.hasAnyWrap() && !mask.hasNonASCIIWrapOrPunct() {
+			return
+		}
+	} else if !containsAnyASCIIByteSIMD3432(raw, "([<{`\"'*~") &&
 		!strings.Contains(raw, `\"`) && !strings.Contains(raw, `\'`) &&
 		!hasNonASCIIWrapOrPunctByte3595(raw) {
 		return
@@ -86,8 +90,14 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 
 	lineStart := 0
 	noOpUnitStart := -1
-	hasLt := strings.IndexByte(raw, '<') >= 0
-	hasSlash := hasLt && strings.IndexByte(raw, '/') >= 0
+	var hasLt, hasSlash bool
+	if mask != nil {
+		hasLt = mask.hasByte('<')
+		hasSlash = hasLt && mask.hasByte('/')
+	} else {
+		hasLt = strings.IndexByte(raw, '<') >= 0
+		hasSlash = hasLt && strings.IndexByte(raw, '/') >= 0
+	}
 	hasHTMLClose := hasSlash && strings.Contains(raw, "</")
 	n := len(raw)
 	for i := 0; i < n && !*stop; {
@@ -465,8 +475,12 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 // consecutive identical finding-free lines (e.g. thousands of repeated HTTP
 // headers), preserving exact finding spans and 0-alloc behavior on small inputs.
 func detectTokenAndAssignmentSecrets3464(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
+	return detectTokenAndAssignmentSecretsWithMask3668(input, enableHighEntropy, minEntropyLen, minEntropy, nil)
+}
+
+func detectTokenAndAssignmentSecretsWithMask3668(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64, mask *bytePresenceMask3668) []Finding {
 	if len(input) >= 512 {
-		return detectTokenAndAssignmentSecretsLarge3464(input, enableHighEntropy, minEntropyLen, minEntropy)
+		return detectTokenAndAssignmentSecretsLargeWithMask3668(input, enableHighEntropy, minEntropyLen, minEntropy, mask)
 	}
 	var findings []Finding
 	for i := 0; i < len(input); {
@@ -483,13 +497,83 @@ func detectTokenAndAssignmentSecrets3464(input string, enableHighEntropy bool, m
 	return findings
 }
 
-func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
+func detectTokenAndAssignmentSecretsLargeWithMask3668(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64, mask *bytePresenceMask3668) []Finding {
+	var hasURLScheme bool
+	if mask != nil {
+		hasURLScheme = mask.hasByte(':') && mask.hasByte('/') && strings.Contains(input, "://")
+	} else {
+		hasURLScheme = strings.Contains(input, "://")
+	}
 	var findings []Finding
-	lineStart := 0
-	lineFindingsBefore := 0
 	lastSafeSnakePfx := ""
 	lastSafeSnakeLen := 0
 	n := len(input)
+	if !hasURLScheme {
+		// Stride-5 run finder: without "://", only tokenWordClass3502 runs of
+		// length >=5 can ever match. If input[i+4] has class 0, no >=5-byte run
+		// can start in [i, i+4], so advance straight to i+5 in one lookup.
+		prevLongEnd := 0
+		for i := 0; i+5 <= n; {
+			p := i + 4
+			clsP := tokenWordClass3502[input[p]]
+			if clsP == 0 {
+				i = p + 1
+				continue
+			}
+			flags := clsP
+			start := p
+			for start > i {
+				cls := tokenWordClass3502[input[start-1]]
+				if cls == 0 {
+					break
+				}
+				flags |= cls
+				start--
+			}
+			tokEnd := p + 1
+			for tokEnd < n {
+				cls := tokenWordClass3502[input[tokEnd]]
+				if cls == 0 {
+					break
+				}
+				flags |= cls
+				tokEnd++
+			}
+			tokLen := tokEnd - start
+			if tokLen < 5 {
+				i = tokEnd + 1
+				continue
+			}
+			prevEnd := prevLongEnd
+			prevLongEnd = tokEnd + 1
+			i = tokEnd + 1
+			if flags&(twUpper3502|twDash3502) == 0 && tokLen < 15 && !(tokEnd+2 < n && input[tokEnd] == ':') {
+				c0 := input[start]
+				last := input[tokEnd-1]
+				if !((tokLen == 5 || tokLen == 6) && c0 == 'b') &&
+					!(tokLen >= 6 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') && !(tokEnd < n && (input[tokEnd] == '\n' || input[tokEnd] == '\r'))) {
+					if tokEnd < n && input[tokEnd] == '\n' {
+						if nextI := trySkipRepeatedLongLine3668(input, start, tokEnd, prevEnd); nextI > i {
+							i = nextI
+							prevLongEnd = nextI
+						}
+					}
+					continue
+				}
+			}
+			findingsBefore := len(findings)
+			findings = inspectFilteredTokenRun3668(input, start, tokEnd, flags, enableHighEntropy, minEntropyLen, minEntropy, &lastSafeSnakePfx, &lastSafeSnakeLen, findings)
+			if len(findings) == findingsBefore && tokEnd < n && input[tokEnd] == '\n' {
+				if nextI := trySkipRepeatedLongLine3668(input, start, tokEnd, prevEnd); nextI > i {
+					i = nextI
+					prevLongEnd = nextI
+				}
+			}
+		}
+		return findings
+	}
+	lineStart := 0
+	lineFindingsBefore := 0
 	for i := 0; i < n; {
 		c := input[i]
 		flags := tokenWordClass3502[c]
@@ -518,58 +602,7 @@ func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bo
 		}
 		tokLen := i - start
 		if tokLen >= 5 || (i+2 < n && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/') {
-			// Ultra-fast skip for short 5..11-byte non-URL atoms (including
-			// TitleCase/uppercase words like Item0000, Ready, East00, Node000)
-			// that cannot match known prefixes (>=15B), dot/camel (>=12B),
-			// high-entropy (>=minEntropyLen), Bearer/Basic, or cred fields.
-			if tokLen >= 5 && tokLen < 12 && (!enableHighEntropy || tokLen < minEntropyLen) && !(i+2 < n && input[i] == ':') {
-				c0 := input[start] | 0x20
-				last := input[i-1] | 0x20
-				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
-				maybeCredField := tokLen >= 6 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
-					!(i < n && (input[i] == '\n' || input[i] == '\r'))
-				if !maybeBearer && !maybeCredField {
-					continue
-				}
-			}
-			// Ultra-fast skip for pure lowercase/digit/underscore non-URL atoms
-			// (such as config_section_key_00001, enabled, and short dotted
-			// filenames like item_0000.json) directly on immutable string bytes
-			// (zero raceread calls under -race).
-			if flags&(twUpper3502|twDash3502) == 0 && tokLen >= 5 && !(i+2 < n && input[i] == ':') {
-				c0 := input[start]
-				last := input[i-1] | 0x20
-				maybeKnown := tokLen >= 15 && (c0 == 's' || c0 == 'p' || c0 == 'r' || c0 == 'g' || c0 == 'x')
-				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
-				maybeCredField := tokLen >= 6 && tokLen <= 64 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
-					!(i < n && (input[i] == '\n' || input[i] == '\r'))
-				if !maybeKnown && !maybeBearer && !maybeCredField {
-					if tokLen < 15 {
-						continue
-					}
-					if flags&twDot3502 == 0 {
-						if !enableHighEntropy || tokLen < minEntropyLen {
-							continue
-						}
-						if flags&twUnder3502 != 0 {
-							tok := input[start:i]
-							if matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
-								continue
-							}
-							if isSafeLowerSnakeCaseFast3502(tok) {
-								if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(tok); ok {
-									lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
-								}
-								continue
-							}
-							if isSafeSnakeCaseCodeIdentifier3305(tok) {
-								continue
-							}
-						}
-					}
-				}
-			}
-			findings = inspectTokenAndAssignmentAtom3464(input, start, i, enableHighEntropy, minEntropyLen, minEntropy, findings)
+			findings = inspectFilteredTokenRun3668(input, start, i, flags, enableHighEntropy, minEntropyLen, minEntropy, &lastSafeSnakePfx, &lastSafeSnakeLen, findings)
 		}
 	}
 	return findings

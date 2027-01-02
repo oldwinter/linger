@@ -1,7 +1,5 @@
 package privacy
 
-import "strings"
-
 const (
 	wrapNone3432 uint8 = iota
 	wrapParen3432
@@ -98,7 +96,7 @@ func scanUnifiedWrappedRuns3432(raw string, stop *bool, flushWithTrim func([]str
 	scanUnifiedWrappedRuns3464(raw, stop, func(full []string, fullLen int) bool {
 		flushWithTrim(full, fullLen)
 		return false
-	}, onDepthExceeded)
+	}, onDepthExceeded, nil)
 }
 
 func matchUnifiedDelim3432(raw string, pos int) (kind uint8, nextPos int, ok bool) {
@@ -126,11 +124,11 @@ func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]s
 	scanUnifiedDelimitedRuns3464(raw, stop, nil, func(full []string, fullLen int) bool {
 		flushWithTrim(full, fullLen)
 		return false
-	}, nil)
+	}, nil, nil)
 }
 
-func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChecker, flushWithTrim func([]string, int) bool, outSlots *[]textSlot) {
-	if *stop || (!containsAnyASCIIByteSIMD3432(raw, unifiedDelimPrefilter3502) && !hasNonASCIIWrapOrPunctByte3595(raw)) {
+func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChecker, flushWithTrim func([]string, int) bool, mask *bytePresenceMask3668, outSlots *[]textSlot) {
+	if *stop || !hasUnifiedDelimOrNonASCII3668(raw, mask) {
 		return
 	}
 	var spanBuf [64]uint64
@@ -160,8 +158,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 	noOpToks := 0
 	lastSafeSnakePfx := ""
 	lastSafeSnakeLen := 0
-	hasLt := strings.IndexByte(raw, '<') >= 0
-	hasSlashByte := hasLt && strings.IndexByte(raw, '/') >= 0
+	_, hasSlashByte := hasLtAndSlash3668(raw, mask)
 	n := len(raw)
 	for i := 0; i < n && !stopped; {
 		if dStream != nil && dStream.active {
@@ -182,8 +179,22 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 		}
 		if embB64Class3502[c]-1 >= 6 {
 			if spanLen == 0 && (dStream == nil || !dStream.active) {
-				noOpStart = -1
-				noOpToks = 0
+				if c == '\r' && i+1 < n && raw[i+1] == '\n' {
+					i += 2
+					if !lineDirty && i < n && raw[lineStart] == raw[i] {
+						if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+							i = nextI
+						}
+					}
+					lineStart = i
+					lineDirty = false
+					noOpStart = -1
+					noOpToks = 0
+					continue
+				}
+				if noOpStart < 0 && c != '\n' && c != '\r' {
+					noOpStart = i
+				}
 				i++
 				if c == '\n' {
 					if !lineDirty && i < n && raw[lineStart] == raw[i] {
@@ -193,6 +204,16 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 					}
 					lineStart = i
 					lineDirty = false
+					noOpStart = -1
+					noOpToks = 0
+					continue
+				}
+				for i < n {
+					nc := raw[i]
+					if embB64Class3502[nc]-1 < 6 || nc == '\n' || nc == '\r' || nc == '/' || nc == '<' {
+						break
+					}
+					i++
 				}
 				continue
 			}
@@ -544,6 +565,9 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 										i = nextI
 									}
 								}
+								if nextKV := skipBenignLowerKVLinesDelim3668(raw, i, &lastSafeSnakePfx, &lastSafeSnakeLen); nextKV > i {
+									i = nextKV
+								}
 								lineStart = i
 								lineDirty = false
 							}
@@ -776,25 +800,7 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChe
 				noOpStart = -1
 				noOpToks = 0
 			} else if !hadSpan && !stopped && nextPos <= n && start > 0 && !isDelimTokByte3432(raw[start-1]) && raw[nextPos-1] != ' ' {
-				if noOpStart < 0 {
-					noOpStart = start
-					noOpToks = 1
-				} else {
-					noOpToks++
-					if noOpToks == 2 && nextPos-noOpStart <= 64 {
-						if nextI := skipRepeatedNoOpUnit3464(raw, noOpStart, nextPos); nextI > nextPos {
-							i = nextI
-							noOpStart = -1
-							noOpToks = 0
-						} else {
-							noOpStart = start
-							noOpToks = 1
-						}
-					} else if noOpToks > 2 {
-						noOpStart = start
-						noOpToks = 1
-					}
-				}
+				i, noOpStart, noOpToks = advanceUnifiedDelimNoOp3668(raw, start, nextPos, noOpStart, noOpToks)
 			} else {
 				noOpStart = -1
 				noOpToks = 0

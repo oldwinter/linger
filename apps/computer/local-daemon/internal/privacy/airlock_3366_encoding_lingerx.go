@@ -662,6 +662,6 @@ func isCodeCommentOrOperatorToken3366(tok string) bool {
 // separated Base64 runs inside request bodies (e.g. "QUtJ QTAw MDBU RVNU RkFL
 // RTk5 OTk=" or "gYKD gYKD ..."), bounding decoded runs fail-closed while
 // staying O(N) with zero allocations on ordinary prose and code.
-func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	appendSpaceSplitBase64Slots3464(raw, depth, trusted, slots)
+func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
+	appendSpaceSplitBase64Slots3464(raw, depth, trusted, slots, masks...)
 }

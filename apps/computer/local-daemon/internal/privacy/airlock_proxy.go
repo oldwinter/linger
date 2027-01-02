@@ -382,7 +382,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			"invalid_json",
 		)
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
+	rawBody, err := readBoundedRequestBody3668(r.Body, r.ContentLength, c.maxPayloadBytes)
 	if r.Context().Value(http.ServerContextKey) == nil {
 		_ = r.Body.Close()
 	}
@@ -438,7 +438,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		if slot.structuredOnly {
 			findings = c.detector.detectStructuredOnly(text)
 		} else {
-			res := c.detector.Detect(ctx, text)
+			res := c.detector.detectWithMask3668(ctx, text, slot.mask)
 			if res.ClassifierUsed {
 				classifierUsed = true
 			}

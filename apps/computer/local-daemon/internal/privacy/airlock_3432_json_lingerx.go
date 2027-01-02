@@ -3,6 +3,7 @@ package privacy
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -59,7 +60,8 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 	span := raw[start:closeQuote]
 	var inBuf [4096]byte
 	var outBuf [4096]byte
-	out := make([]byte, 0, len(span))
+	var out strings.Builder
+	out.Grow(len(span))
 	outLen := 0
 	off := 0
 	inLen := 0
@@ -82,32 +84,47 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 		j := 0
 		for j < limit {
 			if outLen >= len(outBuf)-8 {
-				out = append(out, outBuf[:outLen]...)
+				out.Write(outBuf[:outLen])
 				outLen = 0
 			}
 			c := inBuf[j]
-			if c >= 0x20 && c < utf8.RuneSelf && c != '\\' {
-				maxOut := len(outBuf) - 8
-				for j < limit && outLen < maxOut {
+			if cleanJSONUnescPlainClass3668[c] != 0 {
+				maxCopy := len(outBuf) - 8 - outLen
+				runLim := limit
+				if j+maxCopy < runLim {
+					runLim = j + maxCopy
+				}
+				for j+4 <= runLim {
+					c0, c1, c2, c3 := inBuf[j], inBuf[j+1], inBuf[j+2], inBuf[j+3]
+					if (cleanJSONUnescPlainClass3668[c0] & cleanJSONUnescPlainClass3668[c1] &
+						cleanJSONUnescPlainClass3668[c2] & cleanJSONUnescPlainClass3668[c3]) == 0 {
+						break
+					}
+					outBuf[outLen] = c0
+					outBuf[outLen+1] = c1
+					outBuf[outLen+2] = c2
+					outBuf[outLen+3] = c3
+					outLen += 4
+					j += 4
+				}
+				for j < runLim {
 					ch := inBuf[j]
-					if ch >= 0x20 && ch < utf8.RuneSelf && ch != '\\' {
-						outBuf[outLen] = ch
-						outLen++
-						j++
-						continue
+					if cleanJSONUnescPlainClass3668[ch] == 0 {
+						break
 					}
-					if ch == 0xe2 && j+2 < inLen {
-						b1, b2 := inBuf[j+1], inBuf[j+2]
-						if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf {
-							outBuf[outLen] = ch
-							outBuf[outLen+1] = b1
-							outBuf[outLen+2] = b2
-							outLen += 3
-							j += 3
-							continue
-						}
+					outBuf[outLen] = ch
+					outLen++
+					j++
+				}
+				if j < limit && outLen < len(outBuf)-8 && inBuf[j] == 0xe2 && j+2 < inLen {
+					b1, b2 := inBuf[j+1], inBuf[j+2]
+					if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf {
+						outBuf[outLen] = 0xe2
+						outBuf[outLen+1] = b1
+						outBuf[outLen+2] = b2
+						outLen += 3
+						j += 3
 					}
-					break
 				}
 				continue
 			}
@@ -190,9 +207,9 @@ func parseEscapedASCIIJSONString3432(raw []byte, start int) (val string, endPos 
 		}
 	}
 	if outLen > 0 {
-		out = append(out, outBuf[:outLen]...)
+		out.Write(outBuf[:outLen])
 	}
-	return string(out), closeQuote + 1, true, nil
+	return out.String(), closeQuote + 1, true, nil
 }
 
 // writeCanonicalJSONStringEscapedFast3432 accelerates large (>=2 KiB) JSON
@@ -216,32 +233,44 @@ func writeCanonicalJSONStringEscapedFast3432(buf *bytes.Buffer, s string) bool {
 		}
 		c := s[i]
 		if c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' {
-				maxOut := len(outBuf) - 8
-				outBuf[outLen] = c
-				outLen++
-				i++
-				for i < n && outLen < maxOut {
+			if cleanJSONASCIIClass3668[c] != 0 {
+				maxCopy := len(outBuf) - 8 - outLen
+				runLim := n
+				if i+maxCopy < runLim {
+					runLim = i + maxCopy
+				}
+				for i+4 <= runLim {
+					c0, c1, c2, c3 := s[i], s[i+1], s[i+2], s[i+3]
+					if (cleanJSONASCIIClass3668[c0] & cleanJSONASCIIClass3668[c1] &
+						cleanJSONASCIIClass3668[c2] & cleanJSONASCIIClass3668[c3]) == 0 {
+						break
+					}
+					outBuf[outLen] = c0
+					outBuf[outLen+1] = c1
+					outBuf[outLen+2] = c2
+					outBuf[outLen+3] = c3
+					outLen += 4
+					i += 4
+				}
+				for i < runLim {
 					ch := s[i]
-					if ch >= 0x20 && ch < utf8.RuneSelf && ch != '"' && ch != '\\' {
-						outBuf[outLen] = ch
-						outLen++
-						i++
-						continue
+					if cleanJSONASCIIClass3668[ch] == 0 {
+						break
 					}
-					if ch == 0xe2 && i+2 < n {
-						b1, b2 := s[i+1], s[i+2]
-						if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
-							!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
-							outBuf[outLen] = ch
-							outBuf[outLen+1] = b1
-							outBuf[outLen+2] = b2
-							outLen += 3
-							i += 3
-							continue
-						}
+					outBuf[outLen] = ch
+					outLen++
+					i++
+				}
+				if i < n && outLen < len(outBuf)-8 && s[i] == 0xe2 && i+2 < n {
+					b1, b2 := s[i+1], s[i+2]
+					if b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+						!(b1 == 0x80 && (b2 == 0xa8 || b2 == 0xa9)) {
+						outBuf[outLen] = 0xe2
+						outBuf[outLen+1] = b1
+						outBuf[outLen+2] = b2
+						outLen += 3
+						i += 3
 					}
-					break
 				}
 				continue
 			}

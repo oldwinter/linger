@@ -25,22 +25,21 @@ func appendStringEncodedInspectionSlots(raw string, trusted opaqueTokenChecker, 
 	appendStringEncodedInspectionSlotsDepth(raw, 0, trusted, slots)
 }
 
-func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
 	if raw == "" || (trusted != nil && trusted(strictDoSAbortedQueryKind, "")) {
 		return
 	}
-	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
+	var maskBuf bytePresenceMask3668
+	mask := resolveByteMask3668(raw, masks, &maskBuf)
+	if depth <= maxBase64DecodeDepth && (mask == nil || !mask.isAllCleanASCIIAndWS()) && hasZeroWidthFormatRune(raw) {
 		stripped, allZWAdjWS := normalizeInvisibleAndFullwidthTracked3595(raw)
 		if stripped != "" && stripped != raw {
-			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots)
+			var strippedBuf bytePresenceMask3668
+			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots, resolveByteMask3668(stripped, nil, &strippedBuf))
 			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 				return
 			}
 			if allZWAdjWS {
-				// Every removed rune was a pure zero-width format rune adjacent
-				// to ASCII whitespace or boundaries, so stripped has identical
-				// ASCII token boundaries to raw and re-running all 6 scanners
-				// on raw is provably redundant (CPU-1).
 				return
 			}
 		}
@@ -51,11 +50,13 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 			}
 		}
 	}
-	appendStringEncodedInspectionSlotsNormalized(raw, depth, trusted, slots)
+	appendStringEncodedInspectionSlotsNormalized(raw, depth, trusted, slots, mask)
 }
 
-func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if findNextDataSchemeASCII3338(raw, 0) >= 0 {
+func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
+	var maskBuf bytePresenceMask3668
+	mask := resolveByteMask3668(raw, masks, &maskBuf)
+	if hasDataSchemeWithMask3668(raw, mask) {
 		cands := findInspectionDataURICandidates(raw)
 		if trusted != nil && len(cands) > 0 && cands[len(cands)-1].oversizedBase64 {
 			trusted(strictOversizedBase64RecordKind, "oversized_base64")
@@ -65,7 +66,7 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 			return
 		}
 		for _, cand := range cands {
-			if trusted != nil && exceedsDoublePercentAmplification3338(cand.raw) {
+			if trusted != nil && (mask == nil || mask.hasByte('%')) && exceedsDoublePercentAmplification3338(cand.raw) {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 				if trusted(strictFastAbortEligibleQueryKind, "") {
 					trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
@@ -90,19 +91,27 @@ func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted
 	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 		return
 	}
-	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
-	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
-		return
+	if mask == nil || mask.hasNewline() {
+		appendMultilineWrappedBase64Slots(raw, depth, trusted, slots, mask)
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
+		}
 	}
-	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
-	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
-		return
+	if mask == nil || mask.hasSpaceOrTab() {
+		appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots, mask)
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
+		}
 	}
-	appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots)
-	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
-		return
+	if mask == nil || mask.hasAnyDelimOrWrap() || mask.hasNonASCIIWrapOrPunct() {
+		appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots, mask)
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
+		}
 	}
-	scanMixedAlnumShortChunkRuns3502(raw, depth, trusted, slots)
+	if mask == nil || mask.hasAnyMixedDelim() {
+		scanMixedAlnumShortChunkRuns3502(raw, depth, trusted, slots)
+	}
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -396,88 +405,89 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		return tryCandidateWithTracker(cand, trusted)
 	}
 
-	lineStart := 0
-	lineDirty := false
+	prevLongEnd := 0
 	localExhausted := false
 	nextAbortCheck := 4096
 	lastSafeSnakePfx := ""
 	lastSafeSnakeLen := 0
 	lastSafeSnakeNoProbe := false
 	n := len(raw)
-	for i := 0; i < n; {
+	// Stride-12 run finder: if raw[i+11] is ebOther3502, no maximal embedded
+	// Base64 run of length >=12 can start in [i, i+11], so advance straight to
+	// i+12 in one lookup while visiting the exact same >=12-byte runs.
+	for i := 0; i+12 <= n; {
 		if i >= nextAbortCheck {
 			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 				return
 			}
 			nextAbortCheck = i + 4096
 		}
-		c := raw[i]
-		if embB64Class3502[c] == ebOther3502 {
-			i++
-			if c == '\n' {
-				if !localExhausted && !lineDirty {
-					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
-						i = nextI
-					}
-				}
-				lineStart = i
-				lineDirty = false
-			}
+		p := i + 11
+		if embB64Class3502[raw[p]] == ebOther3502 {
+			i = p + 1
 			continue
 		}
-		start := i
+		start := p
+		for start > i && embB64Class3502[raw[start-1]] != ebOther3502 {
+			start--
+		}
+		tokEnd := p + 1
+		for tokEnd < n && embB64Class3502[raw[tokEnd]] != ebOther3502 {
+			tokEnd++
+		}
+		if tokEnd-start < 12 {
+			i = tokEnd + 1
+			continue
+		}
+		prevEnd := prevLongEnd
+		prevLongEnd = tokEnd + 1
+		i = tokEnd + 1
+
 		slashCnt, dashCnt, underCnt := 0, 0, 0
 		hasPlus := false
 		hasEq := false
 		hasUpper := false
-		segStart := i
+		segStart := start
 		maxSlashSegLen := 0
 		lastURLSym := -1
-		for i < n {
-			cls := embB64Class3502[raw[i]]
-			if cls == ebOther3502 {
-				break
-			}
+		for k := start; k < tokEnd; k++ {
+			cls := embB64Class3502[raw[k]]
 			if cls > ebLowerDigit3502 {
 				switch cls {
 				case ebUpper3502:
 					hasUpper = true
 				case ebSlash3502:
-					if i-segStart > maxSlashSegLen {
-						maxSlashSegLen = i - segStart
+					if k-segStart > maxSlashSegLen {
+						maxSlashSegLen = k - segStart
 					}
-					segStart = i + 1
+					segStart = k + 1
 					slashCnt++
 				case ebDash3502:
 					dashCnt++
-					lastURLSym = i - start
+					lastURLSym = k - start
 				case ebUnder3502:
 					underCnt++
-					lastURLSym = i - start
+					lastURLSym = k - start
 				case ebPlus3502:
 					hasPlus = true
 				case ebEq3502:
 					hasEq = true
 				}
 			}
-			i++
 		}
-		if i-segStart > maxSlashSegLen {
-			maxSlashSegLen = i - segStart
+		if tokEnd-segStart > maxSlashSegLen {
+			maxSlashSegLen = tokEnd - segStart
 		}
 		hasSlash := slashCnt > 0
 		hasDash := dashCnt > 0
 		hasUnder := underCnt > 0
-		tok := raw[start:i]
-		if len(tok) < 12 {
-			continue
-		}
+		tok := raw[start:tokEnd]
 		// FP-1: skip pure Markdown/ASCII horizontal rule separators ("---...", "___...").
 		if (dashCnt == len(tok) || underCnt == len(tok)) && len(tok) <= 4096 {
 			continue
 		}
 		// FP-3: skip benign HTML/React JSX closing tags wrapped in <...>.
-		if hasSlash && start > 0 && raw[start-1] == '<' && i < n && raw[i] == '>' && isBenignHTMLOrJSXCloseTag3595(tok) {
+		if hasSlash && start > 0 && raw[start-1] == '<' && tokEnd < n && raw[tokEnd] == '>' && isBenignHTMLOrJSXCloseTag3595(tok) {
 			continue
 		}
 		// Skip verified W3C SRI / npm integrity digests (sha256-/sha384-/sha512-)
@@ -488,17 +498,21 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		}
 		if len(tok) > maxEncoded {
 			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
-			lineDirty = true
 			continue
 		}
 		if localExhausted {
 			continue
 		}
 		nextByte := byte(0)
-		if i < len(raw) {
-			nextByte = raw[i]
+		if tokEnd < len(raw) {
+			nextByte = raw[tokEnd]
 		}
 		if benignTokCacheCount > 0 && benignTokCache.contains(tok, nextByte) {
+			if nextByte == '\n' {
+				if nextI := trySkipRepeatedLongLine3668(raw, start, tokEnd, prevEnd); nextI > i {
+					i, prevLongEnd = nextI, nextI
+				}
+			}
 			continue
 		}
 		// Fast path for consecutive identical-prefix numeric-suffix lowercase
@@ -512,6 +526,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		// '/'-delimited tokens (including mixed/multi-char separators such as
 		// "-/", "/-", "_-", "_/", and alternating -/_//), strip delimiters and
 		// decode for known secrets and binary magic.
+		tokDirty := false
 		shortSegMaxRead := len(tok)
 		if slashCnt+dashCnt+underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder)) {
 			var needProbe bool
@@ -525,13 +540,13 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			if needProbe {
 				slotsPre := len(*slots)
 				if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
-					lineDirty = true
+					tokDirty = true
 					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 						return
 					}
 				}
 				if len(*slots) != slotsPre {
-					lineDirty = true
+					tokDirty = true
 				}
 			}
 		}
@@ -597,11 +612,14 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		}
 		localExhausted = budgetExhausted
 		if !hasSlash {
-			if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+			if !localExhausted && !tokDirty && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
 				benignTokCache.record(tok, nextByte)
 				benignTokCacheCount++
-			} else {
-				lineDirty = true
+				if nextByte == '\n' {
+					if nextI := trySkipRepeatedLongLine3668(raw, start, tokEnd, prevEnd); nextI > i {
+						i, prevLongEnd = nextI, nextI
+					}
+				}
 			}
 			continue
 		}
@@ -619,11 +637,14 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 			return
 		}
-		if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+		if !localExhausted && !tokDirty && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
 			benignTokCache.record(tok, nextByte)
 			benignTokCacheCount++
-		} else {
-			lineDirty = true
+			if nextByte == '\n' {
+				if nextI := trySkipRepeatedLongLine3668(raw, start, tokEnd, prevEnd); nextI > i {
+					i, prevLongEnd = nextI, nextI
+				}
+			}
 		}
 	}
 }

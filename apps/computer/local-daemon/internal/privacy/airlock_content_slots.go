@@ -28,23 +28,31 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 	var slots []textSlot
 	addMapKey := func(m map[string]any, key string) {
 		if raw, ok := m[key].(string); ok {
+			var maskPtr *bytePresenceMask3668
+			if len(raw) >= byteMaskMinBytes3668 {
+				computed := computeBytePresenceMask3668(raw)
+				maskPtr = &computed
+			}
 			slots = append(slots, textSlot{
-				get: func() string { return m[key].(string) },
-				set: func(v string) { m[key] = v },
+				get:  func() string { return m[key].(string) },
+				set:  func(v string) { m[key] = v },
+				mask: maskPtr,
 			})
-			if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
-				appendReadOnlyTextSlot(unescaped, false, &slots)
-				appendStringEncodedInspectionSlots(unescaped, trusted, &slots)
+			if maskPtr == nil || maskPtr.hasByte('\\') {
+				if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
+					appendReadOnlyTextSlot(unescaped, false, &slots)
+					appendStringEncodedInspectionSlots(unescaped, trusted, &slots)
+				}
 			}
 			if len(raw) > 4096 && looksLikeJSONContainerOrString(raw) {
 				if handled, fullySimple := scanFlatJSONStringArray3595(raw, 0, trusted, &slots); handled {
 					if !fullySimple {
-						appendStringEncodedInspectionSlots(raw, trusted, &slots)
+						appendStringEncodedInspectionSlotsDepth(raw, 0, trusted, &slots, maskPtr)
 					}
 					return
 				}
 			}
-			appendStringEncodedInspectionSlots(raw, trusted, &slots)
+			appendStringEncodedInspectionSlotsDepth(raw, 0, trusted, &slots, maskPtr)
 			appendNestedJSONReadOnlySlots(raw, 0, trusted, &slots)
 		}
 	}
