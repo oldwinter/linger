@@ -1018,7 +1018,7 @@ function ActionClusterRow({
         <button
           aria-controls={canPeek ? panelId : undefined}
           aria-expanded={canPeek ? open : undefined}
-          className="inline-flex max-w-full cursor-pointer items-center rounded-[6px] py-[1px] pr-1.5 pl-0 text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:cursor-default disabled:hover:bg-transparent"
+          className="inline-flex max-w-full cursor-pointer items-center rounded-[6px] py-px pr-1.5 pl-0 text-left transition-colors duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:cursor-default disabled:hover:bg-transparent"
           disabled={!canPeek}
           onClick={() => {
             if (canPeek) setOpen((current) => !current);

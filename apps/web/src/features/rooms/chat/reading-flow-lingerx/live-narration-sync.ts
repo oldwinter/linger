@@ -55,6 +55,8 @@ export function extractActivityGroupSubjectIds(
             ? e.message.author
             : undefined;
       if (actor?.kind === "agent" && actor.id) agents.add(actor.id);
+      const runId = "message" in e ? e.message.reply_telemetry?.run_id : "";
+      if (runId) runs.add(runId);
     }
   }
   return { agentIds: [...agents], runIds: [...runs] };

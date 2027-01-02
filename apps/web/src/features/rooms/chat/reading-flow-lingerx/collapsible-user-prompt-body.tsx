@@ -19,7 +19,6 @@ import {
   USER_PROMPT_FOLD_LINE_THRESHOLD,
   USER_PROMPT_FOLD_MAX_HEIGHT_PX,
 } from "./reading-flow-mode";
-import { PromptFoldFade } from "./collapsible-user-prompt";
 import { readingFlowMessages as m } from "./reading-flow.messages";
 
 const OVERFLOW_SLOP_PX = 8;
@@ -153,6 +152,20 @@ export function MeasuredCollapsibleUserPrompt({
         </button>
       ) : null}
     </div>
+  );
+}
+
+/** Bottom fade over a folded prompt, blended into the bubble background. */
+function PromptFoldFade() {
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-11"
+      style={{
+        background:
+          "linear-gradient(to bottom, transparent, var(--room-bubble-background, var(--chat-own-bubble-bg)) 92%)",
+      }}
+    />
   );
 }
 
