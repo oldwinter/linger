@@ -7,12 +7,13 @@ import {
   type TunnelResult,
 } from "@linger/service-kit/intranet-tunnel";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
+import { isPlainRecord, safeStringArray } from "@/lib/payload-records";
 
 import { invalidateCompanionQueries } from "./companion-queries";
 import { CompanionCard, CompanionWarningCallout } from "./companion-ui";
@@ -26,6 +27,38 @@ function desktopBridge() {
 }
 
 type Failure = Extract<TunnelResult, { ok: false }>["reason"];
+
+function normalizeTunnelSettings(
+  value: unknown,
+): IntranetTunnelSettings | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  return {
+    allowlist: safeStringArray(value.allowlist),
+    enabled: value.enabled === true,
+  };
+}
+
+function failureMessage(reason: unknown) {
+  if (typeof reason !== "string") return m.unavailable;
+  switch (reason) {
+    case "invalid":
+      return m.invalid;
+    case "privateOnly":
+      return m.privateOnly;
+    case "blockedPort":
+    case "unsafePort":
+      return m.unsafePort;
+    case "duplicate":
+      return m.duplicate;
+    case "full":
+      return m.full;
+    case "airgap":
+      return m.airgap;
+    case "unavailable":
+    default:
+      return m.unavailable;
+  }
+}
 
 export function IntranetTunnelCard({
   localClient,
@@ -41,7 +74,8 @@ export function IntranetTunnelCard({
   const t = useT();
   const inputId = useId();
   const [draft, setDraft] = useState("");
-  const [problem, setProblem] = useState<Failure>();
+  const [problem, setProblem] = useState<unknown>();
+  const writePendingRef = useRef(false);
   const bridge = localClient ? desktopBridge() : undefined;
   const queryClient = useQueryClient();
   const key = ["teamhub", tenantId, "intranet-tunnel"] as const;
@@ -53,7 +87,10 @@ export function IntranetTunnelCard({
     gcTime: 0,
     retry: false,
   });
-  const settings = bridge && policy.data?.ok ? policy.data.settings : undefined;
+  const settings =
+    bridge && isPlainRecord(policy.data) && policy.data.ok === true
+      ? normalizeTunnelSettings(policy.data.settings)
+      : undefined;
   const checked = settings?.enabled ?? enabled;
   const loading = Boolean(bridge && policy.isPending);
   const write = useMutation({
@@ -62,38 +99,56 @@ export function IntranetTunnelCard({
       return bridge.set(next);
     },
     onSuccess: (result) => {
-      if (!result.ok) {
-        setProblem(result.reason);
+      if (!isPlainRecord(result) || result.ok !== true) {
+        const reason = isPlainRecord(result) ? result.reason : undefined;
+        setProblem(reason ?? ("unavailable" satisfies Failure));
         void policy.refetch();
         return;
       }
-      queryClient.setQueryData(key, result);
+      const nextSettings = normalizeTunnelSettings(result.settings);
+      if (!nextSettings) {
+        setProblem("unavailable" satisfies Failure);
+        void policy.refetch();
+        return;
+      }
+      queryClient.setQueryData(key, { ok: true, settings: nextSettings });
       void invalidateCompanionQueries(queryClient, tenantId);
       setProblem(undefined);
       setDraft("");
     },
     onError: () => {
-      setProblem("unavailable");
+      setProblem("unavailable" satisfies Failure);
       void policy.refetch();
+    },
+    onSettled: () => {
+      writePendingRef.current = false;
     },
   });
   const disabled = !settings || write.isPending || policy.isFetching;
+  function commitSettings(next: IntranetTunnelSettings) {
+    if (writePendingRef.current || disabled) return;
+    writePendingRef.current = true;
+    write.mutate(next);
+  }
   function add() {
-    if (!settings || disabled) return;
+    if (!settings || disabled || writePendingRef.current) return;
     const entries = [...settings.allowlist, draft.trim()];
     const issue = checkTunnelList(entries);
     if (issue) {
       setProblem(issue);
       return;
     }
-    write.mutate({ ...settings, allowlist: entries });
+    commitSettings({ ...settings, allowlist: entries });
   }
-  const failure =
+  const failure: unknown =
     problem ??
     (policy.isError
       ? "unavailable"
-      : bridge && policy.data && !policy.data.ok
-        ? policy.data.reason
+      : bridge &&
+          policy.data !== undefined &&
+          (!isPlainRecord(policy.data) || policy.data.ok !== true)
+        ? ((isPlainRecord(policy.data) ? policy.data.reason : undefined) ??
+          "unavailable")
         : undefined);
   return (
     <CompanionCard
@@ -120,8 +175,8 @@ export function IntranetTunnelCard({
           checked={checked}
           disabled={disabled || (airGapped && !checked)}
           onChange={(e) => {
-            if (settings && !disabled)
-              write.mutate({ ...settings, enabled: e.target.checked });
+            if (settings)
+              commitSettings({ ...settings, enabled: e.target.checked });
           }}
         />
       </div>
@@ -161,13 +216,12 @@ export function IntranetTunnelCard({
                 tone="ghost"
                 disabled={disabled}
                 onClick={() => {
-                  if (!disabled)
-                    write.mutate({
-                      ...settings,
-                      allowlist: settings.allowlist.filter(
-                        (value) => value !== entry,
-                      ),
-                    });
+                  commitSettings({
+                    ...settings,
+                    allowlist: settings.allowlist.filter(
+                      (value) => value !== entry,
+                    ),
+                  });
                 }}
               >
                 {t(m.remove)}
@@ -206,12 +260,12 @@ export function IntranetTunnelCard({
             </Button>
           </form>
         </div>
-      ) : !loading && failure !== "unavailable" ? (
+      ) : !loading && (failure === undefined || failure === "hostOnly") ? (
         <CompanionWarningCallout>{t(m.hostOnly)}</CompanionWarningCallout>
       ) : null}
-      {failure && failure !== "hostOnly" ? (
+      {failure !== undefined && failure !== "hostOnly" ? (
         <p className="text-xs text-app-danger" role="alert">
-          {t(m[failure === "blockedPort" ? "unsafePort" : failure])}
+          {t(failureMessage(failure))}
         </p>
       ) : null}
     </CompanionCard>

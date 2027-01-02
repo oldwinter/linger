@@ -65,4 +65,49 @@ describe("PhonesSettingsPage Go nil-slice guards (#602)", () => {
       expect(screen.getByRole("dialog")).toBeVisible();
     });
   });
+
+  it("renders offline phone with { toString: null } last_seen_at without crashing Date.parse (#3688 P1-6)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/session", () => ({
+      account_id: runtime.seed.identity.account.id,
+      created_at: "2026-10-15T00:00:00Z",
+      expires_at: "2026-10-16T00:00:00Z",
+      id: "session-test",
+      identity: runtime.seed.identity,
+      mobile_enabled: true,
+    }));
+    runtime.server.on("GET", "/v0/me/phones", () => ({
+      items: [
+        {
+          connected: false,
+          id: "phone-offline-1",
+          last_seen_at: { toString: null },
+          name: "Offline Phone",
+          paired_at: { toString: null },
+          platform: "ios",
+          push_enabled: false,
+          status: "approved",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/mobile/relays", () => ({
+      items: [],
+      links_off: false,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <PhonesSettingsPage />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Offline Phone")).toBeVisible();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
 });

@@ -61,7 +61,10 @@ import {
   type LivePanelTodoItem,
 } from "./live-panels-api";
 import { livePanelsMessages as m } from "./live-panels.messages";
-import { normalizeLivePanelSpec } from "./pinned-widget-normalize";
+import {
+  isPlainRecord,
+  normalizeLivePanelSpec,
+} from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
   pinnedWidgetsQueryKey,
@@ -434,6 +437,7 @@ export function LivePanelCard({
     item: LivePanelTodoItem,
     nextDone: boolean,
   ) {
+    if (persistPendingRef.current) return;
     const targetBlock = spec.blocks.find((block) => block.id === blockId);
     if (!targetBlock) return;
     const nextBlock: LivePanelBlock = {
@@ -509,8 +513,10 @@ export function LivePanelCard({
         mode: input.mode,
         operation: input.operation,
       });
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
     } catch (error) {
       if (error instanceof TeamHubError && error.status === 409) {
         setReplyError(t(m.errorConflict));
@@ -536,8 +542,10 @@ export function LivePanelCard({
         trigger_routine: Boolean(widget.bound_routine_id),
         sync_work_items: true,
       });
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
@@ -567,9 +575,14 @@ export function LivePanelCard({
           room_id: action.room_id || rooms[0]?.id || undefined,
         },
       );
-      upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
-      await syncOpenDesktopWindow(response.widget);
-      if (response.status === "approval_required" && response.preview) {
+      if (response.widget) {
+        upsertPinnedWidgetInCache(queryClient, tenantId, response.widget);
+        await syncOpenDesktopWindow(response.widget);
+      }
+      if (
+        response.status === "approval_required" &&
+        isPlainRecord(response.preview)
+      ) {
         setPendingApproval({
           actionId: action.id,
           blockId,
@@ -577,7 +590,7 @@ export function LivePanelCard({
         });
       } else {
         setPendingApproval(null);
-        if (response.message) {
+        if (typeof response.message === "string" && response.message) {
           setActionStatusMessage(response.message);
         }
       }

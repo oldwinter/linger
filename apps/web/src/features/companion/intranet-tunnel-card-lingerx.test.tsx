@@ -124,4 +124,118 @@ describe("IntranetTunnelCard", () => {
     expect(get).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
   });
+
+  it("enforces synchronous ref write lock on same-frame triple clicks for Add, toggle, and Remove (#3688 P1-8)", async () => {
+    let resolveSet!: (value: {
+      ok: true;
+      settings: IntranetTunnelSettings;
+    }) => void;
+    const get = vi.fn(async () => ({
+      ok: true,
+      settings: { enabled: false, allowlist: ["router.local:443"] },
+    }));
+    const set = vi.fn(
+      (settings: IntranetTunnelSettings) =>
+        new Promise<{ ok: true; settings: IntranetTunnelSettings }>(
+          (resolve) => {
+            resolveSet = () => resolve({ ok: true, settings });
+          },
+        ),
+    );
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { intranetTunnel: { get, set } },
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <IntranetTunnelCard
+          tenantId="test-lock"
+          localClient
+          enabled={false}
+          airGapped={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const input = await screen.findByLabelText(m.extra);
+    const addButton = screen.getByRole("button", { name: m.add });
+    fireEvent.change(input, { target: { value: "nas.local:8443" } });
+
+    // Same-frame triple click on Add fires strictly 1x bridge.set
+    fireEvent.click(addButton);
+    fireEvent.click(addButton);
+    fireEvent.click(addButton);
+    await waitFor(() => expect(set).toHaveBeenCalledTimes(1));
+
+    resolveSet({
+      ok: true,
+      settings: {
+        enabled: false,
+        allowlist: ["router.local:443", "nas.local:8443"],
+      },
+    });
+    await screen.findByText("nas.local:8443");
+
+    // Same-frame triple click on Remove fires strictly 1x bridge.set (keep data-voice-risk="never")
+    const removeButtons = screen.getAllByRole("button", { name: m.remove });
+    expect(removeButtons[0]).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(removeButtons[0]!);
+    fireEvent.click(removeButtons[0]!);
+    fireEvent.click(removeButtons[0]!);
+    await waitFor(() => expect(set).toHaveBeenCalledTimes(2));
+
+    resolveSet({
+      ok: true,
+      settings: { enabled: false, allowlist: ["nas.local:8443"] },
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("router.local:443")).toBeNull(),
+    );
+
+    // Same-frame triple click on switch fires strictly 1x bridge.set
+    const toggle = screen.getByRole("switch", { name: m.title });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+
+    resolveSet({
+      ok: true,
+      settings: { enabled: true, allowlist: ["nas.local:8443"] },
+    });
+    await screen.findByText(m.on);
+  });
+
+  it.each(["toString", "constructor", "__proto__", "unknownCode"])(
+    "maps prototype-key and unknown failure reason %j to unavailable fallback without crashing (#3688 P1-8)",
+    async (badReason) => {
+      const get = vi.fn(async () => ({
+        ok: false,
+        reason: badReason,
+      }));
+      const set = vi.fn();
+      defineGlobalProperty(window, "lingerDesktop", {
+        value: { intranetTunnel: { get, set } },
+      });
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <IntranetTunnelCard
+            tenantId="test-proto"
+            localClient
+            enabled={false}
+            airGapped={false}
+          />
+        </QueryClientProvider>,
+      );
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(m.unavailable);
+      expect(screen.queryByText(m.hostOnly)).toBeNull();
+    },
+  );
 });

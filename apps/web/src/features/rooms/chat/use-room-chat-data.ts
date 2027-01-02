@@ -7,8 +7,7 @@ import {
 import { useEffect, useMemo } from "react";
 import { useNavigate, useParams } from "react-router";
 
-import { loadAllManifestPages } from "../members/manifest-pages";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { skillManifestsQueryOptions } from "@/features/skills/skill-manifests-query";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActor,
@@ -151,18 +150,7 @@ export function useRoomChatData() {
         : EMPTY_ROOM_DOCUMENTS,
     tenantId,
   });
-  const skillManifests = useQuery({
-    queryFn: () =>
-      loadAllManifestPages((page) =>
-        teamHubData(
-          client.api.GET("/v0/tenants/{tenantId}/skill-manifests", {
-            params: { path: { tenantId }, query: page },
-          }),
-        ),
-      ),
-    queryKey: ["teamhub", tenantId, "skill-manifests"],
-    staleTime: 60_000,
-  });
+  const skillManifests = useQuery(skillManifestsQueryOptions(client, tenantId));
   const { data: tenantActors } = useQuery(
     tenantActorsQueryOptions(client, tenantId),
   );

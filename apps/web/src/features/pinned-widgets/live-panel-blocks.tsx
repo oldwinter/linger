@@ -149,7 +149,9 @@ export function LivePanelBlockView({
         "rounded-xl border border-border/45 bg-app-surface-soft/55",
         compact ? "p-2.5" : "p-3.5",
       )}
-      data-block-kind={block.kind}
+      data-block-kind={
+        typeof block.kind === "string" ? block.kind : "markdown_note"
+      }
       data-testid={`live-panel-block-${block.id}`}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -770,8 +772,14 @@ function ChartBlockBody({
     useState<LivePanelChartType | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
 
-  const activeType: LivePanelChartType =
-    localChartType ?? block.chart_type ?? "line";
+  const blockChartType: LivePanelChartType =
+    block.chart_type === "line" ||
+    block.chart_type === "bar" ||
+    block.chart_type === "area" ||
+    block.chart_type === "table"
+      ? block.chart_type
+      : "line";
+  const activeType: LivePanelChartType = localChartType ?? blockChartType;
   const allPoints = filterObjects<LivePanelChartPoint>(block.points);
   const categories = Array.from(
     new Set(
@@ -1253,14 +1261,14 @@ function ActionBarBlockBody({
           <div className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground">
             <div>
               <span className="font-medium">{t(m.approvalTargetLabel)}: </span>
-              <span>{pendingApproval.preview.target_summary}</span>
+              <span>{safeText(pendingApproval.preview.target_summary)}</span>
             </div>
-            {pendingApproval.preview.payload_preview ? (
+            {safeText(pendingApproval.preview.payload_preview) ? (
               <div className="[overflow-wrap:anywhere]">
                 <span className="font-medium">
                   {t(m.approvalPreviewLabel)}:{" "}
                 </span>
-                <span>{pendingApproval.preview.payload_preview}</span>
+                <span>{safeText(pendingApproval.preview.payload_preview)}</span>
               </div>
             ) : null}
           </div>
@@ -1295,12 +1303,12 @@ function ActionBarBlockBody({
         </div>
       ) : null}
 
-      {actionStatusMessage ? (
+      {safeText(actionStatusMessage) ? (
         <p
           className="rounded-lg border border-border bg-card px-2.5 py-1.5 text-[11px] text-foreground"
           role="status"
         >
-          {actionStatusMessage}
+          {safeText(actionStatusMessage)}
         </p>
       ) : null}
 

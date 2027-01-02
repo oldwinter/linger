@@ -5,6 +5,7 @@ import {
   isPlainRecord,
   nonEmptyString,
   safeString,
+  safeStringArray,
 } from "@/lib/payload-records";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -12,6 +13,39 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 export type PairedPhone = components["schemas"]["PairedPhone"];
 export type PhonePairingCode = components["schemas"]["PhonePairingCode"];
 export type RelayNode = components["schemas"]["MobileRelayNode"];
+
+export class PhonePairingPayloadError extends Error {
+  constructor() {
+    super("Phone pairing response was not a usable record.");
+    this.name = "PhonePairingPayloadError";
+  }
+}
+
+export function normalizePhonePairingCode(raw: unknown): PhonePairingCode {
+  if (!isPlainRecord(raw)) {
+    throw new PhonePairingPayloadError();
+  }
+  return {
+    computer_name: safeString(raw.computer_name),
+    expires_at: safeString(raw.expires_at),
+    host_id: safeString(raw.host_id),
+    lan_urls: safeStringArray(raw.lan_urls),
+    pairing_uri: safeString(raw.pairing_uri),
+    ...(nonEmptyString(raw.relay_url)
+      ? { relay_url: nonEmptyString(raw.relay_url)! }
+      : {}),
+    ...(Array.isArray(raw.relays)
+      ? {
+          relays: raw.relays.filter(
+            isPlainRecord,
+          ) as unknown as PhonePairingCode["relays"],
+        }
+      : {}),
+    ...(raw.vpn_urls !== undefined
+      ? { vpn_urls: safeStringArray(raw.vpn_urls) }
+      : {}),
+  };
+}
 
 export function pairedPhonesQueryKey() {
   return ["teamhub", "me", "phones"] as const;
@@ -23,24 +57,29 @@ export function pairedPhonesQueryOptions(client: TeamHubClient) {
       const data = await teamHubData(
         client.api.GET("/v0/me/phones", { signal }),
       );
+      const safeData: Record<string, unknown> = isPlainRecord(data) ? data : {};
+      const rawItems = Array.isArray(safeData.items) ? safeData.items : [];
       return {
-        ...data,
-        items: Array.isArray(data?.items)
-          ? data.items.flatMap((item) => {
-              if (!isPlainRecord(item)) return [];
-              const id = nonEmptyString(item.id);
-              if (!id) return [];
-              return [
-                {
-                  ...item,
-                  confirmation_code: safeString(item.confirmation_code),
-                  id,
-                  name: safeString(item.name),
-                  platform: safeString(item.platform),
-                } as PairedPhone,
-              ];
-            })
-          : [],
+        ...safeData,
+        items: rawItems.flatMap((item) => {
+          if (!isPlainRecord(item)) return [];
+          const id = nonEmptyString(item.id);
+          if (!id) return [];
+          return [
+            {
+              ...item,
+              confirmation_code: safeString(item.confirmation_code),
+              connected: item.connected === true,
+              id,
+              last_seen_at: safeString(item.last_seen_at),
+              name: safeString(item.name),
+              paired_at: safeString(item.paired_at),
+              platform: safeString(item.platform),
+              push_enabled: item.push_enabled === true,
+              status: item.status === "pending" ? "pending" : "approved",
+            } as PairedPhone,
+          ];
+        }),
       };
     },
     queryKey: pairedPhonesQueryKey(),
@@ -59,7 +98,10 @@ export function phonePairingCodeQueryOptions(
 ) {
   return queryOptions({
     gcTime: 0,
-    queryFn: () => teamHubData(client.api.POST("/v0/me/phone-pairings")),
+    queryFn: async () =>
+      normalizePhonePairingCode(
+        await teamHubData(client.api.POST("/v0/me/phone-pairings")),
+      ),
     queryKey: ["teamhub", "me", "phone-pairing", attempt],
     refetchOnReconnect: false,
     refetchOnWindowFocus: false,

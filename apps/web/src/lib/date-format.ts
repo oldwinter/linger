@@ -66,8 +66,15 @@ function toValidDate(
     const date = new Date(trimmed);
     return Number.isFinite(date.getTime()) ? date : null;
   }
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isFinite(date.getTime()) ? date : null;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value : null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date : null;
+  }
+  return null;
 }
 
 /**
@@ -191,6 +198,9 @@ export function formatAdaptiveTimestamp(
  * and the Wiki partition days in the server's local zone; on one machine the
  * two are the same. */
 export function dayKey(value: Date): string {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    return "";
+  }
   const parts = dateTimeFormat({
     year: "numeric",
     month: "2-digit",
@@ -232,9 +242,11 @@ export function formatUpdatedAt(
 ): string {
   const date = toValidDate(value);
   if (!date) return "—";
+  const safeNow =
+    typeof now === "number" && Number.isFinite(now) ? now : Date.now();
   const time = date.getTime();
   const locale = translation ? formatLocale(translation.language) : APP_LOCALE;
-  const diff = time - now;
+  const diff = time - safeNow;
   const distance = Math.abs(diff);
   if (distance < 60_000)
     return translation ? translation.t(commonMessages.justNow) : "just now";
@@ -243,7 +255,8 @@ export function formatUpdatedAt(
     const count = Math.floor(distance / size);
     return relativeFormatter(locale).format(diff < 0 ? -count : count, unit);
   }
-  const sameYear = new Date(time).getFullYear() === new Date(now).getFullYear();
+  const sameYear =
+    new Date(time).getFullYear() === new Date(safeNow).getFullYear();
   return dateTimeFormat(
     {
       day: "numeric",
