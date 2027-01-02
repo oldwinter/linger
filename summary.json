@@ -1,0 +1,238 @@
+{
+  "issue": "oldwinter/linger#3821",
+  "productBranch": "oldwinter/fix-3821-web-bootstrap-bridges-p0-5p1",
+  "productCommit": "4525546141ab16072c297d71a3fc3c1c1de868ac",
+  "baseMainCommit": "723d4b9a479d157728c76b46dfa3361ce58b5e99",
+  "generatedAt": "2027-01-02T14:28:47.180Z",
+  "externalRequestsTotal": 0,
+  "scenarios": [
+    {
+      "id": "p0-1-bootstrap-language-set",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "route": "/t/tenant-1/rooms/room-1/chat",
+      "before": {
+        "png": "p0-1-bootstrap-language-set-before.png",
+        "pageErrors": [
+          "Error: language.set sync boom"
+        ],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 0,
+          "hasRouteError": false,
+          "hasComposer": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p0-1-bootstrap-language-set-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 51462,
+          "hasRouteError": false,
+          "hasComposer": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-1-roomshell-interface-mode",
+      "lang": "en",
+      "theme": "light",
+      "route": "/t/tenant-1/rooms/room-1/chat",
+      "before": {
+        "png": "p1-1-roomshell-interface-mode-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 2,
+        "metrics": {
+          "rootHtmlLen": 12750,
+          "hasRouteError": true,
+          "hasComposer": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-1-roomshell-interface-mode-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 52437,
+          "hasRouteError": false,
+          "hasComposer": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-2a-roomshell-onboarding-lx",
+      "lang": "zh-CN",
+      "theme": "light",
+      "route": "/t/tenant-1/rooms/room-1/chat",
+      "before": {
+        "png": "p1-2a-roomshell-onboarding-lx-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 4,
+        "metrics": {
+          "rootHtmlLen": 12638,
+          "hasRouteError": true,
+          "hasComposer": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-2a-roomshell-onboarding-lx-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 51514,
+          "hasRouteError": false,
+          "hasComposer": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-2b-roomchat-composer-noradar",
+      "lang": "en",
+      "theme": "dark",
+      "route": "/t/tenant-1/rooms/room-1/chat",
+      "before": {
+        "png": "p1-2b-roomchat-composer-noradar-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 2,
+        "metrics": {
+          "rootHtmlLen": 37964,
+          "hasRouteError": false,
+          "hasComposer": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-2b-roomchat-composer-noradar-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 52385,
+          "hasRouteError": false,
+          "hasComposer": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-3-devmode-remount-stale-reject",
+      "lang": "en",
+      "theme": "light",
+      "route": "/t/tenant-1/settings/general",
+      "before": {
+        "png": "p1-3-devmode-remount-stale-reject-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 104799,
+          "hasRouteError": false,
+          "hasFreshClientId": false,
+          "pendingCallCount": 2,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-3-devmode-remount-stale-reject-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 103397,
+          "hasRouteError": false,
+          "hasFreshClientId": true,
+          "pendingCallCount": 2,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-4-error-view-localserver",
+      "lang": "en",
+      "theme": "dark",
+      "route": "/",
+      "before": {
+        "png": "p1-4-error-view-localserver-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 2,
+        "metrics": {
+          "rootHtmlLen": 1067,
+          "hasRouteErrorSurface": true,
+          "hasSaveDiagnostics": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-4-error-view-localserver-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 1,
+        "metrics": {
+          "rootHtmlLen": 12766,
+          "hasRouteErrorSurface": true,
+          "hasSaveDiagnostics": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-5a-point-chat-settings",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "route": "/t/tenant-1/settings/point-chat",
+      "before": {
+        "png": "p1-5a-point-chat-settings-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 4,
+        "metrics": {
+          "rootHtmlLen": 20345,
+          "hasRouteError": false,
+          "hasPointChatPage": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-5a-point-chat-settings-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 120219,
+          "hasRouteError": false,
+          "hasPointChatPage": true,
+          "overflowPx": 0
+        }
+      }
+    },
+    {
+      "id": "p1-5b-about-updates-settings",
+      "lang": "en",
+      "theme": "light",
+      "route": "/t/tenant-1/settings/about",
+      "before": {
+        "png": "p1-5b-about-updates-settings-before.png",
+        "pageErrors": [],
+        "consoleErrorCount": 2,
+        "metrics": {
+          "rootHtmlLen": 20660,
+          "hasRouteError": false,
+          "hasAboutHeading": false,
+          "overflowPx": 0
+        }
+      },
+      "after": {
+        "png": "p1-5b-about-updates-settings-after.png",
+        "pageErrors": [],
+        "consoleErrorCount": 0,
+        "metrics": {
+          "rootHtmlLen": 56404,
+          "hasRouteError": false,
+          "hasAboutHeading": true,
+          "overflowPx": 0
+        }
+      }
+    }
+  ]
+}
