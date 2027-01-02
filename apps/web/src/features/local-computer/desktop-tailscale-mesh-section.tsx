@@ -19,6 +19,7 @@ import { cn } from "@/lib/cn";
 
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   DEFAULT_MESH_PORT,
   type DesktopTailscaleMeshBridge,
@@ -86,8 +87,7 @@ export function DesktopTailscaleMeshSection({
 
   useEffect(() => {
     let active = true;
-    void bridge
-      .getState()
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
         if (!active) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
@@ -108,13 +108,15 @@ export function DesktopTailscaleMeshSection({
         setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (!normalized) return;
-      setLoadError(null);
-      setState(normalized);
-    });
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (!normalized) return;
+        setLoadError(null);
+        setState(normalized);
+      }),
+    );
     return () => {
       active = false;
       off();
@@ -167,7 +169,7 @@ export function DesktopTailscaleMeshSection({
     retryingLoadRef.current = true;
     setRetryingLoad(true);
     try {
-      const initial = await bridge.getState();
+      const initial = await Promise.resolve(bridge.getState());
       if (!mountedRef.current) return;
       const normalized = normalizeDesktopTailscaleMeshState(initial);
       if (!normalized) {
@@ -233,7 +235,7 @@ export function DesktopTailscaleMeshSection({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);

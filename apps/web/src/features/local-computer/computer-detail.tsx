@@ -812,7 +812,7 @@ function OfflineSteps({
         ) : null}
         {desktopComputer.error ? (
           <p className="w-full text-xs text-app-danger" role="alert">
-            {desktopComputer.error}
+            {t(desktopComputer.error)}
           </p>
         ) : null}
       </div>

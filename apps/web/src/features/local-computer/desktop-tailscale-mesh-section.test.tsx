@@ -691,4 +691,61 @@ describe("DesktopTailscaleMeshSection", () => {
       );
     }
   });
+
+  it("handles synchronous getState/onState throws and non-function unsubscribes without crashing (#3689 P1-4)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const rawLeakyMessage =
+      "Error invoking remote method 'desktop.tailscale-mesh.getState': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123";
+
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("unsubscribe boom");
+      },
+    ]) {
+      let attempt = 0;
+      const bridge: DesktopTailscaleMeshBridge = {
+        getState: vi.fn(() => {
+          attempt += 1;
+          if (attempt === 1) {
+            throw new Error(rawLeakyMessage);
+          }
+          return Promise.resolve(makeState());
+        }),
+        onState: vi.fn(() => offReturn as () => void),
+        run: vi.fn(async () => makeState()),
+      };
+
+      const { unmount } = render(
+        <DesktopTailscaleMeshSection bridge={bridge} />,
+      );
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Could not load multi-device network status.",
+      );
+      expect(alert.textContent).not.toMatch(
+        /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123/,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    const throwingOnStateBridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => makeState()),
+      onState: vi.fn(() => {
+        throw new Error("sync onState boom");
+      }),
+      run: vi.fn(async () => makeState()),
+    };
+    const { unmount } = render(
+      <DesktopTailscaleMeshSection bridge={throwingOnStateBridge} />,
+    );
+    expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
 });

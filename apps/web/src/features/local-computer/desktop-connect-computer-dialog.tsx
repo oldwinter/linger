@@ -27,6 +27,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   type DesktopTailscaleMeshBridge,
   type DesktopTailscaleMeshCommand,
@@ -107,8 +108,7 @@ export function DesktopConnectComputerDialog({
   useEffect(() => {
     let active = true;
     setLoadError(null);
-    void bridge
-      .getState()
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
         if (!active) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
@@ -128,14 +128,16 @@ export function DesktopConnectComputerDialog({
         setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (normalized) {
-        setLoadError(null);
-        setState(normalized);
-      }
-    });
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (normalized) {
+          setLoadError(null);
+          setState(normalized);
+        }
+      }),
+    );
     return () => {
       active = false;
       off();
@@ -190,7 +192,7 @@ export function DesktopConnectComputerDialog({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);
