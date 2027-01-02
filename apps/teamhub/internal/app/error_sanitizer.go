@@ -242,15 +242,6 @@ func matchesRawSocketOrSyscall(cleaned string) bool {
 		computerMessageErrnoTokenPattern.MatchString(cleaned)
 }
 
-func hasRawSocketOrSyscallDetail(message string) bool {
-	cleaned := stripANSIEscapes(message)
-	if matchesRawSocketOrSyscall(cleaned) {
-		return true
-	}
-	spaced := stripANSIEscapesToSpace(message)
-	return spaced != cleaned && matchesRawSocketOrSyscall(spaced)
-}
-
 func isUnsafeLocalDiagnosticCandidate(candidate string) bool {
 	return matchesRawSocketOrSyscall(candidate) ||
 		computerMessageStackTracePattern.MatchString(candidate) ||
