@@ -4674,7 +4674,7 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByTestId("agent-streaming-status-dock")).toBeVisible();
   });
 
-  it("surfaces structured failure cause on 0-event aborted runs and expands inline failure diagnostics", () => {
+  it("surfaces structured failure cause on 0-event aborted runs and expands inline failure diagnostics", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -4717,6 +4717,10 @@ describe("Room Message timeline cards", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
 
+    // Diagnostics load lazily once the notice expands.
+    await act(async () => {
+      await import("../runtime-status/failure-diagnostics-card");
+    });
     const panel = screen.getByTestId("failed-run-details-panel");
     expect(panel).toHaveTextContent("codex 0.170.0 · rate_limited");
     expect(panel).toHaveTextContent("HTTP 429 quota exceeded on codex");

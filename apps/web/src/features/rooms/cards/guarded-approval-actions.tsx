@@ -325,8 +325,10 @@ function DenyReasonControl({
 function useGuardedDecisionShortcutRegistration({
   approvalUx,
   approveDisabled,
+  approveLabel,
   composing,
   deny,
+  denyLabel,
   disabled,
   hasRemember,
   isArmed,
@@ -337,8 +339,10 @@ function useGuardedDecisionShortcutRegistration({
 }: {
   approvalUx: ReturnType<typeof useOptionalApprovalUxCard>;
   approveDisabled: boolean;
+  approveLabel: string;
   composing: boolean;
   deny: () => void;
+  denyLabel: string;
   disabled: boolean;
   hasRemember: boolean;
   isArmed: boolean;
@@ -382,6 +386,7 @@ function useGuardedDecisionShortcutRegistration({
         id: "approve",
         invoke: () => latestHandlersRef.current.triggerApprove(),
         kind: "approve",
+        caption: approveLabel,
         opensSecondConfirm: requireSecondConfirm,
       },
     ];
@@ -391,6 +396,7 @@ function useGuardedDecisionShortcutRegistration({
         id: "remember",
         invoke: () => latestHandlersRef.current.triggerRemember(),
         kind: "approve_remember",
+        caption: rememberLabel,
       });
     }
     actions.push({
@@ -398,6 +404,7 @@ function useGuardedDecisionShortcutRegistration({
       id: "deny",
       invoke: () => latestHandlersRef.current.deny(),
       kind: "deny",
+      caption: denyLabel,
     });
     approvalUx.registerActions(actions);
     return () => {
@@ -406,7 +413,9 @@ function useGuardedDecisionShortcutRegistration({
   }, [
     approvalUx,
     approveDisabled,
+    approveLabel,
     composing,
+    denyLabel,
     disabled,
     hasRemember,
     isArmed,
@@ -561,8 +570,10 @@ export function DecisionActions({
   useGuardedDecisionShortcutRegistration({
     approvalUx,
     approveDisabled,
+    approveLabel,
     composing,
     deny,
+    denyLabel,
     disabled,
     hasRemember,
     isArmed,

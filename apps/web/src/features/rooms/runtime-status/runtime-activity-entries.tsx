@@ -88,14 +88,15 @@ export function ActivityPureCard({
     <section
       aria-label={ariaLabel}
       className={cn(
-        "activity-doc-card mt-[10px] mb-[6px] overflow-hidden rounded-[10px] border border-app-activity-hairline bg-card",
+        "activity-doc-card mt-2 mb-1.5 overflow-hidden rounded-[10px] border border-app-border bg-app-surface shadow-none",
         messageDelivery ? "text-app-ink" : "text-app-activity-muted",
       )}
+      data-timeline-payload-card="true"
     >
       {headerText ? (
         <div
           className={cn(
-            "flex justify-between gap-2.5 border-b border-app-activity-hairline-inner bg-card pr-3 pl-4 last:border-b-0",
+            "flex justify-between gap-2.5 border-b border-app-border bg-app-surface pr-3 pl-4 last:border-b-0",
             wrapHeader ? "min-h-10 items-start py-2" : "h-10 items-center",
           )}
         >

@@ -198,19 +198,28 @@ export function DecisionActions({
         id: "approve",
         invoke: () => latestHandlersRef.current.triggerPrimaryApprove(),
         kind: "approve",
+        caption: effectiveApproveLabel,
       },
       {
         disabled,
         id: "deny",
         invoke: () => latestHandlersRef.current.triggerDenyAction(),
         kind: "deny",
+        caption: denyLabel,
       },
     ];
     approvalUx.registerActions(actions);
     return () => {
       approvalUx.registerActions([]);
     };
-  }, [approvalUx, approveDisabled, composing, disabled]);
+  }, [
+    approvalUx,
+    approveDisabled,
+    composing,
+    denyLabel,
+    disabled,
+    effectiveApproveLabel,
+  ]);
 
   function editReason(next: boolean) {
     flushSync(() => setComposing(next));

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
@@ -91,7 +91,7 @@ function anchoredTimelineElement(
 }
 
 describe("Chronological anchoring of terminal run-status pills", () => {
-  it("anchors an earlier failed run pill above a newer unrelated message and keeps expanded details across incoming messages", () => {
+  it("anchors an earlier failed run pill above a newer unrelated message and keeps expanded details across incoming messages", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-15T04:12:10Z"));
     try {
@@ -165,6 +165,10 @@ describe("Chronological anchoring of terminal run-status pills", () => {
       fireEvent.click(
         within(pillWrapper).getByTestId("failed-run-details-toggle"),
       );
+      // Diagnostics load lazily once the notice expands.
+      await act(async () => {
+        await import("../runtime-status/failure-diagnostics-card");
+      });
       const detailsPanel = within(pillWrapper).getByTestId(
         "failed-run-details-panel",
       );

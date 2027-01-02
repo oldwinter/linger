@@ -1,6 +1,8 @@
 import { ComputerLabel } from "./target-computer/computer-label";
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import "@/app/room-chat-surface.css";
+import { CollapsibleUserPrompt } from "./reading-flow-lingerx/collapsible-user-prompt";
+import { resolveMessageReadingMode } from "./reading-flow-lingerx/reading-flow-mode";
 import {
   AlarmClockIcon,
   Bug01Icon,
@@ -553,6 +555,14 @@ function ConversationMessageRow({
   );
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
+  const readingMode = resolveMessageReadingMode({
+    authorId: message.author.id,
+    authorKind: message.author.kind,
+    directAgentPeer,
+    hasCard: Boolean(message.card || message.card_title),
+    isOwn,
+  });
+  const isBorderlessDirectAi = readingMode === "direct-borderless";
   const targetBot = isOwn
     ? resolveTargetBotForMessage({
         actorDisplayNames,
@@ -1092,6 +1102,7 @@ function ConversationMessageRow({
       data-message-author={authorName}
       data-message-id={message.id}
       data-message-kind={message.message_kind}
+      data-reading-mode={readingMode}
       data-selected-context={selectedAsContext}
     >
       <div className="room-message-avatar">
@@ -1238,11 +1249,22 @@ function ConversationMessageRow({
                         .join("\u0001")
                     : ""
                 }\u0000${mentionKey}`;
+                const foldableUserPrompt =
+                  isOwn &&
+                  message.author.kind === "human" &&
+                  Boolean(targetBot);
+                const promptPlainText = foldableUserPrompt
+                  ? run.blocks.map((block) => block.body).join("\n")
+                  : "";
                 return (
                   <Fragment key={`run:${index}`}>
                     <MessageBubble
+                      borderless={isBorderlessDirectAi}
                       className={cn("room-message-bubble min-w-0", spaced)}
                       contentKey={bubbleContentKey}
+                      data-borderless={
+                        isBorderlessDirectAi ? "true" : undefined
+                      }
                       data-bot-bubble={botBubble ? "true" : undefined}
                       data-bubble-tone={botBubble?.tone}
                       data-has-reactions={
@@ -1251,7 +1273,13 @@ function ConversationMessageRow({
                       onContextMenu={handleMessageContextMenu}
                       style={botBubble?.style}
                     >
-                      {run.blocks.map(renderText)}
+                      {foldableUserPrompt ? (
+                        <CollapsibleUserPrompt plainText={promptPlainText}>
+                          {run.blocks.map(renderText)}
+                        </CollapsibleUserPrompt>
+                      ) : (
+                        run.blocks.map(renderText)
+                      )}
                       {index === firstBubbleIndex ? messageSideMeta : null}
                     </MessageBubble>
                     {first ? reactionBar : null}
@@ -2007,6 +2035,7 @@ export function PendingMessageRow({
       }
       data-group-start={startsGroup}
       data-has-reply={hasReply ? "true" : undefined}
+      data-reading-mode="group-bubble"
     >
       <div className="room-message-avatar">
         {startsGroup ? (

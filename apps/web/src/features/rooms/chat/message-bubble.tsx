@@ -137,11 +137,16 @@ function registerBubble(bubble: HTMLElement): () => void {
 function directBodyElements(bubble: HTMLElement): HTMLElement[] {
   const bodies: HTMLElement[] = [];
   for (const child of bubble.children) {
-    if (
-      child instanceof HTMLElement &&
-      child.classList.contains("message-row-body")
-    ) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.classList.contains("message-row-body")) {
       bodies.push(child);
+    } else if (child.classList.contains("reading-flow-prompt-root")) {
+      const promptBodies = child.querySelectorAll<HTMLElement>(
+        ".reading-flow-prompt-content > .message-row-body",
+      );
+      for (const body of promptBodies) {
+        bodies.push(body);
+      }
     }
   }
   return bodies;
@@ -262,6 +267,8 @@ function tightenBubbleBatch(bubbles: readonly HTMLElement[]) {
 }
 
 export interface MessageBubbleProps extends HTMLAttributes<HTMLDivElement> {
+  /** Skips JS pixel-width tightening so borderless 1:1 AI prose spans the full column. */
+  borderless?: boolean;
   children: ReactNode;
   /** Value that changes whenever the bubble's rendered copy changes. */
   contentKey: string;
@@ -275,26 +282,27 @@ export interface MessageBubbleProps extends HTMLAttributes<HTMLDivElement> {
  * jump wide across live-draft, pending, and committed states.
  */
 export function MessageBubble({
+  borderless = false,
   children,
   contentKey,
   streaming = false,
   ...props
 }: MessageBubbleProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const skipTighten = streaming || borderless;
 
   useLayoutEffect(() => {
     const bubble = ref.current;
-    if (!bubble || streaming) return;
+    if (!bubble || skipTighten) return;
     return registerBubble(bubble);
-  }, [streaming]);
+  }, [skipTighten]);
 
   useLayoutEffect(() => {
     const bubble = ref.current;
     if (!bubble) return;
-    if (streaming) {
-      // Let CSS handle natural growth while text streams in; locking an earlier
-      // tight pixel width would squeeze incoming words onto an extra line for a
-      // frame and bounce the timeline height back up once re-measured.
+    if (skipTighten) {
+      // Let CSS handle natural growth while streaming or rendering full-width
+      // borderless prose without locking an inline pixel width.
       pendingMicrotaskBubbles.delete(bubble);
       if (bubble.style.width) {
         bubble.style.width = "";
@@ -302,7 +310,7 @@ export function MessageBubble({
       return;
     }
     scheduleBubbleTighten(bubble);
-  }, [contentKey, streaming]);
+  }, [contentKey, skipTighten]);
 
   return (
     <div {...props} ref={ref}>

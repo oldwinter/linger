@@ -1,5 +1,5 @@
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/cn";
@@ -10,7 +10,6 @@ import type {
   TeamHubRunStatus,
 } from "@/features/teamhub/teamhub-types";
 import type { RuntimeExecutionFailure } from "@/features/rooms/runtime-status/runtime-presentation-events";
-import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
 import { runtimeQueueLabel } from "../runtime-status/runtime-live-status";
 import { runtimeStatusMessages as noticeMessages } from "../runtime-status/runtime-status.messages";
 import {
@@ -25,6 +24,13 @@ import {
   formatHistoricalTerminalRunTime,
   type AnchoredTerminalRunNotice,
 } from "./terminal-run-anchoring";
+
+// Failure diagnostics only render after the reader expands a failed-run notice.
+const RuntimeFailureDiagnosticsDetails = lazy(async () => ({
+  default: (
+    await import("@/features/rooms/runtime-status/failure-diagnostics-card")
+  ).RuntimeFailureDiagnosticsDetails,
+}));
 
 export interface TerminalRunNoticeRow {
   failure?: RuntimeExecutionFailure;
@@ -214,23 +220,25 @@ export function TerminalRunNoticeRows({
                 className="mx-auto mt-1 mb-1.5 w-full max-w-md rounded-xl border border-border bg-app-surface-soft/70 px-3 py-2.5 text-left"
                 data-testid="failed-run-details-panel"
               >
-                <RuntimeFailureDiagnosticsDetails
-                  agentDisplayName={row.runStatus.agent.display_name}
-                  attemptCount={row.runStatus.attempt_count}
-                  compact
-                  failedAt={
-                    row.runStatus.finished_at ?? row.runStatus.updated_at
-                  }
-                  failure={failure}
-                  onViewLogs={openActivity}
-                  roomId={row.runStatus.room_id}
-                  runId={row.runStatus.run_id}
-                  showHeadline={false}
-                  stopReason={row.runStatus.stop_reason}
-                  viewLogsLabel={t(noticeMessages.viewFullLogs)}
-                  visibilityKind={row.runStatus.visibility_kind}
-                  visibilityTitle={row.runStatus.visibility_title}
-                />
+                <Suspense fallback={null}>
+                  <RuntimeFailureDiagnosticsDetails
+                    agentDisplayName={row.runStatus.agent.display_name}
+                    attemptCount={row.runStatus.attempt_count}
+                    compact
+                    failedAt={
+                      row.runStatus.finished_at ?? row.runStatus.updated_at
+                    }
+                    failure={failure}
+                    onViewLogs={openActivity}
+                    roomId={row.runStatus.room_id}
+                    runId={row.runStatus.run_id}
+                    showHeadline={false}
+                    stopReason={row.runStatus.stop_reason}
+                    viewLogsLabel={t(noticeMessages.viewFullLogs)}
+                    visibilityKind={row.runStatus.visibility_kind}
+                    visibilityTitle={row.runStatus.visibility_title}
+                  />
+                </Suspense>
               </div>
             ) : null}
           </div>

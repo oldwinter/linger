@@ -133,7 +133,8 @@ export function ActivityMorphLine({
     >
       <span
         aria-label={liveLabel}
-        className="inline-flex size-[15px] shrink-0 items-center justify-center"
+        className="inline-flex size-4 shrink-0 items-center justify-center"
+        data-timeline-node-icon="true"
         role={liveLabel ? "img" : undefined}
       >
         <Icon icon={icon} size={14} />
