@@ -131,10 +131,13 @@ func AtomicOverwriteFile(path string, data []byte) error {
 // existing regular file inside a validated pinned parent directory. It opens
 // the parent via O_NOFOLLOW, opens the leaf relative to that pinned directory
 // descriptor with O_WRONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC (so symlinks fail
-// closed and FIFOs never block), refuses foreign owners, hard-linked files,
-// special mode bits, and world-writable files before truncating, tightens
-// permissions to 0600 on the opened handle, and then truncates, writes, and
-// fsyncs on that exact handle.
+// closed and FIFOs never block), verifies ownership (matching both effective
+// and real UID), single-link regular-file identity, absence of special bits,
+// and HasTrustedUnixWritePermissions (strictly rejecting 0666 and untrusted
+// 0660 while allowing self-owned 0644 to be tightened), calls
+// protectOpenedFile to fchmod the opened handle to 0600, then re-fstats the
+// opened handle with strict ownerOnly (0o077) safeStat validation before
+// truncating, writing, and fsyncing on that exact handle.
 func OverwriteExistingFile(path string, data []byte) error {
 	cleanPath, parent, base, err := cleanValidatedLeafPath(path)
 	if err != nil {
@@ -168,8 +171,9 @@ func OverwriteExistingFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	uid, euid := os.Getuid(), os.Geteuid()
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || uint64(stat.Uid) != uint64(os.Getuid()) {
+	if !ok || uid < 0 || euid < 0 || uint64(stat.Uid) != uint64(euid) || uint64(stat.Uid) != uint64(uid) {
 		return errors.New("path is not owned by the current user")
 	}
 	if !info.Mode().IsRegular() {
@@ -181,7 +185,11 @@ func OverwriteExistingFile(path string, data []byte) error {
 	if stat.Nlink != 1 {
 		return errors.New("path is not a single regular file")
 	}
-	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || !HasTrustedUnixWritePermissions(cleanPath, info) {
+	absPath := cleanPath
+	if resolved, absErr := filepath.Abs(cleanPath); absErr == nil {
+		absPath = resolved
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || !HasTrustedUnixWritePermissions(absPath, info) {
 		return errUnsafePathPermissions
 	}
 	if err := protectOpenedFile(file); err != nil {
@@ -190,11 +198,15 @@ func OverwriteExistingFile(path string, data []byte) error {
 		}
 		return err
 	}
-	if err := safe(file, "file", true); err != nil {
+	postInfo, err := safeStat(file, "file", true)
+	if err != nil {
 		if errors.Is(err, errUnlinkedRegularFile) {
 			return fs.ErrNotExist
 		}
 		return err
+	}
+	if !os.SameFile(info, postInfo) || postInfo.Mode().Perm()&0o077 != 0 {
+		return errUnsafePathPermissions
 	}
 	if err := file.Truncate(0); err != nil {
 		return err

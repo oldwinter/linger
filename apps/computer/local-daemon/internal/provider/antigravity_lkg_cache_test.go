@@ -1496,3 +1496,504 @@ func TestAntigravityLKGCacheExecutableDigestSaveTOCTOUAndEntryPathValidation(t *
 		}
 	})
 }
+
+func TestAntigravityLKGCacheSaveFailureRollbackVsCrossTenantEviction(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	t.Run("same_account_atomic_write_failure_preserves_memory_and_disk_without_hole", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		readyAInitial := RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         []RuntimeModel{{ID: "model-a-v1", Label: "Model A v1"}},
+		}
+		if !cache.SaveFromDiagnostic(readyAInitial) {
+			t.Fatal("failed to save initial Alice entry")
+		}
+
+		// Inject transient atomic write failure on same-account refresh.
+		cache.mu.Lock()
+		cache.testAtomicWriteHook = func(string, []byte) error { return errors.New("injected ENOSPC") }
+		cache.mu.Unlock()
+
+		readyARefresh := readyAInitial
+		readyARefresh.Models = []RuntimeModel{{ID: "model-a-v2", Label: "Model A v2"}}
+		if cache.SaveFromDiagnostic(readyARefresh) {
+			t.Fatal("SaveFromDiagnostic returned true despite atomic write failure")
+		}
+
+		// Valid pre-call Alice entry must remain intact in memory with diskDirty=false.
+		snap, ok := cache.Snapshot("antigravity")
+		if !ok || snap.Key.AccountKeyHash != "acct-hash-alice" || len(snap.Models) != 1 || snap.Models[0].ID != "model-a-v1" {
+			t.Fatalf("same-account write failure dropped or corrupted valid entry: ok=%v snap=%+v", ok, snap)
+		}
+		cache.mu.Lock()
+		dirty := cache.diskDirty
+		cache.testAtomicWriteHook = nil
+		cache.mu.Unlock()
+		if dirty {
+			t.Fatal("same-account atomic write failure unexpectedly marked diskDirty=true")
+		}
+
+		// Subsequent Lookup and InvalidateIfAccountNot must continue serving Alice
+		// and must NOT overwrite or wipe the intact disk file.
+		lookedUp, ok := cache.Lookup("antigravity", execPath, "1.6.4", "acct-hash-alice")
+		if !ok || len(lookedUp.Models) != 1 || lookedUp.Models[0].ID != "model-a-v1" {
+			t.Fatalf("Lookup after same-account write failure = (%+v, %v), want model-a-v1", lookedUp, ok)
+		}
+		cache.InvalidateIfAccountNot("antigravity", "acct-hash-alice")
+
+		reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		reloadedEntry, ok := reloaded.Lookup("antigravity", execPath, "1.6.4", "acct-hash-alice")
+		if !ok || len(reloadedEntry.Models) != 1 || reloadedEntry.Models[0].ID != "model-a-v1" {
+			t.Fatalf("disk file was wiped or corrupted after same-account write failure: (%+v, %v)", reloadedEntry, ok)
+		}
+	})
+
+	t.Run("empty_runtime_atomic_write_failure_does_not_mark_disk_dirty_or_drop_other_runtimes", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "other-runtime",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.0.0",
+			AccountKeyHash: "acct-other",
+			Models:         []RuntimeModel{{ID: "other-m1", Label: "Other M1"}},
+		}) {
+			t.Fatal("failed to save other-runtime")
+		}
+
+		cache.mu.Lock()
+		cache.testAtomicWriteHook = func(string, []byte) error { return errors.New("injected ENOSPC") }
+		cache.mu.Unlock()
+
+		if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("expected antigravity SaveFromDiagnostic to fail")
+		}
+
+		cache.mu.Lock()
+		dirty := cache.diskDirty
+		cache.testAtomicWriteHook = nil
+		cache.mu.Unlock()
+		if dirty {
+			t.Fatal("failed initial save for absent runtime unexpectedly marked diskDirty=true")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("failed initial save populated antigravity in memory")
+		}
+		reloaded := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if _, ok := reloaded.Snapshot("other-runtime"); !ok {
+			t.Fatal("failed antigravity save disturbed existing other-runtime on disk")
+		}
+	})
+
+	t.Run("cross_binary_write_failure_evicts_stale_binary_entry", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         []RuntimeModel{{ID: "model-v1", Label: "Model v1"}},
+		}) {
+			t.Fatal("failed to save v1 binary entry")
+		}
+
+		// Upgrade binary on disk to v2 (new SHA-256 fingerprint) and fail disk write.
+		if err := os.WriteFile(execPath, []byte("native-agy-v2-upgraded"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache.mu.Lock()
+		cache.testAtomicWriteHook = func(string, []byte) error { return errors.New("injected write error") }
+		cache.mu.Unlock()
+
+		if cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         []RuntimeModel{{ID: "model-v2", Label: "Model v2"}},
+		}) {
+			t.Fatal("expected SaveFromDiagnostic to fail on injected write error")
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("cross-binary write failure left stale v1 entry in memory")
+		}
+		if _, err := os.Stat(cache.Path()); !os.IsNotExist(err) {
+			t.Fatalf("cross-binary write failure did not purge stale v1 disk file: stat err=%v", err)
+		}
+	})
+}
+
+func TestAntigravityLKGCacheThreePhaseUnlockedHashingAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ttl_expiry_and_account_mismatch_fail_fast_before_binary_hashing", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-binary"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		curNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, nowFn)
+		seed := func() {
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: "acct-hash-alice",
+				Models:         sampleEightAntigravityModels(),
+			}) {
+				t.Fatal("failed to seed Alice")
+			}
+		}
+
+		var inspectCalls atomic.Int32
+		installInspector := func() {
+			cache.mu.Lock()
+			cache.testInspectExecutableHook = func(canonicalPath, overridePath string) localworkspace.AntigravityExecutableInspection {
+				inspectCalls.Add(1)
+				return localworkspace.InspectAntigravityExecutable(canonicalPath, overridePath)
+			}
+			cache.mu.Unlock()
+		}
+
+		// 1. Account mismatch must fail fast and purge in Phase 1 with 0 binary hashes.
+		seed()
+		installInspector()
+		if _, ok := cache.Lookup("antigravity", execPath, "1.6.4", "acct-hash-bob"); ok {
+			t.Fatal("expected account mismatch to miss")
+		}
+		if got := inspectCalls.Load(); got != 0 {
+			t.Fatalf("account mismatch hashed executable %d times, want 0", got)
+		}
+
+		// 2. Expired TTL must fail fast and purge in Phase 1 with 0 binary hashes.
+		cache.mu.Lock()
+		cache.testInspectExecutableHook = nil
+		cache.mu.Unlock()
+		seed()
+		installInspector()
+		clockMu.Lock()
+		curNow = curNow.Add(DefaultRuntimeCatalogLKGTTL + time.Minute)
+		clockMu.Unlock()
+		if _, used := cache.ApplyFallback(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			AccountKeyHash:    "acct-hash-alice",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, "acct-hash-alice"); used {
+			t.Fatal("expected expired entry to miss")
+		}
+		if got := inspectCalls.Load(); got != 0 {
+			t.Fatalf("expired entry hashed executable %d times, want 0", got)
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("expired entry was not purged in Phase 1")
+		}
+	})
+
+	t.Run("mutex_is_unlocked_during_binary_inspection_and_held_during_phase3_fallback_build", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-binary"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, func() time.Time { return now })
+		if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			ExecutablePath: execPath,
+			Version:        "1.6.4",
+			AccountKeyHash: "acct-hash-alice",
+			Models:         sampleEightAntigravityModels(),
+		}) {
+			t.Fatal("failed to seed Alice")
+		}
+
+		var inspectCalls atomic.Int32
+		var phase3Locked atomic.Bool
+		cache.mu.Lock()
+		cache.testInspectExecutableHook = func(canonicalPath, overridePath string) localworkspace.AntigravityExecutableInspection {
+			inspectCalls.Add(1)
+			if !cache.mu.TryLock() {
+				t.Errorf("c.mu was held during executable SHA-256 inspection")
+			} else {
+				cache.mu.Unlock()
+			}
+			return localworkspace.InspectAntigravityExecutable(canonicalPath, overridePath)
+		}
+		cache.mu.Unlock()
+		cache.setTestAfterLookupLockedHook(func(_ RuntimeDiagnostic, _, _ RuntimeCatalogLKGEntry) {
+			if cache.mu.TryLock() {
+				cache.mu.Unlock()
+				t.Errorf("c.mu was NOT held during Phase 3 fallback diagnostic build")
+			} else {
+				phase3Locked.Store(true)
+			}
+		})
+
+		if _, ok := cache.Lookup("antigravity", execPath, "1.6.4", "acct-hash-alice"); !ok {
+			t.Fatal("expected Lookup to hit")
+		}
+		if got := inspectCalls.Load(); got != 1 {
+			t.Fatalf("Lookup inspectCalls = %d, want 1", got)
+		}
+		if _, used := cache.ApplyFallback(RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			ExecutablePath:    execPath,
+			Version:           "1.6.4",
+			AccountKeyHash:    "acct-hash-alice",
+			authProbeTimedOut: true,
+			Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+		}, "acct-hash-alice"); !used {
+			t.Fatal("expected ApplyFallback to hit")
+		}
+		if got := inspectCalls.Load(); got != 2 {
+			t.Fatalf("ApplyFallback inspectCalls = %d, want 2", got)
+		}
+		if !phase3Locked.Load() {
+			t.Fatal("expected Phase 3 post-build hook to observe c.mu held")
+		}
+	})
+
+	t.Run("concurrent_invalidate_account_switch_binary_swap_and_expiry_during_phase2_fail_closed_in_phase3", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		execPath := filepath.Join(root, "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(execPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(execPath, []byte("native-agy-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		var clockMu sync.Mutex
+		curNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+		cache := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, nowFn)
+
+		seedAlice := func() {
+			if err := os.WriteFile(execPath, []byte("native-agy-v1"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			clockMu.Lock()
+			curNow = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+			clockMu.Unlock()
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: "acct-hash-alice",
+				Models:         []RuntimeModel{{ID: "model-alice", Label: "Alice"}},
+			}) {
+				t.Fatal("failed to seed Alice")
+			}
+		}
+
+		makeTransientAlice := func() RuntimeDiagnostic {
+			return RuntimeDiagnostic{
+				Type:              "antigravity",
+				Status:            "error",
+				ExecutablePath:    execPath,
+				Version:           "1.6.4",
+				AccountKeyHash:    "acct-hash-alice",
+				authProbeTimedOut: true,
+				Error:             &DiagnosticError{Code: RuntimeErrorCodeCatalogTimeout, Message: "timeout"},
+			}
+		}
+
+		runWithPhase2Race := func(name string, mutator func()) (RuntimeDiagnostic, bool) {
+			t.Helper()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			cache.mu.Lock()
+			cache.testAfterLookupInspectHook = func() {
+				close(entered)
+				<-release
+			}
+			cache.mu.Unlock()
+			defer func() {
+				cache.mu.Lock()
+				cache.testAfterLookupInspectHook = nil
+				cache.mu.Unlock()
+			}()
+
+			type fbRes struct {
+				diag RuntimeDiagnostic
+				used bool
+			}
+			done := make(chan fbRes, 1)
+			go func() {
+				fb, used := cache.ApplyFallback(makeTransientAlice(), "acct-hash-alice")
+				done <- fbRes{diag: fb, used: used}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for Phase 2 hook", name)
+			}
+
+			// Mutator must complete cleanly WITHOUT blocking on Phase 2!
+			mutDone := make(chan struct{})
+			go func() {
+				mutator()
+				close(mutDone)
+			}()
+			select {
+			case <-mutDone:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatalf("%s: concurrent mutator blocked during Phase 2 inspection", name)
+			}
+
+			close(release)
+			select {
+			case res := <-done:
+				return res.diag, res.used
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for ApplyFallback completion", name)
+				return RuntimeDiagnostic{}, false
+			}
+		}
+
+		// Case 1: Concurrent Invalidate during Phase 2 -> Phase 3 fails closed.
+		seedAlice()
+		if fb, used := runWithPhase2Race("concurrent_invalidate", func() {
+			cache.Invalidate("antigravity")
+		}); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served post-invalidation fallback after Phase 2 Invalidate: used=%v fb=%+v", used, fb)
+		}
+
+		// Case 2: Concurrent InvalidateIfAccountNot(Bob) during Phase 2 -> Phase 3 fails closed.
+		seedAlice()
+		if fb, used := runWithPhase2Race("concurrent_invalidate_if_not_bob", func() {
+			cache.InvalidateIfAccountNot("antigravity", "acct-hash-bob")
+		}); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served stale Alice after Phase 2 InvalidateIfAccountNot(Bob): used=%v fb=%+v", used, fb)
+		}
+
+		// Case 3: Concurrent SaveFromDiagnostic(Bob) during Phase 2 -> Alice's ApplyFallback
+		// fails closed AND MUST NOT clobber Bob's freshly saved entry.
+		seedAlice()
+		if fb, used := runWithPhase2Race("concurrent_save_bob", func() {
+			if !cache.SaveFromDiagnostic(RuntimeDiagnostic{
+				Type:           "antigravity",
+				Status:         "ready",
+				ExecutablePath: execPath,
+				Version:        "1.6.4",
+				AccountKeyHash: "acct-hash-bob",
+				Models:         []RuntimeModel{{ID: "model-bob", Label: "Bob"}},
+			}) {
+				t.Errorf("concurrent SaveFromDiagnostic(Bob) failed")
+			}
+		}); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served Alice after Phase 2 Save(Bob): used=%v fb=%+v", used, fb)
+		}
+		bobSnap, ok := cache.Lookup("antigravity", execPath, "1.6.4", "acct-hash-bob")
+		if !ok || len(bobSnap.Models) != 1 || bobSnap.Models[0].ID != "model-bob" {
+			t.Fatalf("stale Phase 3 Alice lookup clobbered Bob's entry: ok=%v snap=%+v", ok, bobSnap)
+		}
+
+		// Case 4: Binary replaced on disk between Phase 2 inspection and Phase 3 -> fails closed and purges.
+		seedAlice()
+		if fb, used := runWithPhase2Race("concurrent_binary_swap", func() {
+			tmpBin := filepath.Join(root, "bin", "agy.new")
+			if err := os.WriteFile(tmpBin, []byte("native-agy-v2-swapped"), 0o700); err != nil {
+				t.Errorf("write tmp binary: %v", err)
+				return
+			}
+			if err := os.Rename(tmpBin, execPath); err != nil {
+				t.Errorf("rename tmp binary: %v", err)
+			}
+		}); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served fallback after Phase 2 binary swap: used=%v fb=%+v", used, fb)
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("Phase 3 binary swap did not purge stale Alice entry")
+		}
+
+		// Case 5: TTL expires during Phase 2 -> Phase 3 fresh clock check fails closed and purges.
+		seedAlice()
+		if fb, used := runWithPhase2Race("concurrent_ttl_expiry", func() {
+			clockMu.Lock()
+			curNow = curNow.Add(DefaultRuntimeCatalogLKGTTL + time.Minute)
+			clockMu.Unlock()
+		}); used || fb.Status != "error" {
+			t.Fatalf("ApplyFallback served expired fallback after Phase 2 TTL expiry: used=%v fb=%+v", used, fb)
+		}
+		if _, ok := cache.Snapshot("antigravity"); ok {
+			t.Fatal("Phase 3 TTL expiry did not purge expired Alice entry")
+		}
+	})
+}

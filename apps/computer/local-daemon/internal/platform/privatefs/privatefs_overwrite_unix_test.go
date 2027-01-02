@@ -57,9 +57,12 @@ func TestAtomicOverwriteAndOverwriteExistingUnixUnsafePermissionsFailClosed(t *t
 		t.Fatal(err)
 	}
 
-	// Group/world-readable target fails closed on AtomicOverwriteFile.
+	// Group/world-readable (0644) target fails closed on AtomicOverwriteFile
+	// without modifying bytes, whereas OverwriteExistingFile tightens self-owned
+	// 0644 to 0600 and replaces its contents on disk (even inside a 0500 read-only parent).
 	groupReadable := filepath.Join(dir, "group-readable.json")
-	if err := os.WriteFile(groupReadable, []byte("old"), 0o600); err != nil {
+	const preChmodPayload = `{"stale":"pre-chmod-0644-payload-longer-than-replacement"}`
+	if err := os.WriteFile(groupReadable, []byte(preChmodPayload), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(groupReadable, 0o644); err != nil {
@@ -68,10 +71,46 @@ func TestAtomicOverwriteAndOverwriteExistingUnixUnsafePermissionsFailClosed(t *t
 	if err := AtomicOverwriteFile(groupReadable, []byte("new")); err == nil {
 		t.Fatal("expected AtomicOverwriteFile to reject 0644 existing target")
 	}
+	if got, readErr := os.ReadFile(groupReadable); readErr != nil || string(got) != preChmodPayload {
+		t.Fatalf("AtomicOverwriteFile mutated rejected 0644 file: got=%q err=%v", string(got), readErr)
+	}
 
-	// World-writable target fails closed on both AtomicOverwriteFile and OverwriteExistingFile.
+	roDir := filepath.Join(root, "ro-state-0500")
+	if err := EnsureDir(roDir); err != nil {
+		t.Fatal(err)
+	}
+	roTarget := filepath.Join(roDir, "cache.json")
+	if err := os.WriteFile(roTarget, []byte(preChmodPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roTarget, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+	const replacementPayload = "{\"schema_version\":1,\"entries\":{}}\n"
+	if err := OverwriteExistingFile(roTarget, []byte(replacementPayload)); err != nil {
+		t.Fatalf("OverwriteExistingFile failed on self-owned 0644 file inside 0500 parent: %v", err)
+	}
+	roInfo, err := os.Stat(roTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("0644 file inside 0500 parent mode = %#o, want 0600", roInfo.Mode().Perm())
+	}
+	gotRO, err := ReadFileInValidatedParent(roTarget, 4096)
+	if err != nil || string(gotRO) != replacementPayload {
+		t.Fatalf("0644 file inside 0500 parent content = (%q, %v), want %q", string(gotRO), err, replacementPayload)
+	}
+
+	// World-writable (0666) target fails closed on both AtomicOverwriteFile and
+	// OverwriteExistingFile without modifying bytes.
 	worldWritable := filepath.Join(dir, "world-writable.json")
-	if err := os.WriteFile(worldWritable, []byte("old"), 0o600); err != nil {
+	if err := os.WriteFile(worldWritable, []byte("old-0666"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(worldWritable, 0o666); err != nil {
@@ -83,14 +122,21 @@ func TestAtomicOverwriteAndOverwriteExistingUnixUnsafePermissionsFailClosed(t *t
 	if err := OverwriteExistingFile(worldWritable, []byte("new")); err == nil {
 		t.Fatal("expected OverwriteExistingFile to reject 0666 existing target")
 	}
+	if got, readErr := os.ReadFile(worldWritable); readErr != nil || string(got) != "old-0666" {
+		t.Fatalf("rejected 0666 file was modified: got=%q err=%v", string(got), readErr)
+	}
 
-	// Non-UPG group-writable target (when not a single-user Linux UPG) fails closed on OverwriteExistingFile.
+	// Untrusted group-writable (0660) target fails closed on both
+	// AtomicOverwriteFile and OverwriteExistingFile without modifying bytes.
 	groupWritable := filepath.Join(dir, "group-writable.json")
-	if err := os.WriteFile(groupWritable, []byte("old"), 0o600); err != nil {
+	if err := os.WriteFile(groupWritable, []byte("old-0660"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(groupWritable, 0o660); err != nil {
 		t.Fatal(err)
+	}
+	if err := AtomicOverwriteFile(groupWritable, []byte("new")); err == nil {
+		t.Fatal("expected AtomicOverwriteFile to reject 0660 existing target")
 	}
 	gwInfo, err := os.Lstat(groupWritable)
 	if err != nil {
@@ -98,7 +144,10 @@ func TestAtomicOverwriteAndOverwriteExistingUnixUnsafePermissionsFailClosed(t *t
 	}
 	if !HasTrustedUnixWritePermissions(groupWritable, gwInfo) {
 		if err := OverwriteExistingFile(groupWritable, []byte("new")); err == nil {
-			t.Fatal("expected OverwriteExistingFile to reject untrusted group-writable target")
+			t.Fatal("expected OverwriteExistingFile to reject untrusted group-writable 0660 target")
+		}
+		if got, readErr := os.ReadFile(groupWritable); readErr != nil || string(got) != "old-0660" {
+			t.Fatalf("rejected 0660 file was modified: got=%q err=%v", string(got), readErr)
 		}
 	}
 

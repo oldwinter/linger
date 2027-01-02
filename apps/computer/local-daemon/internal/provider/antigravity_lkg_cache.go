@@ -71,10 +71,13 @@ type AntigravityLKGCache struct {
 	ttl            time.Duration
 	now            func() time.Time
 	entries        map[string]RuntimeCatalogLKGEntry
+	entryRevs      map[string]uint64
+	nextRev        uint64
 	lastPersistErr error
 	diskDirty      bool
 
 	testAfterLookupLockedHook  func(fallback RuntimeDiagnostic, lookupEntry, liveEntry RuntimeCatalogLKGEntry)
+	testAfterLookupInspectHook func()
 	testRemoveFileHook         func(path string) error
 	testAtomicWriteHook        func(path string, data []byte) error
 	testOverwriteFileHook      func(path string, data []byte) error
@@ -100,13 +103,43 @@ func NewAntigravityLKGCacheWithClock(stateDir string, ttl time.Duration, now fun
 		now = time.Now
 	}
 	cache := &AntigravityLKGCache{
-		path:    resolveLKGStoragePath(stateDir),
-		ttl:     ttl,
-		now:     now,
-		entries: make(map[string]RuntimeCatalogLKGEntry),
+		path:      resolveLKGStoragePath(stateDir),
+		ttl:       ttl,
+		now:       now,
+		entries:   make(map[string]RuntimeCatalogLKGEntry),
+		entryRevs: make(map[string]uint64),
 	}
 	cache.loadFromDisk()
 	return cache
+}
+
+func (c *AntigravityLKGCache) setEntryLocked(rt string, entry RuntimeCatalogLKGEntry) {
+	if c.entries == nil {
+		c.entries = make(map[string]RuntimeCatalogLKGEntry, 1)
+	}
+	if c.entryRevs == nil {
+		c.entryRevs = make(map[string]uint64, 1)
+	}
+	c.nextRev++
+	c.entries[rt] = entry
+	c.entryRevs[rt] = c.nextRev
+}
+
+func (c *AntigravityLKGCache) deleteEntryLocked(rt string) {
+	delete(c.entries, rt)
+	delete(c.entryRevs, rt)
+	c.nextRev++
+}
+
+func sameLKGEntryIdentity(prev, next RuntimeCatalogLKGKey) bool {
+	if prev.RuntimeType != next.RuntimeType ||
+		prev.CanonicalExecutable != next.CanonicalExecutable ||
+		prev.AccountKeyHash != next.AccountKeyHash ||
+		prev.ExecutableFingerprint != next.ExecutableFingerprint ||
+		prev.CustomWrapper != next.CustomWrapper {
+		return false
+	}
+	return prev.Version == "" || next.Version == "" || prev.Version == next.Version
 }
 
 func resolveLKGStoragePath(stateDir string) string {
@@ -239,6 +272,8 @@ func (c *AntigravityLKGCache) SaveFromDiagnostic(diag RuntimeDiagnostic) bool {
 		ObservedAt: now,
 		ExpiresAt:  now.Add(c.ttl),
 	}
+	prev, existed := c.entries[rt]
+	prevDiskDirty := c.diskDirty
 	candidate := maps.Clone(c.entries)
 	if candidate == nil {
 		candidate = make(map[string]RuntimeCatalogLKGEntry, 1)
@@ -255,17 +290,25 @@ func (c *AntigravityLKGCache) SaveFromDiagnostic(diag RuntimeDiagnostic) bool {
 	}
 	if c.path != "" && !c.writeEncodedLocked(encoded, false) {
 		writeErr := c.lastPersistErr
-		delete(c.entries, rt)
+		if !existed || sameLKGEntryIdentity(prev.Key, nextEntry.Key) {
+			// AtomicOverwriteFile failed atomically without touching the
+			// existing disk file; preserve pre-call in-memory state and prior
+			// diskDirty so subsequent lookups do not overwrite disk with a hole.
+			c.diskDirty = prevDiskDirty
+			c.lastPersistErr = writeErr
+			return false
+		}
+		// Cross-account or cross-executable replacement failed to persist:
+		// evict the stale prior entry fail-closed and purge disk (or retain
+		// diskDirty=true for self-healing on recovery).
+		c.deleteEntryLocked(rt)
 		c.persistLocked()
 		if c.lastPersistErr == nil {
 			c.lastPersistErr = writeErr
 		}
 		return false
 	}
-	if c.entries == nil {
-		c.entries = make(map[string]RuntimeCatalogLKGEntry, 1)
-	}
-	c.entries[rt] = nextEntry
+	c.setEntryLocked(rt, nextEntry)
 	c.lastPersistErr = nil
 	c.diskDirty = false
 	return true
@@ -289,25 +332,35 @@ func verifyExecutableUnchangedSinceInspection(exe string, inspected localworkspa
 // Lookup returns a deep copy of the unexpired LKG entry matching runtimeType,
 // canonicalExecutable, live executable SHA-256 fingerprint, version (when both
 // non-empty), and accountKeyHash. Conflicts or expiry immediately purge memory
-// and disk to prevent cross-account or cross-binary leakage.
+// and disk to prevent cross-account or cross-binary leakage. Executable
+// SHA-256 streaming executes outside c.mu after fast O(1) key and TTL checks.
 func (c *AntigravityLKGCache) Lookup(runtimeType, canonicalExecutable, version, accountKeyHash string) (RuntimeCatalogLKGEntry, bool) {
 	if c == nil {
 		return RuntimeCatalogLKGEntry{}, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lookupLocked(runtimeType, canonicalExecutable, version, accountKeyHash, "", nil, nil)
+	return c.lookupOrApplyFallback(runtimeType, canonicalExecutable, version, accountKeyHash, "", "", nil, nil, nil)
 }
 
-func (c *AntigravityLKGCache) lookupLocked(
-	runtimeType, canonicalExecutable, version, accountKeyHash, overridePath string,
+// lookupOrApplyFallback executes a 3-phase lookup so full-file SHA-256
+// executable hashing never runs while holding c.mu and TTL expiry is checked
+// before any binary I/O:
+//
+//  1. Phase 1 (under c.mu, O(1)): validate key/account/TTL and snapshot the
+//     candidate key and revision, failing fast and purging on mismatch/expiry.
+//  2. Phase 2 (unlocked): validate EntryPath (when set) and run single-handle
+//     streaming SHA-256 inspection via InspectAntigravityExecutable.
+//  3. Phase 3 (under c.mu, O(1)): re-verify revision/key, EntryPath, fast
+//     Lstat identity consistency since Phase 2, and fresh TTL, then run
+//     onHitLocked (building and deep-copying fallback diagnostics) under c.mu.
+func (c *AntigravityLKGCache) lookupOrApplyFallback(
+	runtimeType, canonicalExecutable, version, accountKeyHash, overridePath, entryPath string,
 	probeExec, probeScript os.FileInfo,
+	onHitLocked func(entry RuntimeCatalogLKGEntry),
 ) (RuntimeCatalogLKGEntry, bool) {
 	rt := strings.TrimSpace(runtimeType)
-	if !isValidLKGRuntimeKey(rt) {
-		if c.diskDirty {
-			c.persistLocked()
-		}
+	trimmedEntryPath := strings.TrimSpace(entryPath)
+	if trimmedEntryPath != "" && strings.ContainsRune(trimmedEntryPath, 0) {
+		c.Invalidate(rt)
 		return RuntimeCatalogLKGEntry{}, false
 	}
 	rawExe, ver, acct := strings.TrimSpace(canonicalExecutable), strings.TrimSpace(version), strings.TrimSpace(accountKeyHash)
@@ -315,37 +368,104 @@ func (c *AntigravityLKGCache) lookupLocked(
 	if isValidLKGExecutablePath(rawExe) {
 		exe = filepath.Clean(rawExe)
 	}
+
+	// Phase 1 (under c.mu, fast O(1)): check key, account, and TTL BEFORE hashing.
+	c.mu.Lock()
+	if !isValidLKGRuntimeKey(rt) {
+		if c.diskDirty {
+			c.persistLocked()
+		}
+		c.mu.Unlock()
+		return RuntimeCatalogLKGEntry{}, false
+	}
 	entry, ok := c.entries[rt]
 	if !ok || len(entry.Models) == 0 {
 		if c.diskDirty {
 			c.persistLocked()
 		}
+		c.mu.Unlock()
 		return RuntimeCatalogLKGEntry{}, false
 	}
-	purge := func() (RuntimeCatalogLKGEntry, bool) {
-		delete(c.entries, rt)
-		c.persistLocked()
-		return RuntimeCatalogLKGEntry{}, false
-	}
+	nowPhase1 := c.now().UTC()
 	if exe == "" || entry.Key.CanonicalExecutable != exe ||
 		(ver != "" && entry.Key.Version != "" && entry.Key.Version != ver) ||
 		!isValidLKGAccountKeyHash(acct) || !isValidLKGAccountKeyHash(entry.Key.AccountKeyHash) ||
-		entry.Key.AccountKeyHash != acct {
-		return purge()
+		entry.Key.AccountKeyHash != acct ||
+		entry.ExpiresAt.IsZero() || nowPhase1.After(entry.ExpiresAt) {
+		c.deleteEntryLocked(rt)
+		c.persistLocked()
+		c.mu.Unlock()
+		return RuntimeCatalogLKGEntry{}, false
 	}
-	inspected := callInspectExecutable(c.testInspectExecutableHook, exe, effectiveAntigravityLKGOverride(overridePath, entry.Key))
-	if !antigravityInspectionMatchesProbeInfo(inspected, probeExec, probeScript) ||
-		!antigravityLKGInspectionMatchesKey(inspected, entry.Key) {
-		return purge()
+	snapRev := c.entryRevs[rt]
+	snapKey := entry.Key
+	effectiveOverride := effectiveAntigravityLKGOverride(overridePath, snapKey)
+	validateHook := c.testValidateExecutableHook
+	inspectHook := c.testInspectExecutableHook
+	afterInspectHook := c.testAfterLookupInspectHook
+	c.mu.Unlock()
+
+	// Phase 2 (unlocked): EntryPath validation and full-file SHA-256 inspection.
+	entryPathValid := true
+	if trimmedEntryPath != "" && callValidateExecutable(validateHook, trimmedEntryPath, exe) != nil {
+		entryPathValid = false
 	}
-	now := c.now().UTC()
-	if entry.ExpiresAt.IsZero() || now.After(entry.ExpiresAt) {
-		return purge()
+	var inspected localworkspace.AntigravityExecutableInspection
+	inspectionOK := false
+	if entryPathValid {
+		inspected = callInspectExecutable(inspectHook, exe, effectiveOverride)
+		inspectionOK = antigravityInspectionMatchesProbeInfo(inspected, probeExec, probeScript) &&
+			antigravityLKGInspectionMatchesKey(inspected, snapKey)
+	}
+	if afterInspectHook != nil {
+		afterInspectHook()
+	}
+
+	// Phase 3 (under c.mu, fast O(1)): re-verify state, identity, and TTL, then
+	// run onHitLocked inside the single linearization critical section.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur, ok := c.entries[rt]
+	if !ok || len(cur.Models) == 0 {
+		if c.diskDirty {
+			c.persistLocked()
+		}
+		return RuntimeCatalogLKGEntry{}, false
+	}
+	if c.entryRevs[rt] != snapRev || cur.Key != snapKey {
+		// Entry was invalidated or replaced during Phase 2; fail closed
+		// without clobbering a newer entry.
+		return RuntimeCatalogLKGEntry{}, false
+	}
+	if !entryPathValid || !inspectionOK {
+		c.deleteEntryLocked(rt)
+		c.persistLocked()
+		return RuntimeCatalogLKGEntry{}, false
+	}
+	if trimmedEntryPath != "" && callValidateExecutable(c.testValidateExecutableHook, trimmedEntryPath, exe) != nil {
+		c.deleteEntryLocked(rt)
+		c.persistLocked()
+		return RuntimeCatalogLKGEntry{}, false
+	}
+	if inspectHook == nil && !verifyExecutableUnchangedSinceInspection(exe, inspected) {
+		c.deleteEntryLocked(rt)
+		c.persistLocked()
+		return RuntimeCatalogLKGEntry{}, false
+	}
+	nowPhase3 := c.now().UTC()
+	if cur.ExpiresAt.IsZero() || nowPhase3.After(cur.ExpiresAt) {
+		c.deleteEntryLocked(rt)
+		c.persistLocked()
+		return RuntimeCatalogLKGEntry{}, false
 	}
 	if c.diskDirty {
 		c.persistLocked()
 	}
-	return cloneRuntimeCatalogLKGEntry(entry), true
+	cloned := cloneRuntimeCatalogLKGEntry(cur)
+	if onHitLocked != nil {
+		onHitLocked(cloned)
+	}
+	return cloned, true
 }
 
 func (c *AntigravityLKGCache) setTestAfterLookupLockedHook(hook func(fallback RuntimeDiagnostic, lookupEntry, liveEntry RuntimeCatalogLKGEntry)) {
@@ -389,7 +509,7 @@ func (c *AntigravityLKGCache) Invalidate(runtimeType string) {
 	if _, existed := c.entries[rt]; !existed && !c.diskDirty && c.path == "" {
 		return
 	}
-	delete(c.entries, rt)
+	c.deleteEntryLocked(rt)
 	c.persistLocked()
 }
 
@@ -424,7 +544,7 @@ func (c *AntigravityLKGCache) InvalidateIfAccountNot(runtimeType, keepAccountKey
 	if _, existed := c.entries[rt]; !existed && !c.diskDirty && c.path == "" {
 		return
 	}
-	delete(c.entries, rt)
+	c.deleteEntryLocked(rt)
 	c.persistLocked()
 }
 
@@ -448,10 +568,12 @@ func (c *AntigravityLKGCache) Snapshot(runtimeType string) (RuntimeCatalogLKGEnt
 }
 
 // ApplyFallback updates a transient-failure diagnostic to serve valid LKG
-// models with status="ready" and RUNTIME_CATALOG_STALE metadata under a single
-// c.mu critical section spanning lookupLocked and deep-copied fallback
-// diagnostic construction. Explicit authentication_required, not_installed,
-// incompatible, inconclusive, and mismatched-account statuses fail closed.
+// models with status="ready" and RUNTIME_CATALOG_STALE metadata. Full-file
+// executable SHA-256 inspection executes unlocked in Phase 2, while Phase 3
+// re-verifies revision/identity/TTL and runs deep-copied fallback diagnostic
+// construction atomically under a single c.mu critical section. Explicit
+// authentication_required, not_installed, incompatible, inconclusive, and
+// mismatched-account statuses fail closed.
 func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHash string) (RuntimeDiagnostic, bool) {
 	if c == nil || diag.Type != "antigravity" {
 		return diag, false
@@ -491,41 +613,26 @@ func (c *AntigravityLKGCache) ApplyFallback(diag RuntimeDiagnostic, accountKeyHa
 		return diag, false
 	}
 
-	entryPath, rawExe := strings.TrimSpace(diag.EntryPath), strings.TrimSpace(diag.ExecutablePath)
-	if entryPath != "" {
-		c.mu.Lock()
-		validateHook := c.testValidateExecutableHook
-		c.mu.Unlock()
-		if strings.ContainsRune(entryPath, 0) || !isValidLKGExecutablePath(rawExe) ||
-			callValidateExecutable(validateHook, entryPath, filepath.Clean(rawExe)) != nil {
-			c.Invalidate(diag.Type)
-			return diag, false
-		}
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if entryPath != "" && (!isValidLKGExecutablePath(rawExe) || callValidateExecutable(c.testValidateExecutableHook, entryPath, filepath.Clean(rawExe)) != nil) {
-		delete(c.entries, diag.Type)
-		c.persistLocked()
-		return diag, false
-	}
-	entry, ok := c.lookupLocked(
+	var fallback RuntimeDiagnostic
+	_, ok := c.lookupOrApplyFallback(
 		diag.Type,
 		diag.ExecutablePath,
 		diag.Version,
 		reqHash,
 		diag.ExecutableOverride,
+		diag.EntryPath,
 		diag.executable,
 		diag.AntigravityFileLogin.Script,
+		func(entry RuntimeCatalogLKGEntry) {
+			fallback = buildAntigravityLKGFallbackDiagnostic(diag, entry)
+			if c.testAfterLookupLockedHook != nil {
+				liveEntry := c.entries[strings.TrimSpace(diag.Type)]
+				c.testAfterLookupLockedHook(fallback, entry, cloneRuntimeCatalogLKGEntry(liveEntry))
+			}
+		},
 	)
 	if !ok {
 		return diag, false
-	}
-	fallback := buildAntigravityLKGFallbackDiagnostic(diag, entry)
-	if c.testAfterLookupLockedHook != nil {
-		liveEntry := c.entries[strings.TrimSpace(diag.Type)]
-		c.testAfterLookupLockedHook(fallback, entry, cloneRuntimeCatalogLKGEntry(liveEntry))
 	}
 	return fallback, true
 }
@@ -690,7 +797,7 @@ func (c *AntigravityLKGCache) loadFromDisk() {
 			shouldPurgeDisk = true
 			continue
 		}
-		c.entries[rt] = cloneRuntimeCatalogLKGEntry(entry)
+		c.setEntryLocked(rt, cloneRuntimeCatalogLKGEntry(entry))
 	}
 	if shouldPurgeDisk {
 		c.diskDirty = true
