@@ -28,6 +28,7 @@ import {
   toWireSidebarOrganization,
   useSyncedRoomSidebarOrganization,
   type SidebarOrganizationSyncClient,
+  type WireRoomSidebarOrganization,
   type WireRoomSidebarOrganizationState,
 } from "./sidebar-organization-sync";
 
@@ -765,5 +766,96 @@ describe("sidebar-organization-sync", () => {
     expect(readRoomSidebarOrganization("acc-null-section")).toEqual(
       readDisplayedOrg(),
     );
+  });
+
+  it("persists reordered custom_sections to TeamHub and hydrates the new order after reload", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let storedOrg: WireRoomSidebarOrganization = {
+      collapsed_sections: { "custom:sec-a": true },
+      custom_sections: [
+        { id: "sec-a", name: "Daily Life", room_ids: ["r1"] },
+        { id: "sec-b", name: "Team Groups", room_ids: ["r2"] },
+        { id: "sec-c", name: "Focus Agents", room_ids: ["r3"] },
+      ],
+      manual_order: [],
+      pinned_order: [],
+      sort_mode: "default",
+    };
+    const putOrders: string[][] = [];
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/sidebar-organization", () => ({
+        organization: storedOrg,
+        updated_at: "2026-12-20T08:00:00Z",
+      }))
+      .on("PUT", "/v0/tenants/{tenantId}/sidebar-organization", ({ body }) => {
+        const next = (body as { organization: WireRoomSidebarOrganization })
+          .organization;
+        storedOrg = next;
+        putOrders.push(next.custom_sections.map((section) => section.id));
+        return {
+          organization: storedOrg,
+          updated_at: "2026-12-20T08:05:00Z",
+        };
+      });
+
+    function ReorderHarness() {
+      const [org, updateOrg] = useSyncedRoomSidebarOrganization({
+        accountId: "acc-reorder-sync",
+        client: runtime.client,
+        debounceMs: 15,
+        tenantId: runtime.seed.tenant.id,
+      });
+      return (
+        <div>
+          <output data-testid="synced-section-order">
+            {org.customSections.map((section) => section.id).join(",")}
+          </output>
+          <button
+            onClick={() =>
+              updateOrg((current) => ({
+                ...current,
+                customSections: [
+                  current.customSections[2]!,
+                  current.customSections[0]!,
+                  current.customSections[1]!,
+                ],
+              }))
+            }
+            type="button"
+          >
+            reorder-custom-sections
+          </button>
+        </div>
+      );
+    }
+
+    const firstMount = render(<ReorderHarness />);
+    await waitFor(() => {
+      expect(screen.getByTestId("synced-section-order")).toHaveTextContent(
+        "sec-a,sec-b,sec-c",
+      );
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "reorder-custom-sections" }),
+    );
+    expect(screen.getByTestId("synced-section-order")).toHaveTextContent(
+      "sec-c,sec-a,sec-b",
+    );
+
+    await waitFor(() => {
+      expect(putOrders).toEqual([["sec-c", "sec-a", "sec-b"]]);
+    });
+
+    // Full unmount + clear local cache + remount simulates reload on another tab/device.
+    firstMount.unmount();
+    window.localStorage.clear();
+
+    render(<ReorderHarness />);
+    await waitFor(() => {
+      expect(screen.getByTestId("synced-section-order")).toHaveTextContent(
+        "sec-c,sec-a,sec-b",
+      );
+    });
   });
 });

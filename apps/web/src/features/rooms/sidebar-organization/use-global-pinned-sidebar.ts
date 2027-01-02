@@ -1,4 +1,10 @@
-import { type MouseEvent, useCallback, useMemo, useState } from "react";
+import {
+  type DragEvent,
+  type MouseEvent,
+  useCallback,
+  useMemo,
+  useState,
+} from "react";
 
 import { isEditableContextMenuTarget } from "@/components/ui/action-menu";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -19,7 +25,9 @@ import {
 import {
   assignRoomToCustomSection,
   BUILTIN_SECTION_IDS,
+  reorderCustomSections,
   reorderRoomInSection,
+  shiftCustomSection,
   shiftRoomInSection,
   type SidebarSection,
 } from "./sidebar-organization";
@@ -370,10 +378,156 @@ export function useGlobalPinnedSidebar({
     [canPinOnServer, onPinRoom, roomById, updateOrganization],
   );
 
+  const handleDropCustomSection = useCallback(
+    (params: {
+      position: "before" | "after";
+      sourceSectionId: string;
+      targetSectionId: string;
+    }) => {
+      updateOrganization((current) => reorderCustomSections(current, params));
+    },
+    [updateOrganization],
+  );
+
   const dragDrop = useSidebarDragDrop({
+    onDropCustomSection: handleDropCustomSection,
     onDropOnRow: handleDropOnRow,
     onDropOnSection: handleDropOnSection,
   });
+
+  const shiftCustomSectionOrder = useCallback(
+    (
+      sectionId: string,
+      direction: "up" | "down",
+      visibleCustomSectionIds: readonly string[],
+    ) => {
+      updateOrganization((current) =>
+        shiftCustomSection(current, {
+          direction,
+          sectionId,
+          visibleCustomSectionIds,
+        }),
+      );
+    },
+    [updateOrganization],
+  );
+
+  const getSectionDragBinding = useCallback(
+    (section: SidebarSection, visibleCustomSectionIds: readonly string[]) => {
+      const customId = section.customSectionId;
+      const customIndex = customId
+        ? visibleCustomSectionIds.indexOf(customId)
+        : -1;
+      const reorderable =
+        section.kind === "custom" &&
+        Boolean(customId) &&
+        visibleCustomSectionIds.length > 1 &&
+        customIndex !== -1;
+      const dropIndicator =
+        reorderable &&
+        dragDrop.dropTarget?.kind === "custom-section" &&
+        dragDrop.dropTarget.sectionId === section.id
+          ? dragDrop.dropTarget.position
+          : null;
+      const sectionDropActive =
+        dragDrop.dropTarget?.kind === "section" &&
+        dragDrop.dropTarget.sectionId === section.id;
+
+      const bodyDragProps = reorderable
+        ? {
+            onDragOver: (event: DragEvent<HTMLDivElement>) => {
+              dragDrop.handleCustomSectionDragOver(event, section, "after");
+            },
+            onDrop: (event: DragEvent<HTMLDivElement>) => {
+              dragDrop.handleCustomSectionDrop(event, section, "after");
+            },
+          }
+        : undefined;
+
+      const emptyDropProps = {
+        onDragLeave: (event: DragEvent<HTMLDivElement>) =>
+          dragDrop.handleSectionDragLeave(event, section.id),
+        onDragOver: (event: DragEvent<HTMLDivElement>) => {
+          if (
+            reorderable &&
+            dragDrop.handleCustomSectionDragOver(event, section, "after")
+          ) {
+            return;
+          }
+          dragDrop.handleSectionDragOver(event, section);
+        },
+        onDrop: (event: DragEvent<HTMLDivElement>) => {
+          if (
+            reorderable &&
+            dragDrop.handleCustomSectionDrop(event, section, "after")
+          ) {
+            return;
+          }
+          dragDrop.handleSectionDrop(event, section);
+        },
+      };
+
+      const headerProps = {
+        canMoveDown:
+          reorderable && customIndex < visibleCustomSectionIds.length - 1,
+        canMoveUp: reorderable && customIndex > 0,
+        draggable: reorderable,
+        dropActive: sectionDropActive,
+        onDragEnd: reorderable ? dragDrop.handleDragEnd : undefined,
+        onDragLeave: (event: DragEvent<HTMLDivElement>) =>
+          dragDrop.handleSectionDragLeave(event, section.id),
+        onDragOver: (event: DragEvent<HTMLDivElement>) => {
+          if (
+            reorderable &&
+            dragDrop.handleCustomSectionDragOver(event, section)
+          ) {
+            return;
+          }
+          dragDrop.handleSectionDragOver(event, section);
+        },
+        onDragStart:
+          reorderable && customId
+            ? (event: DragEvent<HTMLDivElement>) =>
+                dragDrop.handleCustomSectionDragStart(event, customId)
+            : undefined,
+        onDrop: (event: DragEvent<HTMLDivElement>) => {
+          if (reorderable && dragDrop.handleCustomSectionDrop(event, section)) {
+            return;
+          }
+          dragDrop.handleSectionDrop(event, section);
+        },
+        onMoveDown:
+          reorderable && customId
+            ? () =>
+                shiftCustomSectionOrder(
+                  customId,
+                  "down",
+                  visibleCustomSectionIds,
+                )
+            : undefined,
+        onMoveUp:
+          reorderable && customId
+            ? () =>
+                shiftCustomSectionOrder(customId, "up", visibleCustomSectionIds)
+            : undefined,
+      };
+
+      return {
+        bodyDragProps,
+        dropIndicator,
+        emptyDropProps,
+        headerProps,
+        isDragging:
+          reorderable && dragDrop.draggingCustomSectionId === customId,
+        sectionDropActive,
+        wrapperOnDragLeave: reorderable
+          ? (event: DragEvent<HTMLDivElement>) =>
+              dragDrop.handleCustomSectionDragLeave(event, section.id)
+          : undefined,
+      };
+    },
+    [dragDrop, shiftCustomSectionOrder],
+  );
 
   const shiftRow = useCallback(
     (params: {
@@ -429,6 +583,7 @@ export function useGlobalPinnedSidebar({
     closeCustomSectionMenu,
     dragDrop,
     effectiveSections,
+    getSectionDragBinding,
     globalPinnedEntries,
     globalPinnedEntryKeys,
     globalPinnedRoomIds,
@@ -437,6 +592,7 @@ export function useGlobalPinnedSidebar({
     handleToggleCustomSectionPin,
     openCustomSectionMenu,
     roomById,
+    shiftCustomSectionOrder,
     shiftRow,
     showGlobalPinnedInStatus,
     statusDedupRoomIds,

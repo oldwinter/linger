@@ -16,8 +16,10 @@ import {
   findRoomCustomSectionId,
   hasDuplicateSectionName,
   renameCustomSection,
+  reorderCustomSections,
   reorderRoomInSection,
   setSidebarSortMode,
+  shiftCustomSection,
   shiftRoomInSection,
   summarizeSectionActivity,
   toggleSidebarSectionCollapsed,
@@ -484,5 +486,105 @@ describe("sidebar-organization sorting, sections, and mutations", () => {
       customSectionKey("sec-active"),
     ]);
     expect(filteredSections[0]!.collapsed).toBe(false);
+  });
+
+  it("reorders and shifts custom sections while preserving pinned/hidden sections, collapse state, and sort mode", () => {
+    const base = {
+      collapsedSections: {
+        [customSectionKey("sec-life")]: true,
+        [customSectionKey("sec-agents")]: true,
+      },
+      customSections: [
+        { id: "sec-life", name: "Daily Life", roomIds: ["r1"] },
+        { id: "sec-pinned", name: "Pinned Folder", roomIds: ["r2"] },
+        { id: "sec-team", name: "Team Groups", roomIds: ["r3"] },
+        { id: "sec-agents", name: "Focus Agents", roomIds: ["r4"] },
+      ],
+      manualOrder: [],
+      pinnedOrder: [customSectionKey("sec-pinned")],
+      sortMode: "default" as const,
+    };
+
+    // Moving bottom group before top group preserves sortMode, collapsedSections, and pinnedOrder.
+    const movedUp = reorderCustomSections(base, {
+      position: "before",
+      sourceSectionId: "sec-agents",
+      targetSectionId: "sec-life",
+    });
+    expect(movedUp.customSections.map((s) => s.id)).toEqual([
+      "sec-agents",
+      "sec-life",
+      "sec-pinned",
+      "sec-team",
+    ]);
+    expect(movedUp.sortMode).toBe("default");
+    expect(movedUp.collapsedSections).toEqual(base.collapsedSections);
+    expect(movedUp.pinnedOrder).toEqual(base.pinnedOrder);
+
+    // Moving top group after bottom group.
+    const movedDown = reorderCustomSections(movedUp, {
+      position: "after",
+      sourceSectionId: "sec-agents",
+      targetSectionId: "sec-team",
+    });
+    expect(movedDown.customSections.map((s) => s.id)).toEqual([
+      "sec-life",
+      "sec-pinned",
+      "sec-team",
+      "sec-agents",
+    ]);
+
+    // No-op on self drop, unchanged neighbor slot, or unknown section IDs.
+    expect(
+      reorderCustomSections(base, {
+        position: "before",
+        sourceSectionId: "sec-life",
+        targetSectionId: "sec-life",
+      }),
+    ).toBe(base);
+    expect(
+      reorderCustomSections(base, {
+        position: "before",
+        sourceSectionId: "sec-life",
+        targetSectionId: "sec-pinned",
+      }),
+    ).toBe(base);
+    expect(
+      reorderCustomSections(base, {
+        position: "before",
+        sourceSectionId: "missing",
+        targetSectionId: "sec-life",
+      }),
+    ).toBe(base);
+
+    // shiftCustomSection navigates visible unpinned IDs, skipping pinned sec-pinned cleanly.
+    const visibleUnpinned = ["sec-life", "sec-team", "sec-agents"];
+    const shiftedDown = shiftCustomSection(base, {
+      direction: "down",
+      sectionId: "sec-life",
+      visibleCustomSectionIds: visibleUnpinned,
+    });
+    expect(shiftedDown.customSections.map((s) => s.id)).toEqual([
+      "sec-pinned",
+      "sec-team",
+      "sec-life",
+      "sec-agents",
+    ]);
+
+    // Edge bounds are clean no-ops.
+    expect(
+      shiftCustomSection(base, {
+        direction: "up",
+        sectionId: "sec-life",
+        visibleCustomSectionIds: visibleUnpinned,
+      }),
+    ).toBe(base);
+    expect(
+      shiftCustomSection(base, {
+        direction: "down",
+        sectionId: "sec-agents",
+        visibleCustomSectionIds: visibleUnpinned,
+      }),
+    ).toBe(base);
   });
 });

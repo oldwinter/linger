@@ -1,18 +1,13 @@
 import {
   ArrowDown01Icon,
-  Delete02Icon,
   DragDropVerticalIcon,
   Folder01Icon,
-  PencilEdit02Icon,
-  PinIcon,
-  PinOffIcon,
 } from "@hugeicons/core-free-icons";
 import type { DragEvent, MouseEvent, ReactNode } from "react";
 
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import type { Translation } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -34,7 +29,11 @@ import type {
   RoomSidebarCustomSection,
   RoomSidebarOrganization,
 } from "./sidebar-organization-storage";
-import { SidebarSectionHeader } from "./sidebar-section-header";
+import {
+  buildCustomSectionMenuItems,
+  SidebarDropIndicator,
+  SidebarSectionHeader,
+} from "./sidebar-section-header";
 import type { SidebarDragDropController } from "./use-sidebar-drag-drop";
 
 const ROOM_DRAG_MIME = "application/x-linger-room-id";
@@ -60,58 +59,18 @@ export function PinnedTypeCue({ kind }: { readonly kind: "agent" | "group" }) {
   );
 }
 
-function buildCustomSectionMenuItems({
-  onDelete,
-  onRename,
-  onTogglePin,
-  pinned,
-  t,
-}: {
-  readonly onDelete: () => void;
-  readonly onRename: () => void;
-  readonly onTogglePin?: () => void;
-  readonly pinned: boolean;
-  readonly t: Translation["t"];
-}): ActionMenuItem[] {
-  const items: ActionMenuItem[] = [];
-  if (onTogglePin) {
-    items.push({
-      icon: <Icon icon={pinned ? PinOffIcon : PinIcon} size={14} />,
-      label: t(pinned ? gm.unpinSectionFromTop : gm.pinSectionToTop),
-      onSelect: onTogglePin,
-      testId: pinned
-        ? "custom-section-action-unpin"
-        : "custom-section-action-pin",
-    });
-  }
-  items.push(
-    {
-      icon: <Icon icon={PencilEdit02Icon} size={14} />,
-      label: t(m.renameSection),
-      onSelect: onRename,
-      testId: "custom-section-action-rename",
-    },
-    {
-      danger: true,
-      icon: <Icon icon={Delete02Icon} size={14} />,
-      label: t(m.deleteSection),
-      onSelect: onDelete,
-      separatorBefore: true,
-      testId: "custom-section-action-delete",
-      voiceRisk: "never",
-    },
-  );
-  return items;
-}
-
 /**
  * Right-click context menu for custom sidebar sections (both unpinned and
  * pinned in the unified top Pinned section).
  */
 export function CustomSectionContextMenu({
   anchorPoint,
+  canMoveDown = false,
+  canMoveUp = false,
   name,
   onDelete,
+  onMoveDown,
+  onMoveUp,
   onOpenChange,
   onRename,
   onTogglePin,
@@ -119,8 +78,12 @@ export function CustomSectionContextMenu({
   pinned,
 }: {
   readonly anchorPoint: ContextMenuPoint | null;
+  readonly canMoveDown?: boolean;
+  readonly canMoveUp?: boolean;
   readonly name: string;
   readonly onDelete: () => void;
+  readonly onMoveDown?: () => void;
+  readonly onMoveUp?: () => void;
   readonly onOpenChange: (open: boolean) => void;
   readonly onRename: () => void;
   readonly onTogglePin: () => void;
@@ -129,7 +92,11 @@ export function CustomSectionContextMenu({
 }) {
   const t = useT();
   const items = buildCustomSectionMenuItems({
+    canMoveDown,
+    canMoveUp,
     onDelete,
+    onMoveDown,
+    onMoveUp,
     onRename,
     onTogglePin,
     pinned,
@@ -153,13 +120,19 @@ export function CustomSectionContextMenu({
 export function CustomSectionContextMenuHost({
   onClose,
   onDelete,
+  onMoveSection,
   onRename,
   onTogglePin,
   openMenu,
   organization,
+  visibleCustomSectionIds = [],
 }: {
   readonly onClose: () => void;
   readonly onDelete: (section: RoomSidebarCustomSection) => void;
+  readonly onMoveSection?: (
+    sectionId: string,
+    direction: "up" | "down",
+  ) => void;
   readonly onRename: (section: RoomSidebarCustomSection) => void;
   readonly onTogglePin: (sectionId: string) => void;
   readonly openMenu: {
@@ -167,24 +140,40 @@ export function CustomSectionContextMenuHost({
     readonly sectionId: string;
   } | null;
   readonly organization: RoomSidebarOrganization;
+  readonly visibleCustomSectionIds?: readonly string[];
 }) {
   if (!openMenu) return null;
   const target = organization.customSections.find(
     (item) => item.id === openMenu.sectionId,
   );
   if (!target) return null;
+  const pinned = isCustomSectionPinned(organization, target.id);
+  const visibleIndex = pinned ? -1 : visibleCustomSectionIds.indexOf(target.id);
+  const canReorder =
+    !pinned &&
+    Boolean(onMoveSection) &&
+    visibleIndex !== -1 &&
+    visibleCustomSectionIds.length > 1;
   return (
     <CustomSectionContextMenu
       anchorPoint={openMenu.anchorPoint}
+      canMoveDown={
+        canReorder && visibleIndex < visibleCustomSectionIds.length - 1
+      }
+      canMoveUp={canReorder && visibleIndex > 0}
       name={target.name}
       onDelete={() => onDelete(target)}
+      onMoveDown={
+        canReorder ? () => onMoveSection?.(target.id, "down") : undefined
+      }
+      onMoveUp={canReorder ? () => onMoveSection?.(target.id, "up") : undefined}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
       onRename={() => onRename(target)}
       onTogglePin={() => onTogglePin(target.id)}
       open
-      pinned={isCustomSectionPinned(organization, target.id)}
+      pinned={pinned}
     />
   );
 }
@@ -343,19 +332,7 @@ export function PinnedCustomSectionRow({
           />
         </div>
 
-        {dropIndicator ? (
-          <div
-            aria-hidden="true"
-            className={cn(
-              "pointer-events-none absolute inset-x-2 z-20 flex items-center",
-              dropIndicator === "before" ? "-top-0.5" : "-bottom-0.5",
-            )}
-            data-drop-indicator={dropIndicator}
-          >
-            <span className="size-1.5 shrink-0 rounded-full bg-ring" />
-            <span className="h-0.5 flex-1 rounded-full bg-ring" />
-          </div>
-        ) : null}
+        <SidebarDropIndicator position={dropIndicator} />
       </div>
 
       {section.collapsed ? null : (
