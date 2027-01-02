@@ -7,7 +7,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -16,11 +16,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import {
-  CompanionCard,
-  CompanionSegmentedTabs,
-  CompanionWarningCallout,
-} from "../companion-ui";
+import { CompanionCard, CompanionWarningCallout } from "../companion-ui";
 import {
   deviceAuditQueryKey,
   getDeviceAuditDesktopBridge,
@@ -31,7 +27,6 @@ import {
   useRelayImpactConfirm,
 } from "../device-audit-lingerx/relay-impact-warning-lingerx";
 import {
-  formatColonFingerprint,
   getRelayChainDesktopBridge,
   isBareIpRelayInput,
   isValidRelayCertPinInput,
@@ -41,24 +36,13 @@ import {
   type RelayChainResult,
 } from "./relay-chain-bridge";
 import { relayChainLingerxMessages as m } from "./relay-chain.messages";
-import { RelayChainUpdateDialog } from "./relay-chain-update-dialog";
+import {
+  formatRelayChainFailureMessage,
+  RelayChainPolicyTabs,
+  RelayChainUpdateDialog,
+  renderColonFingerprint,
+} from "./relay-chain-update-dialog";
 import { useRelayChainMutations } from "./use-relay-chain-mutations";
-
-function renderColonFingerprint(canonicalHex: string) {
-  const formatted = formatColonFingerprint(canonicalHex);
-  const segments = formatted.split(":");
-  if (segments.length <= 1) return formatted;
-  return segments.map((segment, idx) => (
-    <Fragment key={`${idx}-${segment}`}>
-      {segment}
-      {idx < segments.length - 1 ? (
-        <>
-          :<wbr />
-        </>
-      ) : null}
-    </Fragment>
-  ));
-}
 
 export function RelayChainCard({
   airGapped,
@@ -94,6 +78,13 @@ export function RelayChainCard({
     readonly prefillPin?: string;
   } | null>(null);
   const [dialogError, setDialogError] = useState<RelayChainFailureCode>();
+
+  useEffect(() => {
+    if (airGapped) {
+      setEditing(null);
+      setDialogError(undefined);
+    }
+  }, [airGapped]);
 
   const chainQuery = useQuery({
     queryKey,
@@ -165,31 +156,6 @@ export function RelayChainCard({
     snapshot && snapshot.enabledCount >= snapshot.maxEnabledRelays,
   );
 
-  function failureMessage(code: RelayChainFailureCode): string {
-    switch (code) {
-      case "relay_limit_exceeded":
-        return t(m.relayLimitExceeded);
-      case "enabled_relay_limit_exceeded":
-        return t(m.enabledRelayLimitExceeded);
-      case "relay_duplicate":
-        return t(m.relayDuplicate);
-      case "relay_not_found":
-        return t(m.relayNotFound);
-      case "relay_pin_invalid":
-        return t(m.relayPinInvalid);
-      case "relay_pin_required":
-        return t(m.relayPinRequired);
-      case "keychain_unavailable":
-        return t(m.keychainUnavailable);
-      case "hostOnly":
-        return t(m.hostOnly);
-      case "unavailable":
-        return t(m.unavailable);
-      default:
-        return t(m.invalid);
-    }
-  }
-
   function healthBadge(entry: RelayChainEntryView): {
     readonly label: string;
     readonly tone: "neutral" | "success" | "warning" | "danger";
@@ -245,7 +211,8 @@ export function RelayChainCard({
       setProblem("invalid");
       return;
     }
-    if (!isValidRelayCertPinInput(draftPin)) {
+    const pinToSubmit = draftBareIp ? draftPin.trim() : "";
+    if (pinToSubmit && !isValidRelayCertPinInput(pinToSubmit)) {
       setProblem("relay_pin_invalid");
       return;
     }
@@ -254,7 +221,7 @@ export function RelayChainCard({
         url: draftUrl.trim(),
         ...(draftLabel.trim() ? { label: draftLabel.trim() } : {}),
         enabled: !atEnabledCap,
-        ...(draftPin.trim() ? { certPinSha256: draftPin.trim() } : {}),
+        ...(pinToSubmit ? { certPinSha256: pinToSubmit } : {}),
         ...(draftToken.trim() ? { authToken: draftToken.trim() } : {}),
       },
       () => {
@@ -279,6 +246,7 @@ export function RelayChainCard({
           </h3>
           {snapshot ? (
             <Button
+              data-voice-risk="never"
               disabled={
                 airGapped ||
                 mutations.probePending ||
@@ -334,19 +302,17 @@ export function RelayChainCard({
             <span className="text-xs font-medium text-muted-foreground">
               {t(m.policyLabel)}
             </span>
-            <CompanionSegmentedTabs
+            <RelayChainPolicyTabs
               ariaLabel={t(m.policyLabel)}
+              autoLatencyLabel={t(m.policyAutoLatency)}
               disabled={busy || airGapped}
-              items={[
-                { id: "priority", label: t(m.policyPriority) },
-                { id: "auto_best_latency", label: t(m.policyAutoLatency) },
-              ]}
               onChange={(nextPolicy) =>
                 mutations.triggerPolicy(nextPolicy, () => {
                   clearPendingConfirm();
                   setNotice(undefined);
                 })
               }
+              priorityLabel={t(m.policyPriority)}
               value={snapshot.selectionPolicy}
             />
           </div>
@@ -471,6 +437,7 @@ export function RelayChainCard({
                       <div className="flex shrink-0 flex-wrap items-center gap-1">
                         <Button
                           aria-label={`${t(m.moveUp)} ${entry.label}`}
+                          data-voice-risk="never"
                           disabled={busy || airGapped || index === 0}
                           onClick={() => handleMove(index, -1)}
                           size="compact"
@@ -484,6 +451,7 @@ export function RelayChainCard({
                         </Button>
                         <Button
                           aria-label={`${t(m.moveDown)} ${entry.label}`}
+                          data-voice-risk="never"
                           disabled={
                             busy ||
                             airGapped ||
@@ -524,6 +492,7 @@ export function RelayChainCard({
                         />
                         <Button
                           aria-label={`${t(m.updateAction)} ${entry.label}`}
+                          data-voice-risk="never"
                           disabled={busy || airGapped}
                           onClick={() => {
                             clearPendingConfirm();
@@ -652,7 +621,11 @@ export function RelayChainCard({
                       id={urlInputId}
                       maxLength={512}
                       onChange={(e) => {
-                        setDraftUrl(e.target.value);
+                        const nextUrl = e.target.value;
+                        setDraftUrl(nextUrl);
+                        if (!isBareIpRelayInput(nextUrl)) {
+                          setDraftPin("");
+                        }
                         setProblem(undefined);
                       }}
                       placeholder={t(m.urlInputPlaceholder)}
@@ -750,11 +723,11 @@ export function RelayChainCard({
 
       {failure && failure !== "hostOnly" ? (
         <p className="text-xs text-app-danger" role="alert">
-          {failureMessage(failure)}
+          {formatRelayChainFailureMessage(t, failure)}
         </p>
       ) : null}
 
-      {editing ? (
+      {editing && !airGapped ? (
         <RelayChainUpdateDialog
           entry={editing.entry}
           initialPin={editing.prefillPin}
@@ -763,7 +736,10 @@ export function RelayChainCard({
             setDialogError(undefined);
             setEditing(null);
           }}
-          onSubmit={mutations.triggerUpdateEndpoint}
+          onSubmit={(input) => {
+            if (airGapped) return;
+            mutations.triggerUpdateEndpoint(input);
+          }}
           pending={mutations.updatePending}
           serverError={dialogError}
         />

@@ -928,13 +928,21 @@ export class DesktopIpcModule implements Module {
       (typeof app?.getPath === "function"
         ? app.getPath("userData")
         : undefined);
-    registerRelayChainIpc(handle, {
+    const relayChainController = registerRelayChainIpc(handle, {
       owns,
       serverUrl: () => ctx.config.get().serverUrl,
       token: () => this.#tunnelControlToken?.(),
       storageDir: relayStorageDir,
       getSafeStorage: () => safeStorage,
     });
+    const syncRelayChainSecrets = () => {
+      void relayChainController.rehydrateSecrets().catch(() => undefined);
+    };
+    this.#unsubscribe.push(
+      ctx.bus.on("local-server.changed", syncRelayChainSecrets),
+      ctx.bus.on("server.changed", syncRelayChainSecrets),
+    );
+    syncRelayChainSecrets();
     registerDeviceAuditIpc(handle, {
       owns,
       serverUrl: () => ctx.config.get().serverUrl,

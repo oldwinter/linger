@@ -1,6 +1,4 @@
 import { randomBytes } from "node:crypto";
-import fs from "node:fs/promises";
-import path from "node:path";
 
 import { z } from "zod";
 
@@ -17,18 +15,23 @@ import {
   type RelayChainSnapshot,
 } from "../shared/relay-chain-lingerx.js";
 import type { SafeStorageBackend } from "./companion-vault-keys.js";
+import {
+  persistSidecarSnapshotMetadataConfined,
+  readAllKeychainTokensConfined,
+  RELAY_ID_RE,
+  removeKeychainTokenConfined,
+  rollbackKeychainTokenConfined,
+  storeKeychainTokenConfined,
+} from "./desktop-ipc-relay-chain-secrets-lingerx.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars } from "./navigation.js";
 
-const RELAY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const MAX_AUTH_TOKEN_CHARS = 2048;
 const MAX_LABEL_CHARS = 64;
 const CONTROL_TIMEOUT_MS = 4_000;
 const PROBE_TIMEOUT_MS = RELAY_CHAIN_PER_HOST_TIMEOUT_MS + 2_000;
-const RELAY_CHAIN_SIDECAR_FILENAME = "relay-chain-config.json";
-const RELAY_CHAIN_SECRETS_FILENAME = "relay-chain-secrets.enc";
-const SECRET_ENVELOPE_VERSION = 1;
-const SECRET_ENVELOPE_ENCODING = "electron-safe-storage-v1";
+const IPV4_LITERAL_RE =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u;
 
 const noControl = (value: string): boolean => !hasControlChars(value);
 
@@ -100,6 +103,7 @@ const teamHubRelaySchema = z
     pinned: z.boolean(),
     cert_pin_sha256: z.string().max(128).optional(),
     has_auth_token: z.boolean(),
+    auth_token_needs_reentry: z.boolean().optional(),
     active: z.boolean(),
     connected: z.boolean(),
     health: z.enum([
@@ -139,15 +143,6 @@ const teamHubStatusSchema = z
   })
   .strict();
 
-const secretEnvelopeSchema = z
-  .object({
-    version: z.literal(SECRET_ENVELOPE_VERSION),
-    encoding: z.literal(SECRET_ENVELOPE_ENCODING),
-    ciphertextBase64: z.string().min(1).max(65536),
-    updatedAt: z.string().min(1).max(64),
-  })
-  .strict();
-
 export interface RelayChainHostControl {
   readonly owns: () => Promise<boolean>;
   readonly serverUrl: () => string | undefined;
@@ -156,180 +151,51 @@ export interface RelayChainHostControl {
   readonly getSafeStorage?: () => SafeStorageBackend | undefined;
 }
 
-interface EncryptedSecretMap {
-  [relayId: string]: string;
+export type RelayChainRehydrateResult =
+  | {
+      readonly ok: true;
+      readonly hydratedCount: number;
+      readonly snapshot?: RelayChainSnapshot;
+    }
+  | { readonly ok: false; readonly reason: RelayChainFailureCode };
+
+export interface RelayChainIpcController {
+  readonly rehydrateSecrets: () => Promise<RelayChainRehydrateResult>;
 }
 
-async function atomicWriteFile0600(
-  targetPath: string,
-  content: string,
-): Promise<void> {
-  const dir = path.dirname(targetPath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.${randomBytes(6).toString("hex")}.tmp`,
+interface NormalizedTeamHubResponse {
+  readonly result: RelayChainResult;
+  readonly needsSecretRehydration: boolean;
+}
+
+function extractRawAuthorityHost(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx < 0) return "";
+  const afterScheme = trimmed.slice(schemeIdx + 3);
+  const authority = afterScheme.split(/[/?#]/u, 1)[0] ?? "";
+  if (!authority) return "";
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx < 0) return "";
+    const afterBracket = authority.slice(closeIdx + 1);
+    const portIdx = afterBracket.indexOf(":");
+    const suffix = portIdx >= 0 ? afterBracket.slice(0, portIdx) : afterBracket;
+    return authority.slice(0, closeIdx + 1) + suffix;
+  }
+  const colonIdx = authority.indexOf(":");
+  return colonIdx >= 0 ? authority.slice(0, colonIdx) : authority;
+}
+
+function hasTrailingDotIpLiteral(rawUrl: string): boolean {
+  const rawHost = extractRawAuthorityHost(rawUrl);
+  if (!rawHost.endsWith(".")) return false;
+  const stripped = rawHost.replace(/\.+$/u, "").replace(/^\[|\]$/gu, "");
+  if (!stripped) return true;
+  return (
+    IPV4_LITERAL_RE.test(stripped) ||
+    (stripped.includes(":") && /^[0-9a-fA-F:.]+$/u.test(stripped))
   );
-  try {
-    await fs.writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
-    await fs.chmod(tempPath, 0o600);
-    await fs.rename(tempPath, targetPath);
-  } catch (error) {
-    await fs.rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
-function isUsableSafeStorage(
-  backend: SafeStorageBackend | undefined,
-): backend is SafeStorageBackend {
-  if (
-    !backend ||
-    typeof backend.isEncryptionAvailable !== "function" ||
-    typeof backend.encryptString !== "function" ||
-    typeof backend.decryptString !== "function"
-  ) {
-    return false;
-  }
-  if (!backend.isEncryptionAvailable()) {
-    return false;
-  }
-  if (typeof backend.getSelectedStorageBackend === "function") {
-    const selected = backend.getSelectedStorageBackend();
-    if (selected === "basic_text") {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function readKeychainSecretMap(
-  storageDir: string,
-  backend: SafeStorageBackend,
-): Promise<EncryptedSecretMap> {
-  const filePath = path.join(storageDir, RELAY_CHAIN_SECRETS_FILENAME);
-  let rawText: string;
-  try {
-    rawText = await fs.readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return {};
-    }
-    throw error;
-  }
-  const parsed = secretEnvelopeSchema.safeParse(JSON.parse(rawText));
-  if (!parsed.success) return {};
-  const ciphertext = Buffer.from(parsed.data.ciphertextBase64, "base64");
-  const plaintext = backend.decryptString(ciphertext);
-  const decoded = JSON.parse(plaintext) as unknown;
-  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
-    return {};
-  }
-  const out: EncryptedSecretMap = {};
-  for (const [k, v] of Object.entries(decoded as Record<string, unknown>)) {
-    if (RELAY_ID_RE.test(k) && typeof v === "string" && v.length > 0) {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-async function writeKeychainSecretMap(
-  storageDir: string,
-  backend: SafeStorageBackend,
-  secrets: EncryptedSecretMap,
-  sensitiveSample?: string,
-): Promise<boolean> {
-  const payload = JSON.stringify(secrets);
-  const encrypted = backend.encryptString(payload);
-  // Refuse to persist if a broken safeStorage implementation returns plaintext.
-  if (
-    sensitiveSample &&
-    sensitiveSample.length >= 6 &&
-    encrypted.includes(Buffer.from(sensitiveSample, "utf8"))
-  ) {
-    return false;
-  }
-  if (encrypted.toString("utf8") === payload) {
-    return false;
-  }
-  const envelope = {
-    version: SECRET_ENVELOPE_VERSION,
-    encoding: SECRET_ENVELOPE_ENCODING,
-    ciphertextBase64: encrypted.toString("base64"),
-    updatedAt: new Date().toISOString(),
-  };
-  await atomicWriteFile0600(
-    path.join(storageDir, RELAY_CHAIN_SECRETS_FILENAME),
-    JSON.stringify(envelope, null, 2),
-  );
-  return true;
-}
-
-async function storeKeychainToken(
-  host: RelayChainHostControl,
-  relayId: string,
-  token: string,
-): Promise<{ readonly ok: boolean; readonly previous?: string }> {
-  const dir = host.storageDir?.();
-  if (!dir) return { ok: false };
-  const backend = host.getSafeStorage?.();
-  if (!isUsableSafeStorage(backend)) return { ok: false };
-  const secrets = await readKeychainSecretMap(dir, backend);
-  const previous = secrets[relayId];
-  secrets[relayId] = token;
-  const ok = await writeKeychainSecretMap(dir, backend, secrets, token);
-  return { ok, ...(previous !== undefined ? { previous } : {}) };
-}
-
-async function removeKeychainToken(
-  host: RelayChainHostControl,
-  relayId: string,
-): Promise<void> {
-  const dir = host.storageDir?.();
-  if (!dir) return;
-  const backend = host.getSafeStorage?.();
-  if (!isUsableSafeStorage(backend)) return;
-  try {
-    const secrets = await readKeychainSecretMap(dir, backend);
-    if (!(relayId in secrets)) return;
-    delete secrets[relayId];
-    await writeKeychainSecretMap(dir, backend, secrets);
-  } catch {
-    // Best-effort cleanup; never fail deletion on empty/missing secret store.
-  }
-}
-
-async function persistSidecarSnapshotMetadata(
-  host: RelayChainHostControl,
-  snapshot: RelayChainSnapshot,
-): Promise<void> {
-  const dir = host.storageDir?.();
-  if (!dir) return;
-  // Strictly non-secret metadata only; auth tokens never touch this file.
-  const metadata = {
-    version: 1,
-    selectionPolicy: snapshot.selectionPolicy,
-    activeRelayId: snapshot.activeRelayId,
-    perHostTimeoutMs: snapshot.perHostTimeoutMs,
-    failbackCooldownSec: snapshot.failbackCooldownSec,
-    relays: snapshot.relays.map((entry) => ({
-      id: entry.id,
-      label: entry.label,
-      url: entry.url,
-      enabled: entry.enabled,
-      priority: entry.priority,
-      bareIp: entry.bareIp,
-      pinned: entry.pinned,
-      certPinSha256: entry.certPinSha256,
-      hasAuthToken: entry.hasAuthToken,
-      updatedAt: entry.updatedAt,
-    })),
-  };
-  await atomicWriteFile0600(
-    path.join(dir, RELAY_CHAIN_SIDECAR_FILENAME),
-    JSON.stringify(metadata, null, 2),
-  ).catch(() => undefined);
 }
 
 function mapTeamHubErrorCode(code: string): RelayChainFailureCode {
@@ -357,12 +223,18 @@ function mapTeamHubErrorCode(code: string): RelayChainFailureCode {
   }
 }
 
-function normalizeTeamHubStatus(raw: unknown): RelayChainResult {
+function normalizeTeamHubStatus(raw: unknown): NormalizedTeamHubResponse {
   const parsed = teamHubStatusSchema.safeParse(raw);
   if (!parsed.success) {
-    return { ok: false, reason: "unavailable" };
+    return {
+      result: { ok: false, reason: "unavailable" },
+      needsSecretRehydration: false,
+    };
   }
   const d = parsed.data;
+  const needsSecretRehydration = d.relays.some(
+    (item) => item.auth_token_needs_reentry === true,
+  );
   const relays: RelayChainEntryView[] = d.relays.map((item) => ({
     id: item.id,
     label: item.label,
@@ -385,21 +257,24 @@ function normalizeTeamHubStatus(raw: unknown): RelayChainResult {
     ...(item.updated_at ? { updatedAt: item.updated_at } : {}),
   }));
   return {
-    ok: true,
-    snapshot: {
-      selectionPolicy: d.selection_policy,
-      ...(d.active_relay_id ? { activeRelayId: d.active_relay_id } : {}),
-      maxStoredRelays: d.max_stored_relays,
-      maxEnabledRelays: d.max_enabled_relays,
-      storedCount: d.stored_count,
-      enabledCount: d.enabled_count,
-      perHostTimeoutMs: d.per_host_timeout_ms,
-      failbackCooldownSec: d.failback_cooldown_sec,
-      ...(d.last_switch_reason
-        ? { lastSwitchReason: d.last_switch_reason }
-        : {}),
-      ...(d.last_switch_at ? { lastSwitchAt: d.last_switch_at } : {}),
-      relays,
+    needsSecretRehydration,
+    result: {
+      ok: true,
+      snapshot: {
+        selectionPolicy: d.selection_policy,
+        ...(d.active_relay_id ? { activeRelayId: d.active_relay_id } : {}),
+        maxStoredRelays: d.max_stored_relays,
+        maxEnabledRelays: d.max_enabled_relays,
+        storedCount: d.stored_count,
+        enabledCount: d.enabled_count,
+        perHostTimeoutMs: d.per_host_timeout_ms,
+        failbackCooldownSec: d.failback_cooldown_sec,
+        ...(d.last_switch_reason
+          ? { lastSwitchReason: d.last_switch_reason }
+          : {}),
+        ...(d.last_switch_at ? { lastSwitchAt: d.last_switch_at } : {}),
+        relays,
+      },
     },
   };
 }
@@ -438,15 +313,17 @@ async function resolveLoopbackTarget(host: RelayChainHostControl): Promise<
   return { ok: true, baseUrl: url, rawUrl: raw, token };
 }
 
-async function requestTeamHub(
+async function requestTeamHubDetailed(
   host: RelayChainHostControl,
   method: "GET" | "PUT" | "POST",
   pathname: "/v0/local/relay-chain" | "/v0/local/relay-chain/probe",
   payload?: Record<string, unknown>,
-): Promise<RelayChainResult> {
+): Promise<NormalizedTeamHubResponse> {
   try {
     const target = await resolveLoopbackTarget(host);
-    if (!target.ok) return target;
+    if (!target.ok) {
+      return { result: target, needsSecretRehydration: false };
+    }
     const response = await fetch(new URL(pathname, target.baseUrl), {
       method,
       redirect: "error",
@@ -460,7 +337,10 @@ async function requestTeamHub(
       ...(payload ? { body: JSON.stringify(payload) } : {}),
     });
     if (target.rawUrl !== host.serverUrl()) {
-      return { ok: false, reason: "unavailable" };
+      return {
+        result: { ok: false, reason: "unavailable" },
+        needsSecretRehydration: false,
+      };
     }
     if (!response.ok) {
       const errorBody = await response.json().catch(() => null);
@@ -469,212 +349,318 @@ async function requestTeamHub(
         .safeParse(errorBody);
       if (parsedErr.success) {
         return {
-          ok: false,
-          reason: mapTeamHubErrorCode(parsedErr.data.error.code),
+          result: {
+            ok: false,
+            reason: mapTeamHubErrorCode(parsedErr.data.error.code),
+          },
+          needsSecretRehydration: false,
         };
       }
-      return { ok: false, reason: "unavailable" };
+      return {
+        result: { ok: false, reason: "unavailable" },
+        needsSecretRehydration: false,
+      };
     }
     const normalized = normalizeTeamHubStatus(await response.json());
-    if (normalized.ok) {
-      await persistSidecarSnapshotMetadata(host, normalized.snapshot);
+    if (normalized.result.ok) {
+      await persistSidecarSnapshotMetadataConfined(
+        host,
+        normalized.result.snapshot,
+      );
     }
     return normalized;
   } catch {
-    return { ok: false, reason: "unavailable" };
+    return {
+      result: { ok: false, reason: "unavailable" },
+      needsSecretRehydration: false,
+    };
   }
+}
+
+async function requestTeamHub(
+  host: RelayChainHostControl,
+  method: "GET" | "PUT" | "POST",
+  pathname: "/v0/local/relay-chain" | "/v0/local/relay-chain/probe",
+  payload?: Record<string, unknown>,
+): Promise<RelayChainResult> {
+  return (await requestTeamHubDetailed(host, method, pathname, payload)).result;
+}
+
+/**
+ * Rehydrates encrypted host-local relay auth tokens from Desktop's confined
+ * keychain store into TeamHub's in-memory relay-chain secret map.
+ */
+export async function rehydrateRelayChainSecrets(
+  host: RelayChainHostControl,
+): Promise<RelayChainRehydrateResult> {
+  try {
+    const readRes = await readAllKeychainTokensConfined(host);
+    if (!readRes.ok) {
+      return { ok: false, reason: "keychain_unavailable" };
+    }
+    const entries = Object.entries(readRes.secrets);
+    if (!readRes.found || entries.length === 0) {
+      return { ok: true, hydratedCount: 0 };
+    }
+    const pushed = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+      action: "rehydrate_secrets",
+      secrets: readRes.secrets,
+    });
+    if (!pushed.ok) {
+      return { ok: false, reason: pushed.reason };
+    }
+    return {
+      ok: true,
+      hydratedCount: entries.length,
+      snapshot: pushed.snapshot,
+    };
+  } catch {
+    return { ok: false, reason: "keychain_unavailable" };
+  }
+}
+
+async function handleRelayChainAdd(
+  host: RelayChainHostControl,
+  rawInput: unknown,
+): Promise<RelayChainResult> {
+  try {
+    rejectForbiddenKeys(rawInput);
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  const parsed = addInputSchema.safeParse(rawInput);
+  if (!parsed.success || hasTrailingDotIpLiteral(parsed.data.url)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const urlCheck = validateRelayEndpointUrl(parsed.data.url);
+  if (!urlCheck.ok || !urlCheck.normalized) {
+    return { ok: false, reason: "invalid" };
+  }
+  const normalizedPin =
+    parsed.data.certPinSha256 !== undefined
+      ? normalizeRelayCertPinSha256(parsed.data.certPinSha256)
+      : "";
+  if (normalizedPin === null) {
+    return { ok: false, reason: "relay_pin_invalid" };
+  }
+  const authToken = parsed.data.authToken?.trim() ?? "";
+  const relayId = parsed.data.id ?? `relay_${randomBytes(6).toString("hex")}`;
+  if (authToken) {
+    const target = await resolveLoopbackTarget(host);
+    if (!target.ok) return target;
+    const stored = await storeKeychainTokenConfined(host, relayId, authToken);
+    if (!stored.ok) {
+      return { ok: false, reason: "keychain_unavailable" };
+    }
+  }
+  const result = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+    action: "add",
+    id: relayId,
+    label: parsed.data.label ?? "",
+    url: urlCheck.normalized,
+    enabled: parsed.data.enabled ?? true,
+    cert_pin_sha256: normalizedPin,
+    ...(authToken ? { auth_token: authToken } : {}),
+  });
+  if (!result.ok && authToken) {
+    await rollbackKeychainTokenConfined(host, relayId, authToken);
+  }
+  return result;
+}
+
+async function handleRelayChainUpdateEndpoint(
+  host: RelayChainHostControl,
+  rawInput: unknown,
+): Promise<RelayChainResult> {
+  try {
+    rejectForbiddenKeys(rawInput);
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  const parsed = updateEndpointInputSchema.safeParse(rawInput);
+  if (!parsed.success || hasTrailingDotIpLiteral(parsed.data.url)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const urlCheck = validateRelayEndpointUrl(parsed.data.url);
+  if (!urlCheck.ok || !urlCheck.normalized) {
+    return { ok: false, reason: "invalid" };
+  }
+  const normalizedPin =
+    parsed.data.certPinSha256 !== undefined
+      ? normalizeRelayCertPinSha256(parsed.data.certPinSha256)
+      : "";
+  if (normalizedPin === null) {
+    return { ok: false, reason: "relay_pin_invalid" };
+  }
+  const authToken = parsed.data.authToken?.trim() ?? "";
+  let previousToken: string | undefined;
+  if (authToken) {
+    const target = await resolveLoopbackTarget(host);
+    if (!target.ok) return target;
+    const stored = await storeKeychainTokenConfined(
+      host,
+      parsed.data.id,
+      authToken,
+    );
+    if (!stored.ok) {
+      return { ok: false, reason: "keychain_unavailable" };
+    }
+    previousToken = stored.previous;
+  }
+  const result = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+    action: "update_endpoint",
+    id: parsed.data.id,
+    url: urlCheck.normalized,
+    cert_pin_sha256: normalizedPin,
+    clear_pin: parsed.data.clearPin === true,
+    ...(authToken ? { auth_token: authToken } : {}),
+    clear_auth_token: parsed.data.clearAuthToken === true,
+  });
+  if (!result.ok && authToken) {
+    await rollbackKeychainTokenConfined(
+      host,
+      parsed.data.id,
+      authToken,
+      previousToken,
+    );
+  }
+  if (result.ok && parsed.data.clearAuthToken) {
+    await removeKeychainTokenConfined(host, parsed.data.id);
+  }
+  return result;
+}
+
+function parseStrictInput<T>(
+  schema: z.ZodType<T>,
+  rawInput: unknown,
+): { readonly ok: true; readonly data: T } | { readonly ok: false } {
+  try {
+    rejectForbiddenKeys(rawInput);
+  } catch {
+    return { ok: false };
+  }
+  const parsed = schema.safeParse(rawInput);
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+}
+
+function wrapSanitizedHandler(
+  fn: (rawInput: unknown) => Promise<RelayChainResult>,
+): (rawInput: unknown) => Promise<RelayChainResult> {
+  return async (rawInput: unknown) => {
+    try {
+      return await fn(rawInput);
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
+  };
 }
 
 export function registerRelayChainIpc(
   handle: (channel: string, handler: (...args: unknown[]) => unknown) => void,
   host: RelayChainHostControl,
-): void {
-  handle(RELAY_CHAIN_IPC.relayChainGet, () =>
-    requestTeamHub(host, "GET", "/v0/local/relay-chain"),
+): RelayChainIpcController {
+  handle(
+    RELAY_CHAIN_IPC.relayChainGet,
+    wrapSanitizedHandler(async () => {
+      const detailed = await requestTeamHubDetailed(
+        host,
+        "GET",
+        "/v0/local/relay-chain",
+      );
+      if (detailed.result.ok && detailed.needsSecretRehydration) {
+        const hydrated = await rehydrateRelayChainSecrets(host);
+        if (hydrated.ok && hydrated.snapshot) {
+          return { ok: true, snapshot: hydrated.snapshot };
+        }
+      }
+      return detailed.result;
+    }),
   );
 
-  handle(RELAY_CHAIN_IPC.relayChainAdd, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = addInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const urlCheck = validateRelayEndpointUrl(parsed.data.url);
-    if (!urlCheck.ok || !urlCheck.normalized) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const normalizedPin =
-      parsed.data.certPinSha256 !== undefined
-        ? normalizeRelayCertPinSha256(parsed.data.certPinSha256)
-        : "";
-    if (normalizedPin === null) {
-      return {
-        ok: false,
-        reason: "relay_pin_invalid",
-      } satisfies RelayChainResult;
-    }
-    const authToken = parsed.data.authToken?.trim() ?? "";
-    const relayId = parsed.data.id ?? `relay_${randomBytes(6).toString("hex")}`;
-    if (authToken) {
-      const target = await resolveLoopbackTarget(host);
-      if (!target.ok) return target;
-      const stored = await storeKeychainToken(host, relayId, authToken);
-      if (!stored.ok) {
-        return {
-          ok: false,
-          reason: "keychain_unavailable",
-        } satisfies RelayChainResult;
-      }
-    }
-    const result = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "add",
-      id: relayId,
-      label: parsed.data.label ?? "",
-      url: urlCheck.normalized,
-      enabled: parsed.data.enabled ?? true,
-      cert_pin_sha256: normalizedPin,
-      ...(authToken ? { auth_token: authToken } : {}),
-    });
-    if (!result.ok && authToken) {
-      await removeKeychainToken(host, relayId);
-    }
-    return result;
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainRemove, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = removeInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const result = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "remove",
-      id: parsed.data.id,
-    });
-    if (result.ok) {
-      await removeKeychainToken(host, parsed.data.id);
-    }
-    return result;
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainSetEnabled, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = setEnabledInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "set_enabled",
-      id: parsed.data.id,
-      enabled: parsed.data.enabled,
-    });
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainReorder, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = reorderInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "reorder",
-      ids: parsed.data.ids,
-    });
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainSetPolicy, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = setPolicyInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "set_policy",
-      policy: parsed.data.policy,
-    });
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainUpdateEndpoint, async (rawInput) => {
-    try {
-      rejectForbiddenKeys(rawInput);
-    } catch {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const parsed = updateEndpointInputSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const urlCheck = validateRelayEndpointUrl(parsed.data.url);
-    if (!urlCheck.ok || !urlCheck.normalized) {
-      return { ok: false, reason: "invalid" } satisfies RelayChainResult;
-    }
-    const normalizedPin =
-      parsed.data.certPinSha256 !== undefined
-        ? normalizeRelayCertPinSha256(parsed.data.certPinSha256)
-        : "";
-    if (normalizedPin === null) {
-      return {
-        ok: false,
-        reason: "relay_pin_invalid",
-      } satisfies RelayChainResult;
-    }
-    const authToken = parsed.data.authToken?.trim() ?? "";
-    let previousToken: string | undefined;
-    if (authToken) {
-      const target = await resolveLoopbackTarget(host);
-      if (!target.ok) return target;
-      const stored = await storeKeychainToken(host, parsed.data.id, authToken);
-      if (!stored.ok) {
-        return {
-          ok: false,
-          reason: "keychain_unavailable",
-        } satisfies RelayChainResult;
-      }
-      previousToken = stored.previous;
-    }
-    const result = await requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
-      action: "update_endpoint",
-      id: parsed.data.id,
-      url: urlCheck.normalized,
-      cert_pin_sha256: normalizedPin,
-      clear_pin: parsed.data.clearPin === true,
-      ...(authToken ? { auth_token: authToken } : {}),
-      clear_auth_token: parsed.data.clearAuthToken === true,
-    });
-    if (!result.ok && authToken) {
-      if (previousToken !== undefined) {
-        await storeKeychainToken(host, parsed.data.id, previousToken);
-      } else {
-        await removeKeychainToken(host, parsed.data.id);
-      }
-    }
-    if (result.ok && parsed.data.clearAuthToken) {
-      await removeKeychainToken(host, parsed.data.id);
-    }
-    return result;
-  });
-
-  handle(RELAY_CHAIN_IPC.relayChainProbe, () =>
-    requestTeamHub(host, "POST", "/v0/local/relay-chain/probe"),
+  handle(
+    RELAY_CHAIN_IPC.relayChainAdd,
+    wrapSanitizedHandler((rawInput) => handleRelayChainAdd(host, rawInput)),
   );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainRemove,
+    wrapSanitizedHandler(async (rawInput) => {
+      const parsed = parseStrictInput(removeInputSchema, rawInput);
+      if (!parsed.ok) return { ok: false, reason: "invalid" };
+      const result = await requestTeamHub(
+        host,
+        "PUT",
+        "/v0/local/relay-chain",
+        { action: "remove", id: parsed.data.id },
+      );
+      if (result.ok) await removeKeychainTokenConfined(host, parsed.data.id);
+      return result;
+    }),
+  );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainSetEnabled,
+    wrapSanitizedHandler(async (rawInput) => {
+      const parsed = parseStrictInput(setEnabledInputSchema, rawInput);
+      if (!parsed.ok) return { ok: false, reason: "invalid" };
+      return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+        action: "set_enabled",
+        id: parsed.data.id,
+        enabled: parsed.data.enabled,
+      });
+    }),
+  );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainReorder,
+    wrapSanitizedHandler(async (rawInput) => {
+      const parsed = parseStrictInput(reorderInputSchema, rawInput);
+      if (!parsed.ok) return { ok: false, reason: "invalid" };
+      return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+        action: "reorder",
+        ids: parsed.data.ids,
+      });
+    }),
+  );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainSetPolicy,
+    wrapSanitizedHandler(async (rawInput) => {
+      const parsed = parseStrictInput(setPolicyInputSchema, rawInput);
+      if (!parsed.ok) return { ok: false, reason: "invalid" };
+      return requestTeamHub(host, "PUT", "/v0/local/relay-chain", {
+        action: "set_policy",
+        policy: parsed.data.policy,
+      });
+    }),
+  );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainUpdateEndpoint,
+    wrapSanitizedHandler((rawInput) =>
+      handleRelayChainUpdateEndpoint(host, rawInput),
+    ),
+  );
+
+  handle(
+    RELAY_CHAIN_IPC.relayChainProbe,
+    wrapSanitizedHandler(async () => {
+      const detailed = await requestTeamHubDetailed(
+        host,
+        "POST",
+        "/v0/local/relay-chain/probe",
+      );
+      if (detailed.result.ok && detailed.needsSecretRehydration) {
+        const hydrated = await rehydrateRelayChainSecrets(host);
+        if (hydrated.ok && hydrated.hydratedCount > 0) {
+          return requestTeamHub(host, "POST", "/v0/local/relay-chain/probe");
+        }
+      }
+      return detailed.result;
+    }),
+  );
+
+  return {
+    rehydrateSecrets: () => rehydrateRelayChainSecrets(host),
+  };
 }

@@ -2,16 +2,12 @@ package mobilegateway
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
-	"errors"
-	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -29,8 +25,10 @@ const (
 	RelayHealthPinRequired RelayHealthState = "pin_required"
 	RelayHealthTimeout     RelayHealthState = "timeout"
 
-	ewmaAlpha               = 0.30
-	maxConcurrentHostFanOut = MaxStoredRelays
+	ewmaAlpha                       = 0.30
+	maxConcurrentHostFanOut         = MaxStoredRelays
+	maxRelayAuthTokenBytes          = 2048
+	maxRelayHydrateSecretsMapLength = MaxStoredRelays * 4
 )
 
 // RelayProbeOutcome is the result of probing one relay endpoint under its
@@ -48,23 +46,24 @@ type RelayProbeOutcome struct {
 // latency, and failover state for safe presentation to the host Desktop UI.
 // Secrets are never included.
 type RelayRuntimeStatus struct {
-	ID                 string           `json:"id"`
-	Label              string           `json:"label"`
-	URL                string           `json:"url"`
-	Enabled            bool             `json:"enabled"`
-	Priority           int              `json:"priority"`
-	BareIP             bool             `json:"bare_ip"`
-	Pinned             bool             `json:"pinned"`
-	CertPinSHA256      string           `json:"cert_pin_sha256,omitempty"`
-	HasAuthToken       bool             `json:"has_auth_token"`
-	Active             bool             `json:"active"`
-	Connected          bool             `json:"connected"`
-	Health             RelayHealthState `json:"health"`
-	RTTMS              int64            `json:"rtt_ms"`
-	LastProbedAt       string           `json:"last_probed_at,omitempty"`
-	LastErrorCode      string           `json:"last_error_code,omitempty"`
-	ObservedCertSHA256 string           `json:"observed_cert_sha256,omitempty"`
-	UpdatedAt          string           `json:"updated_at,omitempty"`
+	ID                    string           `json:"id"`
+	Label                 string           `json:"label"`
+	URL                   string           `json:"url"`
+	Enabled               bool             `json:"enabled"`
+	Priority              int              `json:"priority"`
+	BareIP                bool             `json:"bare_ip"`
+	Pinned                bool             `json:"pinned"`
+	CertPinSHA256         string           `json:"cert_pin_sha256,omitempty"`
+	HasAuthToken          bool             `json:"has_auth_token"`
+	AuthTokenNeedsReentry bool             `json:"auth_token_needs_reentry,omitempty"`
+	Active                bool             `json:"active"`
+	Connected             bool             `json:"connected"`
+	Health                RelayHealthState `json:"health"`
+	RTTMS                 int64            `json:"rtt_ms"`
+	LastProbedAt          string           `json:"last_probed_at,omitempty"`
+	LastErrorCode         string           `json:"last_error_code,omitempty"`
+	ObservedCertSHA256    string           `json:"observed_cert_sha256,omitempty"`
+	UpdatedAt             string           `json:"updated_at,omitempty"`
 }
 
 // RelayChainStatus is the full host-local view returned by the Desktop control
@@ -81,106 +80,6 @@ type RelayChainStatus struct {
 	LastSwitchReason    string               `json:"last_switch_reason,omitempty"`
 	LastSwitchAt        string               `json:"last_switch_at,omitempty"`
 	Relays              []RelayRuntimeStatus `json:"relays"`
-}
-
-// HostFanOutResult captures one host's isolated outcome inside a multi-host
-// fan-out capped at DefaultPerHostTimeout (15s).
-type HostFanOutResult[T any] struct {
-	Target   string
-	Value    T
-	Err      error
-	TimedOut bool
-	Duration time.Duration
-}
-
-// clampPerHostTimeout guarantees every per-host operation is bounded and never
-// exceeds DefaultPerHostTimeout (15s).
-func clampPerHostTimeout(requested time.Duration) time.Duration {
-	if requested <= 0 || requested > DefaultPerHostTimeout {
-		return DefaultPerHostTimeout
-	}
-	return requested
-}
-
-// FanOutWithPerHostTimeout executes fn concurrently for each target with an
-// independent per-host timeout (capped at 15s). A slow or hung host times out
-// independently and never delays results for healthy online hosts.
-func FanOutWithPerHostTimeout[T any](
-	ctx context.Context,
-	targets []string,
-	perHostTimeout time.Duration,
-	fn func(context.Context, string) (T, error),
-) []HostFanOutResult[T] {
-	return FanOutStreamWithPerHostTimeout(ctx, targets, perHostTimeout, nil, fn)
-}
-
-// FanOutStreamWithPerHostTimeout executes fn concurrently for each target with
-// an independent per-host timeout (capped at 15s), invoking onResult immediately
-// as each host completes so callers observe online hosts without waiting for
-// hung hosts.
-func FanOutStreamWithPerHostTimeout[T any](
-	ctx context.Context,
-	targets []string,
-	perHostTimeout time.Duration,
-	onResult func(HostFanOutResult[T]),
-	fn func(context.Context, string) (T, error),
-) []HostFanOutResult[T] {
-	results := make([]HostFanOutResult[T], len(targets))
-	if len(targets) == 0 {
-		return results
-	}
-	timeout := clampPerHostTimeout(perHostTimeout)
-	sem := make(chan struct{}, min(len(targets), maxConcurrentHostFanOut))
-
-	var (
-		wg   sync.WaitGroup
-		cbMu sync.Mutex
-	)
-	for i, target := range targets {
-		wg.Add(1)
-		go func(idx int, host string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				res := HostFanOutResult[T]{Target: host, Err: ctx.Err(), TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded)}
-				results[idx] = res
-				if onResult != nil {
-					cbMu.Lock()
-					onResult(res)
-					cbMu.Unlock()
-				}
-				return
-			}
-
-			started := time.Now()
-			hostCtx, cancel := context.WithTimeout(ctx, timeout)
-			val, err := fn(hostCtx, host)
-			hostErr := hostCtx.Err()
-			cancel()
-
-			timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.Is(hostErr, context.DeadlineExceeded) && ctx.Err() == nil)
-			if timedOut && err == nil {
-				err = context.DeadlineExceeded
-			}
-			res := HostFanOutResult[T]{
-				Target:   host,
-				Value:    val,
-				Err:      err,
-				TimedOut: timedOut,
-				Duration: time.Since(started),
-			}
-			results[idx] = res
-			if onResult != nil {
-				cbMu.Lock()
-				onResult(res)
-				cbMu.Unlock()
-			}
-		}(i, target)
-	}
-	wg.Wait()
-	return results
 }
 
 type relayRuntimeRecord struct {
@@ -200,6 +99,8 @@ type relayChainManager struct {
 	path                   string
 	secrets                map[string]string
 	runtime                map[string]*relayRuntimeRecord
+	entryGen               map[string]uint64
+	nextGen                uint64
 	activeID               string
 	lastSwitchReason       string
 	lastSwitchAt           time.Time
@@ -222,6 +123,7 @@ func newRelayChainManager(cfg Config, g *Gateway) *relayChainManager {
 		path:             cfg.RelayChainSettingsPath,
 		secrets:          make(map[string]string),
 		runtime:          make(map[string]*relayRuntimeRecord),
+		entryGen:         make(map[string]uint64),
 		now:              time.Now,
 		perHostTimeout:   DefaultPerHostTimeout,
 		failbackCooldown: DefaultFailbackCooldown,
@@ -229,6 +131,10 @@ func newRelayChainManager(cfg Config, g *Gateway) *relayChainManager {
 		isAirGapped:      g.IsAirGapped,
 		isConnected:      g.RelayConnected,
 		onRelaySwitch:    g.recordRelaySwitchAudit,
+	}
+	for _, entry := range m.cfg.Relays {
+		m.nextGen++
+		m.entryGen[entry.ID] = m.nextGen
 	}
 	m.deviceAudit.Store(newDeviceAuditStoreForChainPath(cfg.RelayChainSettingsPath))
 	m.reselectActiveLocked(m.currentTime(), false)
@@ -300,24 +206,27 @@ func (m *relayChainManager) statusLocked() RelayChainStatus {
 		if entry.Enabled && m.isConnected != nil {
 			connected = m.isConnected(parsed.DialWSURL) || m.isConnected(entry.URL)
 		}
+		hasRuntimeSecret := strings.TrimSpace(m.secrets[entry.ID]) != ""
+		authTokenNeedsReentry := entry.HasAuthToken && !hasRuntimeSecret
 		items = append(items, RelayRuntimeStatus{
-			ID:                 entry.ID,
-			Label:              entry.Label,
-			URL:                entry.URL,
-			Enabled:            entry.Enabled,
-			Priority:           entry.Priority,
-			BareIP:             parsed.BareIP,
-			Pinned:             entry.CertPinSHA256 != "",
-			CertPinSHA256:      entry.CertPinSHA256,
-			HasAuthToken:       entry.HasAuthToken,
-			Active:             entry.Enabled && entry.ID == m.activeID,
-			Connected:          connected,
-			Health:             health,
-			RTTMS:              rttMS,
-			LastProbedAt:       lastProbedAt,
-			LastErrorCode:      lastErrCode,
-			ObservedCertSHA256: observedPin,
-			UpdatedAt:          entry.UpdatedAt,
+			ID:                    entry.ID,
+			Label:                 entry.Label,
+			URL:                   entry.URL,
+			Enabled:               entry.Enabled,
+			Priority:              entry.Priority,
+			BareIP:                parsed.BareIP,
+			Pinned:                entry.CertPinSHA256 != "",
+			CertPinSHA256:         entry.CertPinSHA256,
+			HasAuthToken:          hasRuntimeSecret,
+			AuthTokenNeedsReentry: authTokenNeedsReentry,
+			Active:                entry.Enabled && entry.ID == m.activeID,
+			Connected:             connected,
+			Health:                health,
+			RTTMS:                 rttMS,
+			LastProbedAt:          lastProbedAt,
+			LastErrorCode:         lastErrCode,
+			ObservedCertSHA256:    observedPin,
+			UpdatedAt:             entry.UpdatedAt,
 		})
 	}
 	var lastSwitchAt string
@@ -488,138 +397,6 @@ func (m *relayChainManager) reselectActiveLocked(now time.Time, recordEvents boo
 	}
 }
 
-func (m *relayChainManager) applyProbeOutcomeLocked(outcome RelayProbeOutcome) {
-	now := outcome.ProbedAt
-	if now.IsZero() {
-		now = m.currentTime()
-	}
-	rec := m.runtime[outcome.RelayID]
-	if rec == nil {
-		rec = &relayRuntimeRecord{}
-		m.runtime[outcome.RelayID] = rec
-	}
-	prevHealth := rec.health
-	rec.health = outcome.Health
-	rec.lastProbedAt = now
-	rec.lastErrorCode = outcome.ErrorCode
-	rec.observedCertSHA256 = outcome.ObservedCertSHA256
-	if outcome.Health == RelayHealthHealthy {
-		if prevHealth != RelayHealthHealthy || rec.healthySince.IsZero() {
-			rec.healthySince = now
-		}
-		if outcome.RTTMS > 0 {
-			if !rec.hasRTT {
-				rec.smoothedRTTMS = float64(outcome.RTTMS)
-				rec.hasRTT = true
-			} else {
-				rec.smoothedRTTMS = ewmaAlpha*float64(outcome.RTTMS) + (1-ewmaAlpha)*rec.smoothedRTTMS
-			}
-		}
-	} else {
-		rec.healthySince = time.Time{}
-	}
-}
-
-func (m *relayChainManager) defaultProbeRelay(ctx context.Context, entry RelayChainEntry) RelayProbeOutcome {
-	now := m.currentTime()
-	parsed, err := ParseRelayEndpointURL(entry.URL, m.allowInsecureLocalhost)
-	if err != nil {
-		return RelayProbeOutcome{
-			RelayID:   entry.ID,
-			Health:    RelayHealthUnreachable,
-			ErrorCode: "INVALID_RELAY_URL",
-			ProbedAt:  now,
-		}
-	}
-	if m.isAirGapped != nil && m.isAirGapped() {
-		return RelayProbeOutcome{
-			RelayID:   entry.ID,
-			Health:    RelayHealthUnreachable,
-			ErrorCode: "AIRGAP_BLOCKED",
-			ProbedAt:  now,
-		}
-	}
-	tlsCfg, err := NewRelayTLSConfig(entry.URL, entry.CertPinSHA256, nil, m.rootCAs)
-	if err != nil {
-		return RelayProbeOutcome{
-			RelayID:   entry.ID,
-			Health:    RelayHealthPinMismatch,
-			ErrorCode: "RELAY_PIN_INVALID",
-			ProbedAt:  now,
-		}
-	}
-
-	started := time.Now()
-	netDialer := &net.Dialer{
-		Timeout: DefaultPerHostTimeout,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			if m.allowInsecureLocalhost {
-				return nil
-			}
-			return checkRelayDialAddress(address, false)
-		},
-	}
-	var conn net.Conn
-	if parsed.Scheme == "ws" || parsed.Scheme == "http" {
-		conn, err = netDialer.DialContext(ctx, "tcp", parsed.DialHostPort)
-	} else {
-		tlsDialer := &tls.Dialer{NetDialer: netDialer, Config: tlsCfg}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", parsed.DialHostPort)
-	}
-	elapsedMS := max(time.Since(started).Milliseconds(), 1)
-	if err != nil {
-		var pinErr *RelayPinMismatchError
-		if errors.As(err, &pinErr) {
-			health := RelayHealthPinMismatch
-			code := "RELAY_PIN_MISMATCH"
-			if pinErr.PinRequired {
-				health = RelayHealthPinRequired
-				code = "RELAY_PIN_REQUIRED"
-			}
-			m.recordActivity(entry.ID, parsed.Host, "pin_rejected", "blocked", code, 0, entry.CertPinSHA256 != "")
-			return RelayProbeOutcome{
-				RelayID:            entry.ID,
-				Health:             health,
-				ErrorCode:          code,
-				ObservedCertSHA256: pinErr.ObservedCertSHA256,
-				ProbedAt:           m.currentTime(),
-			}
-		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			m.recordActivity(entry.ID, parsed.Host, "host_timeout", "failed", "PER_HOST_TIMEOUT", 0, entry.CertPinSHA256 != "")
-			return RelayProbeOutcome{
-				RelayID:   entry.ID,
-				Health:    RelayHealthTimeout,
-				ErrorCode: "PER_HOST_TIMEOUT",
-				ProbedAt:  m.currentTime(),
-			}
-		}
-		if errors.Is(err, airgap.ErrBlocked) {
-			return RelayProbeOutcome{
-				RelayID:   entry.ID,
-				Health:    RelayHealthUnreachable,
-				ErrorCode: "AIRGAP_BLOCKED",
-				ProbedAt:  m.currentTime(),
-			}
-		}
-		m.recordActivity(entry.ID, parsed.Host, "probe", "failed", "RELAY_UNREACHABLE", 0, entry.CertPinSHA256 != "")
-		return RelayProbeOutcome{
-			RelayID:   entry.ID,
-			Health:    RelayHealthUnreachable,
-			ErrorCode: "RELAY_UNREACHABLE",
-			ProbedAt:  m.currentTime(),
-		}
-	}
-	_ = conn.Close()
-	m.recordActivity(entry.ID, parsed.Host, "probe", "complete", "", elapsedMS, entry.CertPinSHA256 != "")
-	return RelayProbeOutcome{
-		RelayID:  entry.ID,
-		Health:   RelayHealthHealthy,
-		RTTMS:    elapsedMS,
-		ProbedAt: m.currentTime(),
-	}
-}
-
 // RelayChain returns a detached snapshot of the current multi-relay chain
 // configuration and runtime health. Secrets are never included.
 func (g *Gateway) RelayChain() RelayChainStatus {
@@ -675,6 +452,62 @@ func (g *Gateway) ActiveChainRelays() []Relay {
 	return out
 }
 
+func isValidRelayAuthToken(token string) bool {
+	if len(token) > maxRelayAuthTokenBytes {
+		return false
+	}
+	for i := range len(token) {
+		if token[i] < 0x20 || token[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// HydrateRelayChainSecrets restores host-local keychain auth tokens into
+// in-memory runtime state for persisted relay entries whose configuration
+// expects an auth token. Secrets are never persisted to JSON or returned.
+func (g *Gateway) HydrateRelayChainSecrets(secrets map[string]string) (RelayChainStatus, error) {
+	m := g.relayChain
+	if m == nil {
+		return RelayChainStatus{}, ErrRelayChainInvalid
+	}
+	if len(secrets) > maxRelayHydrateSecretsMapLength {
+		return RelayChainStatus{}, ErrRelayChainInvalid
+	}
+	clean := make(map[string]string, len(secrets))
+	for id, rawTok := range secrets {
+		if !relayChainIDPattern.MatchString(id) || !isValidRelayAuthToken(rawTok) {
+			return RelayChainStatus{}, ErrRelayChainInvalid
+		}
+		if tok := strings.TrimSpace(rawTok); tok != "" {
+			clean[id] = tok
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.cfg.Relays {
+		if !entry.HasAuthToken {
+			continue
+		}
+		tok, ok := clean[entry.ID]
+		if !ok {
+			continue
+		}
+		if m.secrets[entry.ID] != tok {
+			m.secrets[entry.ID] = tok
+			m.nextGen++
+			m.entryGen[entry.ID] = m.nextGen
+			if rec := m.runtime[entry.ID]; rec != nil &&
+				(rec.lastErrorCode == "AUTH_TOKEN_NEEDS_REENTRY" || rec.lastErrorCode == "RELAY_AUTH_FAILED") {
+				delete(m.runtime, entry.ID)
+			}
+		}
+	}
+	return m.statusLocked(), nil
+}
+
 func (g *Gateway) commitRelayChain(mutate func(cfg *RelayChainConfig) error, onCommitted func()) (RelayChainStatus, error) {
 	m := g.relayChain
 	if m == nil {
@@ -702,11 +535,28 @@ func (g *Gateway) commitRelayChain(mutate func(cfg *RelayChainConfig) error, onC
 	}
 
 	m.mu.Lock()
+	prevByID := make(map[string]RelayChainEntry, len(m.cfg.Relays))
+	for _, entry := range m.cfg.Relays {
+		prevByID[entry.ID] = entry
+	}
 	m.cfg = validated
-	// Prune runtime & in-memory secrets for removed entries.
+	// Prune runtime, generation counters & in-memory secrets for removed entries,
+	// and bump per-entry generation whenever an entry is added or its probe target changes.
 	live := make(map[string]struct{}, len(validated.Relays))
 	for _, entry := range validated.Relays {
 		live[entry.ID] = struct{}{}
+		prev, existed := prevByID[entry.ID]
+		if !existed ||
+			prev.URL != entry.URL ||
+			prev.CertPinSHA256 != entry.CertPinSHA256 ||
+			prev.HasAuthToken != entry.HasAuthToken ||
+			prev.Enabled != entry.Enabled {
+			m.nextGen++
+			m.entryGen[entry.ID] = m.nextGen
+			if existed && (prev.URL != entry.URL || prev.CertPinSHA256 != entry.CertPinSHA256) {
+				delete(m.runtime, entry.ID)
+			}
+		}
 	}
 	for id := range m.runtime {
 		if _, ok := live[id]; !ok {
@@ -716,6 +566,11 @@ func (g *Gateway) commitRelayChain(mutate func(cfg *RelayChainConfig) error, onC
 	for id := range m.secrets {
 		if _, ok := live[id]; !ok {
 			delete(m.secrets, id)
+		}
+	}
+	for id := range m.entryGen {
+		if _, ok := live[id]; !ok {
+			delete(m.entryGen, id)
 		}
 	}
 	if onCommitted != nil {
@@ -739,8 +594,11 @@ func (g *Gateway) SaveRelayChain(cfg RelayChainConfig) (RelayChainStatus, error)
 // server-side 8-stored and 5-enabled capacity limits. An optional authToken is
 // retained strictly in memory and never written to JSON.
 func (g *Gateway) AddRelayChainEntry(entry RelayChainEntry, authToken string) (RelayChainStatus, error) {
+	if !isValidRelayAuthToken(authToken) {
+		return RelayChainStatus{}, ErrRelayChainInvalid
+	}
 	var createdID string
-	trimmedToken := authToken
+	trimmedToken := strings.TrimSpace(authToken)
 	status, err := g.commitRelayChain(func(next *RelayChainConfig) error {
 		if len(next.Relays) >= MaxStoredRelays {
 			return ErrRelayLimitExceeded
@@ -889,6 +747,9 @@ func (g *Gateway) UpdateRelayEndpointInPlace(
 		if err != nil {
 			return err
 		}
+		if authToken != nil && !isValidRelayAuthToken(*authToken) {
+			return ErrRelayChainInvalid
+		}
 		updatedHost = parsed.Host
 		next.Relays[idx].URL = parsed.CanonicalURL
 		if clearPin {
@@ -900,10 +761,13 @@ func (g *Gateway) UpdateRelayEndpointInPlace(
 			}
 			next.Relays[idx].CertPinSHA256 = normPin
 		}
+		if parsed.BareIP && next.Relays[idx].CertPinSHA256 == "" {
+			return ErrRelayPinRequired
+		}
 		updatedPinned = next.Relays[idx].CertPinSHA256 != ""
 		if clearAuthToken {
 			next.Relays[idx].HasAuthToken = false
-		} else if authToken != nil && *authToken != "" {
+		} else if authToken != nil && strings.TrimSpace(*authToken) != "" {
 			next.Relays[idx].HasAuthToken = true
 		}
 		next.Relays[idx].UpdatedAt = g.relayChain.currentTime().UTC().Format(time.RFC3339)
@@ -911,87 +775,14 @@ func (g *Gateway) UpdateRelayEndpointInPlace(
 	}, func() {
 		if clearAuthToken {
 			delete(g.relayChain.secrets, id)
-		} else if authToken != nil && *authToken != "" {
-			g.relayChain.secrets[id] = *authToken
+		} else if authToken != nil && strings.TrimSpace(*authToken) != "" {
+			g.relayChain.secrets[id] = strings.TrimSpace(*authToken)
 		}
-		// Reset stale health/pin observations for the rotated endpoint.
+		// Always advance generation and reset stale health/pin observations for the rotated endpoint.
+		g.relayChain.nextGen++
+		g.relayChain.entryGen[id] = g.relayChain.nextGen
 		delete(g.relayChain.runtime, id)
 		g.relayChain.recordActivity(id, updatedHost, "endpoint_updated", "complete", "in_place_update", 0, updatedPinned)
 	})
 	return status, err
-}
-
-// ProbeRelayChain probes all enabled relays concurrently under the hard 15s
-// per-host timeout, updates health & EWMA RTT, runs failover/failback or
-// auto-best-latency selection, and returns the updated chain snapshot.
-func (g *Gateway) ProbeRelayChain(ctx context.Context) RelayChainStatus {
-	return g.ProbeRelayChainStream(ctx, nil)
-}
-
-// ProbeRelayChainStream probes all enabled relays concurrently under the hard
-// 15s per-host timeout and delivers each RelayProbeOutcome via onResult as soon
-// as that host finishes so healthy hosts never wait on hung/offline hosts.
-func (g *Gateway) ProbeRelayChainStream(ctx context.Context, onResult func(RelayProbeOutcome)) RelayChainStatus {
-	m := g.relayChain
-	if m == nil {
-		return g.RelayChain()
-	}
-	m.mu.Lock()
-	targets := make([]string, 0, MaxEnabledRelays)
-	byID := make(map[string]RelayChainEntry, MaxEnabledRelays)
-	for _, entry := range m.cfg.Relays {
-		if entry.Enabled {
-			targets = append(targets, entry.ID)
-			byID[entry.ID] = entry
-		}
-	}
-	timeout := m.effectivePerHostTimeoutLocked()
-	probe := m.probeFn
-	if probe == nil {
-		probe = m.defaultProbeRelay
-	}
-	m.mu.Unlock()
-
-	if len(targets) == 0 {
-		return g.RelayChain()
-	}
-
-	FanOutStreamWithPerHostTimeout(ctx, targets, timeout, func(res HostFanOutResult[RelayProbeOutcome]) {
-		outcome := res.Value
-		outcome.RelayID = res.Target
-		if res.TimedOut {
-			outcome.Health = RelayHealthTimeout
-			outcome.ErrorCode = "PER_HOST_TIMEOUT"
-			if outcome.ProbedAt.IsZero() {
-				outcome.ProbedAt = m.currentTime()
-			}
-		}
-		m.mu.Lock()
-		m.applyProbeOutcomeLocked(outcome)
-		// Trigger immediate failover if the currently active relay just failed;
-		// full priority/latency reconciliation runs once the probe wave settles
-		// so a lower-priority standby finishing 1ms earlier cannot shadow a
-		// higher-priority healthy relay.
-		if outcome.RelayID == m.activeID && outcome.Health != RelayHealthHealthy {
-			m.reselectActiveLocked(m.currentTime(), true)
-		}
-		m.mu.Unlock()
-		if onResult != nil {
-			onResult(outcome)
-		}
-	}, func(hostCtx context.Context, relayID string) (RelayProbeOutcome, error) {
-		entry := byID[relayID]
-		outcome := probe(hostCtx, entry)
-		outcome.RelayID = relayID
-		if hostCtx.Err() != nil && errors.Is(hostCtx.Err(), context.DeadlineExceeded) {
-			return outcome, context.DeadlineExceeded
-		}
-		return outcome, nil
-	})
-
-	m.mu.Lock()
-	m.reselectActiveLocked(m.currentTime(), true)
-	status := m.statusLocked()
-	m.mu.Unlock()
-	return status
 }

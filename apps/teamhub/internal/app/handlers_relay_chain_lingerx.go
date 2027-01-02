@@ -26,6 +26,7 @@ type relayChainControlMutation struct {
 	ClearAuthToken bool                               `json:"clear_auth_token,omitempty"`
 	IDs            []string                           `json:"ids,omitempty"`
 	Policy         mobilegateway.RelaySelectionPolicy `json:"policy,omitempty"`
+	Secrets        map[string]string                  `json:"secrets,omitempty"`
 }
 
 func (a *App) registerRelayChainControl(engine *gin.Engine) {
@@ -157,6 +158,12 @@ func (a *App) relayChainControl(c *gin.Context) {
 			req.AuthToken,
 			req.ClearAuthToken,
 		)
+	case "rehydrate_secrets":
+		if req.Secrets == nil {
+			err = mobilegateway.ErrRelayChainInvalid
+		} else {
+			status, err = a.mobileGateway.HydrateRelayChainSecrets(req.Secrets)
+		}
 	default:
 		err = mobilegateway.ErrRelayChainInvalid
 	}

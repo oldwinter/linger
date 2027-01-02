@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -272,15 +273,102 @@ func ValidateRelayChainConfig(cfg RelayChainConfig, allowInsecureLocalhost bool,
 	return out, nil
 }
 
+func splitRelayChainConfigPath(rawPath string) (dir, base string, ok bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", "", false
+	}
+	clean := filepath.Clean(trimmed)
+	dir = filepath.Dir(clean)
+	base = filepath.Base(clean)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "", "", false
+	}
+	return dir, base, true
+}
+
+func verifyNonSymlinkRelayChainDir(dir string, create bool) (fs.FileInfo, error) {
+	cleanDir := filepath.Clean(dir)
+	info, err := os.Lstat(cleanDir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, ErrRelayChainInvalid
+		}
+		return info, nil
+	}
+	if !create || !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// Walk missing directory components up to the nearest existing ancestor and
+	// refuse to create directories beneath a symlinked parent.
+	cur := filepath.Dir(cleanDir)
+	for cur != "" && cur != filepath.Dir(cur) {
+		ancInfo, ancErr := os.Lstat(cur)
+		if ancErr == nil {
+			if ancInfo.Mode()&os.ModeSymlink != 0 || !ancInfo.IsDir() {
+				return nil, ErrRelayChainInvalid
+			}
+			break
+		}
+		if !errors.Is(ancErr, os.ErrNotExist) {
+			return nil, ancErr
+		}
+		cur = filepath.Dir(cur)
+	}
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return nil, err
+	}
+	info, err = os.Lstat(cleanDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, ErrRelayChainInvalid
+	}
+	return info, nil
+}
+
+func openConfinedRelayChainDir(dir string, create bool) (*os.Root, error) {
+	dirInfo, err := verifyNonSymlinkRelayChainDir(dir, create)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyRootMatchesDir(root, dirInfo); err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
 func readRelayChainConfigFile(path string, allowInsecureLocalhost bool) RelayChainConfig {
-	if strings.TrimSpace(path) == "" {
+	dir, base, ok := splitRelayChainConfigPath(path)
+	if !ok {
 		return DefaultRelayChainConfig()
 	}
-	file, err := os.Open(path)
+	root, err := openConfinedRelayChainDir(dir, false)
+	if err != nil {
+		return DefaultRelayChainConfig()
+	}
+	defer root.Close()
+
+	file, err := openRelayChainFileReadOnly(root, base)
 	if err != nil {
 		return DefaultRelayChainConfig()
 	}
 	defer file.Close()
+
+	st, err := validateSingleLinkRegularRelayFile(file)
+	if err != nil || st.Size() > maxRelayChainFileBytes {
+		return DefaultRelayChainConfig()
+	}
+	linfo, err := root.Lstat(base)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() || !os.SameFile(linfo, st) {
+		return DefaultRelayChainConfig()
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxRelayChainFileBytes+1))
 	if err != nil || len(data) > maxRelayChainFileBytes {
 		return DefaultRelayChainConfig()
@@ -300,18 +388,36 @@ func saveRelayChainConfigFile(path string, cfg RelayChainConfig) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	dir, base, ok := splitRelayChainConfigPath(path)
+	if !ok {
+		return ErrRelayChainInvalid
 	}
-	file, err := os.CreateTemp(dir, ".relay-chain-*")
+	root, err := openConfinedRelayChainDir(dir, true)
 	if err != nil {
 		return err
 	}
-	tempPath := file.Name()
-	defer os.Remove(tempPath)
+	defer root.Close()
 
-	if err = file.Chmod(0o600); err != nil {
+	if err := verifyExistingRelayTarget(root, base); err != nil {
+		return err
+	}
+	file, tmpName, err := createRelayChainTempFile(root)
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = root.Remove(tmpName)
+		}
+	}()
+
+	tmpInfo, err := validateSingleLinkRegularRelayFile(file)
+	if err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err = chmodRelayChainFile0600(file); err != nil {
 		_ = file.Close()
 		return err
 	}
@@ -327,5 +433,16 @@ func saveRelayChainConfigFile(path string, cfg RelayChainConfig) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tempPath, path)
+	postTmp, err := root.Lstat(tmpName)
+	if err != nil || !postTmp.Mode().IsRegular() || !os.SameFile(tmpInfo, postTmp) {
+		return ErrRelayChainInvalid
+	}
+	if err := verifyExistingRelayTarget(root, base); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpName, base); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
