@@ -58,3 +58,35 @@ func TestRuntimeDisconnectWithoutRuntimeDoesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRuntimeDisconnectInsertParamsOrderAndIntraBatchDedup(t *testing.T) {
+	t.Parallel()
+	if got := runtimeDisconnectInsertParams(nil, "tx_1"); len(got) != 0 {
+		t.Fatalf("nil pairs returned %d params, want 0", len(got))
+	}
+	if err := insertRuntimeDisconnectsWithTxID(t.Context(), nil, nil, "tx_1"); err != nil {
+		t.Fatalf("empty batch returned error: %v", err)
+	}
+
+	input := []documentActorPair{
+		{documentID: "doc_1", actorID: "actor_a"},
+		{documentID: "doc_2", actorID: "actor_b"},
+		{documentID: "doc_1", actorID: "actor_a"},
+		{documentID: "doc_2", actorID: "actor_a"},
+	}
+	params := runtimeDisconnectInsertParams(input, "tx_42")
+	if len(params) != 3 {
+		t.Fatalf("len(params) = %d, want 3", len(params))
+	}
+	want := []RuntimeDisconnectArgs{
+		{DocumentID: "doc_1", ActorID: "actor_a", TransactionID: "tx_42"},
+		{DocumentID: "doc_2", ActorID: "actor_b", TransactionID: "tx_42"},
+		{DocumentID: "doc_2", ActorID: "actor_a", TransactionID: "tx_42"},
+	}
+	for i, w := range want {
+		got, ok := params[i].Args.(RuntimeDisconnectArgs)
+		if !ok || got != w || params[i].InsertOpts != nil {
+			t.Fatalf("params[%d] = (%+v, opts=%v), want (%+v, opts=nil)", i, params[i].Args, params[i].InsertOpts, w)
+		}
+	}
+}

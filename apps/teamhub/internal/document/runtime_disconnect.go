@@ -60,6 +60,40 @@ func insertRuntimeDisconnectWithTxID(ctx context.Context, tx pgx.Tx, documentID,
 	}, nil)
 }
 
+func runtimeDisconnectInsertParams(pairs []documentActorPair, transactionID string) []river.InsertManyParams {
+	if len(pairs) == 0 {
+		return nil
+	}
+	// RuntimeDisconnectArgs enforces UniqueOpts{ByArgs: true} over
+	// (document_id, actor_id, transaction_id). Collapse identical pairs in
+	// first-seen order so batch ON CONFLICT DO UPDATE matches repeated InsertTx
+	// calls instead of failing with PostgreSQL SQLSTATE 21000.
+	seen := make(map[documentActorPair]struct{}, len(pairs))
+	params := make([]river.InsertManyParams, 0, len(pairs))
+	for _, pair := range pairs {
+		if _, dup := seen[pair]; dup {
+			continue
+		}
+		seen[pair] = struct{}{}
+		params = append(params, river.InsertManyParams{
+			Args: RuntimeDisconnectArgs{
+				DocumentID:    pair.documentID,
+				ActorID:       pair.actorID,
+				TransactionID: transactionID,
+			},
+		})
+	}
+	return params
+}
+
+func insertRuntimeDisconnectsWithTxID(ctx context.Context, tx pgx.Tx, pairs []documentActorPair, transactionID string) error {
+	params := runtimeDisconnectInsertParams(pairs, transactionID)
+	if len(params) == 0 {
+		return nil
+	}
+	return jobs.InsertManyTx(ctx, tx, params)
+}
+
 // RuntimeDisconnectWorker calls the Runtime's disconnect after commit.
 type RuntimeDisconnectWorker struct {
 	river.WorkerDefaults[RuntimeDisconnectArgs]
