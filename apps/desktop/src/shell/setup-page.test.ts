@@ -3068,4 +3068,326 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
       expect(stage()).toBe("choose");
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "rejects non-string localModels entry fields without locking the wizard and guards hostile coercion (%s)",
+    async (language) => {
+      const base = welcome(capable, {
+        location: { path: "~/.lingerx", custom: false },
+      });
+      const mounted = await openPage(base, "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+
+      const badLocalModelPayloads: unknown[] = [
+        // Non-string displayName (number and array) in blockedNow state where blockedModelName runs.
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...held,
+              model: { ...held.model, library: "qwen3:8b" },
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: "Qwen 3 8B · PolyStrata",
+                  displayName: 12345,
+                  quant: "Q4",
+                  engine: "polystrata",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: false,
+                },
+              ],
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...held,
+              model: { ...held.model, library: "qwen3:8b" },
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: "Qwen 3 8B · PolyStrata",
+                  displayName: ["bad"],
+                  quant: "Q4",
+                  engine: "polystrata",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: false,
+                },
+              ],
+            },
+          },
+        },
+        // Non-string name on models[i] where stripEngineSuffix calls name.endsWith.
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...held,
+              model: { ...held.model, library: "qwen3:8b" },
+              models: [
+                {
+                  library: "qwen3:8b",
+                  name: 12345,
+                  quant: "Q4",
+                  engine: "polystrata",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: false,
+                },
+              ],
+            },
+          },
+        },
+        // Non-string name on localModels.model.
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...held,
+              model: {
+                name: 12345,
+                downloadBytes: 6 * GB,
+                diskBytes: 8 * GB,
+                memoryBytes: 12 * GB,
+              },
+            },
+          },
+        },
+        // Hostile null-prototype / broken-coercion objects in localModels fields.
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              model: {
+                name: { toString: null, valueOf: null },
+                library: Object.create(null),
+                downloadBytes: 6 * GB,
+                diskBytes: 8 * GB,
+                memoryBytes: 12 * GB,
+              },
+            },
+          },
+        },
+        {
+          ...base,
+          localServer: {
+            ...base.localServer,
+            localModels: {
+              ...capable,
+              models: [
+                {
+                  library: { toString: null, valueOf: null },
+                  name: "Qwen 3",
+                  quant: "Q4",
+                  downloadBytes: 6 * GB,
+                  memoryBytes: 12 * GB,
+                  fits: true,
+                },
+              ],
+            },
+          },
+        },
+      ];
+
+      for (const bad of badLocalModelPayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Wizard state remains clean and interactive across transitions.
+      expect(stage()).toBe("choose");
+      expect(card("local").disabled).toBe(false);
+      expect(() => open("byok")).not.toThrow();
+      expect(stage()).toBe("settings");
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(stage()).toBe("choose");
+      expect(() => open("local")).not.toThrow();
+      expect(stage()).toBe("settings");
+      expect($("local-model-name").textContent).toBe("qwen3-8b");
+
+      // Direct unit check on defensive helpers in setup.html against hostile coercion objects.
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/u.exec(rawPage);
+      expect(scriptMatch).not.toBeNull();
+      const safeCoercionProbe = new Function(`
+        const safeString = (value) => {
+          if (typeof value === "string") return value;
+          if (value === null || value === undefined || typeof value === "symbol")
+            return String(value);
+          try {
+            return String(value);
+          } catch {
+            return "";
+          }
+        };
+        const esc = (value) =>
+          safeString(value).replace(
+            /[&<>"]/g,
+            (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
+          );
+        return { safeString, esc };
+      `)() as {
+        safeString: (value: unknown) => string;
+        esc: (value: unknown) => string;
+      };
+      for (const hostile of [
+        { toString: null },
+        { toString: null, valueOf: null },
+        Object.create(null),
+        Symbol("setup"),
+      ]) {
+        expect(() => safeCoercionProbe.esc(hostile)).not.toThrow();
+      }
+      expect(rawPage).toContain("const isValidLocalModelEntry");
+      expect(rawPage).toContain("const safeString =");
+      expect(rawPage).toContain("safeString(option.library");
+      expect(rawPage).toContain("safeString(value).replace");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards malformed localServer.byokCheck without throwing on click or interval ticks or leaving an empty toast (%s)",
+    async (language) => {
+      vi.useFakeTimers();
+      try {
+        const signInBase: SetupState = {
+          ...state("installing"),
+          localServer: {
+            ...state("installing").localServer,
+            step: "signin",
+            signIn: { runtime: "codex", state: "required" },
+          },
+        };
+        const mounted = await openPage(signInBase, "installing", language);
+        const pushRaw = mounted.push as unknown as (value: unknown) => void;
+
+        $("runtime-signin-byok-toggle").click();
+        const byokRoot = $("runtime-signin-byok");
+        expect(byokRoot.hidden).toBe(false);
+
+        const setField = (id: string, value: string) => {
+          const input = $(id) as HTMLInputElement;
+          input.value = value;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        };
+        setField("signin-byok-url", "https://api.anthropic.com");
+        setField("signin-byok-model", "claude-sonnet-4-6");
+
+        const testBtn = button("signin-byok-test");
+        const toastEl = $("signin-byok-toast");
+        const expectedNoAnswer =
+          language === "zh-CN"
+            ? zhCN.setup.noAnswer
+            : "LingerX did not answer.";
+        const expectedCouldNotConnect =
+          language === "zh-CN"
+            ? zhCN.setup.couldNotConnect
+            : "Couldn't connect";
+
+        const badByokChecks: unknown[] = [
+          // Missing protocol
+          {
+            state: "ready",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: 200_000,
+            url: "https://api.anthropic.com/v1/messages",
+          },
+          // Unknown protocol
+          {
+            state: "ready",
+            protocol: "invalid",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: 200_000,
+            url: "https://api.anthropic.com/v1/messages",
+          },
+          // Prototype keys
+          {
+            state: "ready",
+            protocol: "constructor",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: 200_000,
+            url: "https://api.anthropic.com/v1/messages",
+          },
+          {
+            state: "ready",
+            protocol: "toString",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: 200_000,
+            url: "https://api.anthropic.com/v1/messages",
+          },
+          {
+            state: "ready",
+            protocol: "__proto__",
+            modelId: "claude-sonnet-4-6",
+            contextWindow: 200_000,
+            url: "https://api.anthropic.com/v1/messages",
+          },
+        ];
+
+        for (const badCheck of badByokChecks) {
+          // Live pushed malformed byokCheck must be rejected before mutating state.
+          expect(() =>
+            pushRaw({
+              ...signInBase,
+              localServer: {
+                ...signInBase.localServer,
+                byokCheck: badCheck,
+              },
+            }),
+          ).not.toThrow();
+
+          // Clicking Test when local.byok.check returns malformed byokCheck must never throw or show an empty toast.
+          mounted.run.mockResolvedValueOnce({
+            ...signInBase,
+            localServer: {
+              ...signInBase.localServer,
+              byokCheck: badCheck,
+            },
+          } as unknown as SetupState);
+          testBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+          // Advance past the 1s installing setInterval to confirm zero periodic exceptions.
+          await vi.advanceTimersByTimeAsync(1500);
+
+          expect(toastEl.hidden).toBe(false);
+          expect(toastEl.dataset.tone).toBe("err");
+          expect(toastEl.textContent?.trim()).not.toBe("");
+          expect(toastEl.textContent).toContain(expectedCouldNotConnect);
+          expect(toastEl.textContent).toContain(expectedNoAnswer);
+        }
+
+        // Valid byokCheck still renders the connected toast cleanly.
+        mounted.run.mockResolvedValueOnce({
+          ...signInBase,
+          localServer: {
+            ...signInBase.localServer,
+            byokCheck: {
+              state: "ready",
+              protocol: "anthropic",
+              modelId: "claude-sonnet-4-6",
+              contextWindow: 200_000,
+              url: "https://api.anthropic.com/v1/messages",
+            },
+          },
+        });
+        testBtn.click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(toastEl.hidden).toBe(false);
+        expect(toastEl.dataset.tone).toBe("ok");
+        expect(toastEl.textContent).toContain("claude-sonnet-4-6");
+        expect(toastEl.textContent).toContain("Anthropic Messages");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });

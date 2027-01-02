@@ -374,4 +374,120 @@ describe("titlebar.html malformed state handling", () => {
       ).toBe("1,000 blocked");
     },
   );
+
+  it.each(["zh-CN", "en"] as const)(
+    "rejects sparse, partial, and prototype-key catalogs and hardens fillMessage interpolation (%s)",
+    (initialLanguage) => {
+      const otherLanguage = initialLanguage === "zh-CN" ? "en" : "zh-CN";
+      const page = localizePage(
+        rawPage,
+        messagesRuntime,
+        titlebarMessages,
+        initialLanguage,
+      );
+      document.documentElement.lang = initialLanguage;
+      document.documentElement.innerHTML = page;
+      const lookupMatch = /<script>([\s\S]*?)<\/script>/u.exec(messagesRuntime);
+      expect(lookupMatch).not.toBeNull();
+      const harness = new Function(
+        `${lookupMatch![1]}; return { MESSAGES, isValidMessageCatalog, fillMessage, renderStaticMessages, t };`,
+      )() as {
+        MESSAGES: { language: unknown; messages: Record<string, unknown> };
+        isValidMessageCatalog: (catalog: unknown) => boolean;
+        fillMessage: (
+          picked: { language: string; text: string },
+          values?: Record<string, unknown>,
+        ) => string;
+        renderStaticMessages: (payload?: unknown) => boolean;
+        t: (name: string, values?: Record<string, unknown>) => string;
+      };
+
+      const validOther = resolvePageMessages(
+        titlebarMessages,
+        otherLanguage,
+      ).messages;
+      const partialMissingOne = { ...validOther } as Record<string, unknown>;
+      delete partialMissingOne.restore;
+
+      const protoOnly = JSON.parse(
+        `{"__proto__":["${otherLanguage}","x"],"constructor":["${otherLanguage}","x"]}`,
+      ) as Record<string, unknown>;
+      const fullWithProto = JSON.parse(
+        JSON.stringify(validOther).replace(
+          /^\{/u,
+          `{"__proto__":["${otherLanguage}","x"],`,
+        ),
+      ) as Record<string, unknown>;
+      const fullWithConstructor = { ...validOther } as Record<string, unknown>;
+      Object.defineProperty(fullWithConstructor, "constructor", {
+        value: [otherLanguage, "x"],
+        enumerable: true,
+      });
+      const fullWithPrototype = {
+        ...validOther,
+        prototype: [otherLanguage, "x"],
+      };
+
+      const originalMessages = harness.MESSAGES.messages;
+      const badCatalogs: unknown[] = [
+        { bogusKey: [otherLanguage, "x"] },
+        partialMissingOne,
+        protoOnly,
+        fullWithProto,
+        fullWithConstructor,
+        fullWithPrototype,
+      ];
+
+      for (const catalog of badCatalogs) {
+        expect(harness.isValidMessageCatalog(catalog)).toBe(false);
+        expect(
+          harness.renderStaticMessages({
+            language: otherLanguage,
+            messages: catalog,
+          }),
+        ).toBe(false);
+        expect(harness.MESSAGES.messages).toBe(originalMessages);
+        expect(harness.MESSAGES.language).toBe(initialLanguage);
+        expect(document.documentElement.lang).toBe(initialLanguage);
+      }
+
+      // Valid full catalog switches cleanly and installs a clean null-prototype copy.
+      expect(
+        harness.renderStaticMessages({
+          language: otherLanguage,
+          messages: validOther,
+        }),
+      ).toBe(true);
+      expect(harness.MESSAGES.language).toBe(otherLanguage);
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(Object.getPrototypeOf(harness.MESSAGES.messages)).toBeNull();
+      expect(harness.t("restore")).toBe(
+        otherLanguage === "zh-CN" ? "\u8fd8\u539f" : "Restore",
+      );
+
+      // fillMessage uses own-property lookup and safely stringifies hostile objects / Symbols.
+      expect(
+        harness.fillMessage(
+          { language: "en", text: "{toString} {constructor} {__proto__}" },
+          {},
+        ),
+      ).toBe("{toString} {constructor} {__proto__}");
+      const noToString = { toString: null };
+      const nullPrimitive = { toString: null, valueOf: null };
+      const nullProto = Object.create(null) as Record<string, unknown>;
+      for (const hostile of [
+        noToString,
+        nullPrimitive,
+        nullProto,
+        Symbol("token"),
+      ]) {
+        expect(() =>
+          harness.fillMessage(
+            { language: "en", text: "Value: {val}" },
+            { val: hostile },
+          ),
+        ).not.toThrow();
+      }
+    },
+  );
 });

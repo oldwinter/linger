@@ -5710,21 +5710,36 @@
       ];
       const DEFAULT_MODEL_MARK =
         '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 3.25 16.5 7 10 10.75 3.5 7 10 3.25Z" fill="currentColor" fill-opacity=".09" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M3.5 10.5 10 14.25l6.5-3.75M3.5 13.75 10 17.5l6.5-3.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" stroke-opacity=".75"/></svg>';
+      const safeString = (value) => {
+        if (typeof value === "string") return value;
+        if (value === null || value === undefined || typeof value === "symbol")
+          return String(value);
+        try {
+          return String(value);
+        } catch {
+          return "";
+        }
+      };
       const resolveModelLogo = (option) => {
         if (!option) return undefined;
         // `featured` is set only for Inkling 2 Mini (setup-models.ts).
         if (option.featured) return THINKING_MACHINES_LOGO;
-        const id = String(option.library ?? "")
+        const id = safeString(option.library ?? "")
           .split(":")[0]
           .toLowerCase();
         const byId = ID_PREFIX_LOGOS.find(([prefix]) => id.startsWith(prefix));
         if (byId) return byId[1];
-        if (option.family && option.family !== "other") {
+        if (
+          typeof option.family === "string" &&
+          option.family &&
+          option.family !== "other"
+        ) {
           return Object.hasOwn(FAMILY_LOGOS, option.family)
             ? FAMILY_LOGOS[option.family]
             : undefined;
         }
         if (
+          typeof option.sourceOrg === "string" &&
           option.sourceOrg &&
           Object.hasOwn(PUBLISHER_LOGOS, option.sourceOrg)
         ) {
@@ -5937,7 +5952,9 @@
         if (option.engine === "strata") return "Strata";
         if (option.engine === "llama.cpp") return "llama.cpp";
         if (option.engine === "mlx") return "MLX";
-        return option.engineDisplayName ?? "";
+        return typeof option.engineDisplayName === "string"
+          ? option.engineDisplayName
+          : "";
       };
       const isAcceleratedOption = (option) =>
         option?.engine === "polystrata" ||
@@ -5982,18 +5999,16 @@
         );
       };
       const optionBaseTitle = (option) =>
-        option?.displayName || option?.name || "";
+        (typeof option?.displayName === "string" && option.displayName) ||
+        (typeof option?.name === "string" && option.name) ||
+        "";
       const qualityText = (option) => {
-        const peer = QUALITY_PEERS.find(([pattern]) =>
-          pattern.test(option.library ?? ""),
-        );
+        const lib = typeof option?.library === "string" ? option.library : "";
+        const peer = QUALITY_PEERS.find(([pattern]) => pattern.test(lib));
         const allowInklingPeer =
           !option.quantFidelity ||
           HIGH_FIDELITY_TIERS.has(option.quantFidelity);
-        if (
-          peer &&
-          (!/^inkling-2-mini/.test(option.library ?? "") || allowInklingPeer)
-        ) {
+        if (peer && (!/^inkling-2-mini/.test(lib) || allowInklingPeer)) {
           return peer[1];
         }
         const score = option.quality;
@@ -6586,7 +6601,7 @@
           '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="m2 2 6 6M8 2 2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
       };
       const esc = (value) =>
-        String(value).replace(
+        safeString(value).replace(
           /[&<>"]/g,
           (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
         );
@@ -6669,6 +6684,47 @@
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
           : safeSetupError(answer, "noAnswer");
+      const isOptionalString = (value) =>
+        value === undefined || typeof value === "string";
+      const isValidLocalModelEntry = (entry, requireLibrary = false) =>
+        isPlainSetupObject(entry) &&
+        typeof entry.name === "string" &&
+        (requireLibrary
+          ? typeof entry.library === "string"
+          : isOptionalString(entry.library)) &&
+        isOptionalString(entry.displayName) &&
+        isOptionalString(entry.engine) &&
+        isOptionalString(entry.engineDisplayName) &&
+        isOptionalString(entry.engineLabel) &&
+        isOptionalString(entry.publisher) &&
+        isOptionalString(entry.groupId) &&
+        isOptionalString(entry.family) &&
+        isOptionalString(entry.sourceOrg) &&
+        isOptionalString(entry.quant) &&
+        isOptionalString(entry.id);
+      const isValidByokProtocol = (protocol) =>
+        typeof protocol === "string" &&
+        Object.prototype.hasOwnProperty.call(BYOK_FORMATS, protocol);
+      const isValidByokCheck = (check) => {
+        if (!isPlainSetupObject(check) || typeof check.state !== "string")
+          return false;
+        if (check.state === "ready") {
+          return (
+            isValidByokProtocol(check.protocol) &&
+            typeof check.modelId === "string" &&
+            typeof check.url === "string" &&
+            (check.contextWindow === undefined ||
+              (typeof check.contextWindow === "number" &&
+                Number.isFinite(check.contextWindow)))
+          );
+        }
+        if (check.state === "failed" || check.state === "error") {
+          return (
+            isOptionalString(check.message) && isOptionalString(check.code)
+          );
+        }
+        return check.state === "idle" || check.state === "checking";
+      };
       const isValidByokModelEntry = (entry) =>
         isPlainSetupObject(entry) &&
         typeof entry.id === "string" &&
@@ -6717,9 +6773,17 @@
         )
           return false;
         if (
+          models.model !== undefined &&
+          models.model !== null &&
+          !isValidLocalModelEntry(models.model, false)
+        )
+          return false;
+        if (
           models.models !== undefined &&
           (!Array.isArray(models.models) ||
-            !models.models.every(isPlainSetupObject))
+            !models.models.every((entry) =>
+              isValidLocalModelEntry(entry, true),
+            ))
         )
           return false;
         if (
@@ -6732,6 +6796,12 @@
           local.runtimes !== undefined &&
           (!Array.isArray(local.runtimes) ||
             !local.runtimes.every(isPlainSetupObject))
+        )
+          return false;
+        if (
+          local.byokCheck !== undefined &&
+          local.byokCheck !== null &&
+          !isValidByokCheck(local.byokCheck)
         )
           return false;
         if (local.byokModels !== undefined) {
@@ -6754,6 +6824,8 @@
             return { state: "failed", message: t("noAnswer") };
           state = next;
           const result = state.localServer[field];
+          if (field === "byokCheck" && !isValidByokCheck(result))
+            return { state: "failed", message: t("noAnswer") };
           if (
             field === "byokModels" &&
             result?.state === "ready" &&
@@ -7175,10 +7247,18 @@
 
         const safeRuntime = () => {
           const rt = runtimeOf();
-          return rt in RUNTIME_FORMATS ? rt : "pi";
+          return Object.prototype.hasOwnProperty.call(RUNTIME_FORMATS, rt)
+            ? rt
+            : "pi";
         };
-        const defaultEndpoint = () =>
-          BYOK_FORMATS[RUNTIME_FORMATS[safeRuntime()]].suffix;
+        const defaultEndpoint = () => {
+          const protocol = RUNTIME_FORMATS[safeRuntime()];
+          return (
+            isValidByokProtocol(protocol)
+              ? BYOK_FORMATS[protocol]
+              : BYOK_FORMATS["openai-chat"]
+          ).suffix;
+        };
         const endpointValue = () => f.endpoint ?? defaultEndpoint();
         const baseUrl = () => f.baseUrl.trim().replace(/\/+$/, "");
         const apiRoot = () => baseUrl() + normalizePath(f.path);
@@ -7491,27 +7571,48 @@
             );
             test.disabled = busy || checking || !complete();
             test.textContent = t(checking ? "testing" : "test");
-            const shown = Boolean(toast && check && !checking);
-            toastEl.hidden = !shown;
+            const readyValid =
+              check?.state === "ready" &&
+              isValidByokProtocol(check.protocol) &&
+              typeof check.modelId === "string" &&
+              typeof check.url === "string";
+            const readyMalformed = check?.state === "ready" && !readyValid;
+            const detailText =
+              !readyValid && check && !checking && !readyMalformed
+                ? byokDetailMessage(check)
+                : "";
+            const shown = Boolean(
+              toast && check && !checking && (readyValid || detailText),
+            );
             if (shown) {
-              const ok = check.state === "ready";
-              toastEl.dataset.tone = ok ? "ok" : "err";
-              toastEl.dataset.leaving = String(toast.leaving);
+              const ok = readyValid;
+              const formatLabel = ok ? BYOK_FORMATS[check.protocol].label : "";
+              const contextPart =
+                ok &&
+                typeof check.contextWindow === "number" &&
+                Number.isFinite(check.contextWindow)
+                  ? ` · ${esc(t("contextSize", { size: contextLabel(check.contextWindow) }))}`
+                  : "";
               const html = `
                 <span class="toast-icon">${ok ? ICONS.ok : ICONS.err}</span>
                 <div>
                   <strong>${esc(t(ok ? "connected" : "couldNotConnect"))}</strong>
                   <div>${
                     ok
-                      ? `${esc(check.modelId)} · ${esc(t("contextSize", { size: contextLabel(check.contextWindow) }))} · ${BYOK_FORMATS[check.protocol].label}<br />${urlHtml(check.url)}`
-                      : esc(byokDetailMessage(check))
+                      ? `${esc(check.modelId)}${contextPart} · ${esc(formatLabel)}<br />${urlHtml(check.url)}`
+                      : esc(detailText)
                   }</div>
                 </div>
                 <button type="button" class="toast-close" aria-label="${esc(t("dismiss"))}">${ICONS.close}</button>`;
+              toastEl.dataset.tone = ok ? "ok" : "err";
+              toastEl.dataset.leaving = String(toast.leaving);
               if (html !== toastShown) {
                 toastEl.innerHTML = html;
                 toastShown = html;
               }
+              toastEl.hidden = false;
+            } else {
+              toastEl.hidden = true;
             }
             const resolvedParts =
               normalizePath(f.path) + normalizePath(endpointValue());
@@ -7525,7 +7626,10 @@
             } else {
               const { protocol, fromUrl } = format();
               const values = {
-                format: BYOK_FORMATS[protocol].label,
+                format: (isValidByokProtocol(protocol)
+                  ? BYOK_FORMATS[protocol]
+                  : BYOK_FORMATS["openai-chat"]
+                ).label,
                 runtime: RUNTIMES[safeRuntime()],
                 url: requestUrl(),
               };
@@ -7704,7 +7808,15 @@
           try {
             bare = new URL(typed).pathname.replace(/\/+$/, "") === "";
           } catch {}
-          const protocol = RUNTIME_FORMATS[runtime];
+          const rawProtocol = Object.prototype.hasOwnProperty.call(
+            RUNTIME_FORMATS,
+            runtime,
+          )
+            ? RUNTIME_FORMATS[runtime]
+            : "openai-chat";
+          const protocol = isValidByokProtocol(rawProtocol)
+            ? rawProtocol
+            : "openai-chat";
           return {
             baseUrl: typed,
             path: bare ? DEFAULT_PATH : "",
@@ -8558,15 +8670,24 @@
           : t("reasonFreeMemory", { counts: counts(free, needed) });
       const blockedModelName = (models) => {
         const list = setupObjectList(models?.models);
-        const matched = models.model?.library
-          ? list.find((option) => option.library === models.model.library)
+        const modelLibrary =
+          typeof models?.model?.library === "string"
+            ? models.model.library
+            : "";
+        const matched = modelLibrary
+          ? list.find((option) => option.library === modelLibrary)
           : undefined;
-        const display =
-          matched?.displayName ||
-          (matched ? stripEngineSuffix(matched.name, matched) : "") ||
-          models.model?.name ||
-          "";
-        return display.trim() || undefined;
+        const matchedDisplay =
+          typeof matched?.displayName === "string" ? matched.displayName : "";
+        const matchedName = matched
+          ? stripEngineSuffix(matched.name, matched)
+          : "";
+        const fallbackName =
+          typeof models?.model?.name === "string" ? models.model.name : "";
+        const display = matchedDisplay || matchedName || fallbackName;
+        return typeof display === "string"
+          ? display.trim() || undefined
+          : undefined;
       };
       const reasonText = (reason, held, freeMemory, modelName) => {
         const code = isPlainSetupObject(reason) ? reason.code : undefined;
@@ -8735,8 +8856,11 @@
       // non-llama.cpp name. Drop it when this page also draws the engine chip
       // or names the engine beside the model.
       const stripEngineSuffix = (name, option) => {
-        if (!name || !option || option.engine === "llama.cpp") {
-          return name ?? "";
+        if (typeof name !== "string" || !name) {
+          return "";
+        }
+        if (!option || option.engine === "llama.cpp") {
+          return name;
         }
         const label = optionEngineName(option);
         const suffix = label ? ` · ${label}` : "";
@@ -8744,16 +8868,19 @@
           ? name.slice(0, -suffix.length).trimEnd()
           : name;
       };
-      const displayModelName = (option, showEngine) =>
-        showEngine
-          ? stripEngineSuffix(option.name, option)
-          : (option.name ?? "");
+      const displayModelName = (option, showEngine) => {
+        const name = typeof option?.name === "string" ? option.name : "";
+        return showEngine ? stripEngineSuffix(name, option) : name;
+      };
       const hasMultipleEngines = (options) =>
         new Set(options.map((o) => optionEngineName(o)).filter(Boolean)).size >
         1;
       // The subline: who makes it, plus the engine when multiple engines exist.
       const cardSub = (option, showEngine = false) =>
-        [option.publisher ?? "", showEngine ? optionEngineName(option) : ""]
+        [
+          typeof option?.publisher === "string" ? option.publisher : "",
+          showEngine ? optionEngineName(option) : "",
+        ]
           .filter(Boolean)
           .join(" · ");
       // Sets a text only when it changed, so a cross-fade is not restarted.
@@ -8787,14 +8914,18 @@
         mcard.dataset.pending = String(pending);
         mcard.setAttribute("aria-busy", String(pending));
         const showCardEngine = hasMultipleEngines(options);
+        const optionDisplayName =
+          typeof option?.displayName === "string" ? option.displayName : "";
+        const optionRawName =
+          typeof option?.name === "string" ? option.name : "";
         const cardName = pending
           ? ""
           : option
-            ? option.displayName || displayModelName(option, showCardEngine)
+            ? optionDisplayName || displayModelName(option, showCardEngine)
             : t("localNotAvailable");
         setText($("local-model-name"), cardName);
         $("local-model-name").title =
-          !pending && option ? option.name || cardName : "";
+          !pending && option ? optionRawName || cardName : "";
         const subText = pending
           ? t("checkingComputer")
           : option
@@ -9166,7 +9297,8 @@
                 }</span>`
               : `<span class="needs">${esc(needsText(option, total, gpuTotal))}</span>`;
             const rowTitle =
-              option.displayName || displayModelName(option, showEngine);
+              (typeof option.displayName === "string" && option.displayName) ||
+              displayModelName(option, showEngine);
             return `<button type="button" class="mrow" role="radio"
                 data-library="${esc(option.library)}"
                 data-rec="${isBest ? "true" : "false"}"
@@ -9596,16 +9728,17 @@
               : t("localMetaBehindResume");
           }
           if (model) {
-            const base = chosenOption?.displayName;
+            const base =
+              typeof chosenOption?.displayName === "string"
+                ? chosenOption.displayName
+                : "";
+            const chosenName =
+              typeof chosenOption?.name === "string" ? chosenOption.name : "";
             const engine = chosenOption ? optionEngineName(chosenOption) : "";
-            if (
-              isAcceleratedOption(chosenOption) &&
-              (base || chosenOption?.name)
-            ) {
+            if (isAcceleratedOption(chosenOption) && (base || chosenName)) {
               return t("sourceLocalAboutModelEngine", {
                 engine,
-                model:
-                  base || stripEngineSuffix(chosenOption.name, chosenOption),
+                model: base || stripEngineSuffix(chosenName, chosenOption),
               });
             }
             if (base) {

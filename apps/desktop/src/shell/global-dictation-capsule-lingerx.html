@@ -425,8 +425,31 @@
           airgap_cloud_blocked: "noticeAirgapCloudBlocked",
         };
 
+        const FORBIDDEN_CATALOG_KEYS = new Set([
+          "__proto__",
+          "constructor",
+          "prototype",
+        ]);
+        const REQUIRED_MESSAGE_KEYS = Object.freeze(
+          Object.keys(FALLBACK_EN).filter(
+            (key) => !FORBIDDEN_CATALOG_KEYS.has(key),
+          ),
+        );
         const isPlainObject = (value) =>
           Boolean(value) && typeof value === "object" && !Array.isArray(value);
+        const hasOwnKey = (object, key) =>
+          object != null &&
+          (typeof object === "object" || typeof object === "function") &&
+          Object.prototype.hasOwnProperty.call(object, key);
+        const safeMessageString = (value) => {
+          if (typeof value === "string") return value;
+          if (typeof value === "symbol") return String(value);
+          try {
+            return String(value);
+          } catch {
+            return "";
+          }
+        };
         const canonicalBcp47Tag = (tag) => {
           if (typeof tag !== "string") return null;
           const trimmed = tag.trim();
@@ -438,11 +461,20 @@
             return null;
           }
         };
-        const isValidMessageSource = (source) =>
-          typeof source === "string" ||
-          (isPlainObject(source) &&
-            Object.keys(source).length > 0 &&
-            Object.values(source).every((part) => typeof part === "string"));
+        const isValidMessageSource = (source) => {
+          if (typeof source === "string") return true;
+          if (!isPlainObject(source)) return false;
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(source, forbidden)) {
+              return false;
+            }
+          }
+          const keys = Object.keys(source);
+          return (
+            keys.length > 0 &&
+            keys.every((key) => typeof source[key] === "string")
+          );
+        };
         const isValidMessageEntry = (entry) =>
           Array.isArray(entry) &&
           entry.length >= 2 &&
@@ -450,17 +482,65 @@
           isValidMessageSource(entry[1]);
         const isValidMessageCatalog = (messages) => {
           if (!isPlainObject(messages)) return false;
-          const entries = Object.values(messages);
-          return entries.length > 0 && entries.every(isValidMessageEntry);
+          for (const forbidden of FORBIDDEN_CATALOG_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(messages, forbidden)) {
+              return false;
+            }
+          }
+          const keys = Object.keys(messages);
+          if (keys.length === 0) return false;
+          for (const key of keys) {
+            if (
+              FORBIDDEN_CATALOG_KEYS.has(key) ||
+              !isValidMessageEntry(messages[key])
+            ) {
+              return false;
+            }
+          }
+          for (const requiredKey of REQUIRED_MESSAGE_KEYS) {
+            if (
+              !Object.prototype.hasOwnProperty.call(messages, requiredKey) ||
+              !Object.prototype.propertyIsEnumerable.call(
+                messages,
+                requiredKey,
+              ) ||
+              !isValidMessageEntry(messages[requiredKey])
+            ) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const cloneMessageCatalog = (messages) => {
+          const clean = Object.create(null);
+          for (const key of Object.keys(messages)) {
+            if (FORBIDDEN_CATALOG_KEYS.has(key)) continue;
+            const entry = messages[key];
+            const language = canonicalBcp47Tag(entry[0]);
+            const source = entry[1];
+            if (typeof source === "string") {
+              clean[key] = [language, source];
+            } else {
+              const pluralClean = Object.create(null);
+              for (const form of Object.keys(source)) {
+                if (!FORBIDDEN_CATALOG_KEYS.has(form)) {
+                  pluralClean[form] = source[form];
+                }
+              }
+              clean[key] = [language, pluralClean];
+            }
+          }
+          return clean;
         };
 
         const fillFallback = (template, values, language = "en") => {
           if (!values || typeof template !== "string") return template;
           const safeLanguage = canonicalBcp47Tag(language) || "en";
           return template.replace(/\{(\w+)\}/g, (match, key) => {
+            if (!hasOwnKey(values, key)) return match;
             const value = values[key];
             if (value === undefined) return match;
-            if (typeof value !== "number") return String(value);
+            if (typeof value !== "number") return safeMessageString(value);
             try {
               return new Intl.NumberFormat(safeLanguage).format(value);
             } catch {
@@ -752,11 +832,12 @@
           if (!language) {
             return;
           }
+          const cleanMessages = cloneMessageCatalog(payload.messages);
           if (messagesState) {
             messagesState.language = language;
-            messagesState.messages = payload.messages;
+            messagesState.messages = cleanMessages;
           } else {
-            standaloneMessages = payload.messages;
+            standaloneMessages = cleanMessages;
           }
           document.documentElement.lang = language;
           applyStaticTranslations();
