@@ -1,6 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useState, type ReactNode } from "react";
 
+import { normalizeTrimmedString } from "../channel-payload-guards";
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import {
   mattermostBindingErrorHint,
@@ -51,7 +52,9 @@ export function MattermostChannelCard({
     testConnection: t(mm.testConnection),
     testingConnection: t(mm.testingConnection),
     formatTestSuccess: (res) =>
-      t(mm.testSuccess, { label: res.display_label || t(mm.name) }),
+      t(mm.testSuccess, {
+        label: normalizeTrimmedString(res?.display_label) || t(mm.name),
+      }),
     saveAndGenerateCode: t(mm.saveAndGenerateCode),
     savingConfig: t(mm.savingConfig),
     cancelUpdateToken: t(mm.cancelUpdateToken),

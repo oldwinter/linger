@@ -49,6 +49,11 @@ export interface BuildPairedChannelTargetsOptions {
   ) => boolean;
 }
 
+/** Returns a trimmed string when the wire value is a string, else empty string. */
+export function normalizeTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0
     ? value

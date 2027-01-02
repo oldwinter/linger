@@ -107,4 +107,60 @@ describe("message formatting", () => {
       }),
     ).toEqual([{ text: "Hello, <link>Ada</link>" }]);
   });
+
+  it("handles malformed runtime placeholder and count values without throwing or emitting [object Object]", () => {
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    const poison = { toString: null };
+    const plainObj = { bad: 1 };
+    const sym = Symbol("x");
+
+    for (const badValue of [
+      plainObj,
+      poison,
+      nullProto,
+      sym,
+      null,
+      ["a"],
+      () => "fn",
+      true,
+    ]) {
+      const formatted = formatMessage(messages.greeting, "en", undefined, {
+        name: badValue as never,
+      });
+      expect(formatted).toBe("Hello, ");
+      expect(formatted).not.toContain("[object Object]");
+
+      const parts = formatMessageParts(messages.help, "en", undefined, {
+        name: badValue as never,
+      });
+      expect(parts).toEqual([
+        { text: "Read " },
+        { tag: "link", text: "the guide for " },
+        { text: " first." },
+      ]);
+
+      const plural = formatMessage(messages.unread, "en", undefined, {
+        count: badValue as never,
+      });
+      expect(plural).toBe(" unread messages");
+      expect(plural).not.toContain("[object Object]");
+    }
+
+    // Missing or undefined placeholders remain untouched, and inherited prototype
+    // keys never leak Function.prototype.toString / Object.prototype.constructor.
+    const protoMsg = defineMessages("proto", {
+      keys: "{toString} {constructor} {missing}",
+    });
+    expect(formatMessage(protoMsg.keys, "en", undefined, {})).toBe(
+      "{toString} {constructor} {missing}",
+    );
+    expect(
+      formatMessage(messages.greeting, "en", undefined, {
+        name: undefined as never,
+      }),
+    ).toBe("Hello, {name}");
+    expect(
+      formatMessage(messages.greeting, "en", undefined, null as never),
+    ).toBe("Hello, {name}");
+  });
 });

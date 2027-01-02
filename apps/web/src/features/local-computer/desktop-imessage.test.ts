@@ -14,6 +14,71 @@ describe("normalizeDesktopIMessageStatus", () => {
     expect(normalizeDesktopIMessageStatus(["not", "an", "object"])).toBeNull();
   });
 
+  it("returns null for empty objects, error objects, and snapshots missing core status fields", () => {
+    expect(normalizeDesktopIMessageStatus({})).toBeNull();
+    expect(normalizeDesktopIMessageStatus({ error: "ipc_timeout" })).toBeNull();
+    expect(normalizeDesktopIMessageStatus({ bad: true })).toBeNull();
+    expect(
+      normalizeDesktopIMessageStatus({
+        ok: false,
+        enabled: true,
+        runtime: "ready",
+        bridge: "running",
+      }),
+    ).toBeNull();
+    expect(normalizeDesktopIMessageStatus({ enabled: false })).toBeNull();
+    expect(
+      normalizeDesktopIMessageStatus({
+        enabled: "true",
+        runtime: "ready",
+        bridge: "running",
+      }),
+    ).toBeNull();
+    expect(
+      normalizeDesktopIMessageStatus({
+        enabled: true,
+        runtime: "unknown_future_state",
+        bridge: "unknown_future_bridge",
+      }),
+    ).toBeNull();
+  });
+
+  it("accepts valid disabled snapshots and forward-compatible snapshots with one recognized enum", () => {
+    expect(
+      normalizeDesktopIMessageStatus({
+        enabled: false,
+        runtime: "missing",
+        bridge: "stopped",
+      }),
+    ).toEqual({
+      enabled: false,
+      handles: [],
+      runtime: "missing",
+      fullDisk: "unknown",
+      messagesAutomation: "unknown",
+      iMessageSignedIn: "unknown",
+      ready: false,
+      bridge: "stopped",
+    });
+
+    expect(
+      normalizeDesktopIMessageStatus({
+        enabled: true,
+        runtime: "future_runtime",
+        bridge: "running",
+      }),
+    ).toEqual({
+      enabled: true,
+      handles: [],
+      runtime: "missing",
+      fullDisk: "unknown",
+      messagesAutomation: "unknown",
+      iMessageSignedIn: "unknown",
+      ready: false,
+      bridge: "running",
+    });
+  });
+
   it("normalizes malformed handles, account, runtimeError, bridge, and pairing fields safely", () => {
     const normalized = normalizeDesktopIMessageStatus({
       enabled: true,

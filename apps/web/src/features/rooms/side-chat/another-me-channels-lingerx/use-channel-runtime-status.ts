@@ -370,15 +370,17 @@ interface DesktopIMessageBridgeApi {
 
 function readDesktopIMessageBridge(): DesktopIMessageBridgeApi | undefined {
   if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { imessage?: DesktopIMessageBridgeApi } }
+  const candidate: unknown = (
+    window as { lingerDesktop?: { imessage?: unknown } }
   ).lingerDesktop?.imessage;
   if (
-    candidate &&
-    typeof candidate.getStatus === "function" &&
-    typeof candidate.onStatus === "function"
+    typeof candidate === "object" &&
+    candidate !== null &&
+    !Array.isArray(candidate) &&
+    typeof (candidate as Record<string, unknown>).getStatus === "function" &&
+    typeof (candidate as Record<string, unknown>).onStatus === "function"
   ) {
-    return candidate;
+    return candidate as DesktopIMessageBridgeApi;
   }
   return undefined;
 }
@@ -430,18 +432,32 @@ export function useChannelRuntimeStatusMap({
       if (active && normalized) setDesktopIMessage(normalized);
     };
     const refresh = () => {
-      void api
-        .getStatus()
-        .then(applyStatus)
-        .catch(() => undefined);
+      try {
+        void Promise.resolve(api.getStatus())
+          .then(applyStatus)
+          .catch(() => undefined);
+      } catch {
+        // Fail closed when the preload bridge throws synchronously.
+      }
     };
     refresh();
-    const unsubscribe = api.onStatus(applyStatus);
+    let unsubscribe: unknown;
+    try {
+      unsubscribe = api.onStatus(applyStatus);
+    } catch {
+      unsubscribe = undefined;
+    }
     window.addEventListener("focus", refresh);
     return () => {
       active = false;
-      unsubscribe();
       window.removeEventListener("focus", refresh);
+      if (typeof unsubscribe === "function") {
+        try {
+          unsubscribe();
+        } catch {
+          // Ignore disposer errors during unmount.
+        }
+      }
     };
   }, [enabled, hasIMessageRoom]);
 
