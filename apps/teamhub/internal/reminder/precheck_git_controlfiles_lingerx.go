@@ -152,6 +152,7 @@ func verifyConfinedGitAncestorControlDirs(topLevel, relSlash string, checkedDirs
 func verifyConfinedGitControlFiles(
 	inv parsedReadOnlyGitInvocation,
 	workDir, resolvedRoot string,
+	onNestedRepos ...func([]confinedNestedGitRepo),
 ) (topLevel string, outsideSymlinkDirs []string, ok bool) {
 	if resolvedRoot == "" {
 		return "", nil, false
@@ -221,9 +222,14 @@ func verifyConfinedGitControlFiles(
 		}
 	}
 
-	outsideSymlinkDirs, walkOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel)
+	outsideSymlinkDirs, nestedRepos, walkOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedRoot, topLevel)
 	if !walkOK {
 		return "", nil, false
+	}
+	for _, cb := range onNestedRepos {
+		if cb != nil {
+			cb(nestedRepos)
+		}
 	}
 	return topLevel, outsideSymlinkDirs, true
 }
@@ -377,7 +383,12 @@ func collectRiskyConfinedGitSymlinkDirs(dirSymlinks []confinedGitSymlinkDir, pro
 	return out, true
 }
 
-func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideSymlinkDirs []string, ok bool) {
+func verifyConfinedGitWorkingTreeUntrackedControlDirs(
+	resolvedRoot, topLevel string,
+) (outsideSymlinkDirs []string, nestedRepos []confinedNestedGitRepo, ok bool) {
+	if resolvedRoot == "" || topLevel == "" {
+		return nil, nil, false
+	}
 	type walkNode struct {
 		dir      string
 		relSlash string
@@ -386,6 +397,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 	stack := []walkNode{{dir: topLevel, relSlash: "", depth: 0}}
 	dirsVisited := 0
 	entriesVisited := 0
+	metaBudget := newGitMetadataWalkBudget()
 	var (
 		dirSymlinks   []confinedGitSymlinkDir
 		protectedDirs []string
@@ -396,7 +408,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 		stack = stack[:len(stack)-1]
 		dirsVisited++
 		if dirsVisited > maxGitControlWalkDirs {
-			return nil, false
+			return nil, nil, false
 		}
 
 		f, err := os.Open(cur.dir)
@@ -404,7 +416,7 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 			continue
 		}
 		if err != nil {
-			return nil, false
+			return nil, nil, false
 		}
 		dirOK := func() bool {
 			defer func() { _ = f.Close() }()
@@ -420,11 +432,17 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 					if cur.relSlash != "" {
 						childRel = cur.relSlash + "/" + name
 					}
-					if name == ".git" {
+					childPath := filepath.Join(cur.dir, name)
+					if strings.EqualFold(name, ".git") {
 						protectedDirs = append(protectedDirs, childRel)
+						if cur.relSlash == "" && (name == ".git" || isSamePrecheckRootDotGit(topLevel, childPath)) {
+							continue
+						}
+						if !verifyConfinedNestedDotGitEntry(resolvedRoot, cur.dir, childPath, metaBudget) {
+							return false
+						}
 						continue
 					}
-					childPath := filepath.Join(cur.dir, name)
 					if isGitWorkingTreeControlFileName(name) {
 						if !verifyConfinedGitControlFileOnDisk(childPath) {
 							return false
@@ -476,10 +494,14 @@ func verifyConfinedGitWorkingTreeUntrackedControlDirs(topLevel string) (outsideS
 			}
 		}()
 		if !dirOK {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	return collectRiskyConfinedGitSymlinkDirs(dirSymlinks, protectedDirs)
+	riskySymlinks, symOK := collectRiskyConfinedGitSymlinkDirs(dirSymlinks, protectedDirs)
+	if !symOK {
+		return nil, nil, false
+	}
+	return riskySymlinks, metaBudget.nestedRepos, true
 }
 
 // splitGitRevPathSpec detects a top-level Git `<rev>:<path>` or index-stage
