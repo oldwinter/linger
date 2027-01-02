@@ -10,6 +10,7 @@ export interface ActiveThreadActivityIdentity {
 }
 
 export interface ThreadTailActivitySnapshot {
+  /** Agents of live groups that carry no run ID (the only agent fallback). */
   readonly agentIds: ReadonlySet<string>;
   readonly runIds: ReadonlySet<string>;
 }
@@ -68,7 +69,7 @@ function syncRoom(key: string): void {
     const agentIds = new Set<string>();
     const runIds = new Set<string>();
     for (const g of groups.values()) {
-      for (const id of g.agentIds) agentIds.add(id);
+      if (!g.runIds.length) for (const id of g.agentIds) agentIds.add(id);
       for (const id of g.runIds) runIds.add(id);
     }
     snapshotByRoom.set(key, { agentIds, runIds });
@@ -114,11 +115,13 @@ export function isDockRunRepresentedInThread(
     readonly runStatusId?: string;
   },
 ): boolean {
-  return Boolean(
-    (target.runId && snapshot.runIds.has(target.runId)) ||
-    (target.runStatusId && snapshot.runIds.has(target.runStatusId)) ||
-    (target.agentId && snapshot.agentIds.has(target.agentId)),
-  );
+  if (target.runId || target.runStatusId) {
+    return Boolean(
+      (target.runId && snapshot.runIds.has(target.runId)) ||
+      (target.runStatusId && snapshot.runIds.has(target.runStatusId)),
+    );
+  }
+  return Boolean(target.agentId && snapshot.agentIds.has(target.agentId));
 }
 
 export function useRegisterLiveActivityGroup(

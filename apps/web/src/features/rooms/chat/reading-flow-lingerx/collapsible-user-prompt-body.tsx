@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type FocusEvent,
   type ReactNode,
 } from "react";
 
@@ -12,14 +13,43 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
-  resolvePromptFoldHeightPx,
+  DEFAULT_LINE_HEIGHT_PX,
+  FOLD_VERTICAL_BUFFER_PX,
   shouldFoldUserPromptByText,
   USER_PROMPT_FOLD_LINE_THRESHOLD,
   USER_PROMPT_FOLD_MAX_HEIGHT_PX,
 } from "./reading-flow-mode";
+import { PromptFoldFade } from "./collapsible-user-prompt";
 import { readingFlowMessages as m } from "./reading-flow.messages";
 
 const OVERFLOW_SLOP_PX = 8;
+
+/**
+ * Scales the collapsed prompt height threshold from the element's actual
+ * computed `line-height` / `font-size` so larger accessibility text scales
+ * still fold cleanly at ~6 rendered lines rather than cutting off mid-line.
+ */
+export function resolvePromptFoldHeightPx(
+  node: HTMLElement,
+  lineThreshold: number = USER_PROMPT_FOLD_LINE_THRESHOLD,
+): number {
+  if (
+    typeof window === "undefined" ||
+    typeof window.getComputedStyle !== "function"
+  ) {
+    return lineThreshold * DEFAULT_LINE_HEIGHT_PX + FOLD_VERTICAL_BUFFER_PX;
+  }
+  const style = window.getComputedStyle(node);
+  const parsedLineHeight = Number.parseFloat(style.lineHeight);
+  const parsedFontSize = Number.parseFloat(style.fontSize);
+  const lineHeightPx =
+    Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
+      ? parsedLineHeight
+      : Number.isFinite(parsedFontSize) && parsedFontSize > 0
+        ? parsedFontSize * 1.5
+        : DEFAULT_LINE_HEIGHT_PX;
+  return Math.round(lineHeightPx * lineThreshold + FOLD_VERTICAL_BUFFER_PX);
+}
 
 export interface MeasuredCollapsibleUserPromptProps {
   readonly children: ReactNode;
@@ -72,6 +102,15 @@ export function MeasuredCollapsibleUserPrompt({
 
   const clamped = overflows && !expanded;
 
+  // Keyboard focus moving into the clipped tail reveals the full prompt.
+  const revealFocusedTail = (event: FocusEvent<HTMLDivElement>) => {
+    if (!clamped) return;
+    const viewportBottom = event.currentTarget.getBoundingClientRect().bottom;
+    if (event.target.getBoundingClientRect().bottom > viewportBottom) {
+      setExpanded(true);
+    }
+  };
+
   return (
     <div
       className="reading-flow-prompt-root min-w-0"
@@ -79,18 +118,16 @@ export function MeasuredCollapsibleUserPrompt({
       data-prompt-foldable={overflows ? "true" : "false"}
     >
       <div
-        className="reading-flow-prompt-viewport"
+        className={cn("relative", clamped && "overflow-hidden")}
         data-clamped={clamped ? "true" : "false"}
         id={regionId}
-        inert={clamped || undefined}
+        onFocus={revealFocusedTail}
         style={clamped ? { maxHeight: `${measuredMaxHeight}px` } : undefined}
       >
         <div className="reading-flow-prompt-content" ref={innerRef}>
           {children}
         </div>
-        {clamped ? (
-          <div aria-hidden="true" className="reading-flow-prompt-fade" />
-        ) : null}
+        {clamped ? <PromptFoldFade /> : null}
       </div>
       {overflows ? (
         <button
@@ -99,7 +136,7 @@ export function MeasuredCollapsibleUserPrompt({
           aria-label={
             expanded ? t(m.collapsePromptAria) : t(m.expandPromptAria)
           }
-          className="reading-flow-prompt-toggle"
+          className="mt-1 -ml-1 inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium leading-[18px] opacity-80 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
           data-prompt-fold-toggle="true"
           onClick={() => setExpanded((current) => !current)}
           type="button"
@@ -107,7 +144,7 @@ export function MeasuredCollapsibleUserPrompt({
           <span>{expanded ? t(m.showLess) : t(m.showMore)}</span>
           <Icon
             className={cn(
-              "reading-flow-prompt-toggle-chevron shrink-0",
+              "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
               expanded && "rotate-180",
             )}
             icon={ArrowDown01Icon}

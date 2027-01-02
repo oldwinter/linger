@@ -18,6 +18,7 @@ import { approvalUxMessages as m } from "./approval-ux.messages";
 import { isPendingDecidableApprovalCard } from "./approval-ux-card-context";
 import {
   getActiveApprovalCard,
+  isApprovalCardInViewport,
   isRoomKeyboardShortcutsEligible,
   makeApprovalUxScopeKey,
   subscribeApprovalUxScope,
@@ -290,7 +291,8 @@ export interface UseDockedApprovalCardResult {
 /**
  * Activates the docked porcelain approval card above the composer strictly when
  * a single actionable pending approval exists in the room, the reader is at the
- * bottom of the thread, and the reader has not dismissed this decision version.
+ * bottom of the thread, the inline card is scrolled out of view, and the reader
+ * has not dismissed this decision version.
  */
 export function useDockedApprovalCard({
   atBottom,
@@ -387,6 +389,19 @@ export function useDockedApprovalCard({
     [scopeKey],
   );
 
+  const candidateDecisionId = candidate?.card.decision_id;
+  const getInlineVisibleSnapshot = useCallback(
+    () =>
+      candidateDecisionId
+        ? isApprovalCardInViewport(scopeKey, candidateDecisionId)
+        : false,
+    [candidateDecisionId, scopeKey],
+  );
+  const inlineVisible = useSyncExternalStore(
+    subscribe,
+    getInlineVisibleSnapshot,
+    getInlineVisibleSnapshot,
+  );
   const registeredCard = useSyncExternalStore(
     subscribe,
     getRegisteredSnapshot,
@@ -410,7 +425,8 @@ export function useDockedApprovalCard({
     setDismissed({ decisionKey: candidate.decisionKey, scopeKey });
   }, [candidate, scopeKey]);
 
-  const active = Boolean(candidate) && atBottom && !isDismissed;
+  const active =
+    Boolean(candidate) && atBottom && !inlineVisible && !isDismissed;
 
   return {
     active,

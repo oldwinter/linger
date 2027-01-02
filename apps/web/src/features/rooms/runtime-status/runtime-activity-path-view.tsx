@@ -1,4 +1,4 @@
-import "@/app/reading-flow-lingerx.css";
+import "@/app/room-chat-surface.css";
 import { readingFlowMessages as rfm } from "../chat/reading-flow-lingerx/reading-flow.messages";
 import {
   Alert02Icon,
@@ -622,7 +622,7 @@ function ActivityElapsedBar({
 
   return (
     <li
-      className="mb-5 border-b border-dashed border-app-activity-dashed pb-3 text-[13px] leading-[1.4] font-normal text-app-activity-muted tabular-nums"
+      className="mb-5 border-b border-dashed border-app-border pb-3 text-[13px] leading-[1.4] font-normal text-app-activity-muted tabular-nums"
       data-testid="activity-elapsed-bar"
     >
       <span className={isRunActive ? "activity-shimmer" : undefined}>
@@ -1055,7 +1055,7 @@ function ActionClusterRow({
               </div>
             ) : (
               <ul
-                className="reading-flow-timeline-subrail mt-1 flex flex-col gap-1.5"
+                className="mt-1 flex flex-col gap-1.5 border-l border-app-border pl-4"
                 data-unified-rail="true"
               >
                 {presentedSteps.map(({ step, presentation }, index) => (
@@ -1148,7 +1148,7 @@ function ActionClusterRow({
       </button>
       <ActivityAccordion id={panelId} open={open}>
         <ul
-          className="reading-flow-timeline-subrail mt-1 flex flex-col gap-1.5"
+          className="mt-1 flex flex-col gap-1.5 border-l border-app-border pl-4"
           data-unified-rail="true"
         >
           {presentedSteps.map(({ step, presentation }, index) => (

@@ -1,22 +1,23 @@
 import { cn } from "@/lib/cn";
 
 /**
- * Quiet 14px calm progress ring for active timeline steps (smooth rotation
- * without pulsing; respects `prefers-reduced-motion` and `data-power-saving="on"` via CSS).
+ * Quiet 14px progress ring for active timeline steps. `animate-spin` already
+ * stops under `prefers-reduced-motion` (via `motion-reduce`) and power saving.
  */
 export function CalmProgressRing({
   className,
-  size = 14,
 }: {
   readonly className?: string;
-  readonly size?: number;
 }) {
   return (
     <span
       aria-hidden="true"
-      className={cn("reading-flow-calm-ring shrink-0", className)}
+      className={cn(
+        "inline-block size-3.5 shrink-0 animate-spin rounded-full border-[1.5px] border-current/20 motion-reduce:animate-none",
+        className,
+      )}
       data-calm-progress-ring="true"
-      style={size === 14 ? undefined : { height: size, width: size }}
+      style={{ borderTopColor: "currentColor" }}
     />
   );
 }

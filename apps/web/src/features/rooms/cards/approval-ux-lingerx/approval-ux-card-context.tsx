@@ -26,6 +26,7 @@ import {
   isRoomKeyboardShortcutsEligible,
   makeApprovalUxScopeKey,
   removePendingApprovalCard,
+  setApprovalCardInViewport,
   subscribeApprovalUxScope,
   upsertPendingApprovalCard,
   type ApprovalShortcutAction,
@@ -45,7 +46,7 @@ export {
   type ApprovalUxRoomScope,
 };
 
-export const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
+const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
   "agent_change",
   "cli_action_confirmation",
   "connector_write",
@@ -136,7 +137,6 @@ function useApprovalCardRegistration({
   requiresExpandBeforeApprove,
   scopeKey,
   secondConfirmOpen,
-  triggerExpand,
 }: {
   readonly actionsRef: RefObject<readonly ApprovalShortcutAction[]>;
   readonly actionsSignature: string;
@@ -150,7 +150,6 @@ function useApprovalCardRegistration({
   readonly requiresExpandBeforeApprove: boolean;
   readonly scopeKey: string;
   readonly secondConfirmOpen: boolean;
-  readonly triggerExpand?: () => void;
 }) {
   // Dedicated lifecycle effect: remove card ONLY on unmount, scope change, or !guardEnabled.
   useEffect(() => {
@@ -175,6 +174,7 @@ function useApprovalCardRegistration({
             actionsRef.current[index]?.invoke();
           },
           kind: action.kind,
+          label: action.label,
           opensSecondConfirm: action.opensSecondConfirm,
         }))
       : [];
@@ -188,7 +188,6 @@ function useApprovalCardRegistration({
       requiresExpandBeforeApprove,
       scopeKey,
       secondConfirmOpen,
-      triggerExpand,
       version: cardVersion,
     });
   }, [
@@ -204,8 +203,45 @@ function useApprovalCardRegistration({
     requiresExpandBeforeApprove,
     scopeKey,
     secondConfirmOpen,
-    triggerExpand,
   ]);
+
+  // Report whether the inline card is at least half visible so the docked
+  // card stays hidden while the reader can already see these actions.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (
+      !guardEnabled ||
+      !container ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+    const visibleTargets = new Set<Element>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const rootHeight = entry.rootBounds?.height ?? Infinity;
+          const visible =
+            entry.isIntersecting &&
+            (entry.intersectionRatio >= 0.5 ||
+              entry.intersectionRect.height >= rootHeight / 2);
+          if (visible) visibleTargets.add(entry.target);
+          else visibleTargets.delete(entry.target);
+        }
+        setApprovalCardInViewport(
+          scopeKey,
+          cardDecisionId,
+          visibleTargets.size > 0,
+        );
+      },
+      { threshold: [0, 0.5, 1] },
+    );
+    for (const child of container.children) observer.observe(child);
+    return () => {
+      observer.disconnect();
+      setApprovalCardInViewport(scopeKey, cardDecisionId, false);
+    };
+  }, [cardDecisionId, cardVersion, containerRef, guardEnabled, scopeKey]);
 }
 
 /**
@@ -426,7 +462,7 @@ export function ApprovalUxCardProvider({
       const nextSignature = actions
         .map(
           (action) =>
-            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}`,
+            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}|${action.label ?? ""}`,
         )
         .join("\0");
       setActionsSignature((prev) =>
@@ -449,7 +485,6 @@ export function ApprovalUxCardProvider({
     requiresExpandBeforeApprove,
     scopeKey,
     secondConfirmOpen,
-    triggerExpand,
   });
 
   const isKeyboardTarget =

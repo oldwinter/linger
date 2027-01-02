@@ -6,10 +6,10 @@ export type MessageReadingMode = "direct-borderless" | "group-bubble";
 export const USER_PROMPT_FOLD_LINE_THRESHOLD = 6;
 
 /** Default line-height in pixels matching `.message-markdown` (22px). */
-const DEFAULT_LINE_HEIGHT_PX = 22;
+export const DEFAULT_LINE_HEIGHT_PX = 22;
 
 /** Vertical breathing room added above the exact line count before clamping. */
-const FOLD_VERTICAL_BUFFER_PX = 12;
+export const FOLD_VERTICAL_BUFFER_PX = 12;
 
 /** Default collapsed height budget matching six lines of 22px prose plus buffer. */
 export const USER_PROMPT_FOLD_MAX_HEIGHT_PX =
@@ -38,7 +38,8 @@ export function resolveMessageReadingMode(input: {
 }): MessageReadingMode {
   const matchesDirectPeer =
     input.directAgentPeer?.kind === "agent" &&
-    (!input.authorId || input.authorId === input.directAgentPeer.id);
+    Boolean(input.authorId) &&
+    input.authorId === input.directAgentPeer.id;
   if (
     matchesDirectPeer &&
     input.authorKind === "agent" &&
@@ -48,33 +49,6 @@ export function resolveMessageReadingMode(input: {
     return "direct-borderless";
   }
   return "group-bubble";
-}
-
-/**
- * Scales the collapsed prompt height threshold from the element's actual
- * computed `line-height` / `font-size` so larger accessibility text scales
- * still fold cleanly at ~6 rendered lines rather than cutting off mid-line.
- */
-export function resolvePromptFoldHeightPx(
-  node: HTMLElement,
-  lineThreshold: number = USER_PROMPT_FOLD_LINE_THRESHOLD,
-): number {
-  if (
-    typeof window === "undefined" ||
-    typeof window.getComputedStyle !== "function"
-  ) {
-    return lineThreshold * DEFAULT_LINE_HEIGHT_PX + FOLD_VERTICAL_BUFFER_PX;
-  }
-  const style = window.getComputedStyle(node);
-  const parsedLineHeight = Number.parseFloat(style.lineHeight);
-  const parsedFontSize = Number.parseFloat(style.fontSize);
-  const lineHeightPx =
-    Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
-      ? parsedLineHeight
-      : Number.isFinite(parsedFontSize) && parsedFontSize > 0
-        ? parsedFontSize * 1.5
-        : DEFAULT_LINE_HEIGHT_PX;
-  return Math.round(lineHeightPx * lineThreshold + FOLD_VERTICAL_BUFFER_PX);
 }
 
 /**

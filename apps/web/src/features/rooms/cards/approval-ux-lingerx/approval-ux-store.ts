@@ -22,6 +22,8 @@ export interface ApprovalShortcutAction {
   readonly kind: ApprovalShortcutActionKind;
   readonly disabled: boolean;
   readonly invoke: () => void;
+  /** Visible button text on the inline card, mirrored by the docked card. */
+  readonly label?: string;
   readonly opensSecondConfirm?: boolean;
 }
 
@@ -37,7 +39,6 @@ export interface RegisteredApprovalCard {
   readonly denyReasonComposing: boolean;
   readonly draftEditing: boolean;
   readonly actions: readonly ApprovalShortcutAction[];
-  readonly triggerExpand?: () => void;
 }
 
 export interface RoomComposerApprovalState {
@@ -84,6 +85,7 @@ const activeTargetCardByScope = new Map<
 const composerStateByScope = new Map<string, RoomComposerApprovalState>();
 const keyboardEligibleByScope = new Map<string, boolean>();
 const dockedDecisionByScope = new Map<string, string>();
+const inViewportDecisionsByScope = new Map<string, Set<string>>();
 const rejectionHintByScope = new Map<string, ApprovalRejectionHint>();
 const listenersByScope = new Map<string, Set<Listener>>();
 
@@ -230,10 +232,6 @@ export function getActiveApprovalCard(
   return activeTargetCardByScope.get(scopeKey) ?? null;
 }
 
-export function getPendingApprovalCardCount(scopeKey: string): number {
-  return pendingCardsByScope.get(scopeKey)?.size ?? 0;
-}
-
 export function setRoomComposerApprovalState(
   scopeKey: string,
   next: RoomComposerApprovalState,
@@ -304,6 +302,34 @@ export function getDockedApprovalDecision(scopeKey: string): string | null {
   return dockedDecisionByScope.get(scopeKey) ?? null;
 }
 
+/**
+ * Records whether an inline approval card is at least half visible in the
+ * timeline viewport so the docked card only appears once it scrolls away.
+ */
+export function setApprovalCardInViewport(
+  scopeKey: string,
+  decisionId: string,
+  visible: boolean,
+): void {
+  const decisions = inViewportDecisionsByScope.get(scopeKey);
+  if (visible === Boolean(decisions?.has(decisionId))) return;
+  if (visible) {
+    if (decisions) decisions.add(decisionId);
+    else inViewportDecisionsByScope.set(scopeKey, new Set([decisionId]));
+  } else if (decisions) {
+    decisions.delete(decisionId);
+    if (decisions.size === 0) inViewportDecisionsByScope.delete(scopeKey);
+  }
+  notifyScope(scopeKey);
+}
+
+export function isApprovalCardInViewport(
+  scopeKey: string,
+  decisionId: string,
+): boolean {
+  return inViewportDecisionsByScope.get(scopeKey)?.has(decisionId) ?? false;
+}
+
 export function recordApprovalRejectionHint(
   scopeKey: string,
   decisionId: string,
@@ -337,6 +363,7 @@ export function resetApprovalUxStoreForTest(): void {
   composerStateByScope.clear();
   keyboardEligibleByScope.clear();
   dockedDecisionByScope.clear();
+  inViewportDecisionsByScope.clear();
   rejectionHintByScope.clear();
   for (const scopeKey of [...listenersByScope.keys()]) {
     notifyScope(scopeKey);

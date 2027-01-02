@@ -35,9 +35,9 @@ import {
   resetLiveNarrationSyncForTest,
   setThreadTailActivityGroup,
 } from "./live-narration-sync";
+import { resolvePromptFoldHeightPx } from "./collapsible-user-prompt-body";
 import {
   resolveMessageReadingMode,
-  resolvePromptFoldHeightPx,
   shouldFoldUserPromptByText,
 } from "./reading-flow-mode";
 import { readingFlowMessages } from "./reading-flow.messages";
@@ -153,6 +153,17 @@ describe("Package C: 1:1 Direct Room borderless vs Group Room bubble reading mod
       }),
     ).toBe("group-bubble");
 
+    // Messages without an author ID never borrow the direct peer's layout.
+    expect(
+      resolveMessageReadingMode({
+        authorId: "",
+        authorKind: "agent",
+        directAgentPeer: AGENT,
+        hasCard: false,
+        isOwn: false,
+      }),
+    ).toBe("group-bubble");
+
     // Own messages and cards keep their dedicated bubble/card containers.
     expect(
       resolveMessageReadingMode({
@@ -248,21 +259,22 @@ describe("Package C: Long user prompt auto-fold", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveTextContent("Show more");
     const clampedViewport = container.querySelector(
-      '.reading-flow-prompt-viewport[data-clamped="true"]',
+      '.reading-flow-prompt-root [data-clamped="true"]',
     );
     expect(clampedViewport).not.toBeNull();
-    expect(clampedViewport).toHaveAttribute("inert");
-    expect(container.querySelector(".reading-flow-prompt-fade")).not.toBeNull();
+    // The visible preview stays selectable, clickable, and readable.
+    expect(clampedViewport).not.toHaveAttribute("inert");
+    expect(clampedViewport?.closest("[inert]")).toBeNull();
+    expect(clampedViewport).toHaveClass("overflow-hidden");
 
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveTextContent("Show less");
     const expandedViewport = container.querySelector(
-      '.reading-flow-prompt-viewport[data-clamped="false"]',
+      '.reading-flow-prompt-root [data-clamped="false"]',
     );
     expect(expandedViewport).not.toBeNull();
-    expect(expandedViewport).not.toHaveAttribute("inert");
-    expect(container.querySelector(".reading-flow-prompt-fade")).toBeNull();
+    expect(expandedViewport).not.toHaveClass("overflow-hidden");
 
     const scaledNode = document.createElement("div");
     scaledNode.style.lineHeight = "30px";
@@ -365,7 +377,7 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
       '[data-activity-group-timeline="true"][data-unified-rail="true"]',
     );
     expect(rail).not.toBeNull();
-    expect(rail).toHaveClass("reading-flow-activity-rail");
+    expect(rail).toHaveClass("border-l", "border-app-border");
   });
 
   it("unifies Thought, Tool Call, and Task nodes along one continuous rail with payload cards strictly for structured output", () => {
@@ -496,6 +508,33 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
         runId: "run-live-2",
       }),
     ).toBe(true);
+
+    // A run-scoped dock never matches by agent alone, and agent fallback only
+    // applies when neither side carries a run ID.
+    expect(
+      isDockRunRepresentedInThread(both, {
+        agentId: AGENT.id,
+        runId: "run-other",
+      }),
+    ).toBe(false);
+    expect(isDockRunRepresentedInThread(both, { agentId: AGENT.id })).toBe(
+      false,
+    );
+    setThreadTailActivityGroup(key, "group-agent-only", {
+      agentIds: ["actor-runless"],
+      runIds: [],
+    });
+    const withRunless = getThreadTailActivitySnapshot(key);
+    expect(
+      isDockRunRepresentedInThread(withRunless, { agentId: "actor-runless" }),
+    ).toBe(true);
+    expect(
+      isDockRunRepresentedInThread(withRunless, {
+        agentId: "actor-runless",
+        runId: "run-live-9",
+      }),
+    ).toBe(false);
+    setThreadTailActivityGroup(key, "group-agent-only", null);
 
     // Clearing group-atlas must NOT clear group-nova in multi-agent Group Rooms.
     setThreadTailActivityGroup(key, "group-atlas", null);

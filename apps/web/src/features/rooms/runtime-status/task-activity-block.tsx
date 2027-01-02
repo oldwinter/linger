@@ -1,4 +1,3 @@
-import "@/app/reading-flow-lingerx.css";
 import {
   SentIcon,
   TaskAdd01Icon,
@@ -141,7 +140,7 @@ export function TaskActivityBlock({
           data-timeline-node-icon="true"
         >
           {isRunningState ? (
-            <CalmProgressRing size={14} />
+            <CalmProgressRing />
           ) : (
             <Icon icon={glyph} size={14} />
           )}

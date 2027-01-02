@@ -1,4 +1,4 @@
-import "@/app/reading-flow-lingerx.css";
+import "@/app/room-chat-surface.css";
 import { CalmProgressRing } from "../reading-flow-lingerx/calm-progress-ring";
 import { useRegisterLiveActivityGroup } from "../reading-flow-lingerx/live-narration-sync";
 import {
@@ -207,7 +207,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
             className="flex size-4 shrink-0 items-center justify-center text-app-muted"
             data-timeline-node-icon="true"
           >
-            <CalmProgressRing size={14} />
+            <CalmProgressRing />
           </span>
         ) : null}
         <ActivityIconStack marks={headerMarks} />
@@ -260,7 +260,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
       {expanded ? (
         <div
           aria-label={t(m.timelineAriaLabel)}
-          className="reading-flow-activity-rail mt-1 flex min-w-0 flex-col gap-0.5"
+          className="mt-1 flex min-w-0 flex-col gap-0.5 border-l border-app-border pl-3.5"
           data-activity-group-timeline="true"
           data-unified-rail="true"
           id={timelineId}

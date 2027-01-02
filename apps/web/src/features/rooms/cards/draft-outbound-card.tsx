@@ -673,6 +673,7 @@ export function DraftOutboundActions({
         id: "send",
         invoke: () => latestDraftHandlersRef.current.handleSendClick(),
         kind: "approve",
+        label: sendLabel,
       },
       {
         disabled,
@@ -685,13 +686,21 @@ export function DraftOutboundActions({
         id: "discard",
         invoke: () => latestDraftHandlersRef.current.handleDiscardClick(),
         kind: "deny",
+        label: discardLabel,
       },
     ];
     approvalUx.registerActions(actions);
     return () => {
       approvalUx.registerActions([]);
     };
-  }, [approvalUx, disabled, editing, effectiveSendDisabled]);
+  }, [
+    approvalUx,
+    disabled,
+    discardLabel,
+    editing,
+    effectiveSendDisabled,
+    sendLabel,
+  ]);
 
   return (
     <div className="w-full">

@@ -1,4 +1,3 @@
-import "@/app/reading-flow-lingerx.css";
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { CollapsibleSpoiler } from "@/components/ui/collapsible-spoiler";
@@ -38,11 +37,7 @@ export function ActivityThoughtBlock({
         className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center text-app-muted"
         data-timeline-node-icon="true"
       >
-        {active ? (
-          <CalmProgressRing size={14} />
-        ) : (
-          <Icon icon={SparklesIcon} size={14} />
-        )}
+        {active ? <CalmProgressRing /> : <Icon icon={SparklesIcon} size={14} />}
       </span>
       <CollapsibleSpoiler
         className="flex min-w-0 flex-1 flex-col items-start"

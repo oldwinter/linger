@@ -116,7 +116,6 @@ function registerMockInlineCard(
     readonly opensSecondConfirm?: boolean;
     readonly requiresExpandBeforeApprove?: boolean;
     readonly secondConfirmOpen?: boolean;
-    readonly triggerExpand?: () => void;
     readonly version?: number;
   } = {},
 ) {
@@ -126,6 +125,7 @@ function registerMockInlineCard(
       id: "approve",
       invoke: options.approveSpy ?? vi.fn(),
       kind: "approve",
+      label: "Allow once",
       opensSecondConfirm: options.opensSecondConfirm,
     },
     {
@@ -133,6 +133,7 @@ function registerMockInlineCard(
       id: "deny",
       invoke: options.denySpy ?? vi.fn(),
       kind: "deny",
+      label: "Don't allow",
     },
   ];
   upsertPendingApprovalCard({
@@ -145,7 +146,6 @@ function registerMockInlineCard(
     requiresExpandBeforeApprove: options.requiresExpandBeforeApprove ?? false,
     scopeKey,
     secondConfirmOpen: options.secondConfirmOpen ?? false,
-    triggerExpand: options.triggerExpand,
     version: options.version ?? 1,
   });
 }
@@ -184,6 +184,12 @@ function HookHarness({
       scopeKey={state.scopeKey}
     />
   );
+}
+
+function passDockCooldown() {
+  act(() => {
+    vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS);
+  });
 }
 
 afterEach(() => {
@@ -315,6 +321,7 @@ describe("DockedApprovalSlot gate & selector activation rules", () => {
 
 describe("DockedApprovalCard fail-closed security & guardrail enforcement", () => {
   it("disables Approve and Deny when inline card is unregistered or version-mismatched", () => {
+    vi.useFakeTimers();
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const msg = makeApprovalMessage("msg-1", makeApprovalCard({ version: 2 }));
 
@@ -345,29 +352,33 @@ describe("DockedApprovalCard fail-closed security & guardrail enforcement", () =
     expect(approveBtn).toBeDisabled();
     expect(denyBtn).toBeDisabled();
 
-    // Matching version 2 unlocks cleanly.
+    // Matching version 2 unlocks cleanly once the dock's own cooldown ends.
     act(() => {
       registerMockInlineCard(scopeKey, {
         decisionId: "dec-dock-1",
         version: 2,
       });
     });
+    expect(approveBtn).toBeDisabled();
+    expect(denyBtn).toBeEnabled();
+    passDockCooldown();
     expect(approveBtn).toBeEnabled();
     expect(denyBtn).toBeEnabled();
   });
 
   it("enforces cooldown, expand-before-approve, and Tier C second-confirm without bypassing", () => {
+    vi.useFakeTimers();
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const approveSpy = vi.fn();
-    const triggerExpandSpy = vi.fn();
     const onViewInThread = vi.fn();
     const msg = makeApprovalMessage("msg-1", makeApprovalCard());
 
     const { container } = render(
       <HookHarness atBottom messages={[msg]} onViewInThread={onViewInThread} />,
     );
+    passDockCooldown();
 
-    // 1. Cooldown active -> Approve disabled.
+    // 1. Inline cooldown active -> Approve disabled.
     act(() => {
       registerMockInlineCard(scopeKey, {
         approveSpy,
@@ -380,21 +391,25 @@ describe("DockedApprovalCard fail-closed security & guardrail enforcement", () =
     ) as HTMLButtonElement;
     expect(approveBtn).toBeDisabled();
 
-    // 2. Requires expand before approve -> clicking Details triggers inline expand.
+    // 2. Expand-before-approve stays gated on the inline card: the dock only
+    //    offers "Review in thread", and opening its summary unlocks nothing.
     act(() => {
       registerMockInlineCard(scopeKey, {
         approveSpy,
         cooldownActive: false,
         requiresExpandBeforeApprove: true,
-        triggerExpand: triggerExpandSpy,
       });
     });
-    expect(approveBtn).toBeDisabled();
-    const detailsBtn = container.querySelector(
-      '[data-docked-approval-details-toggle="true"]',
-    ) as HTMLButtonElement;
-    fireEvent.click(detailsBtn);
-    expect(triggerExpandSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(
+      container.querySelector(
+        '[data-docked-approval-details-toggle="true"]',
+      ) as HTMLButtonElement,
+    );
+    expect(approveBtn).toHaveTextContent("Review in thread");
+    expect(approveBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(approveBtn);
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(onViewInThread).toHaveBeenCalledTimes(1);
 
     // 3. Tier C cli_action_confirmation (`opensSecondConfirm: true`) arms inline
     //    SecondConfirmBox and jumps to thread with `data-voice-risk="never"`.
@@ -411,7 +426,69 @@ describe("DockedApprovalCard fail-closed security & guardrail enforcement", () =
     expect(approveBtn).toHaveTextContent("Review in thread");
     fireEvent.click(approveBtn);
     expect(approveSpy).toHaveBeenCalledTimes(1);
-    expect(onViewInThread).toHaveBeenCalledTimes(1);
+    expect(onViewInThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts its own 500ms cooldown whenever the dock appears or reappears", () => {
+    vi.useFakeTimers();
+    const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
+    const approveSpy = vi.fn();
+    const msg = makeApprovalMessage("msg-1", makeApprovalCard());
+    act(() => {
+      registerMockInlineCard(scopeKey, { approveSpy });
+    });
+
+    const { container, rerender } = render(
+      <HookHarness atBottom messages={[msg]} />,
+    );
+    const approveOf = () =>
+      container.querySelector(
+        '[data-docked-approval-approve="true"]',
+      ) as HTMLButtonElement;
+    expect(approveOf()).toBeDisabled();
+    fireEvent.click(approveOf());
+    expect(approveSpy).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS - 1);
+    });
+    expect(approveOf()).toBeDisabled();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(approveOf()).toBeEnabled();
+
+    // Hide (scrolled back to history) and reappear: the window restarts.
+    rerender(<HookHarness atBottom={false} messages={[msg]} />);
+    rerender(<HookHarness atBottom messages={[msg]} />);
+    expect(approveOf()).toBeDisabled();
+    fireEvent.click(approveOf());
+    expect(approveSpy).not.toHaveBeenCalled();
+    passDockCooldown();
+    fireEvent.click(approveOf());
+    expect(approveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("mirrors the inline action labels and offers exactly one dismiss control", () => {
+    vi.useFakeTimers();
+    const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
+    const msg = makeApprovalMessage("msg-1", makeApprovalCard());
+    const { container } = render(<HookHarness atBottom messages={[msg]} />);
+    act(() => {
+      registerMockInlineCard(scopeKey);
+    });
+
+    expect(
+      container.querySelector('[data-docked-approval-approve="true"]'),
+    ).toHaveTextContent("Allow once");
+    expect(
+      container.querySelector('[data-docked-approval-deny="true"]'),
+    ).toHaveTextContent("Don't allow");
+    expect(
+      container.querySelectorAll('[data-docked-approval-dismiss="true"]'),
+    ).toHaveLength(1);
+    expect(
+      container.querySelector('[data-docked-approval-skip="true"]'),
+    ).toBeNull();
   });
 
   it("forwards expectedPayloadDigest through the real registered inline RoomMessageCard", async () => {
@@ -454,26 +531,23 @@ describe("DockedApprovalCard fail-closed security & guardrail enforcement", () =
     const approveBtn = container.querySelector(
       '[data-docked-approval-approve="true"]',
     ) as HTMLButtonElement;
-    // Immediately after registration, the 500ms anti-misclick cooldown must hold.
-    expect(approveBtn).toBeDisabled();
+    // The collapsed inline payload must be reviewed inline: the dock's
+    // summary never unlocks expand-before-approve.
+    expect(approveBtn).toHaveTextContent("Review in thread");
+    fireEvent.click(
+      container.querySelector(
+        '[data-docked-approval-details-toggle="true"]',
+      ) as HTMLButtonElement,
+    );
+    expect(approveBtn).toHaveTextContent("Review in thread");
 
-    // Advance past the 500ms anti-misclick cooldown.
+    fireEvent.click(screen.getByTestId("approval-expand-to-review-btn"));
+    // Expanding inline restores the inline labels behind the 500ms cooldown.
+    expect(approveBtn).toHaveTextContent("Allow once");
+    expect(approveBtn).toBeDisabled();
     await act(async () => {
       vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS + 50);
     });
-
-    // If the inline card enforces expand-before-approve, clicking Details in
-    // the docked card must expand the inline card and unlock Approve.
-    if (approveBtn.disabled) {
-      expect(approveBtn).toHaveAttribute(
-        "title",
-        approvalUxMessages.expandToReviewHint.source,
-      );
-      const detailsBtn = container.querySelector(
-        '[data-docked-approval-details-toggle="true"]',
-      ) as HTMLButtonElement;
-      fireEvent.click(detailsBtn);
-    }
 
     expect(approveBtn).toBeEnabled();
 
@@ -549,6 +623,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
   });
 
   it("resets detailsOpen cleanly across consecutive approvals via decisionKey and gates Enter hint on keyboardEligible", () => {
+    vi.useFakeTimers();
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const firstMsg = makeApprovalMessage(
       "msg-1",
@@ -582,6 +657,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
       });
       registerMockInlineCard(scopeKey, { decisionId: "dec-1", version: 1 });
     });
+    passDockCooldown();
 
     // Enter hint appears when keyboardEligible and ready.
     expect(
@@ -611,6 +687,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
 
   it("renders zh-CN copy and preserves complete EN + zh-CN parity in approvalUxMessages", async () => {
     await setLanguage("zh-CN");
+    vi.useFakeTimers();
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const msg = makeApprovalMessage("msg-1", makeApprovalCard());
     const { container } = render(
@@ -634,6 +711,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
         version: 1,
       });
     });
+    passDockCooldown();
 
     const shortcutBar = container.querySelector(
       '[data-docked-approval-shortcuts="true"]',
@@ -662,5 +740,197 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
         expect((zhNamespace[key] as string).trim().length).toBeGreaterThan(0);
       }
     }
+  });
+});
+
+class FakeIntersectionObserver {
+  static instances: FakeIntersectionObserver[] = [];
+  readonly targets = new Set<Element>();
+  constructor(readonly callback: IntersectionObserverCallback) {
+    FakeIntersectionObserver.instances.push(this);
+  }
+  observe(target: Element) {
+    this.targets.add(target);
+  }
+  unobserve(target: Element) {
+    this.targets.delete(target);
+  }
+  disconnect() {
+    this.targets.clear();
+  }
+  takeRecords() {
+    return [];
+  }
+  static report(ratio: number) {
+    for (const observer of FakeIntersectionObserver.instances) {
+      const entries = [...observer.targets].map(
+        (target) =>
+          ({
+            intersectionRatio: ratio,
+            intersectionRect: { height: ratio * 100 },
+            isIntersecting: ratio > 0,
+            rootBounds: { height: 800 },
+            target,
+          }) as unknown as IntersectionObserverEntry,
+      );
+      if (entries.length) {
+        observer.callback(entries, observer as unknown as IntersectionObserver);
+      }
+    }
+  }
+}
+
+describe("DockedApprovalCard inline visibility, shortcut gating & room scope", () => {
+  afterEach(() => {
+    FakeIntersectionObserver.instances = [];
+    vi.unstubAllGlobals();
+  });
+
+  it("renders no docked Approve while the inline card is visible and docks it once scrolled away", async () => {
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+    const card = makeApprovalCard({
+      runtime_permission: {
+        input: '{"command":"pnpm test"}',
+        kind: "code",
+        rationale: "Short safe test run.",
+        title: "Run tests",
+        tool: "Bash",
+      },
+    });
+    const msg = makeApprovalMessage("msg-visible-1", card);
+    const { container } = render(
+      <ApprovalKeyboardHost roomId={ROOM_ID} tenantId={TENANT_ID}>
+        <RoomMessageCard
+          card={card}
+          currentActorId={HUMAN.id}
+          messageId={msg.id}
+          onDecision={vi.fn()}
+          roomId={ROOM_ID}
+          roomMemberDecisionAllowed
+          tenantId={TENANT_ID}
+        />
+        <HookHarness atBottom messages={[msg]} />
+      </ApprovalKeyboardHost>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeIntersectionObserver.instances.length).toBeGreaterThan(0);
+
+    // Inline card 80% visible: only the inline Allow once / Don't allow remain.
+    act(() => FakeIntersectionObserver.report(0.8));
+    expect(
+      container.querySelector('[data-docked-approval-approve="true"]'),
+    ).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Allow once" })).toHaveLength(
+      1,
+    );
+
+    // Scrolled away: the dock appears with the inline card's labels.
+    act(() => FakeIntersectionObserver.report(0));
+    const docked = container.querySelector(
+      '[data-docked-approval-approve="true"]',
+    );
+    expect(docked).not.toBeNull();
+    expect(
+      container.querySelector('[data-docked-approval-deny="true"]'),
+    ).toHaveTextContent("Don't allow");
+
+    // Scrolled back: the dock hides again.
+    act(() => FakeIntersectionObserver.report(0.6));
+    expect(
+      container.querySelector('[data-docked-approval-approve="true"]'),
+    ).toBeNull();
+  });
+
+  it("hides the shortcut bar without keyboard eligibility or on touch pointers", () => {
+    vi.useFakeTimers();
+    const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
+    const msg = makeApprovalMessage("msg-1", makeApprovalCard());
+    act(() => {
+      registerMockInlineCard(scopeKey);
+    });
+    const ineligible = render(
+      <DockedApprovalCard
+        card={msg.card as DecisionMessageCard}
+        keyboardEligible={false}
+        onDismiss={vi.fn()}
+        registeredCard={null}
+        scopeKey={scopeKey}
+      />,
+    );
+    expect(
+      ineligible.container.querySelector(
+        '[data-docked-approval-shortcuts="true"]',
+      ),
+    ).toBeNull();
+    ineligible.unmount();
+
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        matches: query === "(hover: none), (pointer: coarse)",
+        media: query,
+        removeEventListener: vi.fn(),
+      })),
+    );
+    const touch = render(
+      <DockedApprovalCard
+        card={msg.card as DecisionMessageCard}
+        keyboardEligible
+        onDismiss={vi.fn()}
+        registeredCard={null}
+        scopeKey={scopeKey}
+      />,
+    );
+    expect(
+      touch.container.querySelector('[data-docked-approval-shortcuts="true"]'),
+    ).toBeNull();
+  });
+
+  it("forwards Enter from a docked card only to the keyboard host of the same room", () => {
+    const scopeA = makeApprovalUxScopeKey(TENANT_ID, "room-a");
+    const scopeB = makeApprovalUxScopeKey(TENANT_ID, "room-b");
+    const approveA = vi.fn();
+    const approveB = vi.fn();
+    const clean = {
+      disabled: false,
+      hasAttachments: false,
+      hasQuoteOrReference: false,
+      isEmpty: true,
+      pickerOpen: false,
+      submitting: false,
+      textareaElement: null,
+      voiceModeActive: false,
+    };
+    render(
+      <>
+        <ApprovalKeyboardHost roomId="room-a" tenantId={TENANT_ID}>
+          <div />
+        </ApprovalKeyboardHost>
+        <ApprovalKeyboardHost roomId="room-b" tenantId={TENANT_ID}>
+          <section
+            data-approval-scope-key={scopeB}
+            data-docked-approval-card="true"
+            data-testid="dock-b"
+            tabIndex={-1}
+          />
+        </ApprovalKeyboardHost>
+      </>,
+    );
+    act(() => {
+      setRoomComposerApprovalState(scopeA, clean);
+      setRoomComposerApprovalState(scopeB, clean);
+      registerMockInlineCard(scopeA, { approveSpy: approveA });
+      registerMockInlineCard(scopeB, { approveSpy: approveB });
+    });
+
+    const dockB = screen.getByTestId("dock-b");
+    dockB.focus();
+    fireEvent.keyDown(dockB, { key: "Enter" });
+    expect(approveB).toHaveBeenCalledTimes(1);
+    expect(approveA).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,3 @@
-import "@/app/reading-flow-lingerx.css";
 import {
   ArrowDown01Icon,
   ArrowUpRight01Icon,
@@ -28,8 +27,10 @@ import { DiffLinesBody } from "../../runtime-status/runtime-activity-entries";
 import type { DecisionMessageCard } from "../room-message-card-contract";
 import { approvalUxMessages as m } from "./approval-ux.messages";
 import {
+  APPROVAL_COOLDOWN_MS,
   getRoomComposerApprovalState,
   setDockedApprovalDecision,
+  triggerRoomApprovalCooldown,
   type RegisteredApprovalCard,
 } from "./approval-ux-store";
 import {
@@ -82,6 +83,20 @@ function isInteractiveControl(element: Element | null): boolean {
   );
 }
 
+function prefersFinePointer(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return true;
+  return !window.matchMedia("(hover: none), (pointer: coarse)").matches;
+}
+
+const primaryButtonClass =
+  "inline-flex h-8 cursor-pointer items-center justify-center rounded-lg bg-app-action px-3 text-xs font-medium text-app-action-foreground transition hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:cursor-not-allowed disabled:opacity-45";
+const secondaryButtonClass =
+  "inline-flex h-8 cursor-pointer items-center justify-center rounded-lg border border-app-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:cursor-not-allowed disabled:opacity-45";
+const quietButtonClass =
+  "inline-flex cursor-pointer items-center rounded-md text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus";
+const kbdClass =
+  "inline-flex h-4 min-w-4 items-center justify-center rounded border border-app-border bg-app-surface-soft px-1 font-mono text-[10px] leading-none font-medium text-app-ink";
+
 export interface DockedApprovalCardProps {
   readonly card: DecisionMessageCard;
   readonly keyboardEligible?: boolean;
@@ -93,11 +108,10 @@ export interface DockedApprovalCardProps {
 }
 
 /**
- * Refined porcelain approval decision card docked above the composer slot.
- * Strictly delegates Approve/Deny through the registered inline approval card
- * so payload-digest locking (`expectedPayloadDigest`), 500ms sequential
- * anti-misclick cooldown, expand-before-approve, and Tier C second-confirm
- * guardrails can never be bypassed.
+ * Porcelain approval card docked above the composer while the inline card is
+ * scrolled out of view. Approve and Deny always delegate to the registered
+ * inline card, so payload-digest locking, the 500ms anti-misclick cooldown,
+ * expand-before-approve, and Tier C second-confirm can never be bypassed.
  */
 export function DockedApprovalCard({
   card,
@@ -112,6 +126,8 @@ export function DockedApprovalCard({
   const detailsId = useId();
   const dockRef = useRef<HTMLDivElement>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [dockCooldownActive, setDockCooldownActive] = useState(true);
+  const [finePointer] = useState(prefersFinePointer);
 
   const summary = useMemo(
     () => extractDockedApprovalSummary(card, t),
@@ -129,6 +145,18 @@ export function DockedApprovalCard({
     };
   }, [card.decision_id, scopeKey]);
 
+  // Every mount (first appearance, reappearing after scrolling away, or a new
+  // card version) starts a fresh 500ms window for the dock buttons and for
+  // room keyboard shortcuts.
+  useEffect(() => {
+    triggerRoomApprovalCooldown(scopeKey);
+    const timer = window.setTimeout(
+      () => setDockCooldownActive(false),
+      APPROVAL_COOLDOWN_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [scopeKey]);
+
   const matchedRegistered =
     registeredCard &&
     registeredCard.decisionId === card.decision_id &&
@@ -143,9 +171,11 @@ export function DockedApprovalCard({
   );
 
   const awaitingInlineRegistration = matchedRegistered === null;
-  const cooldownActive = Boolean(matchedRegistered?.cooldownActive);
-  const requiresExpandBeforeApprove = Boolean(
-    matchedRegistered?.requiresExpandBeforeApprove,
+  const cooldownActive =
+    dockCooldownActive || Boolean(matchedRegistered?.cooldownActive);
+  // The dock summary is not the full payload, so review happens inline.
+  const reviewInThread = Boolean(
+    matchedRegistered?.requiresExpandBeforeApprove && onViewInThread,
   );
   const inlineBusyInFlow = Boolean(
     matchedRegistered &&
@@ -155,35 +185,36 @@ export function DockedApprovalCard({
   );
   const requiresSecondConfirm = Boolean(registeredApprove?.opensSecondConfirm);
 
-  const approveDisabled =
-    awaitingInlineRegistration ||
-    !registeredApprove ||
-    registeredApprove.disabled ||
-    cooldownActive ||
-    requiresExpandBeforeApprove ||
-    inlineBusyInFlow;
+  const approveDisabled = reviewInThread
+    ? false
+    : awaitingInlineRegistration ||
+      !registeredApprove ||
+      registeredApprove.disabled ||
+      cooldownActive ||
+      Boolean(matchedRegistered?.requiresExpandBeforeApprove) ||
+      inlineBusyInFlow;
   const denyDisabled =
     awaitingInlineRegistration ||
     !registeredDeny ||
     registeredDeny.disabled ||
     inlineBusyInFlow;
 
-  const enterShortcutReady = Boolean(
-    keyboardEligible &&
-    matchedRegistered &&
+  const showShortcuts = keyboardEligible && finePointer;
+  const enterShortcutReady =
+    showShortcuts &&
+    !reviewInThread &&
     !approveDisabled &&
-    !requiresSecondConfirm,
-  );
+    !requiresSecondConfirm;
 
   const toggleDetails = useCallback(() => {
-    const next = !detailsOpen;
-    setDetailsOpen(next);
-    if (next) {
-      matchedRegistered?.triggerExpand?.();
-    }
-  }, [detailsOpen, matchedRegistered]);
+    setDetailsOpen((open) => !open);
+  }, []);
 
   const handleApprove = useCallback(() => {
+    if (reviewInThread) {
+      onViewInThread?.();
+      return;
+    }
     if (approveDisabled || !registeredApprove) return;
     registeredApprove.invoke();
     // Tier C CLI confirmations arm an inline SecondConfirmBox with safe Cancel
@@ -196,6 +227,7 @@ export function DockedApprovalCard({
     onViewInThread,
     registeredApprove,
     requiresSecondConfirm,
+    reviewInThread,
   ]);
 
   const handleDeny = useCallback(() => {
@@ -255,13 +287,14 @@ export function DockedApprovalCard({
 
   return (
     <div
-      className="room-readable docked-approval-slot"
+      className="room-readable mb-2"
       data-docked-approval-slot="true"
       ref={dockRef}
     >
       <section
         aria-label={t(m.dockedApprovalLabel)}
-        className="docked-approval-card px-3.5 py-3 focus:outline-none"
+        className="rounded-xl border border-app-border bg-app-surface px-3.5 py-3 shadow-md focus:outline-none"
+        data-approval-scope-key={scopeKey}
         data-decision-id={card.decision_id}
         data-docked-approval-card="true"
         data-docked-registered={matchedRegistered ? "true" : "false"}
@@ -290,7 +323,7 @@ export function DockedApprovalCard({
               <div className="flex shrink-0 items-center gap-1">
                 {onViewInThread ? (
                   <button
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                    className={cn(quietButtonClass, "h-6 gap-1 px-1.5")}
                     data-docked-approval-view-thread="true"
                     onClick={onViewInThread}
                     type="button"
@@ -301,7 +334,7 @@ export function DockedApprovalCard({
                 ) : null}
                 <button
                   aria-label={t(m.dockedSkipAction)}
-                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  className={cn(quietButtonClass, "size-6 justify-center")}
                   data-docked-approval-dismiss="true"
                   data-voice-close=""
                   onClick={onDismiss}
@@ -371,7 +404,7 @@ export function DockedApprovalCard({
           >
             {t(m.dockedSyncingHint)}
           </p>
-        ) : requiresExpandBeforeApprove ? (
+        ) : reviewInThread ? (
           <p
             className="mt-2 text-xs text-app-muted"
             data-docked-approval-expand-hint="true"
@@ -383,9 +416,9 @@ export function DockedApprovalCard({
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <button
-            aria-controls={detailsId}
+            aria-controls={detailsOpen ? detailsId : undefined}
             aria-expanded={detailsOpen}
-            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+            className={cn(quietButtonClass, "h-8 gap-1 px-2 font-medium")}
             data-docked-approval-details-toggle="true"
             data-voice-close=""
             onClick={toggleDetails}
@@ -408,80 +441,69 @@ export function DockedApprovalCard({
 
           <div className="flex items-center gap-1.5">
             <button
-              className="inline-flex h-8 cursor-pointer items-center rounded-lg px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-              data-docked-approval-skip="true"
-              data-voice-close=""
-              onClick={onDismiss}
-              type="button"
-            >
-              {t(m.dockedSkipAction)}
-            </button>
-            <button
-              className="docked-approval-btn-secondary"
+              className={secondaryButtonClass}
               data-docked-approval-deny="true"
               data-voice-risk="confirm"
               disabled={denyDisabled}
               onClick={handleDeny}
               type="button"
             >
-              {t(m.dockedDenyAction)}
+              {registeredDeny?.label ?? t(m.dockedDenyAction)}
             </button>
             <button
-              className="docked-approval-btn-primary"
+              className={primaryButtonClass}
               data-docked-approval-approve="true"
-              data-voice-risk={requiresSecondConfirm ? "never" : "confirm"}
+              data-voice-risk={
+                reviewInThread || requiresSecondConfirm ? "never" : "confirm"
+              }
               disabled={approveDisabled}
               onClick={handleApprove}
               title={
                 awaitingInlineRegistration
                   ? t(m.dockedSyncingHint)
-                  : cooldownActive
+                  : cooldownActive && !reviewInThread
                     ? t(m.cooldownGuardedHint)
-                    : requiresExpandBeforeApprove
-                      ? t(m.expandToReviewHint)
-                      : undefined
+                    : undefined
               }
               type="button"
             >
-              {requiresSecondConfirm
+              {reviewInThread || requiresSecondConfirm
                 ? t(m.dockedReviewInThreadAction)
-                : t(m.dockedApproveAction)}
+                : (registeredApprove?.label ?? t(m.dockedApproveAction))}
             </button>
           </div>
         </div>
       </section>
 
-      <div
-        aria-hidden="true"
-        className="docked-approval-shortcut-bar"
-        data-docked-approval-shortcuts="true"
-      >
-        {enterShortcutReady ? (
-          <>
-            <span
-              className="inline-flex items-center gap-1"
-              data-docked-shortcut-enter="true"
-            >
-              <kbd className="docked-approval-kbd">
-                {t(m.dockedShortcutKeyEnter)}
-              </kbd>
-              <span>{t(m.dockedShortcutApprove)}</span>
-            </span>
-            <span aria-hidden="true">·</span>
-          </>
-        ) : null}
-        <span className="inline-flex items-center gap-1">
-          <kbd className="docked-approval-kbd">{t(m.dockedShortcutKeyEsc)}</kbd>
-          <span>{t(m.dockedShortcutSkip)}</span>
-        </span>
-        <span aria-hidden="true">·</span>
-        <span className="inline-flex items-center gap-1">
-          <kbd className="docked-approval-kbd">
-            {t(m.dockedShortcutKeySpace)}
-          </kbd>
-          <span>{t(m.dockedShortcutDetails)}</span>
-        </span>
-      </div>
+      {showShortcuts ? (
+        <div
+          aria-hidden="true"
+          className="mt-1.5 flex flex-wrap items-center justify-center gap-2 text-[11px] leading-4 text-app-muted"
+          data-docked-approval-shortcuts="true"
+        >
+          {enterShortcutReady ? (
+            <>
+              <span
+                className="inline-flex items-center gap-1"
+                data-docked-shortcut-enter="true"
+              >
+                <kbd className={kbdClass}>{t(m.dockedShortcutKeyEnter)}</kbd>
+                <span>{t(m.dockedShortcutApprove)}</span>
+              </span>
+              <span>·</span>
+            </>
+          ) : null}
+          <span className="inline-flex items-center gap-1">
+            <kbd className={kbdClass}>{t(m.dockedShortcutKeyEsc)}</kbd>
+            <span>{t(m.dockedShortcutSkip)}</span>
+          </span>
+          <span>·</span>
+          <span className="inline-flex items-center gap-1">
+            <kbd className={kbdClass}>{t(m.dockedShortcutKeySpace)}</kbd>
+            <span>{t(m.dockedShortcutDetails)}</span>
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }

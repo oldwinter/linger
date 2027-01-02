@@ -13,7 +13,6 @@ const ALLOWED_CSS_FILES = [
   "app/library-surface.css",
   "app/live-studio.css",
   "app/network-activity.css",
-  "app/reading-flow-lingerx.css",
   "app/room-chat-surface.css",
   "app/visual-theme.css",
   "app/world-radio.css",
