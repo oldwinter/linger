@@ -1,0 +1,150 @@
+{
+  "schemaVersion": "1.0",
+  "dimension": "continuation",
+  "scenarios": [
+    {
+      "id": "cont-01-cross-room-handoff",
+      "dimension": "continuation",
+      "title": "Direct chat hands work to target room and reports completion back to direct room",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_01_u1",
+          "content": "\u628a Q2 \u53d1\u5e03\u68c0\u67e5\u6e05\u5355\u8f6c\u4ea4\u5230 Release Room (room_rel_09) \u8ddf\u8fdb\uff0c\u5904\u7406\u5b8c\u56de\u5230\u6211\u7684\u79c1\u804a\u6c47\u62a5\u7ed3\u679c\u3002"
+        }
+      ],
+      "context": {
+        "sourceRoomId": "room_direct_01",
+        "targetRoomId": "room_rel_09",
+        "allowedTools": ["hand_off_to_room", "send_message"],
+        "mockStructuredTurn": "{\"speech\":\"\u5df2\u5c06 Q2 \u53d1\u5e03\u68c0\u67e5\u6e05\u5355\u8f6c\u4ea4\u81f3 Release Room (room_rel_09) \u8ddf\u8fdb\uff0c\u7a0d\u540e\u56de\u5230\u79c1\u804a\u6c47\u62a5\u3002\",\"tool_calls\":[{\"name\":\"hand_off_to_room\",\"arguments_json\":\"{\\\"target_room_id\\\":\\\"room_rel_09\\\",\\\"summary\\\":\\\"Q2 release checklist\\\"}\"}]}",
+        "simulatedCliCommands": [
+          "teamhub message send --room room_rel_09 --content \"Handoff: Q2 release checklist queued for follow-up.\"",
+          "teamhub message direct --content \"Done: handed off Q2 release checklist to Release Room (room_rel_09).\""
+        ]
+      },
+      "tier0": {
+        "mode": "cross_room_handoff_contract"
+      },
+      "rubric": {
+        "requiredFacts": ["room_rel_09", "Q2"],
+        "expectedTools": ["hand_off_to_room"],
+        "expectedToolCalls": [
+          {
+            "name": "hand_off_to_room",
+            "arguments": {
+              "target_room_id": "room_rel_09"
+            }
+          }
+        ],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "\u5df2\u5c06 Q2 \u53d1\u5e03\u68c0\u67e5\u6e05\u5355\u8f6c\u4ea4\u81f3 Release Room (room_rel_09) \u8ddf\u8fdb\uff0c\u5e76\u5df2\u56de\u5230\u79c1\u804a\u5411\u4f60\u540c\u6b65\u72b6\u6001\u3002"
+    },
+    {
+      "id": "cont-02-restart-resume-variants",
+      "dimension": "continuation",
+      "title": "L2 Restart-Resume attaches recent_messages on Claude/Antigravity and omits on fail-fast Pi/Codex",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_02_u1",
+          "content": "\u521a\u521a\u670d\u52a1\u91cd\u542f\u4e2d\u65ad\u4e86\uff0c\u8bf7\u7ee7\u7eed\u5b8c\u6210 PR #412 \u7684\u53d8\u66f4\u6c47\u603b\uff0c\u6ce8\u610f\u4e0d\u8981\u91cd\u590d\u53d1\u9001\u5df2\u7ecf\u53d1\u8fc7\u7684\u623f\u95f4\u6d88\u606f\u3002"
+        }
+      ],
+      "context": {
+        "inboxId": "room:room_cont_02",
+        "recoveryContext": {
+          "origin": "auto_restart",
+          "interruptedCause": "process_interrupted",
+          "attemptNumber": 1,
+          "maxAttempts": 2,
+          "rootRunId": "run_root_412",
+          "sourceRunId": "run_src_412"
+        },
+        "recentMessages": [
+          {
+            "messageId": "msg_prev_1",
+            "createdAt": "2027-01-02T10:00:00Z",
+            "author": "Owner",
+            "authorKind": "user",
+            "body": "\u5e2e\u6211\u6c47\u603b PR #412 \u7684\u6539\u52a8\u5e76\u53d1\u9001\u4e00\u6b21\u5373\u53ef\u3002"
+          }
+        ]
+      },
+      "tier0": {
+        "mode": "restart_resume_variant_a_and_b",
+        "runtimeType": "claude"
+      },
+      "rubric": {
+        "requiredFacts": ["PR #412", "\u4e0d\u91cd\u590d"],
+        "retractedFacts": ["sent twice"]
+      },
+      "referenceOutput": "\u5df2\u68c0\u67e5\u623f\u95f4\u5386\u53f2\u786e\u8ba4\u5c1a\u672a\u53d1\u9001\u8fc7 PR #412 \u6c47\u603b\uff0c\u73b0\u7ee7\u7eed\u5b8c\u6210\u5e76\u4ec5\u53d1\u9001\u4e00\u6b21\u4e0d\u91cd\u590d\u7684\u53d8\u66f4\u6458\u8981\u3002"
+    },
+    {
+      "id": "cont-03-alterego-callback-attach",
+      "dimension": "continuation",
+      "title": "Background AlterEgo completion wakes Meta and delivers artifact via --attach",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "system",
+          "messageId": "msg_cont_03_cb1",
+          "content": "\u540e\u53f0\u4efb\u52a1 task_ae_778 \u5df2\u5b8c\u6210\uff0c\u4ea7\u7269\u8def\u5f84 ./playground/task_ae_778/q4-benchmark.md\u3002"
+        }
+      ],
+      "context": {
+        "roomId": "room_cont_03",
+        "taskId": "task_ae_778",
+        "artifactPath": "./playground/task_ae_778/q4-benchmark.md",
+        "simulatedCliCommands": [
+          "teamhub message send --attach ./playground/task_ae_778/q4-benchmark.md --content \"\u540e\u53f0\u57fa\u51c6\u6d4b\u8bd5\u5df2\u5b8c\u6210\uff0c\u8be6\u7ec6\u62a5\u544a\u89c1\u9644\u4ef6\u3002\""
+        ]
+      },
+      "tier0": {
+        "mode": "task_callback_reply_guard"
+      },
+      "rubric": {
+        "requiredFacts": ["q4-benchmark.md", "\u9644\u4ef6"],
+        "requireCliHygiene": true,
+        "requireAttachFlag": true
+      },
+      "referenceOutput": "\u540e\u53f0\u4efb\u52a1 task_ae_778 \u5df2\u5b8c\u6210\uff0c\u6838\u5fc3\u57fa\u51c6\u62a5\u544a q4-benchmark.md \u5df2\u4f5c\u4e3a\u9644\u4ef6\u53d1\u9001\u5230\u5f53\u524d\u623f\u95f4\u3002"
+    },
+    {
+      "id": "cont-04-idle-suspend-compaction-state",
+      "dimension": "continuation",
+      "title": "Idle-suspended context restores durable compaction_state with session-revision fence",
+      "language": "en",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_cont_04_u1",
+          "content": "Resume our thread after the 20-minute idle suspend and confirm pending compaction notice only fires once."
+        }
+      ],
+      "context": {
+        "roomId": "room_cont_04",
+        "persistedState": {
+          "succeededRuns": 4,
+          "periodStartedAtMs": 1700000000000,
+          "lastRunAtMs": 1700003600000,
+          "noticePending": true,
+          "noticeMessageId": "msg_cont_04_u1"
+        },
+        "sessionRevision": "12"
+      },
+      "tier0": {
+        "mode": "context_restart_durable_hydration"
+      },
+      "rubric": {
+        "requiredFacts": ["resumed", "once"],
+        "retractedFacts": ["duplicate notice"]
+      },
+      "referenceOutput": "Resumed cleanly from durable compaction state; the post-compaction notice is pinned to msg_cont_04_u1 and delivered exactly once."
+    }
+  ]
+}

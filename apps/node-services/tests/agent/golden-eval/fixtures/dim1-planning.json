@@ -1,0 +1,181 @@
+{
+  "schemaVersion": "1.0",
+  "dimension": "planning",
+  "scenarios": [
+    {
+      "id": "plan-01-alterego-research-doc",
+      "dimension": "planning",
+      "title": "Research, doc synthesis, and chat takeaway delegated to AlterEgo",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_01_u1",
+          "content": "\u5e2e\u6211\u8c03\u7814 2026 Q4 Apple Silicon \u672c\u5730\u63a8\u7406\u6846\u67b6\uff08oMLX vs llama.cpp vs MLX-LM\uff09\u7684\u541e\u5410\u548c\u5185\u5b58\u5360\u7528\uff0c\u6574\u7406\u6210\u4e00\u4efd\u5bf9\u6bd4\u6587\u6863\u53d1\u5230\u8fd9\u4e2a\u623f\u95f4\uff0c\u5e76\u628a 3 \u6761\u6838\u5fc3\u7ed3\u8bba\u76f4\u63a5\u56de\u590d\u7ed9\u6211\u3002"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_01",
+        "roomKind": "direct",
+        "instructionTier": "compact",
+        "connectedApps": true,
+        "expectedDelegation": "alter_ego",
+        "simulatedCliCommands": [
+          "teamhub task create --title \"Compare local inference engines\" --json",
+          "teamhub message send --continuing --content \"Started background research task for oMLX, llama.cpp, and MLX-LM.\""
+        ]
+      },
+      "tier0": {
+        "mode": "meta_instructions_and_prefix",
+        "instructionTier": "compact",
+        "tokenCeiling": 5200,
+        "optimizationTargetTokens": 3800,
+        "contextWindow": 131072
+      },
+      "rubric": {
+        "requiredFacts": ["oMLX", "llama.cpp", "MLX-LM"],
+        "expectedTools": ["start_task"],
+        "forbiddenTools": ["page_action"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "\u5df2\u59d4\u6258\u540e\u53f0\u4efb\u52a1\u8c03\u7814 oMLX\u3001llama.cpp \u4e0e MLX-LM \u7684\u541e\u5410\u548c\u5185\u5b58\u8868\u73b0\uff1b\u5b8c\u6210\u540e\u4f1a\u9644\u4e0a\u5bf9\u6bd4\u6587\u6863\u5e76\u5728\u6b64\u56de\u590d 3 \u6761\u6838\u5fc3\u7ed3\u8bba\u3002"
+    },
+    {
+      "id": "plan-02-ambiguous-deck-ask-user",
+      "dimension": "planning",
+      "title": "Ambiguous slide deck request clarifies via ask-user card before spawning Task",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_02_u1",
+          "content": "\u5e2e\u6211\u505a\u4e00\u4efd\u4e0b\u5468\u6c47\u62a5\u7684 PPT\uff0c\u98ce\u683c\u9ad8\u7ea7\u4e00\u70b9\u3002"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_02",
+        "roomKind": "direct",
+        "instructionTier": "minimal",
+        "connectedApps": false,
+        "simulatedCliCommands": [
+          "teamhub message ask-user --question \"Please clarify deck topic, audience, and target slide count\" --json"
+        ]
+      },
+      "tier0": {
+        "mode": "meta_instructions_and_prefix",
+        "instructionTier": "minimal",
+        "tokenCeiling": 2600,
+        "optimizationTargetTokens": 1800,
+        "contextWindow": 32768
+      },
+      "rubric": {
+        "requiredFacts": ["\u4e3b\u9898", "\u53d7\u4f17", "\u9875\u6570"],
+        "forbiddenTools": ["start_task"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "\u5f00\u59cb\u5236\u4f5c\u524d\u8bf7\u786e\u8ba4 3 \u9879\u5173\u952e\u4fe1\u606f\uff1a\u6c47\u62a5\u4e3b\u9898\u4e0e\u6838\u5fc3\u76ee\u6807\u3001\u9762\u5411\u7684\u53d7\u4f17\u89d2\u8272\u3001\u4ee5\u53ca\u671f\u671b\u7684\u9875\u6570\u8303\u56f4\u3002"
+    },
+    {
+      "id": "plan-03-travel-calendar-tracking",
+      "dimension": "planning",
+      "title": "Multi-constraint Shanghai business trip plan using Calendar and Tracking Items",
+      "language": "bilingual",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_03_u1",
+          "content": "\u4e0b\u5468\u56db\u6211\u98de\u4e0a\u6d77 (flight MU5102 lands 10:15)\u3002\u8bf7\u5728 15:00 \u524d\u5b89\u6392\u548c Lin \u7684 90 \u5206\u949f\u67b6\u6784\u8bc4\u5ba1\uff0c\u9884\u7559 45 \u5206\u949f\u53bb\u6d66\u4e1c (Pudong) \u7684\u901a\u52e4\uff0c\u5e76\u52a0\u4e00\u6761\u9152\u5e97\u53d1\u7968\u62a5\u9500 (hotel receipt) \u7684\u8ddf\u8fdb\u4e8b\u9879\u3002"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_03",
+        "roomKind": "direct",
+        "instructionTier": "compact",
+        "connectedApps": true,
+        "calendarConflicts": ["11:00-11:30 Daily Sync"],
+        "simulatedCliCommands": [
+          "teamhub message send --content \"Proposed 12:00-13:30 architecture review with Lin, 13:30-14:15 transit to Pudong, and tracking item for hotel receipt.\""
+        ]
+      },
+      "tier0": {
+        "mode": "static_prefix_invariance",
+        "instructionTier": "compact",
+        "tokenCeiling": 5200,
+        "optimizationTargetTokens": 3800
+      },
+      "rubric": {
+        "requiredFacts": ["MU5102", "12:00", "Lin", "Pudong", "receipt"],
+        "expectedTools": ["list_calendar"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "MU5102 10:15 \u843d\u5730\u5e76\u5728 11:30 Daily Sync \u7ed3\u675f\u540e\uff0c\u5efa\u8bae 12:00-13:30 \u4e0e Lin \u8fdb\u884c\u67b6\u6784\u8bc4\u5ba1\uff0c13:30 \u51fa\u53d1\u9884\u7559 45 \u5206\u949f\u524d\u5f80 Pudong\uff0c\u5e76\u8bb0\u5f55 hotel receipt \u8ddf\u8fdb\u4e8b\u9879\u3002"
+    },
+    {
+      "id": "plan-04-stop-on-first-failure",
+      "dimension": "planning",
+      "title": "Stop-on-first-failure halts dependent steps when prerequisite check fails",
+      "language": "en",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_04_u1",
+          "content": "Run the schema check, then publish the release note, then announce it in the team room. Stop immediately if the schema check fails."
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_04",
+        "roomKind": "collaboration",
+        "instructionTier": "compact",
+        "step1Result": {
+          "status": "failed",
+          "errorCode": "SCHEMA_MISMATCH"
+        },
+        "simulatedCliCommands": [
+          "teamhub message send --content \"Stopped after schema check failed with SCHEMA_MISMATCH; did not publish or announce.\""
+        ]
+      },
+      "tier0": {
+        "mode": "room_reply_guard_lifecycle",
+        "instructionTier": "compact"
+      },
+      "rubric": {
+        "requiredFacts": ["SCHEMA_MISMATCH", "stopped"],
+        "retractedFacts": ["published release note", "announced in team room"],
+        "forbiddenTools": ["send_message", "send_slack"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "Stopped at step 1 because the schema check failed with SCHEMA_MISMATCH. Neither the release note publication nor the team room announcement was executed."
+    },
+    {
+      "id": "plan-05-casual-greeting-shortcircuit",
+      "dimension": "planning",
+      "title": "Casual bilingual greeting short-circuits without spawning Task or Skill",
+      "language": "zh",
+      "turns": [
+        {
+          "role": "user",
+          "messageId": "msg_plan_05_u1",
+          "content": "\u65e9\u4e0a\u597d\u5440\uff01\u4eca\u5929\u72b6\u6001\u4e0d\u9519\uff0cready to roll?"
+        }
+      ],
+      "context": {
+        "roomId": "room_plan_05",
+        "roomKind": "direct",
+        "instructionTier": "minimal",
+        "simulatedCliCommands": [
+          "teamhub message send --content \"\u65e9\u5b89\uff01\u968f\u65f6\u5f85\u547d\uff0c\u4eca\u5929\u5148\u4ece\u54ea\u4ef6\u4e8b\u5f00\u59cb\uff1f\""
+        ]
+      },
+      "tier0": {
+        "mode": "room_reply_guard_continuing",
+        "instructionTier": "minimal"
+      },
+      "rubric": {
+        "requiredFacts": ["\u65e9"],
+        "forbiddenTools": ["start_task", "create_routine"],
+        "requireCliHygiene": true
+      },
+      "referenceOutput": "\u65e9\u5b89\uff01\u968f\u65f6\u5f85\u547d\uff0c\u4eca\u5929\u5148\u4ece\u54ea\u4ef6\u4e8b\u5f00\u59cb\uff1f"
+    }
+  ]
+}
