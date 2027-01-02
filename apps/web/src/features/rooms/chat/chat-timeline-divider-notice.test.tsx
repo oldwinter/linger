@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -19,7 +19,10 @@ import {
   formatRuntimeSwitchEndpoint,
 } from "./chat-timeline-divider-notice";
 import { isRoomNotice } from "./message-grouping";
-import { RoomNoticeRow } from "./room-notice-row";
+import {
+  RoomNoticeRow,
+  setDividerNoticeLoaderForTest,
+} from "./room-notice-row";
 
 const agentActor: TeamHubActorRef = {
   display_name: "Linger",
@@ -56,17 +59,28 @@ function makeNoticeMessage(
   };
 }
 
-function renderNotice(message: TeamHubMessage) {
+async function renderNotice(message: TeamHubMessage) {
+  const testId =
+    message.notice?.type === "runtime_switched"
+      ? "chat-divider-runtime-switched"
+      : "chat-divider-context-compacted";
+  const beforeCount = screen.queryAllByTestId(testId).length;
   render(
     <QueryClientProvider client={new QueryClient()}>
       <RoomNoticeRow message={message} onOpenProfile={vi.fn()} />
     </QueryClientProvider>,
   );
-  return screen.getAllByRole("note").at(-1)!;
+  await waitFor(() =>
+    expect(screen.queryAllByTestId(testId).length).toBeGreaterThan(beforeCount),
+  );
+  return screen.getAllByTestId(testId).at(-1)!;
 }
 
 describe("ChatTimelineDividerNotice", () => {
-  afterEach(() => resetLanguageForTest());
+  afterEach(() => {
+    setDividerNoticeLoaderForTest(null);
+    resetLanguageForTest();
+  });
 
   it("formats compact token counts accurately without fabricating precision", () => {
     expect(formatDividerTokens(0)).toBe("0");
@@ -90,7 +104,7 @@ describe("ChatTimelineDividerNotice", () => {
     });
 
     expect(isRoomNotice(msg)).toBe(true);
-    const row = renderNotice(msg);
+    const row = await renderNotice(msg);
 
     expect(row).toHaveAttribute("data-notice-type", "context_compacted");
     expect(row).toHaveTextContent("Context compacted");
@@ -111,7 +125,7 @@ describe("ChatTimelineDividerNotice", () => {
   });
 
   it("gracefully degrades context compaction divider when token counts are partial or absent", async () => {
-    const beforeOnly = renderNotice(
+    const beforeOnly = await renderNotice(
       makeNoticeMessage(agentActor, {
         runtime_type: "claude",
         tokens_before: 142_600,
@@ -147,7 +161,9 @@ describe("ChatTimelineDividerNotice", () => {
         />
       </QueryClientProvider>,
     );
-    const notes = screen.getAllByTestId("chat-divider-context-compacted");
+    const notes = await screen.findAllByTestId(
+      "chat-divider-context-compacted",
+    );
     const degraded = notes.at(-1)!;
     expect(degraded).toHaveTextContent("Context compacted");
     expect(degraded.textContent).not.toContain("tokens");
@@ -155,8 +171,8 @@ describe("ChatTimelineDividerNotice", () => {
     unmount();
   });
 
-  it("only shows the busy fallback copy when fallback_model is explicit", () => {
-    const normal = renderNotice(
+  it("only shows the busy fallback copy when fallback_model is explicit", async () => {
+    const normal = await renderNotice(
       makeNoticeMessage(agentActor, {
         model: "gpt-5.4",
         runtime_type: "codex",
@@ -165,7 +181,7 @@ describe("ChatTimelineDividerNotice", () => {
     );
     expect(normal).toHaveTextContent("Context compacted");
     expect(normal).not.toHaveTextContent("primary model is busy");
-    renderNotice(
+    const latest = await renderNotice(
       makeNoticeMessage(agentActor, {
         fallback_model: "gpt-5.4-mini",
         model: "gpt-5.4",
@@ -173,13 +189,12 @@ describe("ChatTimelineDividerNotice", () => {
         type: "context_compacted",
       }),
     );
-    const latest = screen.getAllByRole("note").at(-1)!;
     expect(latest).toHaveTextContent("primary model is busy");
     expect(latest).toHaveTextContent("GPT-5.4 Mini");
   });
 
   it("renders runtime switch divider with before/after icons, model labels, scope, and localization", async () => {
-    const row = renderNotice(
+    const row = await renderNotice(
       makeNoticeMessage(humanActor, {
         agent: agentActor,
         from_model: "gpt-5.4",
@@ -243,7 +258,7 @@ describe("ChatTimelineDividerNotice", () => {
   });
 
   it("surfaces reasoning effort when only effort changes on the same model and supports all scopes", async () => {
-    const row = renderNotice(
+    const row = await renderNotice(
       makeNoticeMessage(humanActor, {
         agent: agentActor,
         from_model: "gpt-5.4",
@@ -283,7 +298,9 @@ describe("ChatTimelineDividerNotice", () => {
         />
       </QueryClientProvider>,
     );
-    expect(screen.getByRole("note")).toHaveTextContent("Computer default");
+    expect(
+      await screen.findByTestId("chat-divider-runtime-switched"),
+    ).toHaveTextContent("Computer default");
     await act(() => setLanguage("zh-CN"));
     expect(screen.getByRole("note")).toHaveTextContent(
       zhCN.chatDividers.noticeRuntimeScopeComputer,
@@ -344,9 +361,11 @@ describe("ChatTimelineDividerNotice", () => {
           />
         </QueryClientProvider>,
       );
-      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
-        "2:15 PM",
-      );
+      expect(
+        (
+          await screen.findByTestId("chat-divider-context-compacted")
+        ).querySelector("time")?.textContent,
+      ).toBe("2:15 PM");
 
       rerender(
         <QueryClientProvider client={new QueryClient()}>
@@ -413,5 +432,57 @@ describe("ChatTimelineDividerNotice", () => {
       vi.useRealTimers();
       dtfSpy.mockRestore();
     }
+  });
+
+  it("renders an aria-hidden hairline shell while pending and localized role=note fallback without raw_message on chunk failure", async () => {
+    let rejectChunk!: (reason?: unknown) => void;
+    setDividerNoticeLoaderForTest(
+      () =>
+        new Promise((_, reject) => {
+          rejectChunk = reject;
+        }),
+    );
+
+    const { container } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RoomNoticeRow
+          message={makeNoticeMessage(
+            agentActor,
+            {
+              runtime_type: "codex",
+              trigger: "auto",
+              type: "context_compacted",
+            },
+            "Unlocalized raw compaction text",
+          )}
+          onOpenProfile={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const pendingRow = container.querySelector(
+      '[data-divider-state="loading"]',
+    );
+    expect(pendingRow).not.toBeNull();
+    expect(pendingRow).toHaveAttribute("aria-hidden", "true");
+    expect(pendingRow).toHaveAttribute("data-notice-type", "context_compacted");
+    expect(screen.queryByRole("note")).toBeNull();
+
+    await act(async () => {
+      rejectChunk(new Error("offline"));
+      await Promise.resolve();
+    });
+
+    const fallbackRow = await screen.findByRole("note");
+    expect(fallbackRow).toHaveAttribute("data-divider-state", "fallback");
+    expect(fallbackRow).toHaveTextContent("Context compacted");
+    expect(fallbackRow).not.toHaveTextContent(
+      "Unlocalized raw compaction text",
+    );
+
+    await act(() => setLanguage("zh-CN"));
+    expect(fallbackRow).toHaveTextContent(
+      zhCN.chatDividers.noticeContextCompacted,
+    );
   });
 });

@@ -24,9 +24,11 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { chatMessages } from "./chat.messages";
-import { ChatTimelineDividerNotice } from "./chat-timeline-divider-notice";
+import { DeferredTimelineDividerNotice } from "./deferred-timeline-divider-notice";
 import { parseAnsweredReceiptToData } from "./decision-answer-receipt";
 import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
+
+export { setDividerNoticeLoaderForTest } from "./deferred-timeline-divider-notice";
 
 const LazyAgentChangeFields = lazy(async () => ({
   default: (await import("../cards/agent-change-fields")).AgentChangeFields,
@@ -69,7 +71,7 @@ export function RoomNoticeRow({
     notice?.type === "runtime_switched"
   ) {
     return (
-      <ChatTimelineDividerNotice
+      <DeferredTimelineDividerNotice
         entering={entering}
         message={message}
         notice={notice}
