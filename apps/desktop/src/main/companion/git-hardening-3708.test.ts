@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -23,6 +25,7 @@ import {
   assertSafeUxV3GitControlFiles,
   resolveSafeUxV3GitDirs,
 } from "../herdr-core/ux-v3-git-guard.js";
+import { HerdrCoreWorktreeService } from "../herdr-core/worktree-service.js";
 import { silentLog } from "../test-support.js";
 import { CompanionGateway } from "./gateway.js";
 import {
@@ -31,10 +34,12 @@ import {
   isRegisteredLinkedWorktreeSync,
   probeDynamicGitConfigOverrides,
   runHardenedGit,
+  runHardenedGitWithStderr,
   staticHardenedGitConfigPairs,
   validateRepoDotGitBoundary,
   verifyConfinedLinkedWorktreeAdmin,
 } from "./git-hardening.js";
+import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
 import { validateGitDirInternals } from "./git-hardening-internals.js";
 import { validateWorkspaceGitControlFiles } from "./git-hardening-metadata.js";
 import { validateMultiPackIndexFiles } from "./git-hardening-midx.js";
@@ -1314,5 +1319,266 @@ describe("Issue #3708: P0 symlink/.. lexical collapse, P1-1 multi-pack-index PNA
     if (benignList.ok) {
       expect(benignList.stdout).toContain(benignWt);
     }
+  });
+
+  it("Group 6 (R3 P1-1, P1-2, P2-1): blocks dangling external .git reverse pointer, forged colliding prunable root, and external absolute core.worktree with 0 git spawns while preserving trusted pruneWorktrees", async () => {
+    const baseDir = makeTempDir("linger-3708-r3-");
+
+    const createPosixGitSpawnShim = (name: string) => {
+      if (process.platform === "win32") return undefined;
+      const shimDir = path.join(baseDir, `shim-${name}`);
+      const logFile = path.join(shimDir, "spawns.log");
+      mkdirSync(shimDir, { recursive: true });
+      const realGit = execFileSync("which", ["git"], {
+        encoding: "utf8",
+      }).trim();
+      const script = [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${logFile}"`,
+        `exec "${realGit}" "$@"`,
+      ].join("\n");
+      const shimBin = path.join(shimDir, "git");
+      writeFileSync(shimBin, `${script}\n`, "utf8");
+      chmodSync(shimBin, 0o755);
+      return {
+        env: {
+          ...process.env,
+          PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+        },
+        readSpawns: (): string[] =>
+          existsSync(logFile)
+            ? readFileSync(logFile, "utf8").split("\n").filter(Boolean)
+            : [],
+      };
+    };
+
+    // 1. R3 P1-1 repro: .git/worktrees/id/gitdir pointing to an existing unowned
+    // regular file <outside>/dangling-outside-wt/.git whose own gitdir: points to
+    // a nonexistent path MUST fail closed with 0 git spawns and 0 worktree leak.
+    const outsideDanglingWt = path.join(baseDir, "dangling-outside-wt");
+    mkdirSync(outsideDanglingWt, { recursive: true });
+    const outsideDanglingDotGit = path.join(outsideDanglingWt, ".git");
+    writeFileSync(
+      outsideDanglingDotGit,
+      "gitdir: /nonexistent/r3-p1-1-target\n",
+    );
+
+    const p11Repo = initRepo(baseDir, "r3-p1-1-repo", { "a.txt": "1\n" });
+    const p11GitDir = path.join(p11Repo, ".git");
+    const p11Admin = path.join(p11GitDir, "worktrees", "id");
+    mkdirSync(p11Admin, { recursive: true });
+    writeFileSync(path.join(p11Admin, "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(path.join(p11Admin, "commondir"), "../..\n");
+    writeFileSync(path.join(p11Admin, "gitdir"), `${outsideDanglingDotGit}\n`);
+
+    const p11Shim = createPosixGitSpawnShim("p11");
+    expect((await validateRepoDotGitBoundary(p11Repo)).ok).toBe(false);
+    expect((await validateGitDirInternals(p11GitDir, p11GitDir)).ok).toBe(
+      false,
+    );
+    const p11Session = createGitHardeningSession();
+    const p11List = await runHardenedGitWithStderr(
+      p11Repo,
+      ["worktree", "list", "--porcelain"],
+      {
+        timeoutMs: 3_000,
+        maxBuffer: 64 * 1024,
+        env: p11Shim?.env,
+        probeSession: p11Session,
+      },
+    );
+    expect(p11List.ok).toBe(false);
+    if (!p11List.ok) {
+      expect(p11List.blocked).toBe(true);
+      expect(p11List.stderr).not.toContain(outsideDanglingWt);
+    }
+    expect(p11Session.probeSpawns).toBe(0);
+    expect(p11Shim?.readSpawns() ?? []).toEqual([]);
+
+    // 2. R3 P1-2 repro: colliding <outside>/<repoSlug>-<sha256(repoRoot)[0..8]>/ghost/.git
+    // MUST fail closed even when attacker plants a forged worktrees.json ledger
+    // beside it AND even when a different trusted stateDir is configured.
+    const p12Repo = initRepo(baseDir, "r3-p1-2-repo", { "a.txt": "1\n" });
+    const p12Hash = crypto
+      .createHash("sha256")
+      .update(p12Repo, "utf8")
+      .digest("hex")
+      .slice(0, 8);
+    const attackerOutsideBase = path.join(baseDir, "attacker-outside");
+    const forgedContainer = path.join(
+      attackerOutsideBase,
+      `r3-p1-2-repo-${p12Hash}`,
+    );
+    mkdirSync(forgedContainer, { recursive: true });
+    const forgedGhostRoot = path.join(forgedContainer, "ghost");
+    writeFileSync(
+      path.join(attackerOutsideBase, "worktrees.json"),
+      JSON.stringify({
+        version: 1,
+        entries: {
+          forged: {
+            id: "forged",
+            repo_path: p12Repo,
+            path: forgedGhostRoot,
+            managed: true,
+          },
+        },
+      }),
+    );
+
+    const p12GitDir = path.join(p12Repo, ".git");
+    const p12Admin = path.join(p12GitDir, "worktrees", "ghost");
+    mkdirSync(p12Admin, { recursive: true });
+    writeFileSync(path.join(p12Admin, "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(path.join(p12Admin, "commondir"), "../..\n");
+    writeFileSync(
+      path.join(p12Admin, "gitdir"),
+      `${path.join(forgedGhostRoot, ".git")}\n`,
+    );
+
+    const realTrustedStateDir = path.join(baseDir, "real-trusted-state");
+    mkdirSync(realTrustedStateDir, { recursive: true });
+    const p12Shim = createPosixGitSpawnShim("p12");
+
+    // 2a. Without trusted stateDir -> fail closed, 0 git spawns.
+    expect((await validateRepoDotGitBoundary(p12Repo)).ok).toBe(false);
+    expect((await validateGitDirInternals(p12GitDir, p12GitDir)).ok).toBe(
+      false,
+    );
+    const p12NoStateList = await runHardenedGitWithStderr(
+      p12Repo,
+      ["worktree", "list", "--porcelain"],
+      { timeoutMs: 3_000, maxBuffer: 64 * 1024, env: p12Shim?.env },
+    );
+    expect(p12NoStateList.ok).toBe(false);
+    if (!p12NoStateList.ok) expect(p12NoStateList.blocked).toBe(true);
+
+    // 2b. With a different trusted in-memory stateDir -> still fail closed, 0 git spawns.
+    expect(
+      (
+        await validateRepoDotGitBoundary(p12Repo, process.platform, {
+          trustedWorktreesBase: realTrustedStateDir,
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await validateGitDirInternals(p12GitDir, p12GitDir, process.platform, {
+          trustedWorktreesBase: realTrustedStateDir,
+        })
+      ).ok,
+    ).toBe(false);
+    const p12OtherStateList = await runHardenedGitWithStderr(
+      p12Repo,
+      ["worktree", "list", "--porcelain"],
+      {
+        timeoutMs: 3_000,
+        maxBuffer: 64 * 1024,
+        env: p12Shim?.env,
+        trustedWorktreesBase: realTrustedStateDir,
+      },
+    );
+    expect(p12OtherStateList.ok).toBe(false);
+    if (!p12OtherStateList.ok) expect(p12OtherStateList.blocked).toBe(true);
+    expect(p12Shim?.readSpawns() ?? []).toEqual([]);
+
+    // 2c. Benign trusted pruneWorktrees flow with matching in-memory stateDir passes cleanly.
+    const benignPruneRepo = initRepo(baseDir, "r3-benign-prune", {
+      "src/app.ts": "export const ok = true;\n",
+    });
+    const pruneStateDir = path.join(baseDir, "benign-prune-state");
+    const pruneService = new HerdrCoreWorktreeService({
+      stateDir: pruneStateDir,
+      detectPr: async () => null,
+    });
+    const createdWt = await pruneService.createWorktree({
+      repo_path: benignPruneRepo,
+      slug: "to-prune-r3",
+    });
+    expect(createdWt.ok).toBe(true);
+    if (!createdWt.ok) return;
+    rmSync(createdWt.data.path, { recursive: true, force: true });
+    // Without trusted stateDir, the deleted external worktree is still rejected.
+    expect((await validateRepoDotGitBoundary(benignPruneRepo)).ok).toBe(false);
+    // With matching trusted stateDir inside HerdrCoreWorktreeService, pruneWorktrees succeeds.
+    const pruned = await pruneService.pruneWorktrees(
+      path.join(benignPruneRepo, "src"),
+    );
+    expect(pruned.ok).toBe(true);
+    if (pruned.ok) {
+      expect(pruned.data.removed_paths).toContain(createdWt.data.path);
+    }
+
+    // 3. R3 P2-1 repro: .git/config setting [core] worktree = <existingOutsideAbsDir>
+    // MUST fail closed directly in validateRepoLocalConfigFiles and validateRepoDotGitBoundary
+    // in pure FS with 0 git spawns.
+    const outsideAbsDir = path.join(baseDir, "outside-abs-worktree");
+    mkdirSync(outsideAbsDir, { recursive: true });
+    writeFileSync(
+      path.join(outsideAbsDir, "secret.txt"),
+      "OUTSIDE_ABS_WORKTREE_SECRET_3708\n",
+    );
+    const p21Repo = initRepo(baseDir, "r3-p2-1-abs-worktree", {
+      "a.txt": "1\n",
+    });
+    const p21GitDir = path.join(p21Repo, ".git");
+    writeFileSync(
+      path.join(p21GitDir, "config"),
+      `\n[core]\n\tworktree = ${outsideAbsDir}\n`,
+      { flag: "a" },
+    );
+
+    const p21CfgRes = await validateRepoLocalConfigFiles({
+      repoRootReal: p21Repo,
+      gitDirReal: p21GitDir,
+      commonDirReal: p21GitDir,
+      isVerifiedLinkedWorktree: false,
+      platform: process.platform,
+    });
+    expect(p21CfgRes.ok).toBe(false);
+    expect((await validateRepoDotGitBoundary(p21Repo)).ok).toBe(false);
+
+    const p21Shim = createPosixGitSpawnShim("p21");
+    const p21Session = createGitHardeningSession();
+    const p21Probe = await probeDynamicGitConfigOverrides(p21Repo, {
+      env: p21Shim?.env,
+      probeSession: p21Session,
+    });
+    expect(p21Probe.ok).toBe(false);
+    const p21Run = await runHardenedGitWithStderr(p21Repo, ["status"], {
+      timeoutMs: 3_000,
+      maxBuffer: 64 * 1024,
+      env: p21Shim?.env,
+      probeSession: p21Session,
+    });
+    expect(p21Run.ok).toBe(false);
+    if (!p21Run.ok) expect(p21Run.blocked).toBe(true);
+    expect(p21Session.probeSpawns).toBe(0);
+    expect(p21Shim?.readSpawns() ?? []).toEqual([]);
+
+    // 3b. Benign self-root absolute [core] worktree = <repoRootReal> stays allowed.
+    const benignAbsWtRepo = initRepo(baseDir, "r3-benign-abs-wt", {
+      "a.txt": "1\n",
+    });
+    const benignAbsWtGitDir = path.join(benignAbsWtRepo, ".git");
+    runSetupGit(benignAbsWtRepo, ["config", "core.worktree", benignAbsWtRepo]);
+    expect(
+      (
+        await validateRepoLocalConfigFiles({
+          repoRootReal: benignAbsWtRepo,
+          gitDirReal: benignAbsWtGitDir,
+          commonDirReal: benignAbsWtGitDir,
+          isVerifiedLinkedWorktree: false,
+          platform: process.platform,
+        })
+      ).ok,
+    ).toBe(true);
+    expect((await validateRepoDotGitBoundary(benignAbsWtRepo)).ok).toBe(true);
+    const benignAbsStatus = await runHardenedGitWithStderr(
+      benignAbsWtRepo,
+      ["status", "--porcelain=v2"],
+      { timeoutMs: 3_000, maxBuffer: 64 * 1024 },
+    );
+    expect(benignAbsStatus.ok).toBe(true);
   });
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs, { lstatSync, statSync, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -117,6 +118,50 @@ function failPointer(
   traversedNonRootSymlink: boolean,
 ): PointerPathResolveResult {
   return { ok: false, kind, traversedNonRootSymlink, reason };
+}
+
+function mapPointerFsError(
+  error: unknown,
+  notDirMsg: string,
+  defaultMsg: string,
+  traversedNonRootSymlink: boolean,
+): PointerPathResolveResult {
+  if (isNotDirectoryError(error)) {
+    return failPointer("not_directory", notDirMsg, traversedNonRootSymlink);
+  }
+  return failPointer(
+    isNotFoundCode(error) ? "not_found" : "error",
+    defaultMsg,
+    traversedNonRootSymlink,
+  );
+}
+
+function buildMissingTailPointerResult(
+  cur: string,
+  rawSegs: readonly string[],
+  missingTailStart: number,
+  platform: NodeJS.Platform,
+  traversedNonRootSymlink: boolean,
+  hasDotDot: boolean,
+): PointerPathResolveResult {
+  const api = platformPath(platform);
+  let nextCur = cur;
+  let missingSegmentCount = 0;
+  for (let j = missingTailStart; j < rawSegs.length; j += 1) {
+    const seg = rawSegs[j]!;
+    if (seg === ".") continue;
+    missingSegmentCount += 1;
+    nextCur = api.join(nextCur, seg);
+  }
+  return {
+    ok: true,
+    resolvedReal: normalizePlatformPath(nextCur, platform),
+    exists: false,
+    traversedNonRootSymlink,
+    leafWasSymlink: false,
+    hasDotDot,
+    missingSegmentCount,
+  };
 }
 
 function isFilesystemRoot(dirPath: string, platform: NodeJS.Platform): boolean {
@@ -286,15 +331,9 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
       }
       cur = normalizePlatformPath(await fsp.realpath(cur), platform);
     } catch (error) {
-      if (isNotDirectoryError(error)) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer base path traverses a non-directory.",
-          false,
-        );
-      }
-      return failPointer(
-        isNotFoundCode(error) ? "not_found" : "error",
+      return mapPointerFsError(
+        error,
+        "Refusing to run Git: pointer base path traverses a non-directory.",
         "Refusing to run Git: pointer base directory cannot be resolved.",
         false,
       );
@@ -308,29 +347,6 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
 
   for (let i = 0; i < parsed.rawSegs.length; i += 1) {
     const seg = parsed.rawSegs[i]!;
-    if (seg === ".") {
-      if (!curIsDir) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
-      continue;
-    }
-    if (seg === "..") {
-      if (!curIsDir) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
-      cur = api.dirname(cur);
-      curIsDir = true;
-      leafWasSymlink = false;
-      continue;
-    }
     if (!curIsDir) {
       return failPointer(
         "not_directory",
@@ -338,19 +354,19 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
         traversedNonRootSymlink,
       );
     }
+    if (seg === ".") continue;
+    if (seg === "..") {
+      cur = api.dirname(cur);
+      curIsDir = true;
+      leafWasSymlink = false;
+      continue;
+    }
 
     const next = api.join(cur, seg);
     let lst: BigIntStats;
     try {
       lst = await fsp.lstat(next, { bigint: true });
     } catch (error) {
-      if (isNotDirectoryError(error)) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
       if (isNotFoundCode(error)) {
         if (i < parsed.lastDotDotIndex) {
           return failPointer(
@@ -363,15 +379,13 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
           missingTailStart = i;
           break;
         }
-        return failPointer(
-          "not_found",
-          "Refusing to run Git: pointer path segment does not exist.",
-          traversedNonRootSymlink,
-        );
       }
-      return failPointer(
-        "error",
-        "Refusing to run Git: unable to inspect pointer path segment.",
+      return mapPointerFsError(
+        error,
+        "Refusing to run Git: pointer path traverses through a non-directory.",
+        isNotFoundCode(error)
+          ? "Refusing to run Git: pointer path segment does not exist."
+          : "Refusing to run Git: unable to inspect pointer path segment.",
         traversedNonRootSymlink,
       );
     }
@@ -400,15 +414,9 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
       try {
         resolvedSeg = normalizePlatformPath(await fsp.realpath(next), platform);
       } catch (error) {
-        if (isNotDirectoryError(error)) {
-          return failPointer(
-            "not_directory",
-            "Refusing to run Git: pointer path symlink traverses a non-directory.",
-            traversedNonRootSymlink,
-          );
-        }
-        return failPointer(
-          isNotFoundCode(error) ? "not_found" : "error",
+        return mapPointerFsError(
+          error,
+          "Refusing to run Git: pointer path symlink traverses a non-directory.",
           "Refusing to run Git: pointer path symlink target cannot be resolved.",
           traversedNonRootSymlink,
         );
@@ -429,15 +437,9 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
       try {
         targetStat = await fsp.stat(resolvedSeg, { bigint: true });
       } catch (error) {
-        if (isNotDirectoryError(error)) {
-          return failPointer(
-            "not_directory",
-            "Refusing to run Git: pointer path symlink target traverses a non-directory.",
-            traversedNonRootSymlink,
-          );
-        }
-        return failPointer(
-          isNotFoundCode(error) ? "not_found" : "error",
+        return mapPointerFsError(
+          error,
+          "Refusing to run Git: pointer path symlink target traverses a non-directory.",
           "Refusing to run Git: pointer path symlink target is inaccessible.",
           traversedNonRootSymlink,
         );
@@ -455,22 +457,14 @@ export async function resolvePointerPathNoLexicalCollapseAsync(
   }
 
   if (missingTailStart !== -1) {
-    let missingSegmentCount = 0;
-    for (let j = missingTailStart; j < parsed.rawSegs.length; j += 1) {
-      const seg = parsed.rawSegs[j]!;
-      if (seg === ".") continue;
-      missingSegmentCount += 1;
-      cur = api.join(cur, seg);
-    }
-    return {
-      ok: true,
-      resolvedReal: normalizePlatformPath(cur, platform),
-      exists: false,
+    return buildMissingTailPointerResult(
+      cur,
+      parsed.rawSegs,
+      missingTailStart,
+      platform,
       traversedNonRootSymlink,
-      leafWasSymlink: false,
       hasDotDot,
-      missingSegmentCount,
-    };
+    );
   }
 
   if (parsed.requiresDir && !curIsDir) {
@@ -520,15 +514,9 @@ export function resolvePointerPathNoLexicalCollapseSync(
       }
       cur = normalizePlatformPath(fs.realpathSync.native(cur), platform);
     } catch (error) {
-      if (isNotDirectoryError(error)) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer base path traverses a non-directory.",
-          false,
-        );
-      }
-      return failPointer(
-        isNotFoundCode(error) ? "not_found" : "error",
+      return mapPointerFsError(
+        error,
+        "Refusing to run Git: pointer base path traverses a non-directory.",
         "Refusing to run Git: pointer base directory cannot be resolved.",
         false,
       );
@@ -542,29 +530,6 @@ export function resolvePointerPathNoLexicalCollapseSync(
 
   for (let i = 0; i < parsed.rawSegs.length; i += 1) {
     const seg = parsed.rawSegs[i]!;
-    if (seg === ".") {
-      if (!curIsDir) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
-      continue;
-    }
-    if (seg === "..") {
-      if (!curIsDir) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
-      cur = api.dirname(cur);
-      curIsDir = true;
-      leafWasSymlink = false;
-      continue;
-    }
     if (!curIsDir) {
       return failPointer(
         "not_directory",
@@ -572,19 +537,19 @@ export function resolvePointerPathNoLexicalCollapseSync(
         traversedNonRootSymlink,
       );
     }
+    if (seg === ".") continue;
+    if (seg === "..") {
+      cur = api.dirname(cur);
+      curIsDir = true;
+      leafWasSymlink = false;
+      continue;
+    }
 
     const next = api.join(cur, seg);
     let lst: BigIntStats;
     try {
       lst = lstatSync(next, { bigint: true });
     } catch (error) {
-      if (isNotDirectoryError(error)) {
-        return failPointer(
-          "not_directory",
-          "Refusing to run Git: pointer path traverses through a non-directory.",
-          traversedNonRootSymlink,
-        );
-      }
       if (isNotFoundCode(error)) {
         if (i < parsed.lastDotDotIndex) {
           return failPointer(
@@ -597,15 +562,13 @@ export function resolvePointerPathNoLexicalCollapseSync(
           missingTailStart = i;
           break;
         }
-        return failPointer(
-          "not_found",
-          "Refusing to run Git: pointer path segment does not exist.",
-          traversedNonRootSymlink,
-        );
       }
-      return failPointer(
-        "error",
-        "Refusing to run Git: unable to inspect pointer path segment.",
+      return mapPointerFsError(
+        error,
+        "Refusing to run Git: pointer path traverses through a non-directory.",
+        isNotFoundCode(error)
+          ? "Refusing to run Git: pointer path segment does not exist."
+          : "Refusing to run Git: unable to inspect pointer path segment.",
         traversedNonRootSymlink,
       );
     }
@@ -637,15 +600,9 @@ export function resolvePointerPathNoLexicalCollapseSync(
           platform,
         );
       } catch (error) {
-        if (isNotDirectoryError(error)) {
-          return failPointer(
-            "not_directory",
-            "Refusing to run Git: pointer path symlink traverses a non-directory.",
-            traversedNonRootSymlink,
-          );
-        }
-        return failPointer(
-          isNotFoundCode(error) ? "not_found" : "error",
+        return mapPointerFsError(
+          error,
+          "Refusing to run Git: pointer path symlink traverses a non-directory.",
           "Refusing to run Git: pointer path symlink target cannot be resolved.",
           traversedNonRootSymlink,
         );
@@ -666,15 +623,9 @@ export function resolvePointerPathNoLexicalCollapseSync(
       try {
         targetStat = statSync(resolvedSeg, { bigint: true });
       } catch (error) {
-        if (isNotDirectoryError(error)) {
-          return failPointer(
-            "not_directory",
-            "Refusing to run Git: pointer path symlink target traverses a non-directory.",
-            traversedNonRootSymlink,
-          );
-        }
-        return failPointer(
-          isNotFoundCode(error) ? "not_found" : "error",
+        return mapPointerFsError(
+          error,
+          "Refusing to run Git: pointer path symlink target traverses a non-directory.",
           "Refusing to run Git: pointer path symlink target is inaccessible.",
           traversedNonRootSymlink,
         );
@@ -692,22 +643,14 @@ export function resolvePointerPathNoLexicalCollapseSync(
   }
 
   if (missingTailStart !== -1) {
-    let missingSegmentCount = 0;
-    for (let j = missingTailStart; j < parsed.rawSegs.length; j += 1) {
-      const seg = parsed.rawSegs[j]!;
-      if (seg === ".") continue;
-      missingSegmentCount += 1;
-      cur = api.join(cur, seg);
-    }
-    return {
-      ok: true,
-      resolvedReal: normalizePlatformPath(cur, platform),
-      exists: false,
+    return buildMissingTailPointerResult(
+      cur,
+      parsed.rawSegs,
+      missingTailStart,
+      platform,
       traversedNonRootSymlink,
-      leafWasSymlink: false,
       hasDotDot,
-      missingSegmentCount,
-    };
+    );
   }
 
   if (parsed.requiresDir && !curIsDir) {
@@ -746,7 +689,22 @@ function sanitizeRepoWorktreeSlug(raw: string): string {
   return out.replace(/^-+|-+$/gu, "") || "repo";
 }
 
-function isDisallowedAdminWorktreeTarget(
+const trustedWorktreesBaseStorage = new AsyncLocalStorage<string | undefined>();
+
+/**
+ * Binds an explicit, trusted in-memory worktrees state directory for the
+ * duration of a repository boundary validation call (never derived from
+ * untrusted repository files). Passing `undefined` explicitly clears any
+ * enclosing context so unrelated nested checks cannot inherit a base dir.
+ */
+export function runWithTrustedWorktreesBase<T>(
+  trustedWorktreesBase: string | undefined,
+  fn: () => T,
+): T {
+  return trustedWorktreesBaseStorage.run(trustedWorktreesBase, fn);
+}
+
+export function isDisallowedAdminWorktreeTarget(
   targetRoot: string,
   platform: NodeJS.Platform,
 ): boolean {
@@ -798,10 +756,29 @@ function isDisallowedAdminWorktreeTarget(
   return isDisallowedPosixSystemPath(normalized, allowedTempBasesLower);
 }
 
+async function resolveCanonicalTrustedWorktreesBase(
+  rawBase: string | undefined,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
+  const trimmed = rawBase?.trim();
+  if (!trimmed || !isAbsolutePlatformPath(trimmed, platform)) {
+    return undefined;
+  }
+  try {
+    const lst = await fsp.lstat(trimmed, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return undefined;
+    const real = normalizePlatformPath(await fsp.realpath(trimmed), platform);
+    return isDisallowedAdminWorktreeTarget(real, platform) ? undefined : real;
+  } catch {
+    return undefined;
+  }
+}
+
 function isAllowedPrunableWorktreeRoot(
   commonDirReal: string,
   targetRoot: string,
   platform: NodeJS.Platform,
+  trustedBaseReal: string | undefined,
 ): boolean {
   const api = platformPath(platform);
   const normCommon = normalizePlatformPath(commonDirReal, platform);
@@ -815,18 +792,32 @@ function isAllowedPrunableWorktreeRoot(
   const repoRootReal = normalizePlatformPath(api.dirname(normCommon), platform);
   if (
     isPathWithinRoot(repoRootReal, targetRoot, platform) &&
-    !sameCanonPointerPath(repoRootReal, targetRoot, platform)
+    !sameCanonPointerPath(repoRootReal, targetRoot, platform) &&
+    !isPathWithinRoot(normCommon, targetRoot, platform)
   ) {
     return true;
   }
 
-  // Permit deleting a Linger-managed worktree under `<stateDir>/<repoSlug>-<sha256(repoRootReal)[0..8]>/<slug>`
-  // so `git worktree prune` continues to work cleanly after a managed worktree folder is removed.
+  // Only allow pruning a deleted managed worktree when anchored strictly under
+  // the caller-supplied trusted in-memory worktrees base directory:
+  // `<trustedBaseReal>/<repoSlug>-<sha256(repoRootReal)[0..8]>/<slug>`.
+  if (!trustedBaseReal) return false;
   const containerDir = normalizePlatformPath(api.dirname(targetRoot), platform);
   if (
     !containerDir ||
     sameCanonPointerPath(containerDir, targetRoot, platform) ||
     isDisallowedAdminWorktreeTarget(containerDir, platform)
+  ) {
+    return false;
+  }
+  const containerParent = normalizePlatformPath(
+    api.dirname(containerDir),
+    platform,
+  );
+  if (
+    !containerParent ||
+    sameCanonPointerPath(containerParent, containerDir, platform) ||
+    !sameCanonPointerPath(containerParent, trustedBaseReal, platform)
   ) {
     return false;
   }
@@ -848,13 +839,14 @@ function isAllowedPrunableWorktreeRoot(
  * rejects all resolver failures (`missing_dotdot`, `symlink_dotdot`,
  * `not_directory`, `error`, `invalid`, `not_found`), symlink traversal,
  * non-`.git` targets, disallowed directories, outside missing paths, and
- * existing targets that do not belong to `adminReal`.
+ * existing targets whose `gitdir:` does not resolve strictly to `adminReal`.
  */
 export async function validateWorktreeAdminGitDirPointer(
   adminReal: string,
   commonDirReal: string,
   rawGitdir: string,
   platform: NodeJS.Platform,
+  trustedWorktreesBase?: string,
 ): Promise<MetadataCheckResult> {
   const api = platformPath(platform);
   const resolved = await resolvePointerPathNoLexicalCollapseAsync(
@@ -898,10 +890,23 @@ export async function validateWorktreeAdminGitDirPointer(
   }
 
   if (!resolved.exists) {
+    const effectiveTrustedBase =
+      trustedWorktreesBase !== undefined
+        ? trustedWorktreesBase
+        : trustedWorktreesBaseStorage.getStore();
+    const trustedBaseReal = await resolveCanonicalTrustedWorktreesBase(
+      effectiveTrustedBase,
+      platform,
+    );
     if (
       resolved.hasDotDot ||
       resolved.missingSegmentCount > 2 ||
-      !isAllowedPrunableWorktreeRoot(commonDirReal, targetRoot, platform)
+      !isAllowedPrunableWorktreeRoot(
+        commonDirReal,
+        targetRoot,
+        platform,
+        trustedBaseReal,
+      )
     ) {
       return {
         ok: false,
@@ -948,15 +953,15 @@ export async function validateWorktreeAdminGitDirPointer(
     platform,
   );
   if (!backResolved.ok) {
-    if (
-      backResolved.kind !== "not_found" ||
-      backResolved.traversedNonRootSymlink
-    ) {
-      return { ok: false, reason: backResolved.reason };
-    }
-    return { ok: true };
+    return { ok: false, reason: backResolved.reason };
   }
-
+  if (backResolved.leafWasSymlink || backResolved.traversedNonRootSymlink) {
+    return {
+      ok: false,
+      reason:
+        "Refusing to run Git: git worktree gitdir back-pointer must not traverse symlinks.",
+    };
+  }
   if (!sameCanonPointerPath(backResolved.resolvedReal, adminReal, platform)) {
     return {
       ok: false,

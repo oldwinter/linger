@@ -69,6 +69,7 @@ export type GitInternalsCheckResult =
 export interface ValidateGitDirInternalsOptions {
   readonly allowedAlternateObjectDirs?: readonly string[];
   readonly maxLooseObjectEntries?: number;
+  readonly trustedWorktreesBase?: string;
 }
 
 const INTERNAL_OPTIONAL_DIRS: readonly (readonly string[])[] = [
@@ -375,6 +376,7 @@ async function validateWorktreesSubdir(
   dirReal: string,
   commonDirReal: string,
   platform: NodeJS.Platform,
+  trustedWorktreesBase?: string,
 ): Promise<GitInternalsCheckResult> {
   const wtDirCheck = await checkContainedOptionalDirectory(
     dirReal,
@@ -512,6 +514,7 @@ async function validateWorktreesSubdir(
           commonDirReal,
           rawGitdir,
           platform,
+          trustedWorktreesBase,
         );
         if (!gitdirValid.ok) {
           return failInternal(gitdirValid.reason);
@@ -928,7 +931,12 @@ export async function validateGitDirInternals(
       }
     }
 
-    const wtCheck = await validateWorktreesSubdir(dir, normCommon, platform);
+    const wtCheck = await validateWorktreesSubdir(
+      dir,
+      normCommon,
+      platform,
+      options?.trustedWorktreesBase,
+    );
     if (!wtCheck.ok) return wtCheck;
 
     const altCheck = await validateAlternatesFiles(dir, allowedAlts, platform);

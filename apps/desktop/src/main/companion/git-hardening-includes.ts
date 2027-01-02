@@ -38,12 +38,14 @@ import {
   readStrictPathPointerSync,
 } from "./git-hardening-metadata.js";
 import {
+  isDisallowedAdminWorktreeTarget,
   isDotDotCollapseRejection,
   resolvePointerPathNoLexicalCollapseAsync,
   resolvePointerPathNoLexicalCollapseSync,
 } from "./git-hardening-pointer-resolve.js";
 import {
   CONFIG_AFFECTING_ENV_KEYS,
+  MAX_DYNAMIC_GIT_DRIVERS,
   STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
@@ -365,6 +367,174 @@ export async function validateConfinedIncludeTarget(
   return { ok: true, targetReal };
 }
 
+function isAbsWorktreeAnchored(
+  raw: string,
+  targets: readonly string[],
+  platform: NodeJS.Platform,
+): boolean {
+  const sep = platform === "win32" ? "\\" : "/";
+  const clean = (
+    platform === "win32"
+      ? raw.replace(/\//gu, "\\").replace(/\\+/gu, "\\")
+      : raw.replace(/\/+/gu, "/")
+  ).replace(/[\\/]+$/u, "");
+  const fold = (s: string) =>
+    isCaseInsensitivePlatform(platform) ? s.toLowerCase() : s;
+  const rawFold = fold(clean);
+  return targets.some((t) => {
+    const aliases =
+      platform === "darwin" && /^\/private\/(?:var|tmp|etc)\//u.test(t)
+        ? [t, t.slice("/private".length)]
+        : [t];
+    return aliases.some((a) => {
+      const af = fold(a.replace(/[\\/]+$/u, ""));
+      if (rawFold === af) return true;
+      if (!rawFold.startsWith(`${af}${sep}`)) return false;
+      let depth = 0;
+      for (const seg of rawFold.slice(af.length + 1).split(sep)) {
+        if (!seg || seg === ".") continue;
+        depth += seg === ".." ? -1 : 1;
+        if (depth < 0) return false;
+      }
+      return true;
+    });
+  });
+}
+
+async function verifyDotGitFileBackPointer(
+  targetRootReal: string,
+  expectedGitDirReal: string,
+  platform: NodeJS.Platform,
+  subject: string,
+): Promise<GitInternalsCheckResult> {
+  const dotGit = pathApiFor(platform).join(targetRootReal, ".git");
+  const st = await fsp.lstat(dotGit, { bigint: true }).catch(() => undefined);
+  if (!st) {
+    return failInternal(`Refusing to ${subject}: .git pointer is missing.`);
+  }
+  if (
+    st.isSymbolicLink() ||
+    !st.isFile() ||
+    isHardlinkedRegularFile(st) ||
+    !isValidPreOpenRegularFileIdentity(st)
+  ) {
+    return failInternal(
+      `Refusing to ${subject}: .git must be a regular single-link non-symlink file.`,
+    );
+  }
+  const raw = await readStrictGitDirPointerAsync(
+    dotGit,
+    MAX_INTERNAL_POINTER_BYTES,
+  );
+  if (!raw || isMalformedInternalLiteral(raw, platform)) {
+    return failInternal(`Refusing to ${subject}: .git pointer is invalid.`);
+  }
+  const res = await resolvePointerPathNoLexicalCollapseAsync(
+    targetRootReal,
+    raw,
+    platform,
+  );
+  if (!res.ok) {
+    return failInternal(
+      isDotDotCollapseRejection(res)
+        ? res.reason
+        : `Refusing to ${subject}: .git pointer target cannot be resolved.`,
+    );
+  }
+  if (
+    res.leafWasSymlink ||
+    res.traversedNonRootSymlink ||
+    !sameCanon(res.resolvedReal, expectedGitDirReal, platform)
+  ) {
+    return failInternal(
+      `Refusing to ${subject}: .git does not point back to verified repository gitdir.`,
+    );
+  }
+  return { ok: true };
+}
+
+async function validateRepoLocalCoreWorktreeEntry(
+  rawWorktree: string,
+  originDir: string,
+  fromCommonOnly: boolean,
+  linkedMainRoot: string | undefined,
+  opts: ValidateRepoLocalConfigFilesOptions,
+): Promise<GitInternalsCheckResult> {
+  const { repoRootReal, gitDirReal, commonDirReal, platform } = opts;
+  const failWt = (msg: string) =>
+    failInternal(`Refusing to run Git: local core.worktree ${msg}`);
+  if (
+    !rawWorktree.trim() ||
+    rawWorktree.startsWith("~") ||
+    isMalformedInternalLiteral(rawWorktree, platform) ||
+    isDisallowedAdminWorktreeTarget(rawWorktree, platform)
+  ) {
+    return failWt("value is empty, malformed, or targets a disallowed path.");
+  }
+  const standalone = !repoRootReal;
+  if (standalone && !sameCanon(originDir, gitDirReal, platform)) {
+    return failWt("in a standalone gitdir must be defined in that gitdir.");
+  }
+  const allowCommonMain = Boolean(
+    opts.isVerifiedLinkedWorktree && fromCommonOnly,
+  );
+  const relBase = allowCommonMain ? commonDirReal : gitDirReal;
+  const isAbs = isAbsolutePlatformPath(rawWorktree, platform);
+  const allowSepBackPtr = standalone || (allowCommonMain && !linkedMainRoot);
+  const exactTargets = dedupeDirs(
+    [repoRootReal, allowCommonMain ? linkedMainRoot : undefined],
+    platform,
+  );
+  // Reject out-of-boundary absolute paths before any FS call (0 outside stat).
+  if (
+    isAbs &&
+    !allowSepBackPtr &&
+    !isAbsWorktreeAnchored(rawWorktree, exactTargets, platform)
+  ) {
+    return failWt("points outside the verified repository boundary.");
+  }
+  const bases = isAbs ? [relBase] : dedupeDirs([relBase, originDir], platform);
+  const sepOwner = standalone ? gitDirReal : commonDirReal;
+  for (const baseDir of bases) {
+    const wt = await resolvePointerPathNoLexicalCollapseAsync(
+      baseDir,
+      rawWorktree,
+      platform,
+    );
+    if (!wt.ok) {
+      return wt.kind === "not_found"
+        ? failWt("target does not exist or cannot be resolved.")
+        : failInternal(wt.reason);
+    }
+    if (wt.leafWasSymlink || wt.traversedNonRootSymlink) {
+      return failWt("must not traverse symlinks.");
+    }
+    if (
+      isDisallowedAdminWorktreeTarget(wt.resolvedReal, platform) ||
+      !(await statKind(wt.resolvedReal, "dir"))
+    ) {
+      return failWt("target is disallowed or not a directory.");
+    }
+    if (exactTargets.some((t) => sameCanon(wt.resolvedReal, t, platform))) {
+      continue;
+    }
+    const backOk =
+      allowSepBackPtr &&
+      (
+        await verifyDotGitFileBackPointer(
+          wt.resolvedReal,
+          sepOwner,
+          platform,
+          "run Git",
+        )
+      ).ok;
+    if (!backOk) {
+      return failWt("points outside the verified repository boundary.");
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Pure-FS recursive validator for repo-local `config` and `config.worktree`
  * files and their transitive `[include]` targets, failing closed BEFORE any
@@ -394,7 +564,11 @@ export async function validateRepoLocalConfigFiles(
   );
   const gitDirs = dedupeDirs([gitDirReal, commonDirReal], platform);
 
-  const queue: { readonly fileReal: string; readonly depth: number }[] = [];
+  const queue: {
+    readonly fileReal: string;
+    readonly depth: number;
+    readonly fromCommonOnly: boolean;
+  }[] = [];
   for (const dir of gitDirs) {
     for (const name of ["config", "config.worktree"] as const) {
       const checked = await checkContainedOptionalRegularFile(
@@ -406,12 +580,17 @@ export async function validateRepoLocalConfigFiles(
       );
       if (!checked.ok) return checked;
       if (checked.present) {
-        queue.push({ fileReal: checked.fileReal, depth: 0 });
+        const fromCommonOnly =
+          name === "config" &&
+          isPathWithinRoot(commonDirReal, checked.fileReal, platform) &&
+          !isPathWithinRoot(gitDirReal, checked.fileReal, platform);
+        queue.push({ fileReal: checked.fileReal, depth: 0, fromCommonOnly });
       }
     }
   }
 
   let processed = 0;
+  let checkedWorktrees = 0;
   while (queue.length > 0) {
     const item = queue.shift()!;
     processed += 1;
@@ -440,28 +619,20 @@ export async function validateRepoLocalConfigFiles(
         pathApiFor(platform).dirname(item.fileReal),
         platform,
       );
-      const worktreeBases = dedupeDirs(
-        [gitDirReal, commonDirReal, originDir],
-        platform,
-      );
       for (const rawWorktree of parsedWorktrees.values) {
-        for (const baseDir of worktreeBases) {
-          const wtRes = await resolvePointerPathNoLexicalCollapseAsync(
-            baseDir,
-            rawWorktree,
-            platform,
+        if (++checkedWorktrees > MAX_DYNAMIC_GIT_DRIVERS) {
+          return failInternal(
+            `Refusing to run Git: repository exceeds ${MAX_DYNAMIC_GIT_DRIVERS} local core.worktree entries.`,
           );
-          if (
-            !wtRes.ok &&
-            (wtRes.kind === "symlink_dotdot" ||
-              wtRes.kind === "missing_dotdot" ||
-              wtRes.kind === "not_directory" ||
-              wtRes.kind === "invalid" ||
-              wtRes.kind === "error")
-          ) {
-            return failInternal(wtRes.reason);
-          }
         }
+        const checkedWt = await validateRepoLocalCoreWorktreeEntry(
+          rawWorktree,
+          originDir,
+          item.fromCommonOnly,
+          linkedMainRoot,
+          options,
+        );
+        if (!checkedWt.ok) return checkedWt;
       }
     }
 
@@ -477,6 +648,7 @@ export async function validateRepoLocalConfigFiles(
       queue.push({
         fileReal: target.targetReal,
         depth: item.depth + 1,
+        fromCommonOnly: item.fromCommonOnly,
       });
     }
   }
@@ -690,58 +862,12 @@ export async function verifyConfinedLinkedWorktreeAdmin(
     return { ok: true };
   }
 
-  const targetDotGit = pathApi.join(normTarget, ".git");
-  let dotGitLstat: BigIntStats;
-  try {
-    dotGitLstat = await fsp.lstat(targetDotGit, { bigint: true });
-  } catch {
-    return failInternal(
-      "Refusing to access worktree: target worktree .git pointer is missing.",
-    );
-  }
-  if (
-    dotGitLstat.isSymbolicLink() ||
-    !dotGitLstat.isFile() ||
-    isHardlinkedRegularFile(dotGitLstat) ||
-    !isValidPreOpenRegularFileIdentity(dotGitLstat)
-  ) {
-    return failInternal(
-      "Refusing to access worktree: target worktree .git must be a regular single-link non-symlink file.",
-    );
-  }
-  const backTarget = await readStrictGitDirPointerAsync(
-    targetDotGit,
-    MAX_INTERNAL_POINTER_BYTES,
-  );
-  if (backTarget === undefined) {
-    return failInternal(
-      "Refusing to access worktree: target worktree .git pointer is invalid.",
-    );
-  }
-  if (isMalformedInternalLiteral(backTarget, platform)) {
-    return failInternal(
-      "Refusing to access worktree: target worktree .git pointer target is malformed.",
-    );
-  }
-  const backResolvedRes = await resolvePointerPathNoLexicalCollapseAsync(
+  return verifyDotGitFileBackPointer(
     normTarget,
-    backTarget,
+    matchedAdminReal,
     platform,
+    "access worktree",
   );
-  if (!backResolvedRes.ok) {
-    return failInternal(
-      isDotDotCollapseRejection(backResolvedRes)
-        ? backResolvedRes.reason
-        : "Refusing to access worktree: target worktree .git pointer target cannot be resolved.",
-    );
-  }
-  const backReal = backResolvedRes.resolvedReal;
-  if (!sameCanon(backReal, matchedAdminReal, platform)) {
-    return failInternal(
-      "Refusing to access worktree: target worktree .git does not point back to verified repository admin directory.",
-    );
-  }
-  return { ok: true };
 }
 
 /**
