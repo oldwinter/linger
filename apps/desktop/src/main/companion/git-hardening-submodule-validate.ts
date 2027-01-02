@@ -18,6 +18,7 @@ import {
   checkContainedOptionalRegularFile,
   dedupeDirs,
   failInternal,
+  isMalformedInternalLiteral,
   isNotFoundErr,
   isStrictDescendant,
   isUnsafeFileStat,
@@ -28,6 +29,7 @@ import {
 } from "./git-hardening-config-parse.js";
 import {
   MAX_DYNAMIC_GIT_DRIVERS,
+  STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
 import {
@@ -417,10 +419,18 @@ export async function validateSiblingWorktreeConfigFile(
     ) {
       return reject();
     }
-    const parsedWt = parseAndValidateRepoLocalConfigText(
-      rr.bytes.toString("utf8"),
-      { allowIncludeIf: true },
-    );
+    let wtConfigText: string;
+    try {
+      wtConfigText = STRICT_UTF8_DECODER.decode(rr.bytes);
+    } catch {
+      return reject();
+    }
+    // Sibling config.worktree is unread by Git on main/other worktrees, and direct
+    // sibling inspection enforces includeIf fail-closed via validateRootConfigQueue.
+    // Permit includeIf only at depth 0 while keeping extensions/include/worktree strict.
+    const parsedWt = parseAndValidateRepoLocalConfigText(wtConfigText, {
+      allowIncludeIf: item.depth === 0,
+    });
     if (!parsedWt.ok) return reject();
     for (const rawWt of parsedWt.coreWorktreeValues) {
       const wtChecked = await validateCoreWorktree(
@@ -442,4 +452,48 @@ export async function validateSiblingWorktreeConfigFile(
     }
   }
   return { ok: true };
+}
+
+export async function validateStandaloneNestedDotGit(
+  normRoot: string,
+  parentDir: string,
+  childPath: string,
+  lst: BigIntStats,
+  platform: NodeJS.Platform,
+  readPtr: (p: string, max: number) => Promise<string | undefined>,
+): Promise<boolean> {
+  const api = pathApiFor(platform);
+  const statOf = (p: string) =>
+    fsp.lstat(p, { bigint: true }).catch(() => null);
+  const realOf = (p: string) =>
+    fsp.realpath(p).then(
+      (r) => normalizePlatformPath(r, platform),
+      () => "",
+    );
+  if (lst.isDirectory()) {
+    const c = await fsp.lstat(api.join(childPath, "commondir")).then(
+      () => true,
+      (e) => !isNotFoundErr(e),
+    );
+    const h = c ? null : await statOf(api.join(childPath, "HEAD"));
+    return !c && (!h || (!h.isSymbolicLink() && !isUnsafeFileStat(h)));
+  }
+  const raw = await readPtr(childPath, MAX_INTERNAL_POINTER_BYTES);
+  if (!raw || raw.startsWith("~") || isMalformedInternalLiteral(raw, platform))
+    return false;
+  const cand = api.resolve(parentDir, raw);
+  const tLst = await statOf(cand);
+  const tReal =
+    tLst && !tLst.isSymbolicLink() && tLst.isDirectory()
+      ? await realOf(cand)
+      : "";
+  const rootDotGit = api.join(normRoot, ".git");
+  if (!tReal || sameCanon(rootDotGit, tReal, platform)) return false;
+  if (!isStrictDescendant(normRoot, tReal, platform)) {
+    const rPtr = await readPtr(rootDotGit, MAX_INTERNAL_POINTER_BYTES);
+    const rGd = rPtr ? await realOf(api.resolve(normRoot, rPtr)) : "";
+    if (!rGd || !isStrictDescendant(rGd, tReal, platform)) return false;
+  }
+  const head = await statOf(api.join(tReal, "HEAD"));
+  return Boolean(head && !head.isSymbolicLink() && !isUnsafeFileStat(head));
 }

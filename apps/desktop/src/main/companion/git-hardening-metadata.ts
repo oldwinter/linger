@@ -8,23 +8,28 @@ import fs, {
   type Dirent,
 } from "node:fs";
 import * as fsp from "node:fs/promises";
-import path from "node:path";
 
 import {
   isCaseInsensitivePlatform,
-  isPathWithinRoot,
   normalizePlatformPath,
 } from "../local-models-storage.js";
-import { normalizeWorkspacePath } from "../workspace-grants.js";
-import { CONTROL_CHAR_RE } from "./git-hardening-config-parse.js";
+import {
+  CONTROL_CHAR_RE,
+  isNotFoundErr as isNotFoundCode,
+  isStrictDescendant as isStrictDescendantPath,
+  isUnsafeFileStat as isUnsafeRegularFileStat,
+  pathApiFor as pathApi,
+  sameCanon as sameCanonPath,
+} from "./git-hardening-config-parse.js";
 import { STRICT_UTF8_DECODER } from "./git-hardening-policy.js";
+import { validateStandaloneNestedDotGit } from "./git-hardening-submodule-validate.js";
 import {
   hasWindowsAdsPath,
-  isHardlinkedRegularFile,
   isValidOpenedRegularFileIdentity,
-  isValidPreOpenRegularFileIdentity,
   readConfinedRegularFileAsync,
 } from "./workspace-path-guard.js";
+
+export { isNotFoundCode, isUnsafeRegularFileStat };
 
 export const MAX_ADMIN_DIR_ENTRIES = 1024;
 export const MAX_REFTABLE_TABLES_LIST_BYTES = 64 * 1024;
@@ -32,6 +37,9 @@ export const MAX_REFTABLE_TABLES_LIST_ENTRIES = 4096;
 export const MAX_WORKSPACE_CONTROL_SCAN_DEPTH = 64;
 export const MAX_WORKSPACE_CONTROL_SCAN_DIRS = 32_768;
 export const MAX_WORKSPACE_CONTROL_SCAN_ENTRIES = 500_000;
+export const MAX_WORKSPACE_NESTED_DOT_GIT = 256;
+export const NESTED_DOT_GIT_REJECTED_MESSAGE =
+  "Refusing to run Git: nested .git entry failed repository confinement validation.";
 
 export const MAX_LOOSE_OBJECTS_SCAN_ENTRIES = 65_536;
 const MAX_LOOSE_OBJECTS_SCAN_DEPTH = 2;
@@ -43,54 +51,21 @@ export type MetadataCheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
 
+export interface NestedDotGitEntry {
+  readonly parentDir: string;
+  readonly dotGitPath: string;
+  readonly lstat: BigIntStats;
+  readonly depth: number;
+}
+
 export interface WorkspaceControlScanOptions {
   readonly maxDepth?: number;
   readonly maxDirs?: number;
   readonly maxEntries?: number;
-}
-
-function pathApi(platform: NodeJS.Platform): typeof path.posix {
-  return platform === "win32" ? path.win32 : path.posix;
-}
-
-function sameCanonPath(
-  left: string,
-  right: string,
-  platform: NodeJS.Platform,
-): boolean {
-  const normLeft = normalizeWorkspacePath(left, platform);
-  const normRight = normalizeWorkspacePath(right, platform);
-  return isCaseInsensitivePlatform(platform)
-    ? normLeft.toLowerCase() === normRight.toLowerCase()
-    : normLeft === normRight;
-}
-
-function isStrictDescendantPath(
-  rootReal: string,
-  candidateReal: string,
-  platform: NodeJS.Platform,
-): boolean {
-  return (
-    isPathWithinRoot(rootReal, candidateReal, platform) &&
-    !sameCanonPath(rootReal, candidateReal, platform)
-  );
-}
-
-export function isNotFoundCode(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
-}
-
-export function isUnsafeRegularFileStat(lst: BigIntStats): boolean {
-  return (
-    lst.isFIFO() ||
-    lst.isSocket() ||
-    lst.isBlockDevice() ||
-    lst.isCharacterDevice() ||
-    !lst.isFile() ||
-    isHardlinkedRegularFile(lst) ||
-    !isValidPreOpenRegularFileIdentity(lst)
-  );
+  readonly maxNestedDotGit?: number;
+  readonly validateNestedDotGit?: (
+    entry: NestedDotGitEntry,
+  ) => Promise<MetadataCheckResult>;
 }
 
 function decodeStrictPointerBytes(bytes: Buffer): string | undefined {
@@ -543,12 +518,46 @@ export async function validateDirectoryDirectEntries(
   return { ok: true };
 }
 
+async function inspectNestedDotGitEntry(
+  normRoot: string,
+  parentDir: string,
+  childPath: string,
+  depth: number,
+  platform: NodeJS.Platform,
+  validateNested?: WorkspaceControlScanOptions["validateNestedDotGit"],
+): Promise<{ readonly ok: boolean; readonly isDir: boolean }> {
+  const lst = await fsp.lstat(childPath, { bigint: true }).catch(() => null);
+  if (
+    !lst ||
+    lst.isSymbolicLink() ||
+    (!lst.isFile() && !lst.isDirectory()) ||
+    (lst.isFile() && isUnsafeRegularFileStat(lst))
+  ) {
+    return { ok: false, isDir: false };
+  }
+  const ok = validateNested
+    ? (
+        await validateNested({
+          parentDir,
+          dotGitPath: childPath,
+          lstat: lst,
+          depth,
+        })
+      ).ok
+    : await validateStandaloneNestedDotGit(
+        normRoot,
+        parentDir,
+        childPath,
+        lst,
+        platform,
+        readStrictGitDirPointerAsync,
+      );
+  return { ok, isDir: lst.isDirectory() };
+}
+
 /**
- * Bounded non-symlink workspace scan verifying that every `.gitignore` and
- * `.gitattributes` (at the repository root and in any nested non-symlink
- * subdirectory, skipping root `.git` only at depth 0) is a regular,
- * single-link (`nlink === 1n`), non-symlink, non-FIFO file. Fails closed if
- * directory/entry/depth budgets are exceeded.
+ * Bounded non-symlink workspace scan verifying `.gitignore`/`.gitattributes`
+ * and intercepting every nested `.git`/`.GIT` fail-closed before symlink skip.
  */
 export async function validateWorkspaceGitControlFiles(
   repoRootReal: string,
@@ -560,34 +569,34 @@ export async function validateWorkspaceGitControlFiles(
   const maxDepth = options?.maxDepth ?? MAX_WORKSPACE_CONTROL_SCAN_DEPTH;
   const maxDirs = options?.maxDirs ?? MAX_WORKSPACE_CONTROL_SCAN_DIRS;
   const maxEntries = options?.maxEntries ?? MAX_WORKSPACE_CONTROL_SCAN_ENTRIES;
+  const maxNested = options?.maxNestedDotGit ?? MAX_WORKSPACE_NESTED_DOT_GIT;
   const foldCase = isCaseInsensitivePlatform(platform);
 
-  const rootAttr = await checkNonBlockingRegularOrAbsent(
-    api.join(normRoot, ".gitattributes"),
-    ".gitattributes",
-  );
-  if (!rootAttr.ok) return rootAttr;
-  const rootIgnore = await checkNonBlockingRegularOrAbsent(
-    api.join(normRoot, ".gitignore"),
-    ".gitignore",
-  );
-  if (!rootIgnore.ok) return rootIgnore;
+  for (const name of [".gitattributes", ".gitignore"] as const) {
+    const res = await checkNonBlockingRegularOrAbsent(
+      api.join(normRoot, name),
+      name,
+    );
+    if (!res.ok) return res;
+  }
 
+  const failScan = (reason: string): MetadataCheckResult => ({
+    ok: false,
+    reason,
+  });
   const stack: { readonly dir: string; readonly depth: number }[] = [
     { dir: normRoot, depth: 0 },
   ];
   let visitedDirs = 0;
   let visitedEntries = 0;
+  let nestedCount = 0;
 
   while (stack.length > 0) {
     const current = stack.pop()!;
-    visitedDirs += 1;
-    if (visitedDirs > maxDirs) {
-      return {
-        ok: false,
-        reason:
-          "Refusing to run Git: workspace git control-file scan exceeded safe directory limit.",
-      };
+    if (++visitedDirs > maxDirs) {
+      return failScan(
+        "Refusing to run Git: workspace git control-file scan exceeded safe directory limit.",
+      );
     }
 
     let entries: Dirent[];
@@ -595,27 +604,65 @@ export async function validateWorkspaceGitControlFiles(
       entries = await fsp.readdir(current.dir, { withFileTypes: true });
     } catch (error) {
       if (isNotFoundCode(error)) continue;
-      return {
-        ok: false,
-        reason:
-          "Refusing to run Git: unable to scan workspace directory for git control files.",
-      };
+      return failScan(
+        "Refusing to run Git: unable to scan workspace directory for git control files.",
+      );
     }
 
     for (const entry of entries) {
-      visitedEntries += 1;
-      if (visitedEntries > maxEntries) {
-        return {
-          ok: false,
-          reason:
-            "Refusing to run Git: workspace git control-file scan exceeded safe entry limit.",
-        };
+      if (++visitedEntries > maxEntries) {
+        return failScan(
+          "Refusing to run Git: workspace git control-file scan exceeded safe entry limit.",
+        );
       }
 
-      const folded = foldCase ? entry.name.toLowerCase() : entry.name;
-      if (folded === ".git" && current.depth === 0) continue;
-
+      const lowerName = entry.name.toLowerCase();
       const childPath = api.join(current.dir, entry.name);
+      if (lowerName === ".git") {
+        if (current.depth === 0 && entry.name === ".git") continue;
+        if (current.depth === 0) {
+          const [a, b] = await Promise.all([
+            fsp
+              .lstat(api.join(normRoot, ".git"), { bigint: true })
+              .catch(() => null),
+            fsp.lstat(childPath, { bigint: true }).catch(() => null),
+          ]);
+          const aIno = a ? BigInt.asUintN(64, a.ino) : 0n;
+          if (
+            a &&
+            b &&
+            a.dev >= 0n &&
+            a.dev === b.dev &&
+            aIno !== 0n &&
+            aIno === BigInt.asUintN(64, b.ino)
+          ) {
+            continue;
+          }
+        }
+        if (++nestedCount > maxNested) {
+          return failScan(NESTED_DOT_GIT_REJECTED_MESSAGE);
+        }
+        const checked = await inspectNestedDotGitEntry(
+          normRoot,
+          current.dir,
+          childPath,
+          current.depth + 1,
+          platform,
+          options?.validateNestedDotGit,
+        );
+        if (!checked.ok) return failScan(NESTED_DOT_GIT_REJECTED_MESSAGE);
+        if (checked.isDir) {
+          if (current.depth + 1 > maxDepth) {
+            return failScan(
+              "Refusing to run Git: workspace git control-file scan exceeded safe directory depth limit.",
+            );
+          }
+          stack.push({ dir: childPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+
+      const folded = foldCase ? lowerName : entry.name;
       if (folded === ".gitignore" || folded === ".gitattributes") {
         const checked = await checkNonBlockingRegularOrAbsent(
           childPath,
@@ -641,11 +688,9 @@ export async function validateWorkspaceGitControlFiles(
           lst = await fsp.lstat(childPath, { bigint: true });
         } catch (error) {
           if (isNotFoundCode(error)) continue;
-          return {
-            ok: false,
-            reason:
-              "Refusing to run Git: unable to inspect workspace entry for git control files.",
-          };
+          return failScan(
+            "Refusing to run Git: unable to inspect workspace entry for git control files.",
+          );
         }
         if (lst.isSymbolicLink()) continue;
         isDir = lst.isDirectory();
@@ -653,22 +698,18 @@ export async function validateWorkspaceGitControlFiles(
 
       if (isDir) {
         if (current.depth + 1 > maxDepth) {
-          return {
-            ok: false,
-            reason:
-              "Refusing to run Git: workspace git control-file scan exceeded safe directory depth limit.",
-          };
+          return failScan(
+            "Refusing to run Git: workspace git control-file scan exceeded safe directory depth limit.",
+          );
         }
         let dirStat: BigIntStats;
         try {
           dirStat = await fsp.lstat(childPath, { bigint: true });
         } catch (error) {
           if (isNotFoundCode(error)) continue;
-          return {
-            ok: false,
-            reason:
-              "Refusing to run Git: unable to inspect workspace subdirectory for git control files.",
-          };
+          return failScan(
+            "Refusing to run Git: unable to inspect workspace subdirectory for git control files.",
+          );
         }
         if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
         stack.push({ dir: childPath, depth: current.depth + 1 });

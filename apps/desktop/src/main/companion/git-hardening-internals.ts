@@ -13,6 +13,7 @@ import {
   dedupeDirs,
   failInternal,
   isContainedRealDirectory,
+  isFormatValidatedHardlinkedModuleInfoFile,
   isMalformedInternalLiteral,
   isStrictDescendant,
   parseAndValidateSubmoduleConfigText,
@@ -56,6 +57,7 @@ export {
   dedupeDirs,
   failInternal,
   isContainedRealDirectory,
+  isFormatValidatedHardlinkedModuleInfoFile,
   isMalformedInternalLiteral,
   isStrictDescendant,
   pathApiFor,
@@ -76,6 +78,8 @@ const MAX_STATE_SUBTREE_SCAN_ENTRIES = 1024;
 const MAX_HOOKS_SCAN_DEPTH = 4;
 const IMMUTABLE_MODULE_OBJECT_REL_RE =
   /^(?:[^/]+\/)+objects\/(?:[0-9a-f]{2}\/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack\/pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.(?:pack|idx|rev|bitmap|mtimes))$/u;
+const FORMAT_VALIDATED_MODULE_INFO_REL_RE =
+  /^(?:[^/]+\/)+objects\/info\/(packs|commit-graph)$/u;
 export const MAX_WORKTREES_SCAN_ENTRIES = 1024;
 
 const GIT_STATE_SUBTREES: readonly string[] = [
@@ -743,7 +747,7 @@ async function validateModulesSubtree(
         stack.push({ dir: childReal, rel, depth: cur.depth + 1 });
         continue;
       }
-      const isImmutableObj =
+      const isRegularDiskFile =
         lst.isFile() &&
         !lst.isFIFO() &&
         !lst.isSocket() &&
@@ -751,12 +755,25 @@ async function validateModulesSubtree(
         !lst.isCharacterDevice() &&
         lst.nlink >= 1n &&
         lst.dev >= 0n &&
-        BigInt.asUintN(64, lst.ino) !== 0n &&
-        IMMUTABLE_MODULE_OBJECT_REL_RE.test(rel);
+        BigInt.asUintN(64, lst.ino) !== 0n;
+      const isImmutableObj =
+        isRegularDiskFile && IMMUTABLE_MODULE_OBJECT_REL_RE.test(rel);
       if (isUnsafeRegularFileStat(lst) && !isImmutableObj) {
-        return failInternal(
-          "Refusing to run Git: git modules contains a hardlinked or non-regular file.",
-        );
+        const infoMatch = isRegularDiskFile
+          ? FORMAT_VALIDATED_MODULE_INFO_REL_RE.exec(rel)
+          : null;
+        const formatValid = infoMatch
+          ? await isFormatValidatedHardlinkedModuleInfoFile(
+              childPath,
+              lst,
+              infoMatch[1] as "packs" | "commit-graph",
+            )
+          : false;
+        if (!formatValid) {
+          return failInternal(
+            "Refusing to run Git: git modules contains a hardlinked or non-regular file.",
+          );
+        }
       }
       const metaRes = await validateModuleMetadataFile(
         cur.dir,

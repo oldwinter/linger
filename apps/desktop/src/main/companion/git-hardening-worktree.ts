@@ -20,12 +20,13 @@ import {
   type DiscoveredRepoBoundary,
   type RepoDotGitInfo,
 } from "./git-hardening-gitdir.js";
-import { validateRepoLocalConfigFiles } from "./git-hardening-includes.js";
-import { validateGitDirInternals } from "./git-hardening-internals.js";
 import {
-  checkNonBlockingRegularOrAbsent,
-  validateWorkspaceGitControlFiles,
-} from "./git-hardening-metadata.js";
+  validateRepoLocalConfigFiles,
+  validateSubmoduleCoreWorktreeEntry,
+} from "./git-hardening-includes.js";
+import { validateGitDirInternals } from "./git-hardening-internals.js";
+import { checkNonBlockingRegularOrAbsent } from "./git-hardening-metadata.js";
+import { validateWorkspaceNestedDotGit } from "./git-hardening-nested-dotgit.js";
 import {
   isDotDotCollapseRejection,
   resolvePointerPathNoLexicalCollapseAsync,
@@ -661,10 +662,12 @@ export async function validateRepoDotGitBoundary(
         ".gitignore",
       );
       if (!ignoreRes.ok) return ignoreRes;
-      const wsControlRes = await validateWorkspaceGitControlFiles(
-        boundary.repoRootReal,
+      const wsControlRes = await validateWorkspaceNestedDotGit({
+        repoRootReal: boundary.repoRootReal,
+        gitDirs: [boundary.gitDirReal, boundary.commonDirReal],
         platform,
-      );
+        validateWorktree: validateSubmoduleCoreWorktreeEntry,
+      });
       if (!wsControlRes.ok) return wsControlRes;
     }
     const internals = await validateGitDirInternals(
@@ -681,6 +684,7 @@ export async function validateRepoDotGitBoundary(
       isVerifiedLinkedWorktree:
         boundary.kind === "worktree" && boundary.isVerifiedLinkedWorktree,
       platform,
+      skipNestedDotGitValidation: true,
     });
     if (!cfgRes.ok) return cfgRes;
   }

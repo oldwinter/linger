@@ -1,5 +1,6 @@
-import type { BigIntStats } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -45,6 +46,10 @@ export {
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 export const MAX_INTERNAL_POINTER_BYTES = 4096;
 const MAX_ALTERNATES_FILE_BYTES = 64 * 1024;
+const MAX_MODULE_INFO_PACKS_BYTES = 256 * 1024;
+const MAX_MODULE_INFO_PACKS_LINES = 4096;
+const MODULE_INFO_PACK_LINE_RE =
+  /^P pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.pack$/u;
 
 export interface GitInternalsFailure {
   readonly ok: false;
@@ -411,5 +416,78 @@ export async function readOptionalAlternatesText(
     return { ok: true, text: STRICT_UTF8_DECODER.decode(readRes.bytes) };
   } catch {
     return failInternal(`Refusing to run Git: ${label} is not valid UTF-8.`);
+  }
+}
+
+export async function isFormatValidatedHardlinkedModuleInfoFile(
+  filePath: string,
+  preStat: BigIntStats,
+  kind: "packs" | "commit-graph",
+): Promise<boolean> {
+  const flags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+  let fh: FileHandle;
+  try {
+    fh = await fsp.open(filePath, flags);
+  } catch {
+    return false;
+  }
+  try {
+    const st = await fh.stat({ bigint: true });
+    if (
+      !st.isFile() ||
+      st.isFIFO() ||
+      st.isSocket() ||
+      st.isBlockDevice() ||
+      st.isCharacterDevice() ||
+      st.nlink < 1n ||
+      st.dev !== preStat.dev ||
+      BigInt.asUintN(64, st.ino) !== BigInt.asUintN(64, preStat.ino)
+    ) {
+      return false;
+    }
+    if (kind === "commit-graph") {
+      if (st.size < 8n) return false;
+      const hdr = Buffer.alloc(8);
+      const { bytesRead } = await fh.read(hdr, 0, 8, 0);
+      return (
+        bytesRead === 8 &&
+        hdr[0] === 0x43 &&
+        hdr[1] === 0x47 &&
+        hdr[2] === 0x50 &&
+        hdr[3] === 0x48 &&
+        hdr[4] === 1 &&
+        (hdr[5] === 1 || hdr[5] === 2) &&
+        hdr[6]! >= 1
+      );
+    }
+    if (st.size > BigInt(MAX_MODULE_INFO_PACKS_BYTES)) return false;
+    const cap = Math.min(Number(st.size) + 1, MAX_MODULE_INFO_PACKS_BYTES + 1);
+    const buf = Buffer.alloc(cap);
+    let total = 0;
+    while (total < buf.byteLength) {
+      const { bytesRead } = await fh.read(
+        buf,
+        total,
+        buf.byteLength - total,
+        total,
+      );
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_MODULE_INFO_PACKS_BYTES) return false;
+    const content = buf.subarray(0, total);
+    if (content.includes(0) || content.includes(13)) return false;
+    const lines = STRICT_UTF8_DECODER.decode(content).split("\n");
+    return (
+      lines.length <= MAX_MODULE_INFO_PACKS_LINES &&
+      lines.every((l) => l.length === 0 || MODULE_INFO_PACK_LINE_RE.test(l))
+    );
+  } catch {
+    return false;
+  } finally {
+    await fh.close().catch(() => undefined);
   }
 }

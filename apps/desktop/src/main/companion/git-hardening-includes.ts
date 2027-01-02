@@ -16,6 +16,7 @@ import {
   statKind,
 } from "./git-hardening-config-parse.js";
 import { validateGitmodulesEntries } from "./git-hardening-index-parse.js";
+import { validateWorkspaceNestedDotGit } from "./git-hardening-nested-dotgit.js";
 import {
   validateConfinedIncludeTarget,
   validateSiblingWorktreeConfigFile,
@@ -77,6 +78,7 @@ export interface ValidateRepoLocalConfigFilesOptions {
   readonly commonDirReal: string;
   readonly isVerifiedLinkedWorktree?: boolean;
   readonly platform: NodeJS.Platform;
+  readonly skipNestedDotGitValidation?: boolean;
 }
 
 export async function resolveConfigOriginFile(
@@ -277,7 +279,7 @@ async function validateRepoLocalCoreWorktreeEntry(
   return { ok: true };
 }
 
-async function validateSubmoduleCoreWorktreeEntry(
+export async function validateSubmoduleCoreWorktreeEntry(
   rawWorktree: string,
   originDir: string,
   moduleDirReal: string,
@@ -594,6 +596,15 @@ export async function validateRepoLocalConfigFiles(
   if (!sibRes.ok) return sibRes;
 
   if (repoRootReal) {
+    if (!options.skipNestedDotGitValidation) {
+      const nestedRes = await validateWorkspaceNestedDotGit({
+        repoRootReal,
+        gitDirs,
+        platform,
+        validateWorktree: validateSubmoduleCoreWorktreeEntry,
+      });
+      if (!nestedRes.ok) return nestedRes;
+    }
     const gmRes = await validateGitmodulesEntries(
       repoRootReal,
       gitDirReal,
