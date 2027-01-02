@@ -33,6 +33,14 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard } from "../channel-card";
 import {
+  extractChannelActiveCode,
+  isValidChannelConfigureResponse,
+  isValidChannelRefreshCodeResponse,
+  isValidChannelTestResponse,
+  normalizeTrimmedString,
+  type ActiveChannelCodeState,
+} from "./channel-payload-guards";
+import {
   ChannelSetupGuide,
   type ChannelSetupStep,
 } from "./channel-setup-guide";
@@ -46,12 +54,6 @@ type IMChannelPairingChallengeResponse =
   components["schemas"]["IMChannelPairingChallengeResponse"];
 
 const CHANNELS_QUERY_KEY = ["teamhub", "im-channels"] as const;
-
-interface ActiveCodeState {
-  readonly bindingId: string;
-  readonly code: string;
-  readonly expiresAtIso: string;
-}
 
 export interface TokenPairingCardCopy {
   readonly name: string;
@@ -148,18 +150,6 @@ function formatCodeDisplay(code: unknown): string {
   return clean;
 }
 
-function extractActiveCode(
-  res: IMChannelPairingChallengeResponse | undefined,
-): ActiveCodeState | null {
-  const bindingId = typeof res?.binding?.id === "string" ? res.binding.id : "";
-  const code =
-    typeof res?.pairing_code === "string" ? res.pairing_code.trim() : "";
-  if (!bindingId || !code) return null;
-  const expiresAtIso =
-    typeof res?.pairing_expires_at === "string" ? res.pairing_expires_at : "";
-  return { bindingId, code, expiresAtIso };
-}
-
 /**
  * Shared Settings › Channels card for credentials + one-time owner pairing code
  * providers (Telegram, Discord, and Wave 1B/2 bot-token channels).
@@ -237,7 +227,9 @@ export function TokenPairingChannelCard({
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const [activeCode, setActiveCode] = useState<ActiveCodeState | null>(null);
+  const [activeCode, setActiveCode] = useState<ActiveChannelCodeState | null>(
+    null,
+  );
   const [copiedTarget, setCopiedTarget] = useState<"code" | "owner" | null>(
     null,
   );
@@ -340,7 +332,7 @@ export function TokenPairingChannelCard({
       const token = pendingTokenRef.current ?? "";
       pendingTokenRef.current = null;
       try {
-        return await teamHubData(
+        const res: unknown = await teamHubData(
           client.api.POST("/v0/channels/{provider}/test", {
             params: { path: { provider } },
             body: {
@@ -349,6 +341,10 @@ export function TokenPairingChannelCard({
             },
           }),
         );
+        if (!isValidChannelTestResponse(res)) {
+          throw new Error("Invalid channel test response");
+        }
+        return res;
       } finally {
         pendingTokenRef.current = null;
         testInFlightRef.current = false;
@@ -374,7 +370,7 @@ export function TokenPairingChannelCard({
       const token = pendingTokenRef.current ?? "";
       pendingTokenRef.current = null;
       try {
-        return await teamHubData(
+        const res: unknown = await teamHubData(
           client.api.PUT("/v0/channels/{provider}/config", {
             params: { path: { provider } },
             body: {
@@ -383,6 +379,15 @@ export function TokenPairingChannelCard({
             },
           }),
         );
+        if (
+          !isValidChannelConfigureResponse(
+            res,
+            normalizeTrimmedString(binding?.id).length > 0,
+          )
+        ) {
+          throw new Error("Invalid channel configuration response");
+        }
+        return res;
       } finally {
         pendingTokenRef.current = null;
         configureInFlightRef.current = false;
@@ -396,7 +401,7 @@ export function TokenPairingChannelCard({
       setEditingToken(false);
       setTestResult(null);
       setNowMs(Date.now());
-      setActiveCode(extractActiveCode(res));
+      setActiveCode(extractChannelActiveCode(res, binding?.id));
       setOpen(true);
       testMutation.reset();
       configureMutation.reset();
@@ -415,20 +420,29 @@ export function TokenPairingChannelCard({
   >({
     mutationFn: async () => {
       try {
-        return await teamHubData(
+        const res: unknown = await teamHubData(
           client.api.POST("/v0/channels/{provider}/pairing-code", {
             params: { path: { provider } },
           }),
         );
+        if (!isValidChannelRefreshCodeResponse(res)) {
+          throw new Error("Invalid channel pairing code response");
+        }
+        return res;
       } finally {
         refreshCodeInFlightRef.current = false;
       }
     },
     onMutate: () => setActionError(null),
     onSuccess: (res) => {
+      const nextCode = extractChannelActiveCode(res, binding?.id);
+      if (!nextCode) {
+        setActionError(copy.actionFailed);
+        return;
+      }
       setEditingToken(false);
       setNowMs(Date.now());
-      setActiveCode(extractActiveCode(res));
+      setActiveCode(nextCode);
       setOpen(true);
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },

@@ -8,10 +8,34 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
+type IMChannelPairingChallengeResponse =
+  components["schemas"]["IMChannelPairingChallengeResponse"];
+type IMChannelPairingSession = components["schemas"]["IMChannelPairingSession"];
 type IMChannelPlugin = components["schemas"]["IMChannelPlugin"];
+type IMChannelTestResponse = components["schemas"]["IMChannelTestResponse"];
 type LocalPluginChannel = NonNullable<
   TeamHubLocalComputerPlugin["channels"]
 >[number];
+
+export interface ActiveChannelCodeState {
+  readonly bindingId: string;
+  readonly code: string;
+  readonly expiresAtIso: string;
+}
+
+const VALID_PAIRING_STATUSES: ReadonlySet<IMChannelPairingSession["status"]> =
+  new Set([
+    "waiting",
+    "waiting_action",
+    "waiting_browser",
+    "waiting_scan",
+    "scanned",
+    "need_verify_code",
+    "verify_code_blocked",
+    "confirmed",
+    "expired",
+    "failed",
+  ]);
 
 export interface PairingTarget {
   provider: string;
@@ -58,6 +82,63 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0
     ? value
     : undefined;
+}
+
+/** Validates POST /v0/channels/{provider}/test response contract. */
+export function isValidChannelTestResponse(
+  raw: unknown,
+): raw is IMChannelTestResponse {
+  return isRecord(raw) && typeof raw.ok === "boolean";
+}
+
+/** Validates PUT /v0/channels/{provider}/config response contract. */
+export function isValidChannelConfigureResponse(
+  raw: unknown,
+  hasExistingBinding = false,
+): raw is IMChannelPairingChallengeResponse {
+  if (!isRecord(raw)) return false;
+  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined) {
+    return true;
+  }
+  return (
+    hasExistingBinding &&
+    raw.binding === undefined &&
+    nonEmptyString(raw.pairing_code) !== undefined
+  );
+}
+
+/** Validates POST /v0/channels/{provider}/pairing-code response contract. */
+export function isValidChannelRefreshCodeResponse(
+  raw: unknown,
+): raw is IMChannelPairingChallengeResponse {
+  return isRecord(raw) && nonEmptyString(raw.pairing_code) !== undefined;
+}
+
+/** Validates IMChannelPairingSession payloads across init, polling, and verify-code. */
+export function isValidChannelPairingSession(
+  raw: unknown,
+): raw is IMChannelPairingSession {
+  return (
+    isRecord(raw) &&
+    nonEmptyString(raw.pairing_id) !== undefined &&
+    typeof raw.status === "string" &&
+    VALID_PAIRING_STATUSES.has(raw.status as IMChannelPairingSession["status"])
+  );
+}
+
+/** Extracts an active pairing code record when both binding ID and code are valid. */
+export function extractChannelActiveCode(
+  res: IMChannelPairingChallengeResponse | undefined,
+  fallbackBindingId?: string,
+): ActiveChannelCodeState | null {
+  const bindingId =
+    nonEmptyString(res?.binding?.id) ?? nonEmptyString(fallbackBindingId) ?? "";
+  const code =
+    typeof res?.pairing_code === "string" ? res.pairing_code.trim() : "";
+  if (!bindingId || !code) return null;
+  const expiresAtIso =
+    typeof res?.pairing_expires_at === "string" ? res.pairing_expires_at : "";
+  return { bindingId, code, expiresAtIso };
 }
 
 function filterNonEmptyStrings(raw: readonly unknown[]): readonly string[] {
