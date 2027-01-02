@@ -12,7 +12,7 @@ import {
   writeSync,
   type BigIntStats,
 } from "node:fs";
-import { lstat, open, rename, unlink } from "node:fs/promises";
+import { lstat, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { isNodeError } from "@linger/service-kit";
@@ -27,6 +27,7 @@ import {
   hardenConfinedDirMode,
   hardenConfinedDirModeSync,
   hasAsciiControlChars,
+  isCanonicalPathStrictlyInsideRoot,
   parseConfinedFilePath,
   pinParentDir,
   verifyLinuxFdConfinement,
@@ -609,5 +610,237 @@ export async function renameConfinedSiblingFile(
   }
   await verifyParentConfinement(parentDir, pinnedParent, label);
   await rename(resolvedPath, destinationPath);
+  return true;
+}
+
+const MAX_CONFINED_DIR_REMOVAL_DEPTH = 64;
+
+function assertSafeSingleDirSegment(segment: string, label: string): void {
+  if (
+    typeof segment !== "string" ||
+    segment.length === 0 ||
+    segment === "." ||
+    segment === ".." ||
+    segment.includes("/") ||
+    segment.includes("\\") ||
+    hasAsciiControlChars(segment)
+  ) {
+    throw new Error(`${label} directory segment is invalid`);
+  }
+}
+
+/**
+ * Pins a direct child directory `segment` under an already-pinned parent,
+ * returning `undefined` when absent and throwing if the parent drifted, the
+ * child is a symlink or non-directory, or canonical resolution escapes parent.
+ */
+export async function pinConfinedChildDir(
+  pinnedParent: PinnedParentDir,
+  segment: string,
+  label = "Target",
+): Promise<PinnedParentDir | undefined> {
+  assertSafeSingleDirSegment(segment, label);
+  await verifyParentConfinement(pinnedParent.parentDir, pinnedParent, label);
+  const childPath = path.join(pinnedParent.parentDir, segment);
+  let childStat: BigIntStats;
+  try {
+    childStat = await lstat(childPath, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+      return undefined;
+    }
+    throw error;
+  }
+  if (childStat.isSymbolicLink()) {
+    throw new Error(`${label} directory must not be a symlink`);
+  }
+  if (!childStat.isDirectory()) {
+    throw new Error(`${label} path must be a directory`);
+  }
+  const pinnedChild = await pinParentDir(childPath, label);
+  if (
+    pinnedChild.dev !== childStat.dev ||
+    pinnedChild.ino !== childStat.ino ||
+    !isCanonicalPathStrictlyInsideRoot(
+      pinnedParent.canonicalPath,
+      pinnedChild.canonicalPath,
+    )
+  ) {
+    throw new Error(`${label} directory escaped confined path`);
+  }
+  await verifyParentConfinement(pinnedParent.parentDir, pinnedParent, label);
+  return pinnedChild;
+}
+
+async function assertConfinedSubtreeSymlinkFree(
+  pinnedDir: PinnedParentDir,
+  rootCanonicalPath: string,
+  label: string,
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_CONFINED_DIR_REMOVAL_DEPTH) {
+    throw new Error(`${label} directory nesting exceeds maximum depth`);
+  }
+  await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
+  let entries;
+  try {
+    entries = await readdir(pinnedDir.canonicalPath, { withFileTypes: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return;
+    }
+    throw error;
+  }
+  for (const entry of entries) {
+    assertSafeSingleDirSegment(entry.name, label);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`${label} contains a symlink entry`);
+    }
+    const childPath = path.join(pinnedDir.canonicalPath, entry.name);
+    let childStat: BigIntStats;
+    try {
+      childStat = await lstat(childPath, { bigint: true });
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        continue;
+      }
+      throw error;
+    }
+    if (childStat.isSymbolicLink()) {
+      throw new Error(`${label} contains a symlink entry`);
+    }
+    if (childStat.isDirectory()) {
+      const pinnedChild = await pinParentDir(childPath, label);
+      if (
+        pinnedChild.dev !== childStat.dev ||
+        pinnedChild.ino !== childStat.ino ||
+        !isCanonicalPathStrictlyInsideRoot(
+          rootCanonicalPath,
+          pinnedChild.canonicalPath,
+        )
+      ) {
+        throw new Error(`${label} subdirectory escaped confined path`);
+      }
+      await assertConfinedSubtreeSymlinkFree(
+        pinnedChild,
+        rootCanonicalPath,
+        label,
+        depth + 1,
+      );
+    }
+  }
+}
+
+async function removeConfinedSubtreeBottomUp(
+  pinnedDir: PinnedParentDir,
+  rootCanonicalPath: string,
+  label: string,
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_CONFINED_DIR_REMOVAL_DEPTH) {
+    throw new Error(`${label} directory nesting exceeds maximum depth`);
+  }
+  await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
+  let entries;
+  try {
+    entries = await readdir(pinnedDir.canonicalPath, { withFileTypes: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return;
+    }
+    throw error;
+  }
+  for (const entry of entries) {
+    assertSafeSingleDirSegment(entry.name, label);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`${label} contains a symlink entry`);
+    }
+    const childPath = path.join(pinnedDir.canonicalPath, entry.name);
+    let childStat: BigIntStats;
+    try {
+      childStat = await lstat(childPath, { bigint: true });
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        continue;
+      }
+      throw error;
+    }
+    if (childStat.isSymbolicLink()) {
+      throw new Error(`${label} contains a symlink entry`);
+    }
+    if (childStat.isDirectory()) {
+      const pinnedChild = await pinParentDir(childPath, label);
+      if (
+        pinnedChild.dev !== childStat.dev ||
+        pinnedChild.ino !== childStat.ino ||
+        !isCanonicalPathStrictlyInsideRoot(
+          rootCanonicalPath,
+          pinnedChild.canonicalPath,
+        )
+      ) {
+        throw new Error(`${label} subdirectory escaped confined path`);
+      }
+      await removeConfinedSubtreeBottomUp(
+        pinnedChild,
+        rootCanonicalPath,
+        label,
+        depth + 1,
+      );
+      await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
+      await verifyParentConfinement(pinnedChild.parentDir, pinnedChild, label);
+      try {
+        await rmdir(pinnedChild.canonicalPath);
+      } catch (error) {
+        if (!isNodeError(error, "ENOENT")) {
+          throw error;
+        }
+      }
+    } else {
+      await verifyParentConfinement(pinnedDir.parentDir, pinnedDir, label);
+      try {
+        await unlink(childPath);
+      } catch (error) {
+        if (!isNodeError(error, "ENOENT")) {
+          throw error;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Safely removes a direct child directory `segment` under `pinnedParent`
+ * without ever traversing symlinks or running blind recursive `rm`. Returns
+ * `false` if absent, `true` if removed, and throws if `pinnedParent`, the
+ * target, or any descendant entry is a symlink or escapes confinement.
+ */
+export async function removeConfinedDirTree(
+  pinnedParent: PinnedParentDir,
+  segment: string,
+  label = "Target",
+): Promise<boolean> {
+  const pinnedTarget = await pinConfinedChildDir(pinnedParent, segment, label);
+  if (!pinnedTarget) {
+    return false;
+  }
+  await assertConfinedSubtreeSymlinkFree(
+    pinnedTarget,
+    pinnedTarget.canonicalPath,
+    label,
+  );
+  await removeConfinedSubtreeBottomUp(
+    pinnedTarget,
+    pinnedTarget.canonicalPath,
+    label,
+  );
+  await verifyParentConfinement(pinnedParent.parentDir, pinnedParent, label);
+  await verifyParentConfinement(pinnedTarget.parentDir, pinnedTarget, label);
+  try {
+    await rmdir(pinnedTarget.canonicalPath);
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) {
+      throw error;
+    }
+  }
   return true;
 }

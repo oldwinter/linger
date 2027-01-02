@@ -1,10 +1,29 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { orderByRegion, type Region } from "@linger/service-kit";
+import { isNodeError, orderByRegion, type Region } from "@linger/service-kit";
 
+import {
+  hasAsciiControlChars,
+  hasTraversalSegment,
+  pinConfinedChildDir,
+  pinParentDir,
+  pinParentDirSync,
+  readConfinedRegularFileSync,
+  removeConfinedDirTree,
+  verifyParentConfinement,
+  type PinnedParentDir,
+} from "./confined-file-io.js";
 import { mirrorHome, packageRoot } from "./paths.js";
 
 // Packages holding model data that installers do not ship: they install
@@ -29,6 +48,7 @@ export interface ModelPackage {
 }
 
 const COMPLETE = ".simplex-model-package.json";
+const MAX_MODEL_PACKAGE_MARKER_BYTES = 16 * 1024;
 
 let listed: Record<string, ModelPackage> | undefined;
 function modelPackages(): Record<string, ModelPackage> {
@@ -59,17 +79,35 @@ export function modelPackagesRoot(
   return path.join(mirrorHome(environment), "models", "node_modules");
 }
 
-const installedIntegrity = (directory: string): string | undefined => {
+/**
+ * Reads the confined `.simplex-model-package.json` integrity marker using
+ * symlink-free ancestor confinement, `O_NOFOLLOW | O_NONBLOCK`, `nlink === 1n`,
+ * and bounded size verification.
+ */
+export function readInstalledModelPackageIntegrity(
+  directory: string,
+  confinedRoot?: PinnedParentDir,
+): string | undefined {
   try {
-    return (
-      JSON.parse(readFileSync(path.join(directory, COMPLETE), "utf8")) as {
-        integrity?: string;
-      }
-    ).integrity;
+    const { content } = readConfinedRegularFileSync(
+      path.join(directory, COMPLETE),
+      {
+        maxBytes: MAX_MODEL_PACKAGE_MARKER_BYTES,
+        allowEmpty: false,
+        label: "Model package marker",
+        ...(confinedRoot ? { confinedRoot } : {}),
+      },
+    );
+    const parsed: unknown = JSON.parse(content);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const integrity = (parsed as Record<string, unknown>).integrity;
+    return typeof integrity === "string" ? integrity : undefined;
   } catch {
     return undefined;
   }
-};
+}
 
 /**
  * The directory of package `name` when it is listed: throws until it has been
@@ -81,8 +119,25 @@ export function modelPackageDirectory(
 ): string | undefined {
   const item = modelPackages()[name];
   if (!item) return undefined;
-  const directory = path.join(modelPackagesRoot(environment), name);
-  if (installedIntegrity(directory) !== item.integrity)
+  if (
+    !name ||
+    hasAsciiControlChars(name) ||
+    hasTraversalSegment(name) ||
+    path.isAbsolute(name)
+  ) {
+    throw new Error(`Model package ${name} is not installed`);
+  }
+  const root = modelPackagesRoot(environment);
+  let pinnedRoot: PinnedParentDir;
+  try {
+    pinnedRoot = pinParentDirSync(root, "Model packages root");
+  } catch {
+    throw new Error(`Model package ${name} is not installed`);
+  }
+  const directory = path.join(root, name);
+  if (
+    readInstalledModelPackageIntegrity(directory, pinnedRoot) !== item.integrity
+  )
     throw new Error(`Model package ${name} is not installed`);
   return directory;
 }
@@ -142,36 +197,140 @@ export async function installModelPackages(
   }
 }
 
+async function tryPinModelPackagesRoot(
+  environment: NodeJS.ProcessEnv,
+): Promise<PinnedParentDir | undefined> {
+  const home = mirrorHome(environment);
+  if (!home || !home.trim() || hasAsciiControlChars(home)) {
+    return undefined;
+  }
+  try {
+    const pinnedHome = await pinParentDir(home, "Model packages home");
+    const pinnedModels = await pinConfinedChildDir(
+      pinnedHome,
+      "models",
+      "Model packages directory",
+    );
+    if (!pinnedModels) {
+      return undefined;
+    }
+    return await pinConfinedChildDir(
+      pinnedModels,
+      "node_modules",
+      "Model packages root",
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Deletes downloaded packages the runtime no longer lists, so model data of
  * a retired feature does not stay on the machine. Downloads in progress
- * (`.partial-` folders) are left to their own installer.
+ * (`.partial-` folders) are left to their own installer. Symlinked roots,
+ * scopes, or package directories are refused fail-closed without deletion.
  */
 export async function pruneModelPackages(
   environment: NodeJS.ProcessEnv = process.env,
 ): Promise<string[]> {
-  const root = modelPackagesRoot(environment);
+  const pinnedRoot = await tryPinModelPackagesRoot(environment);
+  if (!pinnedRoot) {
+    return [];
+  }
   const listed = modelPackages();
   const removed: string[] = [];
-  const entries = async (directory: string) =>
-    readdir(directory, { withFileTypes: true }).catch(() => []);
-  for (const entry of await entries(root)) {
-    if (!entry.isDirectory()) continue;
-    const names = entry.name.startsWith("@")
-      ? (await entries(path.join(root, entry.name)))
-          .filter((child) => child.isDirectory())
-          .map((child) => `${entry.name}/${child.name}`)
-      : [entry.name];
-    for (const name of names) {
-      if (name.includes(".partial-") || listed[name]) continue;
-      await rm(path.join(root, name), { recursive: true, force: true });
-      removed.push(name);
+  let rootEntries;
+  try {
+    await verifyParentConfinement(
+      pinnedRoot.parentDir,
+      pinnedRoot,
+      "Model packages root",
+    );
+    rootEntries = await readdir(pinnedRoot.canonicalPath, {
+      withFileTypes: true,
+    });
+  } catch {
+    return [];
+  }
+
+  for (const entry of rootEntries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    if (entry.name.startsWith("@")) {
+      let pinnedScope: PinnedParentDir | undefined;
+      try {
+        pinnedScope = await pinConfinedChildDir(
+          pinnedRoot,
+          entry.name,
+          "Model packages scope",
+        );
+      } catch {
+        continue;
+      }
+      if (!pinnedScope) continue;
+      let children;
+      try {
+        children = await readdir(pinnedScope.canonicalPath, {
+          withFileTypes: true,
+        });
+      } catch {
+        continue;
+      }
+      for (const child of children) {
+        if (child.isSymbolicLink() || !child.isDirectory()) continue;
+        const name = `${entry.name}/${child.name}`;
+        if (name.includes(".partial-") || listed[name]) continue;
+        try {
+          await verifyParentConfinement(
+            pinnedRoot.parentDir,
+            pinnedRoot,
+            "Model packages root",
+          );
+          if (
+            await removeConfinedDirTree(
+              pinnedScope,
+              child.name,
+              "Model package",
+            )
+          ) {
+            removed.push(name);
+          }
+        } catch {
+          // Skip symlinked or escaped package directory fail-closed.
+        }
+      }
+      try {
+        await verifyParentConfinement(
+          pinnedRoot.parentDir,
+          pinnedRoot,
+          "Model packages root",
+        );
+        await verifyParentConfinement(
+          pinnedScope.parentDir,
+          pinnedScope,
+          "Model packages scope",
+        );
+        if ((await readdir(pinnedScope.canonicalPath)).length === 0) {
+          await rmdir(pinnedScope.canonicalPath);
+        }
+      } catch (error) {
+        if (!isNodeError(error, "ENOENT") && !isNodeError(error, "ENOTEMPTY")) {
+          // Ignore confinement/removal failure on best-effort empty scope cleanup.
+        }
+      }
+      continue;
     }
-    if (
-      entry.name.startsWith("@") &&
-      (await entries(path.join(root, entry.name))).length === 0
-    )
-      await rm(path.join(root, entry.name), { recursive: true, force: true });
+
+    const name = entry.name;
+    if (name.includes(".partial-") || listed[name]) continue;
+    try {
+      if (
+        await removeConfinedDirTree(pinnedRoot, entry.name, "Model package")
+      ) {
+        removed.push(name);
+      }
+    } catch {
+      // Skip symlinked or escaped package directory fail-closed.
+    }
   }
   return removed;
 }
@@ -210,7 +369,8 @@ async function install(
     await rename(staging, directory);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
-    if (installedIntegrity(directory) === item.integrity) return;
+    if (readInstalledModelPackageIntegrity(directory) === item.integrity)
+      return;
     throw error;
   }
 }

@@ -1,6 +1,15 @@
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  hasAsciiControlChars,
+  isCanonicalPathStrictlyInsideRoot,
+  pinParentDir,
+  resolveConfinedFileUnderRoot,
+  verifyLinuxFdConfinement,
+  verifyParentConfinement,
+  type PinnedParentDir,
+} from "../../confined-file-io.js";
 import { decodeExecutionContextKey } from "../executor/context-ref.js";
 
 const AGENT_REQUESTS_TAIL_BYTES = 1024 * 1024;
@@ -30,8 +39,10 @@ export interface ParsedAgentModelRequest {
 }
 
 interface CachedAgentRequestLog {
-  readonly mtimeMs: number;
-  readonly size: number;
+  readonly mtimeNs: bigint;
+  readonly size: bigint;
+  readonly dev: bigint;
+  readonly ino: bigint;
   readonly rows: readonly ParsedAgentModelRequest[];
 }
 
@@ -223,32 +234,116 @@ function extractRoomIdFromLogEntry(
   return null;
 }
 
+const OPEN_LOG_READ_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
+
+interface ConfinedLogTailResult {
+  readonly text: string;
+  readonly stat: BigIntStats;
+}
+
 async function readFileTailUtf8(
-  filePath: string,
+  resolved: {
+    readonly resolvedPath: string;
+    readonly parentDir: string;
+    readonly baseName: string;
+    readonly pinnedParent: PinnedParentDir;
+  },
+  pinnedAgentsRoot: PinnedParentDir,
+  preInfo: BigIntStats,
   maxBytes: number,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<ConfinedLogTailResult | null> {
   let handle;
   try {
-    const preInfo = await lstat(filePath);
     if (
       signal?.aborted ||
       preInfo.isSymbolicLink() ||
       !preInfo.isFile() ||
-      preInfo.size <= 0
+      preInfo.nlink !== 1n ||
+      preInfo.size <= 0n
     ) {
       return null;
     }
-    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-    handle = await open(filePath, openFlags);
+    handle = await open(resolved.resolvedPath, OPEN_LOG_READ_FLAGS);
     if (signal?.aborted) return null;
-    const info = await handle.stat();
-    if (signal?.aborted || !info.isFile() || info.size <= 0) return null;
-    const length = Math.min(info.size, maxBytes);
-    const start = Math.max(0, info.size - length);
+    const fdStat = await handle.stat({ bigint: true });
+    if (
+      signal?.aborted ||
+      !fdStat.isFile() ||
+      fdStat.nlink !== 1n ||
+      fdStat.size <= 0n ||
+      fdStat.dev !== preInfo.dev ||
+      fdStat.ino !== preInfo.ino
+    ) {
+      return null;
+    }
+    const expectedCanonicalFilePath = join(
+      resolved.pinnedParent.canonicalPath,
+      resolved.baseName,
+    );
+    await verifyLinuxFdConfinement(handle.fd, expectedCanonicalFilePath, {
+      mode: "read",
+      label: "Agent request log",
+    });
+    await verifyParentConfinement(
+      resolved.parentDir,
+      resolved.pinnedParent,
+      "Agent request log",
+    );
+    await verifyParentConfinement(
+      pinnedAgentsRoot.parentDir,
+      pinnedAgentsRoot,
+      "Agent request log directory",
+    );
+    const postStat = await lstat(resolved.resolvedPath, { bigint: true });
+    if (
+      signal?.aborted ||
+      postStat.isSymbolicLink() ||
+      !postStat.isFile() ||
+      postStat.nlink !== 1n ||
+      postStat.dev !== fdStat.dev ||
+      postStat.ino !== fdStat.ino
+    ) {
+      return null;
+    }
+    await verifyParentConfinement(
+      resolved.parentDir,
+      resolved.pinnedParent,
+      "Agent request log",
+    );
+    await verifyParentConfinement(
+      pinnedAgentsRoot.parentDir,
+      pinnedAgentsRoot,
+      "Agent request log directory",
+    );
+
+    const maxBytesBig = BigInt(maxBytes);
+    const lengthBig = fdStat.size < maxBytesBig ? fdStat.size : maxBytesBig;
+    const length = Number(lengthBig);
+    const start = Number(fdStat.size - lengthBig);
+    if (!Number.isSafeInteger(start) || start < 0 || length <= 0) {
+      return null;
+    }
     const buffer = Buffer.allocUnsafe(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, start);
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    let offset = 0;
+    while (offset < length) {
+      if (signal?.aborted) return null;
+      const { bytesRead } = await handle.read(
+        buffer,
+        offset,
+        length - offset,
+        start + offset,
+      );
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return {
+      text: buffer.subarray(0, offset).toString("utf8"),
+      stat: fdStat,
+    };
   } catch {
     return null;
   } finally {
@@ -259,8 +354,9 @@ async function readFileTailUtf8(
 /**
  * Reads bounded tails of `<logDirectory>/agents/<agentId>/events.ndjson`
  * strictly for the caller-authorized `allowedAgentIds` set (never scanning the
- * shared `agents/` directory across tenants or Computers). Uses bounded read
- * concurrency and an LRU mtime+size cache.
+ * shared `agents/` directory across tenants or Computers). Uses pinned
+ * non-symlink directory confinement, `O_NOFOLLOW | O_NONBLOCK`, single-link
+ * verification, bounded read concurrency, and an LRU identity+mtime+size cache.
  */
 export async function readAllAgentModelRequests(
   logDirectory: string | undefined,
@@ -269,11 +365,48 @@ export async function readAllAgentModelRequests(
 ): Promise<ParsedAgentModelRequest[]> {
   const { signal } = options;
   signal?.throwIfAborted();
-  if (!logDirectory || !logDirectory.trim()) return [];
+  if (
+    !logDirectory ||
+    !logDirectory.trim() ||
+    hasAsciiControlChars(logDirectory)
+  ) {
+    return [];
+  }
   const scopedIds = sanitizeAllowedAgentIds(allowedAgentIds);
   if (scopedIds.length === 0) return [];
 
-  const root = join(logDirectory, "agents");
+  let pinnedAgentsRoot: PinnedParentDir;
+  try {
+    const pinnedLogDir = await pinParentDir(
+      logDirectory,
+      "Agent request log root",
+    );
+    signal?.throwIfAborted();
+    const agentsDir = join(pinnedLogDir.parentDir, "agents");
+    pinnedAgentsRoot = await pinParentDir(
+      agentsDir,
+      "Agent request log directory",
+    );
+    signal?.throwIfAborted();
+    if (
+      !isCanonicalPathStrictlyInsideRoot(
+        pinnedLogDir.canonicalPath,
+        pinnedAgentsRoot.canonicalPath,
+      )
+    ) {
+      return [];
+    }
+    await verifyParentConfinement(
+      pinnedLogDir.parentDir,
+      pinnedLogDir,
+      "Agent request log root",
+    );
+    signal?.throwIfAborted();
+  } catch {
+    signal?.throwIfAborted();
+    return [];
+  }
+
   const maxConcurrency = Math.max(
     1,
     Math.min(
@@ -296,45 +429,85 @@ export async function readAllAgentModelRequests(
       const index = cursor;
       cursor += 1;
       const agentId = scopedIds[index]!;
-      const filePath = join(root, agentId, "events.ndjson");
+      const filePath = join(
+        pinnedAgentsRoot.parentDir,
+        agentId,
+        "events.ndjson",
+      );
       try {
-        const info = await lstat(filePath);
+        const resolved = await resolveConfinedFileUnderRoot(
+          filePath,
+          pinnedAgentsRoot,
+          "Agent request log",
+        );
         if (signal?.aborted) return;
-        if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
+        const info = await lstat(resolved.resolvedPath, { bigint: true });
+        if (signal?.aborted) return;
+        if (
+          info.isSymbolicLink() ||
+          !info.isFile() ||
+          info.nlink !== 1n ||
+          info.size <= 0n
+        ) {
+          agentRequestLogCache.delete(resolved.resolvedPath);
           perAgent[index] = [];
           continue;
         }
-        const cached = agentRequestLogCache.get(filePath);
+        await verifyParentConfinement(
+          resolved.parentDir,
+          resolved.pinnedParent,
+          "Agent request log",
+        );
+        await verifyParentConfinement(
+          pinnedAgentsRoot.parentDir,
+          pinnedAgentsRoot,
+          "Agent request log directory",
+        );
+        if (signal?.aborted) return;
+
+        const cached = agentRequestLogCache.get(resolved.resolvedPath);
         if (
           cached &&
-          cached.mtimeMs === info.mtimeMs &&
-          cached.size === info.size
+          cached.mtimeNs === info.mtimeNs &&
+          cached.size === info.size &&
+          cached.dev === info.dev &&
+          cached.ino === info.ino
         ) {
-          agentRequestLogCache.delete(filePath);
-          agentRequestLogCache.set(filePath, cached);
+          agentRequestLogCache.delete(resolved.resolvedPath);
+          agentRequestLogCache.set(resolved.resolvedPath, cached);
           perAgent[index] = cached.rows;
           continue;
         }
         const tail = await readFileTailUtf8(
-          filePath,
+          resolved,
+          pinnedAgentsRoot,
+          info,
           AGENT_REQUESTS_TAIL_BYTES,
           signal,
         );
         if (signal?.aborted) return;
-        const rows = tail ? parseAgentModelRequests(tail, agentId) : [];
-        agentRequestLogCache.delete(filePath);
+        if (!tail) {
+          agentRequestLogCache.delete(resolved.resolvedPath);
+          perAgent[index] = [];
+          continue;
+        }
+        const rows = parseAgentModelRequests(tail.text, agentId);
+        agentRequestLogCache.delete(resolved.resolvedPath);
         while (agentRequestLogCache.size >= maxCacheEntries) {
           const oldestKey = agentRequestLogCache.keys().next().value;
           if (oldestKey === undefined) break;
           agentRequestLogCache.delete(oldestKey);
         }
-        agentRequestLogCache.set(filePath, {
-          mtimeMs: info.mtimeMs,
-          size: info.size,
+        agentRequestLogCache.set(resolved.resolvedPath, {
+          mtimeNs: tail.stat.mtimeNs,
+          size: tail.stat.size,
+          dev: tail.stat.dev,
+          ino: tail.stat.ino,
           rows,
         });
         perAgent[index] = rows;
       } catch {
+        agentRequestLogCache.delete(filePath);
         perAgent[index] = [];
       }
     }
