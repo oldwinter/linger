@@ -1,9 +1,12 @@
 package localmodelsmultimodal
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestEnsureExtractedIsDeterministicAndIdempotent(t *testing.T) {
@@ -56,4 +59,184 @@ func TestEnsureExtractedRejectsSymlinkTarget(t *testing.T) {
 	if _, err := EnsureExtracted(stateDir); err == nil {
 		t.Fatal("expected symlink target to be rejected")
 	}
+}
+
+func TestIsTransientWindowsFSErrorForOS(t *testing.T) {
+	t.Parallel()
+	accessDenied := &os.LinkError{Op: "rename", Old: "a", New: "b", Err: winErrorAccessDenied}
+	sharingViolation := &os.LinkError{Op: "rename", Old: "a", New: "b", Err: winErrorSharingViolation}
+	unrelated := &os.LinkError{Op: "rename", Old: "a", New: "b", Err: syscall.Errno(2)}
+
+	if !isTransientWindowsFSErrorForOS("windows", accessDenied) {
+		t.Fatal("expected Windows ERROR_ACCESS_DENIED to be retryable")
+	}
+	if !isTransientWindowsFSErrorForOS("windows", sharingViolation) {
+		t.Fatal("expected Windows ERROR_SHARING_VIOLATION to be retryable")
+	}
+	if isTransientWindowsFSErrorForOS("windows", unrelated) {
+		t.Fatal("expected unrelated Windows errno not to be retryable")
+	}
+	if isTransientWindowsFSErrorForOS("linux", accessDenied) {
+		t.Fatal("Unix errno 5 (EIO) must fail closed and never be treated as transient Windows access denied")
+	}
+	if isTransientWindowsFSErrorForOS("darwin", sharingViolation) {
+		t.Fatal("darwin errno 32 (EPIPE) must fail closed and never be treated as transient Windows sharing violation")
+	}
+}
+
+func TestActivateExtractedDirRetriesTransientWindowsErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries_transient_rename_and_succeeds", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		staging := filepath.Join(root, ".stage")
+		target := filepath.Join(root, extractedSubdir)
+		if err := os.MkdirAll(staging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(staging, digestFilename), []byte("abc123\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		attempts := 0
+		var slept []time.Duration
+		delays := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
+		err := activateExtractedDir(
+			staging,
+			target,
+			filepath.Join(target, digestFilename),
+			"abc123",
+			func(oldPath, newPath string) error {
+				attempts++
+				switch attempts {
+				case 1:
+					return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: winErrorAccessDenied}
+				case 2:
+					return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: winErrorSharingViolation}
+				default:
+					return os.Rename(oldPath, newPath)
+				}
+			},
+			os.RemoveAll,
+			func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+			delays,
+			func(d time.Duration) { slept = append(slept, d) },
+		)
+		if err != nil {
+			t.Fatalf("activateExtractedDir failed: %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+		if len(slept) != 2 || slept[0] != 10*time.Millisecond || slept[1] != 20*time.Millisecond {
+			t.Fatalf("slept = %v, want [10ms 20ms]", slept)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(target, digestFilename)); readErr != nil || string(got) != "abc123\n" {
+			t.Fatalf("activated digest = (%q, %v), want abc123", string(got), readErr)
+		}
+	})
+
+	t.Run("concurrent_peer_matching_digest_short_circuits", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		staging := filepath.Join(root, ".stage")
+		target := filepath.Join(root, extractedSubdir)
+		if err := os.MkdirAll(staging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		attempts := 0
+		slept := 0
+		err := activateExtractedDir(
+			staging,
+			target,
+			filepath.Join(target, digestFilename),
+			"same-digest",
+			func(oldPath, newPath string) error {
+				attempts++
+				if mkErr := os.MkdirAll(target, 0o700); mkErr != nil {
+					t.Fatal(mkErr)
+				}
+				if wrErr := os.WriteFile(filepath.Join(target, digestFilename), []byte("same-digest\n"), 0o600); wrErr != nil {
+					t.Fatal(wrErr)
+				}
+				return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: winErrorAccessDenied}
+			},
+			os.RemoveAll,
+			func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+			[]time.Duration{10 * time.Millisecond},
+			func(time.Duration) { slept++ },
+		)
+		if err != nil {
+			t.Fatalf("expected peer digest match to succeed, got %v", err)
+		}
+		if attempts != 1 || slept != 0 {
+			t.Fatalf("attempts=%d slept=%d, want 1 and 0", attempts, slept)
+		}
+	})
+
+	t.Run("exhausted_transient_error_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		staging := filepath.Join(root, ".stage")
+		target := filepath.Join(root, extractedSubdir)
+		if err := os.MkdirAll(staging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		attempts := 0
+		slept := 0
+		err := activateExtractedDir(
+			staging,
+			target,
+			filepath.Join(target, digestFilename),
+			"abc123",
+			func(oldPath, newPath string) error {
+				attempts++
+				return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: winErrorAccessDenied}
+			},
+			os.RemoveAll,
+			func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+			[]time.Duration{time.Millisecond, 2 * time.Millisecond},
+			func(time.Duration) { slept++ },
+		)
+		if err == nil || !errors.Is(err, winErrorAccessDenied) {
+			t.Fatalf("err = %v, want wrapped winErrorAccessDenied", err)
+		}
+		if attempts != 3 || slept != 2 {
+			t.Fatalf("attempts=%d slept=%d, want 3 and 2", attempts, slept)
+		}
+	})
+
+	t.Run("non_retryable_error_fails_without_retry", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		staging := filepath.Join(root, ".stage")
+		target := filepath.Join(root, extractedSubdir)
+		if err := os.MkdirAll(staging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		attempts := 0
+		slept := 0
+		sentinel := errors.New("permanent failure")
+		err := activateExtractedDir(
+			staging,
+			target,
+			filepath.Join(target, digestFilename),
+			"abc123",
+			func(string, string) error {
+				attempts++
+				return sentinel
+			},
+			os.RemoveAll,
+			func(err error) bool { return isTransientWindowsFSErrorForOS("windows", err) },
+			[]time.Duration{time.Millisecond, 2 * time.Millisecond},
+			func(time.Duration) { slept++ },
+		)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want sentinel", err)
+		}
+		if attempts != 1 || slept != 0 {
+			t.Fatalf("attempts=%d slept=%d, want 1 and 0", attempts, slept)
+		}
+	})
 }
