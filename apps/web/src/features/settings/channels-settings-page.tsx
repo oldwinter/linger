@@ -51,6 +51,7 @@ import { ChannelCard, type ChannelStatusTone } from "./channel-card";
 import { ChannelPairingView } from "./channel-pairing-view";
 import {
   buildPairedChannelTargets,
+  isValidChannelPairingSession,
   normalizeChannelBindings,
   normalizeChannelPlugins,
   normalizeSupportedProviders,
@@ -73,6 +74,7 @@ type IMChannelListResponse = components["schemas"]["IMChannelListResponse"];
 type IMChannelPairingSession = components["schemas"]["IMChannelPairingSession"];
 
 const PAIRING_POLL_INTERVAL_MS = 1_500;
+const MAX_CONSECUTIVE_INVALID_PAIRING_POLLS = 5;
 
 const DEDICATED_PROVIDER_CARDS: ReadonlySet<string> = new Set([
   "telegram",
@@ -191,6 +193,7 @@ function ChannelPairingSessionBody({
   const verifyControllerRef = useRef<AbortController | undefined>(undefined);
 
   function updateSession(next: IMChannelPairingSession) {
+    if (!isValidChannelPairingSession(next)) return;
     if (activePairingIdRef.current !== next.pairing_id) {
       verifyControllerRef.current?.abort();
       verifyingRef.current = false;
@@ -230,6 +233,11 @@ function ChannelPairingSessionBody({
     )
       .then((next) => {
         if (!active) return;
+        if (!isValidChannelPairingSession(next)) {
+          setError(true);
+          setStarting(false);
+          return;
+        }
         updateSession(next);
         if (next.status === "confirmed") onConnectedRef.current();
         setStarting(false);
@@ -259,16 +267,32 @@ function ChannelPairingSessionBody({
     let active = true;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let consecutiveInvalidPolls = 0;
 
     const poll = async () => {
       try {
-        const next = await teamHubData(
+        const next: unknown = await teamHubData(
           client.api.GET("/v0/channels/pairings/{pairingId}", {
             params: { path: { pairingId } },
             signal: controller.signal,
           }),
         );
         if (!active) return;
+        if (!isValidChannelPairingSession(next)) {
+          consecutiveInvalidPolls += 1;
+          if (
+            consecutiveInvalidPolls >= MAX_CONSECUTIVE_INVALID_PAIRING_POLLS
+          ) {
+            setError(true);
+            setSession((current) =>
+              current ? { ...current, status: "failed" } : current,
+            );
+            return;
+          }
+          timer = setTimeout(() => void poll(), PAIRING_POLL_INTERVAL_MS * 2);
+          return;
+        }
+        consecutiveInvalidPolls = 0;
         updateSession(next);
         if (next.status === "confirmed") {
           onConnectedRef.current();
@@ -316,7 +340,7 @@ function ChannelPairingSessionBody({
     setVerifying(true);
     setVerifyError(null);
     try {
-      const next = await teamHubData(
+      const next: unknown = await teamHubData(
         client.api.POST("/v0/channels/pairings/{pairingId}/verify-code", {
           params: { path: { pairingId: submittedPairingId } },
           body: { verify_code: input },
@@ -328,6 +352,10 @@ function ChannelPairingSessionBody({
         controller.signal.aborted ||
         activePairingIdRef.current !== submittedPairingId
       ) {
+        return false;
+      }
+      if (!isValidChannelPairingSession(next)) {
+        setVerifyError("failed");
         return false;
       }
       updateSession(next);

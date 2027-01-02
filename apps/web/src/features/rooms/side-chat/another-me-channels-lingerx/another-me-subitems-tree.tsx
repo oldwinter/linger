@@ -495,7 +495,9 @@ function ChannelSideChatRow({
       data-channel-historical={
         status.isHistoricalDisconnected ? "true" : undefined
       }
-      data-channel-provider={room.channel}
+      data-channel-provider={
+        typeof room.channel === "string" ? room.channel : undefined
+      }
       data-reveal-room-id={room.id}
       data-testid={`sidebar-channel-row-${room.id}`}
       onContextMenu={handleContextMenu}
@@ -520,7 +522,7 @@ function ChannelSideChatRow({
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <ChannelBrandIcon
-            channel={room.channel ?? ""}
+            channel={typeof room.channel === "string" ? room.channel : ""}
             className={cn(
               "rounded-[4px] transition-opacity",
               status.isHistoricalDisconnected && "opacity-55",

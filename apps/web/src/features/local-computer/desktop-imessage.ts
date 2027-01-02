@@ -145,11 +145,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function pickEnum<T extends string>(
+function pickEnum<T extends string, F = T>(
   value: unknown,
   allowed: ReadonlySet<T>,
-  fallback: T,
-): T {
+  fallback: F,
+): T | F {
   return typeof value === "string" && allowed.has(value as T)
     ? (value as T)
     : fallback;
@@ -177,35 +177,32 @@ export function normalizeDesktopIMessageError(
 export function normalizeDesktopIMessageStatus(
   raw: unknown,
 ): DesktopIMessageStatus | null {
-  if (!isPlainRecord(raw)) return null;
-  if (raw.ok === false) return null;
-  if (typeof raw.enabled !== "boolean") return null;
-  const hasKnownRuntime =
-    typeof raw.runtime === "string" &&
-    VALID_RUNTIMES.has(raw.runtime as DesktopIMessageStatus["runtime"]);
-  const hasKnownBridge =
-    typeof raw.bridge === "string" &&
-    VALID_BRIDGES.has(raw.bridge as DesktopIMessageStatus["bridge"]);
-  if (!hasKnownRuntime && !hasKnownBridge) return null;
+  if (
+    !isPlainRecord(raw) ||
+    raw.ok === false ||
+    typeof raw.enabled !== "boolean"
+  )
+    return null;
+  const runtime = pickEnum(raw.runtime, VALID_RUNTIMES, undefined);
+  const bridge = pickEnum(raw.bridge, VALID_BRIDGES, undefined);
+  if (!runtime && !bridge) return null;
   const handles = Array.isArray(raw.handles)
     ? raw.handles.filter(
         (handle): handle is string => typeof handle === "string",
       )
     : [];
-  const runtimeError =
-    typeof raw.runtimeError === "string" &&
-    VALID_RUNTIME_ERRORS.has(
-      raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>,
-    )
-      ? (raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>)
-      : undefined;
+  const runtimeError = pickEnum(
+    raw.runtimeError,
+    VALID_RUNTIME_ERRORS,
+    undefined,
+  );
   const iMessageAccount =
     typeof raw.iMessageAccount === "string" ? raw.iMessageAccount : undefined;
   const pairing = normalizePairing(raw.pairing);
   return {
-    enabled: raw.enabled === true,
+    enabled: raw.enabled,
     handles,
-    runtime: pickEnum(raw.runtime, VALID_RUNTIMES, "missing"),
+    runtime: runtime ?? "missing",
     ...(runtimeError !== undefined ? { runtimeError } : {}),
     fullDisk: pickEnum(raw.fullDisk, VALID_FULL_DISK, "unknown"),
     messagesAutomation: pickEnum(
@@ -221,7 +218,7 @@ export function normalizeDesktopIMessageStatus(
     ...(iMessageAccount !== undefined ? { iMessageAccount } : {}),
     ready: raw.ready === true,
     ...(pairing !== undefined ? { pairing } : {}),
-    bridge: pickEnum(raw.bridge, VALID_BRIDGES, "stopped"),
+    bridge: bridge ?? "stopped",
   };
 }
 
@@ -235,6 +232,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   const [pending, setPending] = useState(false);
   const mountedRef = useRef(true);
   const setInFlightRef = useRef(false);
+  const epochRef = useRef(0);
+  const mutationEpochRef = useRef(0);
   const inFlightActions = useRef(
     new Map<DesktopIMessageAction, Promise<void>>(),
   );
@@ -250,14 +249,22 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   useEffect(() => {
     if (!api) return;
     let active = true;
-    const applyStatus = (next: unknown): void => {
+    const applyPush = (next: unknown): void => {
       const normalized = normalizeDesktopIMessageStatus(next);
-      if (active && normalized) setStatus(normalized);
+      if (!active || !normalized) return;
+      epochRef.current += 1;
+      mutationEpochRef.current += 1;
+      setStatus(normalized);
     };
     const refresh = (): void => {
+      const reqEpoch = ++epochRef.current;
       try {
         void Promise.resolve(api.getStatus())
-          .then(applyStatus)
+          .then((next) => {
+            if (!active || epochRef.current !== reqEpoch) return;
+            const normalized = normalizeDesktopIMessageStatus(next);
+            if (normalized) setStatus(normalized);
+          })
           .catch(() => undefined);
       } catch {
         // Fail closed when the preload bridge throws synchronously.
@@ -266,7 +273,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
     refresh();
     let off: unknown;
     try {
-      off = api.onStatus(applyStatus);
+      off = api.onStatus(applyPush);
     } catch {
       off = undefined;
     }
@@ -292,6 +299,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
     async (patch: DesktopIMessagePatch): Promise<boolean> => {
       if (!api || setInFlightRef.current) return false;
       setInFlightRef.current = true;
+      epochRef.current += 1;
+      const writeEpoch = ++mutationEpochRef.current;
       if (mountedRef.current) {
         setPending(true);
         setError(undefined);
@@ -310,7 +319,10 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
           if (mountedRef.current) setError("failed");
           return false;
         }
-        if (mountedRef.current) setStatus(normalized);
+        if (mountedRef.current && mutationEpochRef.current === writeEpoch) {
+          epochRef.current += 1;
+          setStatus(normalized);
+        }
         return true;
       } catch {
         if (mountedRef.current) setError("failed");
@@ -330,6 +342,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       if (!api) return Promise.resolve();
       const existing = inFlightActions.current.get(action);
       if (existing) return existing;
+      epochRef.current += 1;
+      const writeEpoch = ++mutationEpochRef.current;
       if (mountedRef.current) setError(undefined);
       let call: Promise<unknown>;
       try {
@@ -350,7 +364,10 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
             setError("failed");
             return;
           }
-          setStatus(normalized);
+          if (mutationEpochRef.current === writeEpoch) {
+            epochRef.current += 1;
+            setStatus(normalized);
+          }
         })
         .catch(() => {
           if (mountedRef.current) setError("failed");
