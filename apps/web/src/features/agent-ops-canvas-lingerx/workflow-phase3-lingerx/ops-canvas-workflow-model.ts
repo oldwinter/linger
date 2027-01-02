@@ -426,15 +426,139 @@ export function describeWorkflowDiffChange(
   }
 }
 
-/** Formats scalar diff values cleanly (localizing boolean literals). */
+const WORKFLOW_TRIGGER_MESSAGES: Readonly<Record<string, Message>> = {
+  on_approval: p3.diffTriggerOnApproval,
+  on_complete: p3.diffTriggerOnComplete,
+};
+
+const WORKFLOW_ENUM_TOKEN_MESSAGES: Readonly<Record<string, Message>> = {
+  // Handoff triggers
+  on_approval: p3.diffTriggerOnApproval,
+  on_complete: p3.diffTriggerOnComplete,
+  // Hand-in deliverable kinds
+  document: p3.diffHandInDocument,
+  note: p3.diffHandInNote,
+  outcome: p3.diffHandInOutcome,
+  // Allowed everyday tools (workflow_types.go allowedWorkflowTools)
+  browser_action: p3.diffToolBrowserAction,
+  connector_write: p3.diffToolConnectorWrite,
+  create_calendar_event: p3.diffToolCreateCalendarEvent,
+  create_checklist: p3.diffToolCreateChecklist,
+  draft_document: p3.diffToolDraftDocument,
+  draft_note: p3.diffToolDraftNote,
+  edit_document: p3.diffToolEditDocument,
+  external_webhook: p3.diffToolExternalWebhook,
+  post_channel: p3.diffToolPostChannel,
+  read_documents: p3.diffToolReadDocuments,
+  read_notes: p3.diffToolReadNotes,
+  schedule_reminder: p3.diffToolScheduleReminder,
+  search_wiki: p3.diffToolSearchWiki,
+  search_workspace: p3.diffToolSearchWorkspace,
+  send_email: p3.diffToolSendEmail,
+  send_message: p3.diffToolSendMessage,
+  share_document: p3.diffToolShareDocument,
+  summarize: p3.diffToolSummarize,
+  // Allowed everyday permissions (workflow_types.go allowedWorkflowPermissions)
+  edit_shared_document: p3.diffPermEditSharedDocument,
+  invoke_connector: p3.diffPermInvokeConnector,
+  manage_calendar: p3.diffPermManageCalendar,
+  post_room_message: p3.diffPermPostRoomMessage,
+  publish_external: p3.diffPermPublishExternal,
+  read_room: p3.diffPermReadRoom,
+  read_wiki: p3.diffPermReadWiki,
+  send_external_message: p3.diffPermSendExternalMessage,
+  write_draft: p3.diffPermWriteDraft,
+};
+
+const FREE_TEXT_DIFF_FIELDS = new Set([
+  "agent_role",
+  "assignee_hint",
+  "description",
+  "name",
+  "outcomes",
+  "prompt",
+  "when_outcome",
+]);
+
+const HANDOFF_SCOPE_PATTERN = /^([^\s:]+)->([^\s:]+):([a-z0-9_]+)$/;
+
+/**
+ * Formats a workflow diff scope badge (`stepId` or `from->to:trigger` handoffKey),
+ * replacing known trigger suffixes (such as `:on_complete` / `:on_approval`) with
+ * localized labels while preserving step identifiers untouched.
+ */
+export function formatWorkflowDiffScope(
+  rawScope: string | null | undefined,
+  t: Phase3Translator,
+): string {
+  if (typeof rawScope !== "string") return "";
+  const trimmed = rawScope.trim();
+  if (!trimmed) return "";
+  const match = HANDOFF_SCOPE_PATTERN.exec(trimmed);
+  if (!match) return trimmed;
+  const [, fromStep, toStep, trigger] = match;
+  const triggerMsg = trigger ? WORKFLOW_TRIGGER_MESSAGES[trigger] : undefined;
+  if (!triggerMsg) return trimmed;
+  return `${fromStep} → ${toStep} · ${t(triggerMsg)}`;
+}
+
+/**
+ * Formats diff values cleanly:
+ * - Localizes boolean literals (`true`/`false`), handoff keys (`from->to:trigger`),
+ *   and known backend enum tokens (tools, permissions, `hand_in`, triggers — single or comma-separated).
+ * - Leaves free-form user text, numbers, and unknown custom values untouched.
+ */
 export function formatWorkflowDiffValue(
   rawValue: string | null | undefined,
   t: Phase3Translator,
+  field?: string | null,
 ): string {
   if (typeof rawValue !== "string") return "";
   const trimmed = rawValue.trim();
+  if (!trimmed) return "";
   if (trimmed === "true") return t(p3.diffValueEnabled);
   if (trimmed === "false") return t(p3.diffValueDisabled);
+
+  const normalizedField =
+    typeof field === "string" ? field.trim().toLowerCase() : "";
+  if (normalizedField && FREE_TEXT_DIFF_FIELDS.has(normalizedField)) {
+    return trimmed;
+  }
+
+  if (HANDOFF_SCOPE_PATTERN.test(trimmed)) {
+    return formatWorkflowDiffScope(trimmed, t);
+  }
+
+  const singleMsg = WORKFLOW_ENUM_TOKEN_MESSAGES[trimmed];
+  if (singleMsg) {
+    return t(singleMsg);
+  }
+
+  if (trimmed.includes(",")) {
+    const parts = trimmed
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      const isEnumListField =
+        normalizedField === "tools" || normalizedField === "permissions";
+      const allKnown = parts.every((part) =>
+        Object.prototype.hasOwnProperty.call(
+          WORKFLOW_ENUM_TOKEN_MESSAGES,
+          part,
+        ),
+      );
+      if (allKnown || isEnumListField) {
+        return parts
+          .map((part) => {
+            const msg = WORKFLOW_ENUM_TOKEN_MESSAGES[part];
+            return msg ? t(msg) : part;
+          })
+          .join(", ");
+      }
+    }
+  }
+
   return trimmed;
 }
 

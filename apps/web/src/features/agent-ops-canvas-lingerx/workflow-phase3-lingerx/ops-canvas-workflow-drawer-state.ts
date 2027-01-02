@@ -76,10 +76,21 @@ export interface WorkflowImportState {
 export type WorkflowImportAction =
   | {
       readonly type: "set_yaml";
+      readonly seq: number;
       readonly yaml: string;
       readonly localError?: string | null;
     }
-  | { readonly type: "set_local_error"; readonly error: string | null }
+  | {
+      readonly type: "set_local_error";
+      readonly seq: number;
+      readonly error: string | null;
+    }
+  | { readonly type: "cancel_check"; readonly seq: number }
+  | {
+      readonly type: "file_pick_error";
+      readonly seq: number;
+      readonly error: OpsCanvasActionError;
+    }
   | { readonly type: "check_start"; readonly seq: number }
   | {
       readonly type: "check_validated";
@@ -141,9 +152,12 @@ export function workflowImportReducer(
 ): WorkflowImportState {
   switch (action.type) {
     case "set_yaml":
+      if (action.seq < state.checkSeq) {
+        return state;
+      }
       return {
         ...state,
-        checkSeq: state.checkSeq + 1,
+        checkSeq: action.seq,
         checkedYaml: null,
         checking: false,
         diffResult: null,
@@ -155,9 +169,12 @@ export function workflowImportReducer(
         yamlDraft: action.yaml,
       };
     case "set_local_error":
+      if (action.seq < state.checkSeq) {
+        return state;
+      }
       return {
         ...state,
-        checkSeq: state.checkSeq + 1,
+        checkSeq: action.seq,
         checkedYaml: null,
         checking: false,
         diffResult: null,
@@ -167,7 +184,35 @@ export function workflowImportReducer(
         localValidationError: action.error,
         validateResult: null,
       };
+    case "cancel_check":
+      if (action.seq < state.checkSeq) {
+        return state;
+      }
+      return {
+        ...state,
+        checkSeq: action.seq,
+        checkedYaml: null,
+        checking: false,
+        diffResult: null,
+        dryRunResult: null,
+        elevatedConfirmed: false,
+        importError: null,
+        localValidationError: null,
+        validateResult: null,
+      };
+    case "file_pick_error":
+      if (action.seq !== state.checkSeq) {
+        return state;
+      }
+      return {
+        ...state,
+        checking: false,
+        importError: action.error,
+      };
     case "check_start":
+      if (action.seq < state.checkSeq) {
+        return state;
+      }
       return {
         ...state,
         checkSeq: action.seq,
@@ -239,7 +284,7 @@ export function workflowImportReducer(
     case "import_dry_run":
       return { ...state, dryRunResult: action.result };
     case "import_error":
-      return { ...state, importError: action.error };
+      return { ...state, checking: false, importError: action.error };
   }
 }
 
@@ -292,9 +337,13 @@ export function useWorkflowDrawerController({
 
   useEffect(() => {
     mountedRef.current = true;
+    const tenantChanged = activeTenantRef.current !== tenantId;
     activeTenantRef.current = tenantId;
     checkSeqRef.current += 1;
     activeCheckSeqRef.current = null;
+    if (tenantChanged) {
+      dispatchImport({ seq: checkSeqRef.current, type: "cancel_check" });
+    }
     return () => {
       mountedRef.current = false;
       checkSeqRef.current += 1;
@@ -319,15 +368,20 @@ export function useWorkflowDrawerController({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
+  const nextCheckSeq = () => {
+    checkSeqRef.current += 1;
+    activeCheckSeqRef.current = null;
+    return checkSeqRef.current;
+  };
+
   const rotateOperationId = () => {
     operationIdRef.current = generateWorkflowImportOperationId();
   };
 
   const handleChangeYaml = (nextYaml: string) => {
-    checkSeqRef.current += 1;
-    activeCheckSeqRef.current = null;
+    const seq = nextCheckSeq();
     rotateOperationId();
-    dispatchImport({ type: "set_yaml", yaml: nextYaml });
+    dispatchImport({ seq, type: "set_yaml", yaml: nextYaml });
   };
 
   const bindableOptions = useMemo<BindableCanvasOption[]>(() => {
@@ -403,20 +457,20 @@ export function useWorkflowDrawerController({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    checkSeqRef.current += 1;
-    activeCheckSeqRef.current = null;
+    const filePickSeq = nextCheckSeq();
     const requestedTenant = tenantId;
-    const filePickSeq = checkSeqRef.current;
+    rotateOperationId();
     if (file.size > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
-      rotateOperationId();
       dispatchImport({
         error: t(p3.importTooLargeError, {
           size: formatWorkflowByteSize(file.size),
         }),
+        seq: filePickSeq,
         type: "set_local_error",
       });
       return;
     }
+    dispatchImport({ seq: filePickSeq, type: "cancel_check" });
     void file.text().then(
       (content) => {
         if (
@@ -426,8 +480,7 @@ export function useWorkflowDrawerController({
         ) {
           return;
         }
-        checkSeqRef.current += 1;
-        activeCheckSeqRef.current = null;
+        const seq = nextCheckSeq();
         rotateOperationId();
         const byteCount = utf8ByteLength(content);
         dispatchImport({
@@ -437,6 +490,7 @@ export function useWorkflowDrawerController({
                   size: formatWorkflowByteSize(byteCount),
                 })
               : null,
+          seq,
           type: "set_yaml",
           yaml: content,
         });
@@ -451,7 +505,8 @@ export function useWorkflowDrawerController({
         }
         dispatchImport({
           error: extractOpsCanvasError(err),
-          type: "import_error",
+          seq: filePickSeq,
+          type: "file_pick_error",
         });
       },
     );
@@ -461,27 +516,28 @@ export function useWorkflowDrawerController({
     if (!runtime || activeCheckSeqRef.current !== null) return;
     const yaml = importState.yamlDraft;
     if (!yaml.trim()) {
-      checkSeqRef.current += 1;
+      const seq = nextCheckSeq();
       dispatchImport({
         error: t(p3.importEmptyError),
+        seq,
         type: "set_local_error",
       });
       return;
     }
     const byteCount = utf8ByteLength(yaml);
     if (byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
-      checkSeqRef.current += 1;
+      const seq = nextCheckSeq();
       dispatchImport({
         error: t(p3.importTooLargeError, {
           size: formatWorkflowByteSize(byteCount),
         }),
+        seq,
         type: "set_local_error",
       });
       return;
     }
 
-    const seq = checkSeqRef.current + 1;
-    checkSeqRef.current = seq;
+    const seq = nextCheckSeq();
     activeCheckSeqRef.current = seq;
     const requestedTenant = tenantId;
     const isStillCurrent = () =>
@@ -545,7 +601,7 @@ export function useWorkflowDrawerController({
       return;
     const byteCount = utf8ByteLength(yaml);
     if (!yaml.trim() || byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES) {
-      checkSeqRef.current += 1;
+      const seq = nextCheckSeq();
       dispatchImport({
         error:
           byteCount > OPS_CANVAS_WORKFLOW_MAX_BYTES
@@ -553,6 +609,7 @@ export function useWorkflowDrawerController({
                 size: formatWorkflowByteSize(byteCount),
               })
             : t(p3.importEmptyError),
+        seq,
         type: "set_local_error",
       });
       return;

@@ -16,6 +16,7 @@ import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
 import {
   describeWorkflowDiffChange,
   describeWorkflowDiffReason,
+  formatWorkflowDiffScope,
   formatWorkflowDiffValue,
   isElevatedWorkflowDiff,
   safeWorkflowDiffChanges,
@@ -132,13 +133,14 @@ export function OpsCanvasWorkflowDiffView({
           <ul className="space-y-1.5">
             {reasons.map((reason) => {
               const info = describeWorkflowDiffReason(reason, t);
-              const scopeBadge = reason.stepId || reason.handoffKey;
+              const rawScope = reason.handoffKey || reason.stepId;
+              const scopeBadge = formatWorkflowDiffScope(rawScope, t);
               return (
                 <li
                   className="rounded-xl border border-(--app-status-danger-border) bg-app-surface px-2.5 py-2"
                   data-diff-reason-code={reason.code}
                   data-testid={`ops-canvas-workflow-diff-reason-${reason.code}`}
-                  key={`${reason.code}:${scopeBadge ?? "global"}:${reason.field ?? ""}:${reason.message}`}
+                  key={`${reason.code}:${rawScope ?? "global"}:${reason.field ?? ""}:${reason.message}`}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Icon
@@ -179,13 +181,19 @@ export function OpsCanvasWorkflowDiffView({
         ) : (
           <ul className="max-h-44 space-y-1.5 overflow-y-auto">
             {changes.map((change) => {
-              const scope = change.stepId || change.handoffKey;
+              const rawScope = change.handoffKey || change.stepId;
+              const scope = formatWorkflowDiffScope(rawScope, t);
               const isHigh = change.riskImpact === "elevated";
               const beforeLabel = formatWorkflowDiffValue(
                 change.beforeValue,
                 t,
+                change.field,
               );
-              const afterLabel = formatWorkflowDiffValue(change.afterValue, t);
+              const afterLabel = formatWorkflowDiffValue(
+                change.afterValue,
+                t,
+                change.field,
+              );
               return (
                 <li
                   className={cn(
@@ -195,7 +203,7 @@ export function OpsCanvasWorkflowDiffView({
                       : "border-border",
                   )}
                   data-diff-change-kind={change.kind}
-                  key={`${change.kind}:${scope ?? ""}:${change.field ?? ""}:${change.beforeValue ?? ""}:${change.afterValue ?? ""}:${change.message}`}
+                  key={`${change.kind}:${rawScope ?? ""}:${change.field ?? ""}:${change.beforeValue ?? ""}:${change.afterValue ?? ""}:${change.message}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="font-medium text-app-ink">

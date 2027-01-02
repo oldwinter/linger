@@ -42,6 +42,7 @@ import type {
 } from "../ops-canvas-types";
 import OpsCanvasView from "../ops-canvas-view";
 import { opsCanvasPhase3Messages } from "./ops-canvas-phase3.messages";
+import { OpsCanvasWorkflowDiffView } from "./ops-canvas-workflow-diff-view";
 import { WorkflowDrawerErrorBoundary } from "./ops-canvas-workflow-drawer-host";
 import {
   OPS_CANVAS_HIGH_RISK_DIFF_REASON_CODES,
@@ -50,6 +51,8 @@ import {
   clampSendBackLimit,
   describeWorkflowDiffReason,
   describeWorkflowValidationIssue,
+  formatWorkflowDiffScope,
+  formatWorkflowDiffValue,
   isActionableReviewOrApprovalRun,
   isElevatedWorkflowDiff,
   safeSendBackHistory,
@@ -1974,5 +1977,282 @@ describe("OpsCanvasView end-to-end Phase 3 integration under React.StrictMode", 
     expect(sanitizeWorkflowDownloadFilename("..")).toBe(
       "linger-ops-canvas.linger-workflow.yaml",
     );
+  });
+
+  it("R3 P2-1: clears checking when file.text() rejects during an in-flight validate and ignores stale file.text() rejections", async () => {
+    let resolveValidate!: (value: {
+      errors: [];
+      template: OpsCanvasWorkflowTemplate;
+      valid: boolean;
+    }) => void;
+    let validateCalls = 0;
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+        makePhase3Snapshot(),
+      )
+      .on("POST", "/v0/tenants/{tenantId}/ops-canvas/workflow/validate", () => {
+        validateCalls += 1;
+        return new Promise((resolve) => {
+          resolveValidate = resolve;
+        });
+      });
+
+    renderPhase3Canvas({ runtime });
+
+    fireEvent.click(await screen.findByTestId("ops-canvas-workflow-btn"));
+    await screen.findByTestId("ops-canvas-workflow-drawer");
+    fireEvent.click(screen.getByTestId("ops-canvas-workflow-tab-import"));
+
+    const yamlInput = screen.getByTestId("ops-canvas-workflow-yaml-input");
+    const uploadBtn = screen.getByTestId("ops-canvas-workflow-upload-btn");
+    const validateBtn = screen.getByTestId("ops-canvas-workflow-validate-btn");
+    const fileInput = screen.getByTestId("ops-canvas-workflow-file-input");
+
+    // 1. Start an in-flight validate
+    fireEvent.change(yamlInput, { target: { value: SAMPLE_YAML } });
+    fireEvent.click(validateBtn);
+    await waitFor(() => expect(validateCalls).toBe(1));
+    expect(uploadBtn).toBeDisabled();
+    expect(validateBtn).toBeDisabled();
+
+    // 2. Pick a file whose file.text() will reject while validate is in flight
+    let rejectFirstFile!: (reason: Error) => void;
+    const brokenFile = new File(["broken"], "broken.yaml", {
+      type: "text/yaml",
+    });
+    Object.defineProperty(brokenFile, "text", {
+      value: () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectFirstFile = reject;
+        }),
+    });
+    fireEvent.change(fileInput, { target: { files: [brokenFile] } });
+
+    // Synchronously cancelled in-flight check -> buttons are immediately unblocked
+    expect(uploadBtn).not.toBeDisabled();
+    expect(validateBtn).not.toBeDisabled();
+
+    // Settle stale validate FIRST, then reject file.text()
+    await act(async () => {
+      resolveValidate({
+        errors: [],
+        template: SAMPLE_TEMPLATE,
+        valid: true,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-diff-view"),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectFirstFile(new Error("Disk read failed"));
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByTestId("ops-canvas-workflow-import-error"),
+    ).toBeInTheDocument();
+    expect(uploadBtn).not.toBeDisabled();
+    expect(validateBtn).not.toBeDisabled();
+
+    // 3. Rapid double file pick: pick #1 rejects AFTER pick #2 succeeds -> stale rejection ignored
+    let rejectSlowPick!: (reason: Error) => void;
+    const slowBrokenFile = new File(["slow"], "slow.yaml", {
+      type: "text/yaml",
+    });
+    Object.defineProperty(slowBrokenFile, "text", {
+      value: () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectSlowPick = reject;
+        }),
+    });
+    const goodFile = new File([`${SAMPLE_YAML}\n# fresh-file-2`], "good.yaml", {
+      type: "text/yaml",
+    });
+    Object.defineProperty(goodFile, "text", {
+      value: () => Promise.resolve(`${SAMPLE_YAML}\n# fresh-file-2`),
+    });
+
+    fireEvent.change(fileInput, { target: { files: [slowBrokenFile] } });
+    fireEvent.change(fileInput, { target: { files: [goodFile] } });
+
+    await waitFor(() =>
+      expect(yamlInput).toHaveValue(`${SAMPLE_YAML}\n# fresh-file-2`),
+    );
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-import-error"),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectSlowPick(new Error("Stale file read error"));
+      await Promise.resolve();
+    });
+
+    expect(yamlInput).toHaveValue(`${SAMPLE_YAML}\n# fresh-file-2`);
+    expect(
+      screen.queryByTestId("ops-canvas-workflow-import-error"),
+    ).not.toBeInTheDocument();
+    expect(uploadBtn).not.toBeDisabled();
+    expect(validateBtn).not.toBeDisabled();
+  });
+
+  it("R3 P3-1: localizes known backend enum tokens and handoff scope badges in diff view while leaving free-form user text untouched", async () => {
+    const zh = opsCanvasPhase3ZhCN.opsCanvasPhase3Lingerx;
+    await setLanguage("zh-CN");
+    try {
+      // Direct helper coverage across tools, permissions, hand_in, triggers, booleans, scope badges, and free-form text
+      expect(
+        formatWorkflowDiffValue("read_notes, send_message", translate),
+      ).toBe(`${zh.diffToolReadNotes}, ${zh.diffToolSendMessage}`);
+      expect(
+        formatWorkflowDiffValue(
+          "read_room, send_external_message",
+          translate,
+          "permissions",
+        ),
+      ).toBe(`${zh.diffPermReadRoom}, ${zh.diffPermSendExternalMessage}`);
+      expect(formatWorkflowDiffValue("note", translate, "hand_in")).toBe(
+        zh.diffHandInNote,
+      );
+      expect(formatWorkflowDiffValue("document", translate, "hand_in")).toBe(
+        zh.diffHandInDocument,
+      );
+      expect(formatWorkflowDiffValue("outcome", translate, "hand_in")).toBe(
+        zh.diffHandInOutcome,
+      );
+      expect(formatWorkflowDiffValue("on_complete", translate)).toBe(
+        zh.diffTriggerOnComplete,
+      );
+      expect(formatWorkflowDiffValue("on_approval", translate)).toBe(
+        zh.diffTriggerOnApproval,
+      );
+      expect(
+        formatWorkflowDiffScope(
+          "draft_brief->share_brief:on_complete",
+          translate,
+        ),
+      ).toBe(`draft_brief → share_brief · ${zh.diffTriggerOnComplete}`);
+      expect(
+        formatWorkflowDiffScope(
+          "draft_brief->share_brief:on_approval",
+          translate,
+        ),
+      ).toBe(`draft_brief → share_brief · ${zh.diffTriggerOnApproval}`);
+      // Free-form user text and numbers must stay untouched
+      expect(formatWorkflowDiffValue("summarize", translate, "name")).toBe(
+        "summarize",
+      );
+      expect(
+        formatWorkflowDiffValue("Weekly Executive Briefing", translate, "name"),
+      ).toBe("Weekly Executive Briefing");
+      expect(formatWorkflowDiffValue("5", translate, "send_back_limit")).toBe(
+        "5",
+      );
+
+      // Rendered Chinese OpsCanvasWorkflowDiffView coverage
+      const diff: OpsCanvasWorkflowDiffResponse = {
+        changes: [
+          {
+            afterValue: "read_notes, send_message",
+            beforeValue: "read_notes",
+            field: "tools",
+            kind: "step_modified",
+            message: "Step draft_brief tools updated",
+            riskImpact: "elevated",
+            stepId: "draft_brief",
+          },
+          {
+            afterValue: "read_room, send_external_message",
+            beforeValue: "read_room",
+            field: "permissions",
+            kind: "step_modified",
+            message: "Step draft_brief permissions updated",
+            riskImpact: "elevated",
+            stepId: "draft_brief",
+          },
+          {
+            afterValue: "document",
+            beforeValue: "note",
+            field: "hand_in",
+            kind: "step_modified",
+            message: "Step draft_brief hand_in changed",
+            riskImpact: "low",
+            stepId: "draft_brief",
+          },
+          {
+            afterValue: "draft_brief->share_brief:on_complete",
+            field: "",
+            handoffKey: "draft_brief->share_brief:on_complete",
+            kind: "handoff_added",
+            message: "Added handoff draft_brief->share_brief:on_complete",
+            riskImpact: "elevated",
+            stepId: "draft_brief",
+          },
+          {
+            afterValue: "Custom team weekly prompt",
+            beforeValue: "Previous prompt",
+            field: "prompt",
+            kind: "step_modified",
+            message: "Step draft_brief prompt updated",
+            riskImpact: "low",
+            stepId: "draft_brief",
+          },
+        ],
+        nextSha256: "b".repeat(64),
+        previousSha256: "a".repeat(64),
+        reasons: [
+          {
+            code: "unreviewed_handoff_added",
+            field: "you_review",
+            handoffKey: "draft_brief->share_brief:on_complete",
+            message: "Added handoff without you_review",
+            severity: "elevated",
+            stepId: "draft_brief",
+          },
+        ],
+        riskLevel: "elevated",
+        summary: {
+          elevatedReasonCount: 1,
+          handoffsAdded: 1,
+          handoffsModified: 0,
+          handoffsRemoved: 0,
+          stepsAdded: 0,
+          stepsModified: 1,
+          stepsRemoved: 0,
+        },
+      };
+
+      const { unmount } = render(
+        <OpsCanvasWorkflowDiffView
+          diff={diff}
+          elevatedConfirmed={false}
+          onElevatedConfirmedChange={vi.fn()}
+        />,
+      );
+      try {
+        const view = screen.getByTestId("ops-canvas-workflow-diff-view");
+        expect(view).toHaveTextContent(zh.diffToolReadNotes);
+        expect(view).toHaveTextContent(zh.diffToolSendMessage);
+        expect(view).toHaveTextContent(zh.diffPermSendExternalMessage);
+        expect(view).toHaveTextContent(zh.diffHandInNote);
+        expect(view).toHaveTextContent(zh.diffHandInDocument);
+        expect(view).toHaveTextContent(
+          `draft_brief → share_brief · ${zh.diffTriggerOnComplete}`,
+        );
+        expect(view).toHaveTextContent("Custom team weekly prompt");
+        // No raw backend enum tokens or trigger suffixes leaked
+        expect(view.textContent).not.toContain(":on_complete");
+        expect(view.textContent).not.toContain("send_message");
+        expect(view.textContent).not.toContain("send_external_message");
+        expect(view.textContent).not.toContain("read_notes");
+      } finally {
+        unmount();
+      }
+    } finally {
+      await setLanguage("en");
+    }
   });
 });
