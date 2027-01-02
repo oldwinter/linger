@@ -9,9 +9,21 @@ import dev.oldwinter.lingerx.core.RunStopPhase
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.resolveFoldableShellKind
 import dev.oldwinter.lingerx.resolveNavigationRailTab
+import dev.oldwinter.lingerx.ui.components.ApprovalSheetActionState
+import dev.oldwinter.lingerx.ui.components.BottomTabBadgeTone
 import dev.oldwinter.lingerx.ui.components.ComposerPrimaryActionMode
+import dev.oldwinter.lingerx.ui.components.DecisionActionState
+import dev.oldwinter.lingerx.ui.components.LiveQueuePrimaryAction
+import dev.oldwinter.lingerx.ui.components.LiveQueueVisualState
 import dev.oldwinter.lingerx.ui.components.bottomTabLabel
+import dev.oldwinter.lingerx.ui.components.formatCompactBadgeCount
+import dev.oldwinter.lingerx.ui.components.resolveApprovalSheetActionState
+import dev.oldwinter.lingerx.ui.components.resolveBottomTabPresentation
 import dev.oldwinter.lingerx.ui.components.resolveComposerPrimaryAction
+import dev.oldwinter.lingerx.ui.components.resolveDecisionActionState
+import dev.oldwinter.lingerx.ui.components.resolveLiveRunQueuePresentation
+import dev.oldwinter.lingerx.ui.components.resolveLiveTaskQueuePresentation
+import dev.oldwinter.lingerx.ui.components.solidDestructiveButtonColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -179,14 +191,17 @@ class TownAdaptiveTest {
 
     @Test
     fun bottomTabLabelsMeetNormalTextContrastOnBothCanvases() {
-        for (colors in listOf(TownLightColors, TownDarkColors)) {
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        for (colors in listOf(TownLightColors, TownDarkColors, oled)) {
             for (selected in listOf(false, true)) {
                 val text = colors.bottomTabLabel(selected)
                 val ratio = BotBubbleTheme.contrastRatio(text, colors.canvasFlush)
                 assertTrue("$text on ${colors.canvasFlush} has contrast $ratio", ratio >= 4.5)
             }
         }
-        assertEquals(TownDarkColors.inkSubtle, TownDarkColors.bottomTabLabel(false))
+        assertEquals(TownLightColors.inkMuted, TownLightColors.bottomTabLabel(false))
+        assertEquals(TownDarkColors.inkMuted, TownDarkColors.bottomTabLabel(false))
+        assertEquals(oled.inkMuted, oled.bottomTabLabel(false))
     }
 
     @Test
@@ -391,5 +406,129 @@ class TownAdaptiveTest {
             assertTrue(afterStopped in sendOrVoiceModes)
             assertFalse(afterStopped in stopModes)
         }
+    }
+
+    @Test
+    fun slice2BottomTabPresentation_resolvesRestrainedAttentionAndNeutralBadges() {
+        val botsActive = resolveBottomTabPresentation(RootTab.BOTS, waitingBots = 2, unreadRooms = 5)
+        assertEquals(BottomTabBadgeTone.ATTENTION, botsActive.tone)
+        assertEquals("2", botsActive.displayCount)
+
+        val botsOverflow = resolveBottomTabPresentation(RootTab.BOTS, waitingBots = 140, unreadRooms = 0)
+        assertEquals(BottomTabBadgeTone.ATTENTION, botsOverflow.tone)
+        assertEquals("99+", botsOverflow.displayCount)
+
+        val activityActive = resolveBottomTabPresentation(RootTab.ACTIVITY, waitingBots = 2, unreadRooms = 3)
+        assertEquals(BottomTabBadgeTone.NEUTRAL, activityActive.tone)
+        assertEquals("3", activityActive.displayCount)
+
+        val zeroBots = resolveBottomTabPresentation(RootTab.BOTS, waitingBots = 0, unreadRooms = 4)
+        assertEquals(BottomTabBadgeTone.NONE, zeroBots.tone)
+        assertEquals("", zeroBots.displayCount)
+
+        val negativeGuard = resolveBottomTabPresentation(RootTab.ACTIVITY, waitingBots = -3, unreadRooms = -1)
+        assertEquals(BottomTabBadgeTone.NONE, negativeGuard.tone)
+        assertEquals("", formatCompactBadgeCount(0))
+
+        for (tab in listOf(RootTab.FEED, RootTab.SESSIONS, RootTab.MORE)) {
+            val pres = resolveBottomTabPresentation(tab, waitingBots = 4, unreadRooms = 7)
+            assertEquals(BottomTabBadgeTone.NONE, pres.tone)
+        }
+    }
+
+    @Test
+    fun slice2BottomNavAndPills_meetWcagAAContrastAcrossLightDarkAndOled() {
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        for (palette in listOf(TownLightColors, TownDarkColors, oled)) {
+            assertTrue(
+                "Inactive tab inkMuted contrast >= 4.5 on canvasFlush (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.bottomTabLabel(false), palette.canvasFlush) >= 4.5,
+            )
+            assertTrue(
+                "Active tab ink contrast >= 7.0 on muted pill (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.bottomTabLabel(true), palette.muted) >= 7.0,
+            )
+            assertTrue(
+                "needsYouInk contrast >= 4.5 on card surface (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.needsYouInk, palette.surface) >= 4.5,
+            )
+            assertTrue(
+                "Neutral badge onPrimary contrast >= 7.0 on ink (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(palette.onPrimary, palette.ink) >= 7.0,
+            )
+            val (destBg, destFg) = solidDestructiveButtonColors(palette)
+            assertTrue(
+                "Solid destructive sheet CTA contrast >= 4.5 (isDark=${palette.isDark})",
+                BotBubbleTheme.contrastRatio(destFg, destBg) >= 4.5,
+            )
+        }
+        assertTrue(TownSpacing().touchTarget >= 48.dp)
+    }
+
+    @Test
+    fun slice2DecisionAndApprovalSheetStates_areMutuallyExclusive() {
+        // Non-pending or non-renderable cards always resolve to READ_ONLY regardless of transient flags.
+        for (submitting in listOf(false, true)) {
+            for (armed in listOf(false, true)) {
+                assertEquals(
+                    DecisionActionState.RESOLVED_READ_ONLY,
+                    resolveDecisionActionState(isPending = false, isRenderable = true, isSubmitting = submitting, isArmedTwoStep = armed),
+                )
+                assertEquals(
+                    DecisionActionState.RESOLVED_READ_ONLY,
+                    resolveDecisionActionState(isPending = true, isRenderable = false, isSubmitting = submitting, isArmedTwoStep = armed),
+                )
+            }
+        }
+        // Pending & renderable: SUBMITTING > ARMED_CONFIRMATION > PENDING_ACTIONS.
+        assertEquals(
+            DecisionActionState.SUBMITTING,
+            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = true, isArmedTwoStep = true),
+        )
+        assertEquals(
+            DecisionActionState.ARMED_CONFIRMATION,
+            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = true),
+        )
+        assertEquals(
+            DecisionActionState.PENDING_ACTIONS,
+            resolveDecisionActionState(isPending = true, isRenderable = true, isSubmitting = false, isArmedTwoStep = false),
+        )
+
+        // Approval confirmation sheet action states.
+        assertEquals(ApprovalSheetActionState.CONFIRM_PRIMARY, resolveApprovalSheetActionState(destructive = false, loading = false))
+        assertEquals(ApprovalSheetActionState.CONFIRM_DESTRUCTIVE, resolveApprovalSheetActionState(destructive = true, loading = false))
+        assertEquals(ApprovalSheetActionState.SUBMITTING, resolveApprovalSheetActionState(destructive = false, loading = true))
+        assertEquals(ApprovalSheetActionState.SUBMITTING, resolveApprovalSheetActionState(destructive = true, loading = true))
+    }
+
+    @Test
+    fun slice2LiveQueuePresentation_resolvesMutuallyExclusiveStateAndAction() {
+        val activeRun = resolveLiveRunQueuePresentation(status = "running", isActive = true, canManualResume = false)
+        assertEquals(LiveQueueVisualState.ACTIVE, activeRun.state)
+        assertEquals(LiveQueuePrimaryAction.STOP, activeRun.primaryAction)
+
+        val interruptedResumable = resolveLiveRunQueuePresentation(status = "failed", isActive = false, canManualResume = true)
+        assertEquals(LiveQueueVisualState.BLOCKED, interruptedResumable.state)
+        assertEquals(LiveQueuePrimaryAction.RESUME, interruptedResumable.primaryAction)
+
+        val completedRun = resolveLiveRunQueuePresentation(status = "completed", isActive = false, canManualResume = false)
+        assertEquals(LiveQueueVisualState.COMPLETED, completedRun.state)
+        assertEquals(LiveQueuePrimaryAction.WATCH, completedRun.primaryAction)
+
+        val waitingRun = resolveLiveRunQueuePresentation(status = "waiting", isActive = false, canManualResume = false)
+        assertEquals(LiveQueueVisualState.WAITING, waitingRun.state)
+        assertEquals(LiveQueuePrimaryAction.WATCH, waitingRun.primaryAction)
+
+        val waitingTaskWithSource = resolveLiveTaskQueuePresentation(isWaitingForApproval = true, hasSourceAnchor = true, canStop = true)
+        assertEquals(LiveQueueVisualState.WAITING, waitingTaskWithSource.state)
+        assertEquals(LiveQueuePrimaryAction.OPEN_SOURCE, waitingTaskWithSource.primaryAction)
+
+        val runningTaskStoppable = resolveLiveTaskQueuePresentation(isWaitingForApproval = false, hasSourceAnchor = true, canStop = true)
+        assertEquals(LiveQueueVisualState.ACTIVE, runningTaskStoppable.state)
+        assertEquals(LiveQueuePrimaryAction.STOP, runningTaskStoppable.primaryAction)
+
+        val runningTaskReadOnly = resolveLiveTaskQueuePresentation(isWaitingForApproval = false, hasSourceAnchor = false, canStop = false)
+        assertEquals(LiveQueueVisualState.ACTIVE, runningTaskReadOnly.state)
+        assertEquals(LiveQueuePrimaryAction.WATCH, runningTaskReadOnly.primaryAction)
     }
 }

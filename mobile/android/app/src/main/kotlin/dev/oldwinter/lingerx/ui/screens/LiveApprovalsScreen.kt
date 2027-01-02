@@ -5,6 +5,7 @@ import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -342,6 +343,7 @@ fun LiveApprovalsScreen(
             key = "needs_you",
             label = stringResource(R.string.ops_live_tab_needs_you),
             count = totalPending.takeIf { it > 0 },
+            isAttention = true,
         ),
         TownTabItem(
             key = "runs",
@@ -587,6 +589,8 @@ fun LiveApprovalsScreen(
                         val headerLabels = remember(decoded, item.roomName) {
                             resolveApprovalHeaderLabels(decoded, item.roomName)
                         }
+                        val headerInteraction = remember { MutableInteractionSource() }
+                        val headerBg = rememberRowPressBackground(headerInteraction)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -597,14 +601,19 @@ fun LiveApprovalsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = TownTheme.spacing.touchTarget)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(role = Role.Button) {
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(headerBg)
+                                    .clickable(
+                                        interactionSource = headerInteraction,
+                                        indication = null,
+                                        role = Role.Button,
+                                    ) {
                                         haptics?.tick()
                                         onReview(item)
                                     }
-                                    .padding(vertical = 4.dp),
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 TownAgentAvatar(
                                     resolved = scope.actorAvatars[item.card.requester.id],
@@ -612,8 +621,8 @@ fun LiveApprovalsScreen(
                                         headerLabels.roomLabel.ifBlank { item.roomId }
                                     },
                                     contentDescription = headerLabels.requesterName.ifBlank { headerLabels.roomLabel },
-                                    size = 24.dp,
-                                    cornerRadius = 6.dp,
+                                    size = 28.dp,
+                                    cornerRadius = 8.dp,
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -627,13 +636,14 @@ fun LiveApprovalsScreen(
                                 Text(
                                     text = formatCompactTimestamp(item.createdAt, justNowLabel = justNowLabel),
                                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                    color = colors.inkSubtle,
+                                    color = colors.inkMuted,
                                 )
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(colors.muted)
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        .border(TownTheme.spacing.hairline, colors.borderHairline, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
@@ -908,7 +918,10 @@ private fun BlockedTerminalRow(
             }
             TownBadge(
                 label = stringResource(R.string.live_terminal_waiting),
-                dotColor = colors.warn,
+                dotColor = colors.needsYouInk,
+                backgroundColor = colors.needsYouBg,
+                textColor = colors.needsYouInk,
+                borderColor = colors.needsYouBorder,
             )
             TownIcon(
                 resId = R.drawable.ic_town_chevron_right,
@@ -987,7 +1000,7 @@ private fun BlockedTerminalRow(
             Text(
                 text = stringResource(R.string.live_terminal_risk_hint),
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                color = colors.inkSubtle,
+                color = colors.inkMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

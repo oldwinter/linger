@@ -196,14 +196,14 @@ public struct DecisionCardView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
                 .fill(colors.surface)
                 .overlay(
                     RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                        .stroke(colors.borderHairline, lineWidth: 0.75)
+                        .stroke(colors.borderHairline, lineWidth: colors.isDark ? 0.75 : 0.5)
                 )
         )
         .onChange(of: scenePhase) { _, next in
@@ -2126,7 +2126,14 @@ public struct ApproveDenyActionBar: View {
     }
 
     public var body: some View {
-        if pending {
+        let actionState = DecisionActionState.resolve(
+            isPending: pending,
+            isRenderable: true,
+            isSubmitting: busy,
+            isArmedTwoStep: false
+        )
+        if actionState != .resolvedReadOnly {
+            let isSubmitting = actionState == .submitting
             VStack(alignment: .leading, spacing: 8) {
                 if denyExpanded {
                     VStack(alignment: .leading, spacing: 4) {
@@ -2135,7 +2142,7 @@ public struct ApproveDenyActionBar: View {
                             placeholder: TownL10n.string("decisions_reason_placeholder", language: language),
                             text: $denyReason,
                             autocapitalization: .sentences,
-                            enabled: !busy
+                            enabled: !isSubmitting
                         )
                         if denyReasonErr && requireDenyReason && denyReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Text(TownL10n.string("decisions_reason_required_error", language: language))
@@ -2150,8 +2157,8 @@ public struct ApproveDenyActionBar: View {
                         label: busyAction == DecisionVerb.deny
                             ? (denyingLabel ?? TownL10n.string("decisions_denying", language: language))
                             : denyLabel,
-                        loading: busy && busyAction == DecisionVerb.deny,
-                        enabled: !busy
+                        loading: isSubmitting && busyAction == DecisionVerb.deny,
+                        enabled: !isSubmitting
                     ) {
                         let trimmed = denyReason.trimmingCharacters(in: .whitespacesAndNewlines)
                         if requireDenyReason && trimmed.isEmpty {
@@ -2175,8 +2182,8 @@ public struct ApproveDenyActionBar: View {
                         label: busyAction == DecisionVerb.approve
                             ? (approvingLabel ?? TownL10n.string("decisions_approving", language: language))
                             : approveLabel,
-                        loading: busy && busyAction == DecisionVerb.approve,
-                        enabled: !busy
+                        loading: isSubmitting && busyAction == DecisionVerb.approve,
+                        enabled: !isSubmitting
                     ) {
                         onDispatch(
                             DecisionVerb.approve,
@@ -2351,9 +2358,10 @@ private struct DecisionStatusBadge: View {
 
     var body: some View {
         let norm = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isPendingAttention = norm == "pending" || norm == "open" || norm == "waiting" || norm == "requested"
         let (key, dot): (String, Color) = {
             switch norm {
-            case "pending", "open", "waiting", "requested": return ("decisions_status_pending", colors.warn)
+            case "pending", "open", "waiting", "requested": return ("decisions_status_pending", colors.needsYouInk)
             case "approved", "succeeded", "consumed", "configured": return ("decisions_status_approved", colors.successDot)
             case "answered": return ("decisions_status_answered", colors.successDot)
             case "connected": return ("decisions_status_connected", colors.successDot)
@@ -2364,11 +2372,17 @@ private struct DecisionStatusBadge: View {
             case "failed": return ("decisions_status_failed", colors.dangerDot)
             case "unknown": return ("ios_draft_delivery_unknown_badge", colors.warn)
             case "executing", "authorizing": return ("decisions_status_executing", colors.infoDot)
-            case "skipped": return ("decisions_status_skipped", colors.inkSubtle)
-            default: return ("decisions_status_decided", colors.inkSubtle)
+            case "skipped": return ("decisions_status_skipped", colors.inkMuted)
+            default: return ("decisions_status_decided", colors.inkMuted)
             }
         }()
-        TownBadge(label: TownL10n.string(key, language: language), dotColor: dot)
+        TownBadge(
+            label: TownL10n.string(key, language: language),
+            dotColor: dot,
+            background: isPendingAttention ? colors.needsYouBg : colors.muted,
+            foreground: isPendingAttention ? colors.needsYouInk : colors.inkSecondary,
+            borderColor: isPendingAttention ? colors.needsYouBorder : colors.borderHairline
+        )
     }
 }
 

@@ -73,6 +73,7 @@ fun TownModalSheet(
     subtitle: String? = null,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     trailingHeader: (@Composable () -> Unit)? = null,
+    centerHeader: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
     scrollable: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
@@ -98,9 +99,9 @@ fun TownModalSheet(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(width = 34.dp, height = 3.5.dp)
+                        .size(width = 36.dp, height = 4.dp)
                         .clip(CircleShape)
-                        .background(colors.inkSubtle.copy(alpha = 0.45f)),
+                        .background(colors.borderStrong),
                 )
             }
         },
@@ -112,36 +113,79 @@ fun TownModalSheet(
                 .imePadding(),
         ) {
             if (!title.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                if (centerHeader) {
+                    val slotClearance = if (trailingHeader != null) TownTheme.spacing.touchTarget else 0.dp
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                     ) {
-                        Text(
-                            text = title,
-                            style = TownTheme.typography.subScreenTitle,
-                            color = colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (!subtitle.isNullOrBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxWidth()
+                                .padding(horizontal = slotClearance),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
                             Text(
-                                text = subtitle,
-                                style = TownTheme.typography.meta,
-                                color = colors.inkMuted,
-                                maxLines = 2,
+                                text = title,
+                                style = TownTheme.typography.subScreenTitle,
+                                color = colors.ink,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (!subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = subtitle,
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (trailingHeader != null) {
+                            Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                                trailingHeader()
+                            }
                         }
                     }
-                    if (trailingHeader != null) {
-                        trailingHeader()
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = title,
+                                style = TownTheme.typography.subScreenTitle,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = subtitle,
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (trailingHeader != null) {
+                            trailingHeader()
+                        }
                     }
                 }
                 TownHairline(color = colors.borderHairline)
@@ -185,15 +229,21 @@ fun TownTextField(
     var focused by remember { mutableStateOf(false) }
     var passwordVisible by remember(isPassword) { mutableStateOf(false) }
 
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isError -> colors.danger
-            focused -> colors.ink
-            else -> colors.borderHairline
-        },
-        animationSpec = tween(durationMillis = 120),
-        label = "town_text_field_border",
-    )
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    val targetBorderColor = when {
+        isError -> colors.danger
+        focused -> colors.ink
+        else -> colors.borderHairline
+    }
+    val borderColor = if (reduceMotion) {
+        targetBorderColor
+    } else {
+        animateColorAsState(
+            targetValue = targetBorderColor,
+            animationSpec = tween(durationMillis = 120),
+            label = "town_text_field_border",
+        ).value
+    }
     val borderWidth = if (focused || isError) 1.dp else 0.75.dp
     val fieldShape = TownTheme.shapes.control
     val showClear = showClearButton && enabled && value.isNotEmpty()

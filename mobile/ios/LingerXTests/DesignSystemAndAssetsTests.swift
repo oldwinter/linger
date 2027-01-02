@@ -197,4 +197,119 @@ final class DesignSystemAndAssetsTests: XCTestCase {
             XCTAssertFalse(stopModes.contains(notStreaming))
         }
     }
+
+    func testSlice2BottomTabPresentationAndContrastInvariants() {
+        let botsActive = TownBottomTabPresentation.resolve(isBotsTab: true, isActivityTab: false, waitingBots: 2, unreadCount: 5)
+        XCTAssertEqual(botsActive.tone, .attention)
+        XCTAssertEqual(botsActive.displayCount, "2")
+
+        let botsOverflow = TownBottomTabPresentation.resolve(isBotsTab: true, isActivityTab: false, waitingBots: 120, unreadCount: 0)
+        XCTAssertEqual(botsOverflow.tone, .attention)
+        XCTAssertEqual(botsOverflow.displayCount, "99+")
+
+        let activityActive = TownBottomTabPresentation.resolve(isBotsTab: false, isActivityTab: true, waitingBots: 2, unreadCount: 3)
+        XCTAssertEqual(activityActive.tone, .neutral)
+        XCTAssertEqual(activityActive.displayCount, "3")
+
+        let zeroBots = TownBottomTabPresentation.resolve(isBotsTab: true, isActivityTab: false, waitingBots: 0, unreadCount: 3)
+        XCTAssertEqual(zeroBots.tone, .none)
+        XCTAssertEqual(zeroBots.displayCount, "")
+
+        let neutralTab = TownBottomTabPresentation.resolve(isBotsTab: false, isActivityTab: false, waitingBots: 3, unreadCount: 6)
+        XCTAssertEqual(neutralTab.tone, .none)
+
+        func rgb(_ color: Color) -> (Int, Int, Int) {
+            let resolved = color.resolve(in: EnvironmentValues())
+            return (
+                Int((resolved.red * 255).rounded()),
+                Int((resolved.green * 255).rounded()),
+                Int((resolved.blue * 255).rounded())
+            )
+        }
+
+        for palette in [TownColors.light, TownColors.dark] {
+            XCTAssertGreaterThanOrEqual(
+                BotBubbleTheme.contrastRatio(bg: rgb(palette.canvasFlush), fg: rgb(palette.inkMuted)),
+                4.5,
+                "Inactive tab inkMuted contrast < 4.5 (isDark=\(palette.isDark))"
+            )
+            XCTAssertGreaterThanOrEqual(
+                BotBubbleTheme.contrastRatio(bg: rgb(palette.muted), fg: rgb(palette.ink)),
+                7.0,
+                "Active tab ink contrast < 7.0 on muted pill (isDark=\(palette.isDark))"
+            )
+            XCTAssertGreaterThanOrEqual(
+                BotBubbleTheme.contrastRatio(bg: rgb(palette.surface), fg: rgb(palette.needsYouInk)),
+                4.5,
+                "needsYouInk contrast < 4.5 on card surface (isDark=\(palette.isDark))"
+            )
+            let dest = solidDestructiveButtonColors(for: palette)
+            XCTAssertGreaterThanOrEqual(
+                BotBubbleTheme.contrastRatio(bg: rgb(dest.background), fg: rgb(dest.foreground)),
+                4.5,
+                "Solid destructive sheet CTA contrast < 4.5 (isDark=\(palette.isDark))"
+            )
+        }
+        XCTAssertGreaterThanOrEqual(TownSpacing.touchTarget, 44)
+    }
+
+    func testSlice2DecisionApprovalSheetAndLiveQueueResolvers() {
+        for submitting in [false, true] {
+            for armed in [false, true] {
+                XCTAssertEqual(
+                    DecisionActionState.resolve(isPending: false, isRenderable: true, isSubmitting: submitting, isArmedTwoStep: armed),
+                    .resolvedReadOnly
+                )
+                XCTAssertEqual(
+                    DecisionActionState.resolve(isPending: true, isRenderable: false, isSubmitting: submitting, isArmedTwoStep: armed),
+                    .resolvedReadOnly
+                )
+            }
+        }
+        XCTAssertEqual(
+            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: true, isArmedTwoStep: true),
+            .submitting
+        )
+        XCTAssertEqual(
+            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: true),
+            .armedConfirmation
+        )
+        XCTAssertEqual(
+            DecisionActionState.resolve(isPending: true, isRenderable: true, isSubmitting: false, isArmedTwoStep: false),
+            .pendingActions
+        )
+
+        XCTAssertEqual(ApprovalSheetActionState.resolve(destructive: false, loading: false), .confirmPrimary)
+        XCTAssertEqual(ApprovalSheetActionState.resolve(destructive: true, loading: false), .confirmDestructive)
+        XCTAssertEqual(ApprovalSheetActionState.resolve(destructive: false, loading: true), .submitting)
+        XCTAssertEqual(ApprovalSheetActionState.resolve(destructive: true, loading: true), .submitting)
+
+        let activeRun = LiveQueuePresentation.resolveRun(status: "running", isActive: true, canManualResume: false)
+        XCTAssertEqual(activeRun.state, .active)
+        XCTAssertEqual(activeRun.primaryAction, .stop)
+
+        let blockedResumable = LiveQueuePresentation.resolveRun(status: "failed", isActive: false, canManualResume: true)
+        XCTAssertEqual(blockedResumable.state, .blocked)
+        XCTAssertEqual(blockedResumable.primaryAction, .resume)
+
+        let completedRun = LiveQueuePresentation.resolveRun(status: "completed", isActive: false, canManualResume: false)
+        XCTAssertEqual(completedRun.state, .completed)
+        XCTAssertEqual(completedRun.primaryAction, .watch)
+
+        let waitingRun = LiveQueuePresentation.resolveRun(status: "waiting", isActive: false, canManualResume: false)
+        XCTAssertEqual(waitingRun.state, .waiting)
+        XCTAssertEqual(waitingRun.primaryAction, .watch)
+
+        let waitingTask = LiveQueuePresentation.resolveTask(isWaitingForApproval: true, hasSourceAnchor: true, canStop: true)
+        XCTAssertEqual(waitingTask.state, .waiting)
+        XCTAssertEqual(waitingTask.primaryAction, .openSource)
+
+        let runningTask = LiveQueuePresentation.resolveTask(isWaitingForApproval: false, hasSourceAnchor: true, canStop: true)
+        XCTAssertEqual(runningTask.state, .active)
+        XCTAssertEqual(runningTask.primaryAction, .stop)
+
+        let readOnlyTask = LiveQueuePresentation.resolveTask(isWaitingForApproval: false, hasSourceAnchor: false, canStop: false)
+        XCTAssertEqual(readOnlyTask.state, .active)
+        XCTAssertEqual(readOnlyTask.primaryAction, .watch)
+    }
 }

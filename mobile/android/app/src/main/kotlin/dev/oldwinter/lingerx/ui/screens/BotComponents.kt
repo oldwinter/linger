@@ -389,6 +389,7 @@ internal fun RequestRow(
     request: PendingDecisionDto, state: LingerUiState, vm: LingerAppViewModel,
     onOpened: () -> Unit = {}, showBot: ((BotProfile) -> Unit)? = null, preferBot: Boolean = true,
 ) {
+    val colors = TownTheme.colors
     val who = request.card.requester
     val index = LocalBotWorkspace.current
     val bot = index.byId[who.id]?.takeIf { who.kind == "agent" }
@@ -396,6 +397,7 @@ internal fun RequestRow(
     val author = who.displayName.ifBlank { bot?.name.orEmpty().ifBlank { who.id } }
     val summary = request.card.title.ifBlank { stringResource(R.string.bot_pending) }
     val room = request.roomName.ifBlank { index.rooms.firstOrNull { it.id == request.roomId }?.title().orEmpty() }
+    val pendingLabel = stringResource(R.string.decisions_status_pending)
     BotRow(
         title = headline ?: summary,
         subtitle = if (headline != null) summary else author,
@@ -417,8 +419,18 @@ internal fun RequestRow(
                 BotFace(who.id, 40.dp)
             }
         },
-        trailing = if (showBot == null || bot == null) null else {
-            { BotNeedsYouPill(count = bot.requests.size) }
+        trailing = {
+            if (showBot != null && bot != null) {
+                BotNeedsYouPill(count = bot.requests.size)
+            } else {
+                TownBadge(
+                    label = pendingLabel,
+                    dotColor = colors.needsYouInk,
+                    backgroundColor = colors.needsYouBg,
+                    textColor = colors.needsYouInk,
+                    borderColor = colors.needsYouBorder,
+                )
+            }
         },
         contextLine = room.takeUnless { it == (headline ?: author) }.orEmpty(),
     ) {

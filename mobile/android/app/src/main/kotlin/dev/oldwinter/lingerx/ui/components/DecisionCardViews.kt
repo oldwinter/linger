@@ -218,13 +218,14 @@ fun DecisionCardView(
     }
 
     val shape = TownTheme.shapes.card
+    val cardBorderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(12.dp),
+            .border(cardBorderWidth, colors.borderHairline, shape)
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // Header: kind eyebrow + status badge
@@ -2172,7 +2173,14 @@ internal fun ApproveDenyActionBar(
     approvingLabel: String = stringResource(R.string.decisions_approving),
     denyingLabel: String = stringResource(R.string.decisions_denying),
 ) {
-    if (!pending) return
+    val actionState = resolveDecisionActionState(
+        isPending = pending,
+        isRenderable = true,
+        isSubmitting = busy,
+        isArmedTwoStep = false,
+    )
+    if (actionState == DecisionActionState.RESOLVED_READ_ONLY) return
+    val isSubmitting = actionState == DecisionActionState.SUBMITTING
     val colors = TownTheme.colors
     var denyExpanded by remember(card.decisionId) { mutableStateOf(false) }
     var denyReason by remember(card.decisionId) { mutableStateOf("") }
@@ -2190,7 +2198,7 @@ internal fun ApproveDenyActionBar(
                     if (requireDenyReason) R.string.decisions_reason_required_label else R.string.decisions_reason_label,
                 ),
                 placeholder = stringResource(R.string.decisions_reason_placeholder),
-                enabled = !busy,
+                enabled = !isSubmitting,
                 isError = denyReasonErr,
                 singleLine = true,
             )
@@ -2210,8 +2218,8 @@ internal fun ApproveDenyActionBar(
     ) {
         TownDestructiveButton(
             label = if (busyAction == DecisionVerb.DENY) denyingLabel else denyLabel,
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.DENY,
+            enabled = !isSubmitting,
+            loading = isSubmitting && busyAction == DecisionVerb.DENY,
             onClick = {
                 val trimmed = denyReason.trim()
                 if (requireDenyReason && trimmed.isEmpty()) {
@@ -2233,8 +2241,8 @@ internal fun ApproveDenyActionBar(
         )
         TownPrimaryButton(
             label = if (busyAction == DecisionVerb.APPROVE) approvingLabel else approveLabel,
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.APPROVE,
+            enabled = !isSubmitting,
+            loading = isSubmitting && busyAction == DecisionVerb.APPROVE,
             onClick = {
                 onDispatch(
                     DecisionVerb.APPROVE,
@@ -2360,8 +2368,9 @@ internal fun DecisionAlertBanner(
 private fun DecisionStatusBadge(status: String) {
     val colors = TownTheme.colors
     val norm = status.trim().lowercase(Locale.ROOT)
+    val isPendingAttention = norm in setOf("pending", "open", "waiting", "requested")
     val (labelRes, dotColor) = when (norm) {
-        "pending", "open", "waiting", "requested" -> R.string.decisions_status_pending to colors.warn
+        "pending", "open", "waiting", "requested" -> R.string.decisions_status_pending to colors.needsYouInk
         "approved", "succeeded", "consumed", "configured" -> R.string.decisions_status_approved to colors.successDot
         "answered" -> R.string.decisions_status_answered to colors.successDot
         "connected" -> R.string.decisions_status_connected to colors.successDot
@@ -2371,10 +2380,16 @@ private fun DecisionStatusBadge(status: String) {
         "expired" -> R.string.decisions_status_expired to colors.dangerDot
         "failed" -> R.string.decisions_status_failed to colors.dangerDot
         "executing", "authorizing" -> R.string.decisions_status_executing to colors.infoDot
-        "skipped" -> R.string.decisions_status_skipped to colors.inkSubtle
-        else -> R.string.decisions_status_decided to colors.inkSubtle
+        "skipped" -> R.string.decisions_status_skipped to colors.inkMuted
+        else -> R.string.decisions_status_decided to colors.inkMuted
     }
-    TownBadge(label = stringResource(labelRes), dotColor = dotColor)
+    TownBadge(
+        label = stringResource(labelRes),
+        dotColor = dotColor,
+        backgroundColor = if (isPendingAttention) colors.needsYouBg else colors.muted,
+        textColor = if (isPendingAttention) colors.needsYouInk else colors.inkSecondary,
+        borderColor = if (isPendingAttention) colors.needsYouBorder else colors.borderHairline,
+    )
 }
 
 @StringRes
