@@ -1,0 +1,214 @@
+{
+  "before": {
+    "p1_1": {
+      "zh_dark": {
+        "alertText": "Error invoking remote method 'desktop.computer.enroll': open /Users/demo/.lingerx/daemon.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123",
+        "leakedRawIpc": true,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "en_light": {
+        "alertText": "Error invoking remote method 'desktop.computer.enroll': open /Users/demo/.lingerx/daemon.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123",
+        "leakedRawIpc": true,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_2": {
+      "en_light": {
+        "enrollCallsOnDoubleClick": 2,
+        "refreshCallsOnDoubleClick": 2,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "enrollCallsOnDoubleClick": 2,
+        "refreshCallsOnDoubleClick": 2,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_3": {
+      "en_light": {
+        "crashed": true,
+        "liveVisible": false,
+        "liveText": "",
+        "consoleErrors": [
+          "TypeError: Cannot read properties of null (reading 'percent')\n    at _r (http://127.0.0.1:62632/assets/account-settings-page-DTcEAD0B.js:2:10215)\n    at xo (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:47492)\n    at mc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:70004)\n    at jc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:80272)\n    at Mu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:115673)\n    at ku (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114754)\n    at Ou (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114592)\n    at gu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:111458)\n    at cd (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:122982)\n    at MessagePort.ee (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:1:34410)",
+          "React Router caught the following error during render TypeError: Cannot read properties of null (reading 'percent')\n    at _r (http://127.0.0.1:62632/assets/account-settings-page-DTcEAD0B.js:2:10215)\n    at xo (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:47492)\n    at mc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:70004)\n    at jc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:80272)\n    at Mu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:115673)\n    at ku (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114754)\n    at Ou (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114592)\n    at gu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:111458)\n    at cd (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:122982)\n    at MessagePort.ee (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:1:34410)"
+        ],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "crashed": true,
+        "liveVisible": false,
+        "liveText": "",
+        "consoleErrors": [
+          "TypeError: Cannot read properties of null (reading 'percent')\n    at _r (http://127.0.0.1:62632/assets/account-settings-page-DTcEAD0B.js:2:10215)\n    at xo (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:47492)\n    at mc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:70004)\n    at jc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:80272)\n    at Mu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:115673)\n    at ku (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114754)\n    at Ou (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114592)\n    at gu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:111458)\n    at cd (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:122982)\n    at MessagePort.ee (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:1:34410)",
+          "React Router caught the following error during render TypeError: Cannot read properties of null (reading 'percent')\n    at _r (http://127.0.0.1:62632/assets/account-settings-page-DTcEAD0B.js:2:10215)\n    at xo (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:47492)\n    at mc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:70004)\n    at jc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:80272)\n    at Mu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:115673)\n    at ku (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114754)\n    at Ou (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:114592)\n    at gu (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:111458)\n    at cd (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:122982)\n    at MessagePort.ee (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:1:34410)"
+        ],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_4": {
+      "en_light": {
+        "crashedOnMount": true,
+        "meshVisible": false,
+        "alerts": [
+          "Can't load your Computers right now.\n\nRetry"
+        ],
+        "leakedRawIpc": false,
+        "routeSwitchOk": false,
+        "consoleErrors": [
+          "Error: Error invoking remote method 'desktop.tailscale-mesh.getState': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123\n    at Object.getState (<anonymous>:18:23)\n    at http://127.0.0.1:62632/assets/computers-page-D4y4z5un.js:2:55054\n    at Bc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:91754)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107844)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:108092)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107830)\n    at El (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107507)\n    at Tl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:106788)\n    at El (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107370)\n    at Tl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:106788)",
+          "TypeError: a is not a function\n    at http://127.0.0.1:62632/assets/room-chat-deps-fmUPZTX3.js:6:694\n    at Vc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:92019)\n    at Il (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109826)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109064)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109428)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109428)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109196)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)"
+        ],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "crashedOnMount": true,
+        "meshVisible": false,
+        "alerts": [
+          "暂时无法加载你的电脑。\n\n重试"
+        ],
+        "leakedRawIpc": false,
+        "routeSwitchOk": false,
+        "consoleErrors": [
+          "Error: Error invoking remote method 'desktop.tailscale-mesh.getState': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123\n    at Object.getState (<anonymous>:18:23)\n    at http://127.0.0.1:62632/assets/computers-page-D4y4z5un.js:2:55054\n    at Bc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:91754)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107844)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:108092)\n    at Dl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107830)\n    at El (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107507)\n    at Tl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:106788)\n    at El (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:107370)\n    at Tl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:106788)",
+          "TypeError: a is not a function\n    at http://127.0.0.1:62632/assets/room-chat-deps-fmUPZTX3.js:6:694\n    at Vc (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:92019)\n    at Il (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109826)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109064)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109428)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109428)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)\n    at Pl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109196)\n    at Nl (http://127.0.0.1:62632/assets/vendor-Cr6PQzKv.js:8:109126)"
+        ],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_5": {
+      "en_light": {
+        "disabledAfterThrow": true,
+        "alerts": [],
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [
+          "Error invoking remote method 'desktop.settings.set': open /Users/demo/.lingerx/settings.json http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123"
+        ],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "disabledAfterThrow": true,
+        "alerts": [],
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [
+          "Error invoking remote method 'desktop.settings.set': open /Users/demo/.lingerx/settings.json http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123"
+        ],
+        "externalRequests": 0
+      }
+    }
+  },
+  "after": {
+    "p1_1": {
+      "zh_dark": {
+        "alertText": "无法连接",
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "en_light": {
+        "alertText": "Could not connect",
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_2": {
+      "en_light": {
+        "enrollCallsOnDoubleClick": 1,
+        "refreshCallsOnDoubleClick": 1,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "enrollCallsOnDoubleClick": 1,
+        "refreshCallsOnDoubleClick": 1,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_3": {
+      "en_light": {
+        "crashed": false,
+        "liveVisible": true,
+        "liveText": "Paused on low battery · Resumes automatically once plugged in or charged",
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "crashed": false,
+        "liveVisible": true,
+        "liveText": "电量偏低已自动暂停 · 插电或电量恢复后自动继续",
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_4": {
+      "en_light": {
+        "crashedOnMount": false,
+        "meshVisible": true,
+        "alerts": [
+          "Could not load multi-device network status."
+        ],
+        "leakedRawIpc": false,
+        "routeSwitchOk": true,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "crashedOnMount": false,
+        "meshVisible": true,
+        "alerts": [
+          "无法加载多设备组网状态。"
+        ],
+        "leakedRawIpc": false,
+        "routeSwitchOk": true,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    },
+    "p1_5": {
+      "en_light": {
+        "disabledAfterThrow": false,
+        "alerts": [
+          "Could not update sleep setting. Try again."
+        ],
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      },
+      "zh_dark": {
+        "disabledAfterThrow": false,
+        "alerts": [
+          "无法更新休眠设置，请重试。"
+        ],
+        "leakedRawIpc": false,
+        "consoleErrors": [],
+        "pageErrors": [],
+        "externalRequests": 0
+      }
+    }
+  }
+}
