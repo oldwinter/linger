@@ -106,58 +106,29 @@ function validPresetRouteItem(item: unknown): boolean {
   return true;
 }
 
-function confirmsPresetWorkloads(
-  response: TeamHubApplySystemModelRoutePresetResponse,
-  input: TeamHubApplySystemModelRoutePresetRequest,
+function confirmsFollowAnotherMePreset(
+  routeByKind: ReadonlyMap<string, TeamHubSystemModelRouteItem>,
+  items: readonly TeamHubSystemModelRouteItem[],
+  requestedWorkloads: ReadonlySet<string> | undefined,
 ): boolean {
-  const expectedMode: TeamHubSystemModelRouteItem["mode"] =
-    input.preset === "follow_another_me" ? "follow_another_me" : "custom";
-  const requestedWorkloads =
-    Array.isArray(input.workloads) && input.workloads.length > 0
-      ? new Set(
-          input.workloads
-            .map((kind) => optionalTrimmedString(kind))
-            .filter((kind): kind is string => kind !== undefined),
-        )
-      : undefined;
-  const routeByKind = new Map<string, TeamHubSystemModelRouteItem>();
-  for (const item of response.routes.items) {
-    const kind = optionalTrimmedString(item.workload_kind);
-    if (!kind || routeByKind.has(kind)) return false;
-    routeByKind.set(kind, item);
-  }
-  const seenUpdated = new Set<string>();
-  for (const rawKind of response.updated_workloads) {
-    const kind = optionalTrimmedString(rawKind);
-    if (!kind || seenUpdated.has(kind)) return false;
-    seenUpdated.add(kind);
-    if (requestedWorkloads && !requestedWorkloads.has(kind)) {
-      return false;
-    }
-    const item = routeByKind.get(kind);
-    if (!item || item.mode !== expectedMode) {
-      return false;
-    }
-  }
-  if (input.preset === "follow_another_me") {
-    if (requestedWorkloads) {
-      for (const kind of requestedWorkloads) {
-        const item = routeByKind.get(kind);
-        if (!item || item.mode !== "follow_another_me") {
-          return false;
-        }
-      }
-    } else {
-      for (const item of response.routes.items) {
-        if (item.mode !== "follow_another_me") {
-          return false;
-        }
+  if (requestedWorkloads) {
+    for (const kind of requestedWorkloads) {
+      const item = routeByKind.get(kind);
+      if (!item || item.mode !== "follow_another_me") {
+        return false;
       }
     }
     return true;
   }
+  return items.every((item) => item.mode === "follow_another_me");
+}
 
-  // input.preset === "token_saving"
+function confirmsTokenSavingPreset(
+  routeByKind: ReadonlyMap<string, TeamHubSystemModelRouteItem>,
+  requestedWorkloads: ReadonlySet<string> | undefined,
+  seenUpdated: ReadonlySet<string>,
+  input: TeamHubApplySystemModelRoutePresetRequest,
+): boolean {
   const requestedComputerId = optionalTrimmedString(input.computer_id);
   const requestedRuntimeType = optionalTrimmedString(input.local_runtime_type);
   const requestedModel = optionalTrimmedString(input.runtime_model);
@@ -189,20 +160,16 @@ function confirmsPresetWorkloads(
     return false;
   }
 
-  const effectiveResetWorkloads = new Set<string>();
   if (Array.isArray(input.reset_workloads)) {
     for (const rawKind of input.reset_workloads) {
       const kind = optionalTrimmedString(rawKind);
       if (!kind || requestedWorkloads?.has(kind) || seenUpdated.has(kind)) {
         continue;
       }
-      effectiveResetWorkloads.add(kind);
-    }
-  }
-  for (const kind of effectiveResetWorkloads) {
-    const item = routeByKind.get(kind);
-    if (!item || item.mode !== "follow_another_me") {
-      return false;
+      const item = routeByKind.get(kind);
+      if (!item || item.mode !== "follow_another_me") {
+        return false;
+      }
     }
   }
 
@@ -247,6 +214,54 @@ function confirmsPresetWorkloads(
     }
   }
   return true;
+}
+
+function confirmsPresetWorkloads(
+  response: TeamHubApplySystemModelRoutePresetResponse,
+  input: TeamHubApplySystemModelRoutePresetRequest,
+): boolean {
+  const expectedMode: TeamHubSystemModelRouteItem["mode"] =
+    input.preset === "follow_another_me" ? "follow_another_me" : "custom";
+  const requestedWorkloads =
+    Array.isArray(input.workloads) && input.workloads.length > 0
+      ? new Set(
+          input.workloads
+            .map((kind) => optionalTrimmedString(kind))
+            .filter((kind): kind is string => kind !== undefined),
+        )
+      : undefined;
+  const routeByKind = new Map<string, TeamHubSystemModelRouteItem>();
+  for (const item of response.routes.items) {
+    const kind = optionalTrimmedString(item.workload_kind);
+    if (!kind || routeByKind.has(kind)) return false;
+    routeByKind.set(kind, item);
+  }
+  const seenUpdated = new Set<string>();
+  for (const rawKind of response.updated_workloads) {
+    const kind = optionalTrimmedString(rawKind);
+    if (!kind || seenUpdated.has(kind)) return false;
+    seenUpdated.add(kind);
+    if (requestedWorkloads && !requestedWorkloads.has(kind)) {
+      return false;
+    }
+    const item = routeByKind.get(kind);
+    if (!item || item.mode !== expectedMode) {
+      return false;
+    }
+  }
+  if (input.preset === "follow_another_me") {
+    return confirmsFollowAnotherMePreset(
+      routeByKind,
+      response.routes.items,
+      requestedWorkloads,
+    );
+  }
+  return confirmsTokenSavingPreset(
+    routeByKind,
+    requestedWorkloads,
+    seenUpdated,
+    input,
+  );
 }
 
 export function confirmSystemModelRoutePresetWithNormalizer(

@@ -1,6 +1,12 @@
-const ANSI_ESCAPE_RE =
-  // eslint-disable-next-line no-control-regex -- strip ANSI CSI/OSC/ESC and U+FFFD-corrupted C1 CSI sequences before matching
-  /\u001b(?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\u009b[0-?]*[ -/]*[@-~]|\u009d[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)|\ufffd(?:\[[0-?]*[ -.]*[@-~]|[0-9;?]+[ -.]*[@-~]|[A-Za-z](?=$|[\s"'/\\([\]{}:;,.-]))|\ufffd/gu;
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const C1_CSI = String.fromCharCode(0x9b);
+const C1_ST = String.fromCharCode(0x9c);
+const C1_OSC = String.fromCharCode(0x9d);
+const ANSI_ESCAPE_RE = new RegExp(
+  `${ESC}(?:\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)|\\[[0-?]*[ -/]*[@-~]|[@-Z\\\\-_])|${C1_CSI}[0-?]*[ -/]*[@-~]|${C1_OSC}[^${BEL}${ESC}${C1_ST}]*(?:${BEL}|${ESC}\\\\|${C1_ST})|\\ufffd(?:\\[[0-?]*[ -.]*[@-~]|[0-9;?]+[ -.]*[@-~]|[A-Za-z](?=$|[\\s"'/\\\\([\\]{}:;,.-]))|\\ufffd`,
+  "gu",
+);
 
 export function stripAnsiEscapes(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
