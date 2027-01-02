@@ -149,7 +149,12 @@ export function RoomRoutinesImpactList({
         </p>
         {onRetry ? (
           <div>
-            <Button onClick={onRetry} size="compact" tone="secondary">
+            <Button
+              data-voice-readonly=""
+              onClick={onRetry}
+              size="compact"
+              tone="secondary"
+            >
               {t(m.retryCheck)}
             </Button>
           </div>
@@ -232,6 +237,7 @@ export function RoomRoutinesImpactList({
       {relevant.length > COLLAPSE_THRESHOLD ? (
         <div>
           <Button
+            data-voice-readonly=""
             onClick={() => setExpanded((prev) => !prev)}
             size="compact"
             tone="ghost"

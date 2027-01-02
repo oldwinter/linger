@@ -20,8 +20,6 @@
     "archiveHeadingEngineeringOne": "归档后，1 条运行中的自动化将自动暂停",
     "archiveHintEveryday": "归档期间这些自动提醒不会在后台运行；之后恢复对话时可自选重启哪些项。",
     "archiveHintEngineering": "归档期间这些自动化不会在后台运行；之后恢复 Room 时可自选重启哪些项。",
-    "archiveDialogTitle": "归档「{name}」？",
-    "archiveConfirmAction": "确认归档",
     "loadingRoutinesEveryday": "正在检查此对话的自动提醒…",
     "loadingRoutinesEngineering": "正在检查此 Room 的自动化…",
     "loadFailedEveryday": "暂时无法获取此对话的自动提醒，请重试后再继续。",
@@ -38,7 +36,6 @@
     "keepAllPaused": "全部保持暂停",
     "expiredSectionTitle": "归档期间已过时",
     "expiredSectionHint": "以下一次性提醒已过原定时间，恢复后不会补跑。",
-    "restoreConfirmAction": "确认恢复",
-    "restoreFailed": "恢复失败，请稍后重试。"
+    "restoreConfirmAction": "确认恢复"
   }
 }

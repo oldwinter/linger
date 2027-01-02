@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { showToast } from "@/components/ui/toast-store";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoom,
@@ -10,8 +11,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
-import { roomArchiveRoutinesMessages as rm } from "./room-archive-routines.messages";
 import {
+  archiveGuardFailureMessage,
   inspectRoomArchiveGuard,
   partitionRoutinesForRestore,
   RoomRestoreRoutinesDialog,
@@ -65,6 +66,7 @@ export function ArchiveParentWithChildrenDialog({
               <input
                 type="checkbox"
                 checked={keep}
+                data-voice-readonly=""
                 onChange={(e) => setKeep(e.target.checked)}
                 className="mt-1 shrink-0 accent-primary"
               />
@@ -125,6 +127,7 @@ export function useParentArchiveChoice(
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();
+  const isEverydayMode = Boolean(useInterfaceMode()?.simple);
   const locked = useRef(false);
   const [choice, setChoice] = useState<PendingChoice>();
   const check = useMutation({
@@ -172,68 +175,47 @@ export function useParentArchiveChoice(
       return;
     }
     check.mutate(room, {
-      onSuccess: (result) => {
-        if (result.kind === "restore") {
-          const { selectable } = partitionRoutinesForRestore(result.routines);
-          if (selectable.length > 0)
-            setChoice({
-              kind: "restore",
-              ids: [],
-              routines: result.routines,
-              room,
-              onSuccess,
-            });
-          else apply(room, onSuccess);
-          return;
-        }
-        if (result.ids.length > 0 || result.routines.length > 0)
-          setChoice({
-            kind: "archive",
-            ids: result.ids,
-            routines: result.routines,
-            room,
-            onSuccess,
-          });
+      onSuccess: (res) => {
+        const needsPrompt =
+          res.kind === "restore"
+            ? partitionRoutinesForRestore(res.routines).selectable.length > 0
+            : res.ids.length > 0 || res.routines.length > 0;
+        if (needsPrompt) setChoice({ ...res, room, onSuccess });
         else apply(room, onSuccess);
       },
-      onError: () => {
+      onError: (err) => {
         cancel();
         showToast({
-          message: t(
-            room.archived_at ? rm.loadFailedEngineering : m.unavailable,
-          ),
+          message: t(archiveGuardFailureMessage(room, isEverydayMode, err)),
           tone: "danger",
         });
       },
     });
   }
-  return {
-    request,
-    checking: check.isPending,
-    dialog:
-      choice?.kind === "archive" ? (
-        <ArchiveParentWithChildrenDialog
-          count={choice.ids.length}
-          name={choice.room.name}
-          onClose={cancel}
-          onConfirm={(keep) =>
-            apply(
-              choice.room,
-              choice.onSuccess,
-              keep && choice.ids.length ? choice.ids : undefined,
-            )
-          }
-          routines={choice.routines}
-        />
-      ) : choice?.kind === "restore" ? (
-        <RoomRestoreRoutinesDialog
-          name={choice.room.name}
-          onClose={cancel}
-          onConfirm={(pauseIds) =>
-            apply(choice.room, choice.onSuccess, undefined, pauseIds)
-          }
-          routines={choice.routines}
-        />
-      ) : null,
-  };
+  const dialog =
+    choice?.kind === "archive" ? (
+      <ArchiveParentWithChildrenDialog
+        count={choice.ids.length}
+        name={choice.room.name}
+        onClose={cancel}
+        onConfirm={(keep) =>
+          apply(
+            choice.room,
+            choice.onSuccess,
+            keep && choice.ids.length ? choice.ids : undefined,
+          )
+        }
+        routines={choice.routines}
+      />
+    ) : choice?.kind === "restore" ? (
+      <RoomRestoreRoutinesDialog
+        name={choice.room.name}
+        onClose={cancel}
+        onConfirm={(pauseIds) =>
+          apply(choice.room, choice.onSuccess, undefined, pauseIds)
+        }
+        routines={choice.routines}
+      />
+    ) : null;
+  return { request, checking: check.isPending, dialog };
 }

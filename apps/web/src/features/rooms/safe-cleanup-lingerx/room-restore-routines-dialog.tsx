@@ -40,6 +40,31 @@ export type RoomArchiveGuardCheckResult =
       readonly routines: TeamHubRoutine[];
     };
 
+export class ArchiveGuardError extends Error {
+  readonly source: "routines" | "sideChats";
+
+  constructor(source: "routines" | "sideChats", cause: unknown) {
+    super(`Archive guard ${source} lookup failed`);
+    this.source = source;
+    this.cause = cause;
+  }
+}
+
+export function archiveGuardFailureMessage(
+  room: Pick<TeamHubRoom, "archived_at" | "kind">,
+  isEverydayMode: boolean,
+  error: unknown,
+) {
+  if (
+    room.archived_at ||
+    room.kind !== "room" ||
+    (error instanceof ArchiveGuardError && error.source === "routines")
+  ) {
+    return isEverydayMode ? m.loadFailedEveryday : m.loadFailedEngineering;
+  }
+  return cleanupMessages.unavailable;
+}
+
 export async function inspectRoomArchiveGuard(
   client: TeamHubClient,
   queryClient: QueryClient,
@@ -47,22 +72,30 @@ export async function inspectRoomArchiveGuard(
   room: Pick<TeamHubRoom, "archived_at" | "id" | "kind">,
 ): Promise<RoomArchiveGuardCheckResult> {
   const fetchRoutines = () =>
-    queryClient.fetchQuery({
-      ...roomRoutinesQueryOptions(client, tenantId, room.id),
-      staleTime: 0,
-      retry: false,
-    });
+    queryClient
+      .fetchQuery({
+        ...roomRoutinesQueryOptions(client, tenantId, room.id),
+        staleTime: 0,
+        retry: false,
+      })
+      .catch((err: unknown) => {
+        throw new ArchiveGuardError("routines", err);
+      });
   if (room.archived_at) {
     const routinesPage = await fetchRoutines();
     return { kind: "restore", ids: [], routines: routinesPage.items };
   }
   const [sideChats, routinesPage] = await Promise.all([
     room.kind === "room"
-      ? queryClient.fetchQuery({
-          ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
-          staleTime: 0,
-          retry: false,
-        })
+      ? queryClient
+          .fetchQuery({
+            ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
+            staleTime: 0,
+            retry: false,
+          })
+          .catch((err: unknown) => {
+            throw new ArchiveGuardError("sideChats", err);
+          })
       : Promise.resolve({ items: [] }),
     fetchRoutines(),
   ]);
@@ -202,6 +235,7 @@ export function RoomRestoreRoutinesDialog({
               </span>
               <div className="flex items-center gap-1.5">
                 <Button
+                  data-voice-readonly=""
                   disabled={pending || allSelected}
                   onClick={() =>
                     setCheckedIds(new Set(selectable.map((item) => item.id)))
@@ -212,6 +246,7 @@ export function RoomRestoreRoutinesDialog({
                   {t(m.resumeAll)}
                 </Button>
                 <Button
+                  data-voice-readonly=""
                   disabled={pending || noneSelected}
                   onClick={() => setCheckedIds(new Set())}
                   size="compact"
@@ -240,6 +275,7 @@ export function RoomRestoreRoutinesDialog({
                     <input
                       checked={checked}
                       className="mt-0.5 shrink-0 accent-primary"
+                      data-voice-readonly=""
                       disabled={pending}
                       onChange={() => toggleRoutine(routine.id)}
                       type="checkbox"
@@ -267,7 +303,7 @@ export function RoomRestoreRoutinesDialog({
         {expiredOneShots.length > 0 ? (
           <section
             aria-label={t(m.expiredSectionTitle)}
-            className="grid gap-1.5 rounded-xl border border-border bg-muted/40 p-3 opacity-70"
+            className="grid gap-1.5 rounded-xl border border-border bg-muted/40 p-3"
             data-testid="room-restore-expired-routines"
           >
             <p className="text-xs font-medium text-foreground">

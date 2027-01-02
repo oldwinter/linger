@@ -35,8 +35,6 @@ export const roomArchiveRoutinesMessages = defineMessages(
       "They will not run while this chat is archived. You can choose which ones to resume when you restore it.",
     archiveHintEngineering:
       "They will not run while this Room is archived. You can choose which ones to resume when you restore it.",
-    archiveDialogTitle: "Archive {name}?",
-    archiveConfirmAction: "Archive",
     loadingRoutinesEveryday: "Checking scheduled tasks in this chat…",
     loadingRoutinesEngineering: "Checking Automations in this Room…",
     loadFailedEveryday:
@@ -59,6 +57,5 @@ export const roomArchiveRoutinesMessages = defineMessages(
     expiredSectionHint:
       "These one-time reminders passed their scheduled time and will not run after restore.",
     restoreConfirmAction: "Restore",
-    restoreFailed: "Could not restore right now. Please try again.",
   },
 );

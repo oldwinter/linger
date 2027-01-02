@@ -7,9 +7,11 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { voiceRiskyTarget } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { setInterfaceModeOverrideForTest } from "@/features/rooms/interface-mode/workspace-context";
 import { RoomArchivedBanner } from "@/features/rooms/room-archived-banner";
 import { RoomDeleteDialog } from "@/features/rooms/room-delete-dialog";
+import { RoomRestoreRoutinesDialog } from "./room-restore-routines-dialog";
 import { useRoomArchive } from "@/features/rooms/use-room-archive";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -324,7 +326,7 @@ describe("B35b room lifecycle routines guard & selective restore", () => {
     );
   });
 
-  it("uses Everyday mode copy and fails closed on restore routine-check error", async () => {
+  it("uses mode-aware error toasts across Everyday, Engineering, and non-group rooms", async () => {
     setInterfaceModeOverrideForTest(() => ({ simple: true }) as never);
     const runtime = createTestTeamHubRuntime();
     const archiveCalls: unknown[] = [];
@@ -340,7 +342,7 @@ describe("B35b room lifecycle routines guard & selective restore", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    render(
+    const { rerender } = render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter>
@@ -353,19 +355,88 @@ describe("B35b room lifecycle routines guard & selective restore", () => {
               owner
               room={makeRoom({ archived_at: "2027-01-01T00:00:00Z" })}
             />
+            <ArchiveTrigger room={makeRoom({ kind: "direct" })} />
           </MemoryRouter>
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
 
-    expect(
-      await screen.findByText(
-        "Could not check scheduled tasks in this chat. Retry before continuing.",
-      ),
-    ).toBeVisible();
+    const everydayMsg =
+      "Could not check scheduled tasks in this chat. Retry before continuing.";
+    const engineeringMsg =
+      "Could not check Automations in this Room. Retry before continuing.";
+    expect(await screen.findByText(everydayMsg)).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Restore Room" }));
-    await waitFor(() => expect(getToastsSnapshot()[0]?.tone).toBe("danger"));
+    await waitFor(() =>
+      expect(getToastsSnapshot()[0]).toMatchObject({
+        tone: "danger",
+        message: everydayMsg,
+      }),
+    );
+
+    clearToasts();
+    fireEvent.click(screen.getByRole("button", { name: "Archive action" }));
+    await waitFor(() =>
+      expect(getToastsSnapshot()[0]).toMatchObject({
+        tone: "danger",
+        message: everydayMsg,
+      }),
+    );
+
+    clearToasts();
+    setInterfaceModeOverrideForTest(() => ({ simple: false }) as never);
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomArchivedBanner
+              owner
+              room={makeRoom({ archived_at: "2027-01-01T00:00:00Z" })}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore Room" }));
+    await waitFor(() =>
+      expect(getToastsSnapshot()[0]).toMatchObject({
+        tone: "danger",
+        message: engineeringMsg,
+      }),
+    );
     expect(archiveCalls).toHaveLength(0);
+  });
+
+  it("maintains EN/ZH voiceRiskyTarget parity for local draft controls vs final restore submit", () => {
+    render(
+      <RoomRestoreRoutinesDialog
+        name="Launch Prep"
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        routines={[
+          makeRoutine({ id: "routine_send", name: "Send daily report" }),
+        ]}
+      />,
+    );
+    const resumeBtn = screen.getByRole("button", { name: "Resume all" });
+    const keepPausedBtn = screen.getByRole("button", {
+      name: "Keep all paused",
+    });
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Send daily report",
+    });
+    const submitBtn = screen.getByRole("button", { name: "Restore" });
+
+    expect(voiceRiskyTarget(resumeBtn, "Resume all")).toBe(false);
+    expect(voiceRiskyTarget(resumeBtn, "\u5168\u90e8\u91cd\u542f")).toBe(false);
+    expect(voiceRiskyTarget(keepPausedBtn, "Keep all paused")).toBe(false);
+    expect(
+      voiceRiskyTarget(keepPausedBtn, "\u5168\u90e8\u4fdd\u6301\u6682\u505c"),
+    ).toBe(false);
+    expect(voiceRiskyTarget(checkbox, "Send daily report")).toBe(false);
+    expect(voiceRiskyTarget(checkbox, "\u53d1\u9001\u65e5\u62a5")).toBe(false);
+    expect(voiceRiskyTarget(submitBtn, "Restore")).toBe(true);
+    expect(voiceRiskyTarget(submitBtn, "\u786e\u8ba4\u6062\u590d")).toBe(true);
   });
 });
