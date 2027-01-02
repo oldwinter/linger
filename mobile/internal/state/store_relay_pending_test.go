@@ -2494,3 +2494,63 @@ func TestMergeRelayWelcomeVerifiedPhoneIDRotationSingleAtomicWrite(t *testing.T)
 		t.Fatal("reloaded CanResumeWorkspace remained true after ForgetWorkspaceProof")
 	}
 }
+
+func TestWaitRelayApprovalTrackedByCloseWG(t *testing.T) {
+	t.Parallel()
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		gw := &pendingTestGateway{
+			key:        hostKey,
+			code:       "777111",
+			apiHandler: testTeamHubMux(0),
+		}
+		srv := gw.start(t)
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+		if i%2 == 0 {
+			pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+				Version: 1,
+				Name:    "Close Race Host",
+				HostKey: relaytransport.EncodeKey(hostKey.Public),
+				Invite:  "inv_close_wg",
+				LAN:     []string{wsURL},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.PairWithRelayURI(t.Context(), pairURI); err != nil {
+				t.Fatalf("PairWithRelayURI: %v", err)
+			}
+		} else {
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := config.HostProfile{
+				ID:            "relay_close_wg",
+				Name:          "Close Race Host",
+				Mode:          config.HostModeRelay,
+				LANNoiseURLs:  []string{wsURL},
+				HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:   relaytransport.HostIDOf(hostKey.Public),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.ConnectHost(t.Context(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+		}
+		// Immediately approve and close concurrently to catch any untracked waitRelayApproval goroutine.
+		gw.approveLive()
+		store.Close()
+	}
+}

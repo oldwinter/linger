@@ -185,15 +185,68 @@ fun applyOptimisticReaction(
     return mutable.toList()
 }
 
-/** Strips path separators and control characters so staged cache files stay safe and readable. */
+private const val MAX_ATTACHMENT_FILENAME_UTF8_BYTES = 180
+private const val MAX_ATTACHMENT_EXTENSION_UTF8_BYTES = 32
+
+private fun utf8ByteLength(codePoint: Int): Int = when {
+    codePoint <= 0x7F -> 1
+    codePoint <= 0x7FF -> 2
+    codePoint <= 0xFFFF -> 3
+    else -> 4
+}
+
+private fun String.trimFilenameEdges(): String = trim { it.isWhitespace() || it == '.' }
+
+private fun String.trimStemTrailingEdges(): String = trimEnd { it.isWhitespace() || it == '.' }
+
+private fun truncateUTF8CodePoints(value: String, maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    return buildString(maxBytes.coerceAtMost(value.length)) {
+        var usedBytes = 0
+        var i = 0
+        while (i < value.length) {
+            val cp = value.codePointAt(i)
+            val byteLen = utf8ByteLength(cp)
+            if (usedBytes + byteLen > maxBytes) break
+            appendCodePoint(cp)
+            usedBytes += byteLen
+            i += Character.charCount(cp)
+        }
+    }
+}
+
+/** Strips path separators, control characters, and Unicode Format/Bidi overrides, enforcing a 180-byte UTF-8 cap. */
 fun sanitizeAttachmentFilename(raw: String?, fallback: String = "attachment"): String {
-    val cleaned = raw.orEmpty()
+    val base = raw.orEmpty()
         .replace('\\', '/')
         .substringAfterLast('/')
-        .filter { ch -> ch >= ' ' && ch != '\u007f' }
-        .replace(Regex("""[<>:"/|?*]"""), "_")
-        .trim()
-        .trim('.')
+    val cleaned = buildString(base.length.coerceAtMost(256)) {
+        var i = 0
+        while (i < base.length) {
+            val cp = base.codePointAt(i)
+            val count = Character.charCount(cp)
+            val type = Character.getType(cp).toByte()
+            if (!Character.isISOControl(cp) && type != Character.FORMAT) {
+                if (cp < 0x80 && cp.toChar() in "<>:\"/|?*") append('_')
+                else appendCodePoint(cp)
+            }
+            i += count
+        }
+    }.trimFilenameEdges()
     if (cleaned.isEmpty()) return fallback
-    return if (cleaned.length > 180) cleaned.take(180) else cleaned
+    if (cleaned.toByteArray(Charsets.UTF_8).size <= MAX_ATTACHMENT_FILENAME_UTF8_BYTES) return cleaned
+
+    val dot = cleaned.lastIndexOf('.')
+    val ext = if (dot > 0) {
+        cleaned.substring(dot).takeIf { candidate ->
+            val extBytes = candidate.toByteArray(Charsets.UTF_8).size
+            extBytes in 2..MAX_ATTACHMENT_EXTENSION_UTF8_BYTES && extBytes < MAX_ATTACHMENT_FILENAME_UTF8_BYTES
+        }
+    } else null
+    val extBytes = ext?.toByteArray(Charsets.UTF_8)?.size ?: 0
+    val stem = if (ext != null) cleaned.substring(0, dot) else cleaned
+    val truncatedStem = truncateUTF8CodePoints(stem, MAX_ATTACHMENT_FILENAME_UTF8_BYTES - extBytes)
+        .trimStemTrailingEdges()
+    val result = if (truncatedStem.isNotEmpty()) truncatedStem + ext.orEmpty() else ext.orEmpty().trimFilenameEdges()
+    return if (result.isEmpty() || result == "." || result == "..") fallback else result
 }

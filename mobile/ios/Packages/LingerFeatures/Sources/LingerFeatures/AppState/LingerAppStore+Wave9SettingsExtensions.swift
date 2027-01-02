@@ -138,6 +138,10 @@ public extension LingerAppStore {
         apnsManager.configure(
             onTokenReady: { [weak self] canonicalToken in
                 guard let self else { return }
+                if await self.enforceDeferredBiometricLockAndSync() || self.core.biometricLocked {
+                    self.refreshWidgetSnapshots(showToast: false)
+                    return
+                }
                 _ = await self.bridge.dispatch(
                     type: "push.tokenRefreshed",
                     payload: .object([
@@ -149,6 +153,10 @@ public extension LingerAppStore {
             },
             onRemoteMessage: { [weak self] payload in
                 guard let self else { return }
+                if await self.enforceDeferredBiometricLockAndSync() || self.core.biometricLocked {
+                    self.refreshWidgetSnapshots(showToast: false)
+                    return
+                }
                 _ = await self.bridge.dispatch(
                     type: "push.messageReceived",
                     payload: .object([
@@ -265,6 +273,7 @@ public extension LingerAppStore {
     }
 
     func handleNotificationRouteTap(_ payload: NotificationRoutePayload) {
+        _ = enforceDeferredBiometricLockIfNeeded()
         let resolution = NotificationRouteResolver.resolve(
             payload: payload,
             coreReady: route != .connect || core.isConnected || core.demoMode,
@@ -318,6 +327,7 @@ public extension LingerAppStore {
     }
 
     func flushDeferredNotificationIfReady() {
+        _ = enforceDeferredBiometricLockIfNeeded()
         guard !lockController.isLocked, !core.biometricLocked else { return }
         guard let pending = apnsManager.consumeDeferredPayload() else { return }
         handleNotificationRouteTap(pending)
@@ -327,6 +337,7 @@ public extension LingerAppStore {
 
     @discardableResult
     func performShortcutAction(_ action: LingerShortcutAction) async -> LingerShortcutOutcome {
+        _ = await enforceDeferredBiometricLockAndSync()
         if lockController.isLocked || core.biometricLocked {
             handleIncomingDeepLink(action.deepLinkURI)
             return .lockedDeferred
@@ -468,7 +479,7 @@ public extension LingerAppStore {
     }
 
     func refreshWidgetSnapshots(showToast shouldToast: Bool) {
-        guard !lockController.isLocked else {
+        guard !lockController.isLocked, !core.biometricLocked else {
             widgetSnapshotStore.clearAllSnapshots()
             WidgetCenter.shared.reloadAllTimelines()
             return
@@ -498,12 +509,18 @@ public extension LingerAppStore {
     // MARK: - Share & App Group Handoff Intake
 
     func handleIncomingShareDeepLink(_ rawURI: String) {
+        _ = enforceDeferredBiometricLockIfNeeded()
         guard let payload = try? ShareHandoffValidator.parseShareURL(rawURI) else { return }
         _ = try? shareHandoffStore.enqueue(payload)
+        guard !lockController.isLocked, !core.biometricLocked else {
+            pendingSharePayload = nil
+            return
+        }
         pendingSharePayload = payload
     }
 
     func drainPendingShareHandoffIfUnlocked() {
+        _ = enforceDeferredBiometricLockIfNeeded()
         guard !lockController.isLocked, !core.biometricLocked, pendingSharePayload == nil else { return }
         if let first = shareHandoffStore.pendingPayloads().first {
             pendingSharePayload = first

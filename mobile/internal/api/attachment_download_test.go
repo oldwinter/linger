@@ -27,6 +27,74 @@ func TestAttachmentDownloadSizeLimit(t *testing.T) {
 	}
 }
 
+func TestAttachmentFilenameSpoofingAndLengthCap(t *testing.T) {
+	base := MessageAttachment{
+		DocumentVersionID: "version",
+		Available:         true,
+		SHA256:            strings.Repeat("a", 64),
+		SizeBytes:         128,
+	}
+	for _, badName := range []string{
+		"invoice\u202efdp.apk",
+		"\u202afile.pdf",
+		"\u202bfile.pdf",
+		"\u202cfile.pdf",
+		"\u202dfile.pdf",
+		"\u2066file.pdf",
+		"\u2067file.pdf",
+		"\u2068file.pdf",
+		"\u2069file.pdf",
+		"\u200efile.pdf",
+		"\u200ffile.pdf",
+		"\u061cfile.pdf",
+		strings.Repeat("a", 100*1024) + ".apk",
+	} {
+		bad := base
+		bad.Filename = badName
+		if err := bad.ValidateDownload(); !errors.Is(err, ErrInvalidAttachment) {
+			t.Fatalf("expected ErrInvalidAttachment for unsafe filename (len=%d), got %v", len(badName), err)
+		}
+	}
+
+	if got := SanitizeAttachmentFilename("invoice\u202efdp.apk"); got != "invoicefdp.apk" {
+		t.Fatalf("SanitizeAttachmentFilename RLO = %q, want %q", got, "invoicefdp.apk")
+	}
+	if got := SanitizeAttachmentFilename("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061creport.pdf"); got != "report.pdf" {
+		t.Fatalf("SanitizeAttachmentFilename bidi set = %q, want %q", got, "report.pdf")
+	}
+	huge := strings.Repeat("a", 100*1024) + ".apk"
+	sanitized := SanitizeAttachmentFilename(huge)
+	if len(sanitized) > MaxAttachmentFilenameBytes || !strings.HasSuffix(sanitized, ".apk") {
+		t.Fatalf("SanitizeAttachmentFilename oversized len=%d suffix=%q", len(sanitized), sanitized[max(0, len(sanitized)-8):])
+	}
+	ok := base
+	ok.Filename = sanitized
+	if err := ok.ValidateDownload(); err != nil {
+		t.Fatalf("sanitized filename failed ValidateDownload: %v", err)
+	}
+
+	// Degenerate alternating dot/whitespace inputs collapse cleanly to fallback or safe basename.
+	for _, degenerate := range []string{". .", " . . ", ".." + strings.Repeat(" ", 300) + "..", "." + strings.Repeat(" ", 300) + "."} {
+		if got := SanitizeAttachmentFilename(degenerate); got != "attachment" {
+			t.Fatalf("SanitizeAttachmentFilename(%q) = %q, want %q", degenerate, got, "attachment")
+		}
+	}
+	if got := SanitizeAttachmentFilename("." + strings.Repeat(" ", 300) + ".pdf"); got != "pdf" {
+		t.Fatalf("SanitizeAttachmentFilename leading dot+spaces+.pdf = %q, want %q", got, "pdf")
+	}
+	if got := SanitizeAttachmentFilename("a" + strings.Repeat(" ", 300) + ".pdf"); got != "a.pdf" {
+		t.Fatalf("SanitizeAttachmentFilename stem+spaces+.pdf = %q, want %q", got, "a.pdf")
+	}
+	combining := SanitizeAttachmentFilename("a" + strings.Repeat("\u0301", 100*1024) + ".apk")
+	if len(combining) > MaxAttachmentFilenameBytes || !strings.HasSuffix(combining, ".apk") {
+		t.Fatalf("combining mark filename len=%d suffix=%q", len(combining), combining[max(0, len(combining)-8):])
+	}
+	cjk := SanitizeAttachmentFilename(strings.Repeat("\u4e2d", 100) + ".pdf")
+	if len(cjk) > MaxAttachmentFilenameBytes || !strings.HasSuffix(cjk, ".pdf") {
+		t.Fatalf("cjk filename len=%d", len(cjk))
+	}
+}
+
 type revokedAttachmentTransport struct{}
 
 func (revokedAttachmentTransport) RoundTrip(*http.Request) (*http.Response, error) {

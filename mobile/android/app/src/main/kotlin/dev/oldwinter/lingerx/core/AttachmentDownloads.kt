@@ -127,12 +127,19 @@ internal class AttachmentBook(
         return AttachmentTransfer(file, previousId = old?.let { maxOf(it.id, it.previousId) } ?: 0uL).also(::put)
     }
 
+    fun cancelPaused(row: AttachmentTransfer) {
+        val key = row.file.documentVersionId
+        val current = state.value.transfers[key] ?: return
+        if (current.attempt !== row.attempt || current.phase != TransferPhase.PAUSED) return
+        put(current.copy(phase = TransferPhase.CANCELED, path = null, pendingStop = null))
+    }
+
     fun failure(row: AttachmentTransfer, code: String?, id: ULong? = null) {
         val key = row.file.documentVersionId
         val current = state.value.transfers[key] ?: return
         if (current.attempt !== row.attempt) return
         when (code) {
-            "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403" -> clear()
+            "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403" -> clear()
             "FORBIDDEN", "NOT_FOUND", "403", "404" -> clear(state.value.revoked + key)
             else -> if (current.phase.active || current === row) {
                 put(current.copy(id = id ?: current.id, phase = TransferPhase.FAILED, path = null))
@@ -178,11 +185,17 @@ internal fun verifiedAttachment(cache: File, scope: String, row: AttachmentTrans
     return candidate.takeIf { it.canonicalFile == it && it.isFile && it.length() == file.sizeBytes }
 }
 
-internal fun LingerUiState.downloadOwner(): WorkIdentityScopeKey? =
-    identityKey().takeIf {
-        it.hasWorkspaceStamp() && it.workspaceVerified == true && canSettleContentVisit(it) &&
-            core.phase != "disconnected"
-    }
+private fun isAttachmentRevocationCode(code: String?): Boolean = when (code) {
+    "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404" -> true
+    else -> false
+}
+
+internal fun LingerUiState.downloadOwner(): WorkIdentityScopeKey? {
+    if (!nativeCoreActive || workspaceBlocked || restricted || core.biometricLocked) return null
+    if (core.pairingEnded || core.phase == "expired" || core.phase == "disconnected") return null
+    if (core.demoMode || !core.hasWorkspaceOwner()) return null
+    return identityKey().takeIf { it.hasWorkspaceStamp() && it.workspaceVerified == true }
+}
 
 internal class AttachmentDownloads(
     private val scope: CoroutineScope,
@@ -198,7 +211,7 @@ internal class AttachmentDownloads(
                 val owner = state.downloadOwner()
                 val session = current.value
                 if (owner == session?.book?.owner) {
-                    if (!state.core.suspended) session?.replayDeferredStops()
+                    if (!state.core.suspended && !state.busy) session?.replayDeferredStops()
                     return@collect
                 }
                 current.value?.book?.clear()
@@ -277,7 +290,8 @@ class AttachmentDownloadSession internal constructor(
             val result = withContext(Dispatchers.IO + workspaceContext(visit)) {
                 CoreBridge.dispatchWithRawSettlement(command.action, payload)
             }
-            if (!isCurrent() || book.snapshot.value.transfers[file.documentVersionId]?.attempt !== row.attempt) return@launch
+            val current = book.snapshot.value.transfers[file.documentVersionId]
+            if (!isCurrent() || current?.attempt !== row.attempt) return@launch
             val response = if (result.settlementAllowed || result.settlementResponse.code == "WORKSPACE_CHANGED") {
                 result.settlementResponse
             } else result.uiResponse
@@ -287,10 +301,17 @@ class AttachmentDownloadSession internal constructor(
                 if (CoreBridge.current(visit, command.action)) replayDeferredStops()
                 return@launch
             }
-            if (command.isStop && !response.ok && response.code == "DOWNLOAD_NOT_FOUND") return@launch
+            if (command.isStop && !response.ok && response.code == "DOWNLOAD_NOT_FOUND") {
+                if (!current.phase.active && command == AttachmentCommand.CANCEL && current.phase == TransferPhase.PAUSED) {
+                    book.cancelPaused(row)
+                }
+                return@launch
+            }
             val progress = response.data.progress()
             if (response.ok && progress != null && progress.version == file.documentVersionId) receive(progress)
-            else book.failure(row, response.code)
+            else if (command == AttachmentCommand.PAUSE && current.phase.active && !isAttachmentRevocationCode(response.code)) {
+                // Transient pause error leaves the Go writer running; keep active tracking alive.
+            } else book.failure(row, response.code)
         }
     }
 

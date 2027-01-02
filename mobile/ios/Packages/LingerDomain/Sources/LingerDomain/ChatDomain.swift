@@ -348,6 +348,37 @@ public func isComposerSendEnabled(draft: String, uploads: [ComposerUploadItem]) 
     return uploads.contains { $0.status == .uploaded && !($0.uploadId?.isEmpty ?? true) }
 }
 
+private let maxAttachmentFilenameUTF8Bytes = 180
+private let maxAttachmentExtensionUTF8Bytes = 32
+
+private func trimAttachmentFilenameEdges(_ value: String) -> String {
+    let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+    return value.trimmingCharacters(in: trimSet)
+}
+
+private func trimAttachmentStemTrailingEdges(_ value: String) -> String {
+    var scalars = value.unicodeScalars
+    while let last = scalars.last, last == "." || last.properties.isWhitespace {
+        scalars.removeLast()
+    }
+    return String(scalars)
+}
+
+private func truncateUTF8Scalars(_ value: String, maxBytes: Int) -> String {
+    guard maxBytes > 0 else { return "" }
+    var out = String.UnicodeScalarView()
+    var usedBytes = 0
+    for scalar in value.unicodeScalars {
+        let len = scalar.utf8.count
+        if usedBytes + len > maxBytes {
+            break
+        }
+        out.append(scalar)
+        usedBytes += len
+    }
+    return String(out)
+}
+
 public func sanitizeAttachmentFilename(_ raw: String?, fallback: String = "attachment") -> String {
     let base = (raw ?? "")
         .replacingOccurrences(of: "\\", with: "/")
@@ -355,16 +386,34 @@ public func sanitizeAttachmentFilename(_ raw: String?, fallback: String = "attac
         .last.map(String.init) ?? ""
     let forbidden = CharacterSet(charactersIn: "<>:\"/|?*")
     let cleanedScalars = base.unicodeScalars.filter { scalar in
-        scalar.value >= 0x20 && scalar.value != 0x7F
+        scalar.value >= 0x20 && scalar.value != 0x7F &&
+            scalar.properties.generalCategory != .control &&
+            scalar.properties.generalCategory != .format
     }.map { scalar -> UnicodeScalar in
         forbidden.contains(scalar) ? "_" : scalar
     }
-    var cleaned = String(String.UnicodeScalarView(cleanedScalars))
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-    if cleaned.isEmpty { cleaned = fallback }
-    if cleaned.count > 180 { cleaned = String(cleaned.prefix(180)) }
-    return cleaned
+    let cleaned = trimAttachmentFilenameEdges(String(String.UnicodeScalarView(cleanedScalars)))
+    if cleaned.isEmpty { return fallback }
+    if cleaned.utf8.count <= maxAttachmentFilenameUTF8Bytes { return cleaned }
+
+    var ext = ""
+    var stem = cleaned
+    if let dot = cleaned.unicodeScalars.lastIndex(of: "."), dot > cleaned.unicodeScalars.startIndex {
+        let candidate = String(cleaned.unicodeScalars[dot...])
+        if candidate.utf8.count >= 2,
+           candidate.utf8.count <= maxAttachmentExtensionUTF8Bytes,
+           candidate.utf8.count < maxAttachmentFilenameUTF8Bytes {
+            ext = candidate
+            stem = String(cleaned.unicodeScalars[..<dot])
+        }
+    }
+    let maxStemBytes = maxAttachmentFilenameUTF8Bytes - ext.utf8.count
+    let truncatedStem = trimAttachmentStemTrailingEdges(truncateUTF8Scalars(stem, maxBytes: maxStemBytes))
+    let result = truncatedStem.isEmpty ? trimAttachmentFilenameEdges(ext) : (truncatedStem + ext)
+    if result.isEmpty || result == "." || result == ".." {
+        return fallback
+    }
+    return result
 }
 
 public func formatAttachmentSize(_ sizeBytes: Int64) -> String {

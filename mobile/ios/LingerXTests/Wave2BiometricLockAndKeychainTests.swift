@@ -53,13 +53,13 @@ final class Wave2BiometricLockAndKeychainTests: XCTestCase {
     }
 
     func testScenePhasePrivacyShieldAndTimeoutPolicies() {
-        var fakeClock = Date(timeIntervalSince1970: 1_700_000_000)
+        var fakeMonotonicSeconds: TimeInterval = 1_000.0
         let auth = MockBiometricAuthenticator()
         let storage = InMemoryKeyValueStorage()
         let controller = AppLockController(
             authenticator: auth,
             storage: storage,
-            now: { fakeClock },
+            monotonicNow: { fakeMonotonicSeconds },
             initiallyEnabled: true,
             initiallyLocked: false
         )
@@ -72,19 +72,31 @@ final class Wave2BiometricLockAndKeychainTests: XCTestCase {
 
         // Backgrounded for 30s (< 60s) -> returning to active hides privacy shield without locking.
         XCTAssertFalse(controller.handleScenePhase(.background))
-        fakeClock = fakeClock.addingTimeInterval(30)
+        fakeMonotonicSeconds += 30
         XCTAssertFalse(controller.handleScenePhase(.active))
         XCTAssertFalse(controller.isLocked)
         XCTAssertFalse(controller.isPrivacyShieldVisible)
 
         // Backgrounded for 65s (>= 60s) -> locks and requests foreground auto-unlock.
         XCTAssertFalse(controller.handleScenePhase(.background))
-        fakeClock = fakeClock.addingTimeInterval(65)
+        fakeMonotonicSeconds += 65
         XCTAssertTrue(controller.handleScenePhase(.active))
         XCTAssertTrue(controller.isLocked)
         XCTAssertTrue(controller.isPrivacyShieldVisible)
 
-        // 2. Immediate timeout locks as soon as app enters background.
+        // 2. Negative elapsed (simulated clock rollback / anomaly) fails closed and locks.
+        controller.recoverByDisablingLock()
+        controller.isEnabled = true
+        controller.timeout = .fifteenMinutes
+        XCTAssertFalse(controller.handleScenePhase(.background))
+        fakeMonotonicSeconds -= 120
+        XCTAssertTrue(controller.enforceTimeoutIfNeeded())
+        XCTAssertTrue(controller.isLocked)
+        XCTAssertTrue(controller.isPrivacyShieldVisible)
+        XCTAssertTrue(controller.handleScenePhase(.active))
+        XCTAssertTrue(controller.isLocked)
+
+        // 3. Immediate timeout locks as soon as app enters background.
         controller.recoverByDisablingLock()
         controller.isEnabled = true
         controller.timeout = .immediate

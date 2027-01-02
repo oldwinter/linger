@@ -1310,6 +1310,13 @@ func (s *AppStore) syncSuspendTargets() {
 // SetSuspended propagates OS background/sleep transitions to the SSE engine,
 // Noise_XK relay transport keepalives, mDNS discovery browser, and biometric lock.
 func (s *AppStore) SetSuspended(suspended bool) {
+	s.SetSuspendedWithLock(suspended, true)
+}
+
+// SetSuspendedWithLock propagates OS background/sleep transitions and optionally
+// defers immediate biometric locking when the platform manages a lock timeout
+// (e.g. iOS 1/5/15 min grace window during an active UIBackgroundTask).
+func (s *AppStore) SetSuspendedWithLock(suspended bool, lockOnSuspend bool) {
 	var (
 		cancelBrowser     context.CancelFunc
 		restartBrowser    *discovery.Browser
@@ -1364,7 +1371,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 			}
 		}
 	}
-	if suspended && s.cfg.Preferences().BiometricLock {
+	if suspended && lockOnSuspend && s.cfg.Preferences().BiometricLock {
 		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
@@ -1500,7 +1507,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
-	sessCtx, sessCancel := context.WithCancel(context.Background())
+	sessCtx, sessCancel := context.WithCancel(s.closeContext())
 	s.mu.Lock()
 	current, exists := s.cfg.Host(hostID)
 	if !exists || !current.AddedAt.Equal(profile.AddedAt) || !s.selectionCurrentLocked(ctx) || !s.cfg.PairingComplete(hostID) {
@@ -1689,6 +1696,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if tr := client.RelayTransport(); tr != nil {
 			if pendingSess := tr.Session(); pendingSess != nil && pendingSess.Pending() {
 				pendingCode := pendingSess.ConfirmationCode()
+				var startWaiter bool
 				s.mu.Lock()
 				if s.connGen != myGen {
 					s.mu.Unlock()
@@ -1703,13 +1711,22 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.phase = PhaseConnecting
 				s.transientError = ""
 				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": pendingCode})
+				if sessCtx.Err() == nil {
+					s.bgWG.Add(1)
+					startWaiter = true
+				}
 				s.suspendSeq++
 				s.mu.Unlock()
 				s.syncSuspendTargets()
 				s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 				s.notify()
 				connCancel()
-				go s.waitRelayApproval(sessCtx, myGen, profile.ID, client, pendingSess)
+				if startWaiter {
+					go func() {
+						defer s.bgWG.Done()
+						s.waitRelayApproval(sessCtx, myGen, profile.ID, client, pendingSess)
+					}()
+				}
 				return nil
 			}
 		}
@@ -2062,13 +2079,24 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	activeHost, hasActive := s.cfg.ActiveHost()
 	client := s.outboxSessionLocked().Client
 	valid := s.selectionCurrentLocked(ctx)
+	var unpairSel uint64
 	if valid && hasActive && activeHost.ID == hostID {
-		s.attachments.unpairing = s.selection
+		unpairSel = s.selection
+		s.attachments.unpairing = unpairSel
 		_ = s.attachments.purge(s.workspaceScope)
 	}
 	s.mu.Unlock()
 	if !valid {
 		return context.Canceled
+	}
+	if unpairSel != 0 {
+		defer func() {
+			s.mu.Lock()
+			if s.attachments.unpairing == unpairSel {
+				s.attachments.unpairing = 0
+			}
+			s.mu.Unlock()
+		}()
 	}
 	if hasActive && activeHost.ID == hostID {
 		if client != nil {
@@ -2297,7 +2325,9 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	}
 	prevSSE, prevPhase, prevOffline, prevErr := s.sseState, s.phase, s.offlineViewingCache, s.transientError
 	s.sseState = st
-	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity && (st == realtime.StateReconnecting || st == realtime.StatePaused || st == realtime.StateDisconnected) {
+	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity &&
+		(st == realtime.StateReconnecting || st == realtime.StateDisconnected ||
+			(st == realtime.StatePaused && (!s.suspended || s.biometricLocked || len(s.attachments.jobs) == 0))) {
 		s.pauseWorkspaceLocked()
 	}
 	if st == realtime.StatePaused || st == realtime.StateReconnecting || st == realtime.StateDisconnected {

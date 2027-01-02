@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/deeplink"
@@ -181,67 +182,20 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
-	sessCtx, sessCancel := context.WithCancel(context.Background())
-	s.mu.Lock()
-	if !s.selectionCurrentLocked(ctx) {
-		s.mu.Unlock()
+	sessCtx, sessCancel := context.WithCancel(s.closeContext())
+	s.mu.RLock()
+	valid := s.selectionCurrentLocked(ctx)
+	s.mu.RUnlock()
+	if !valid {
 		connCancel()
 		sessCancel()
 		return config.HostProfile{}, context.Canceled
 	}
-	s.connGen++
-	s.appliedRefreshSeq = 0
-	s.observedAccountID = ""
-	s.observedIdentitySeq = 0
-	myGen := s.connGen
-	orgCancels := s.resetRoomOrgSyncLocked()
-	s.resetWorkspaceLocked()
-	s.workspaceKey = config.BindCredentials("", phoneKey.Private)
-	s.identityHostID = ""
-	s.profileAddedAt = profile.AddedAt
-	prevConnectCancel := s.connectCancel
-	s.connectCancel = connCancel
-	prevSessionCancel := s.connSessionCancel
-	s.connSessionCtx = sessCtx
-	s.connSessionCancel = sessCancel
-	prevStreamCancel := s.streamCancel
-	s.streamCancel = nil
-	s.stream = nil
-	prevClient := s.client
-	s.client = nil
-	s.lastCommittedRouteSeq = 0
-	s.lastWelcomeInstallSeq = 0
-	prevCache := s.cacheStore
-	s.cacheStore = nil
-	s.pendingRoutines = nil
-	s.streamSeen = false
-	s.refreshRunning = false
-	s.refreshPending = false
-	s.phase = PhaseConnecting
-	s.sseState = realtime.StateDisconnected
-	s.transientError = ""
-	s.relayPendingCode = ""
-	s.mu.Unlock()
 
-	invokeCancelFuncs(orgCancels)
-	if prevConnectCancel != nil {
-		prevConnectCancel()
-	}
-	if prevSessionCancel != nil {
-		prevSessionCancel()
-	}
-	if prevStreamCancel != nil {
-		prevStreamCancel()
-	}
-	if prevClient != nil {
-		_ = prevClient.Close()
-	}
-	if prevCache != nil {
-		_ = prevCache.Close()
-	}
-	s.notify()
-
-	var clientPtr atomic.Pointer[api.Client]
+	var (
+		clientPtr    atomic.Pointer[api.Client]
+		committedGen atomic.Uint64
+	)
 	client, err := api.NewClient(api.ClientConfig{
 		RelayURL:              profile.ManualRelayURL,
 		RelayURLs:             profile.EffectiveRelayURLs(),
@@ -254,19 +208,29 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		PreferredRoute:        profile.PreferredRoute,
 		Mode:                  api.AuthModeRelay,
 		OnRouteChanged: func(via, ep string) {
-			s.handleRouteChanged(myGen, via, ep)
+			if g := committedGen.Load(); g != 0 {
+				s.handleRouteChanged(g, via, ep)
+			}
 		},
 		OnRouteEvent: func(ev relaytransport.RouteEvent) {
-			s.handleRouteEvent(myGen, ev)
+			if g := committedGen.Load(); g != 0 {
+				s.handleRouteEvent(g, ev)
+			}
 		},
 		OnRTTUpdated: func(rtt time.Duration) {
-			s.handleRTTUpdated(myGen, rtt)
+			if g := committedGen.Load(); g != 0 {
+				s.handleRTTUpdated(g, rtt)
+			}
 		},
 		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
-			_ = s.mergeRelayWelcomeWithSecurity(profileID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
+			if g := committedGen.Load(); g != 0 {
+				_ = s.mergeRelayWelcomeWithSecurity(profileID, g, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
+			}
 		},
 		OnRelayRevoked: func(err error) {
-			s.handleRelayRevokedForPairing(profileID, myGen, profile.HostPublicKey, profile.AddedAt, err)
+			if g := committedGen.Load(); g != 0 {
+				s.handleRelayRevokedForPairing(profileID, g, profile.HostPublicKey, profile.AddedAt, err)
+			}
 		},
 	})
 	if err != nil {
@@ -283,8 +247,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		connCancel()
 		sessCancel()
 		s.mu.Lock()
-		if s.connGen == myGen {
-			s.phase = PhaseDisconnected
+		if s.selectionCurrentLocked(ctx) {
 			s.transientError = api.PresentError(err)
 		}
 		s.mu.Unlock()
@@ -300,8 +263,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		connCancel()
 		sessCancel()
 		s.mu.Lock()
-		if s.connGen == myGen {
-			s.phase = PhaseDisconnected
+		if s.selectionCurrentLocked(ctx) {
 			s.transientError = api.PresentError(secErr)
 		}
 		s.mu.Unlock()
@@ -350,56 +312,159 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	s.mu.Lock()
-	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
-		err = context.Canceled
-	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
-		if err = s.cfg.SetActiveHost(profile.ID); err == nil {
-			if tr := client.RelayTransport(); tr != nil {
-				if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
-					s.lastWelcomeInstallSeq = liveSeq
-				}
-			}
-		}
-	}
-	s.mu.Unlock()
-	if err != nil {
-		_ = client.Close()
-		connCancel()
-		sessCancel()
-		return config.HostProfile{}, err
-	}
-
 	pending := sess.Pending()
 	pendingCode := sess.ConfirmationCode()
 
+	var (
+		myGen             uint64
+		orgCancels        []context.CancelFunc
+		prevConnectCancel context.CancelFunc
+		prevSessionCancel context.CancelFunc
+		prevStreamCancel  context.CancelFunc
+		prevClient        *api.Client
+		prevCache         *cache.Store
+		startWaiter       bool
+	)
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if !s.selectionCurrentLocked(connCtx) {
 		s.mu.Unlock()
 		_ = client.Close()
 		connCancel()
 		sessCancel()
 		return config.HostProfile{}, context.Canceled
 	}
+	// Purge any pre-existing owner for profile.ID (active or inactive) BEFORE
+	// SavePairing overwrites its AccountID/TenantID, even if SaveNoisePrivateKey fails.
+	activeHost, hasActive := s.cfg.ActiveHost()
+	prevActiveScope := s.attachmentScopeLocked()
+	replaced, hadReplaced := s.cfg.Host(profile.ID)
+	replacedScope := config.WorkspaceScope(replaced, replaced.AccountID, replaced.TenantID)
+	activeIsReplaced := s.identityHostID == profile.ID || (hasActive && activeHost.ID == profile.ID)
+	if prevActiveScope != "" && (activeIsReplaced || prevActiveScope == replacedScope) {
+		if purgeErr := s.attachments.purge(prevActiveScope); purgeErr != nil {
+			s.mu.Unlock()
+			_ = client.Close()
+			connCancel()
+			sessCancel()
+			return config.HostProfile{}, purgeErr
+		}
+	}
+	if hadReplaced && replacedScope != prevActiveScope {
+		if purgeErr := s.attachments.removeScope(replacedScope); purgeErr != nil {
+			s.mu.Unlock()
+			_ = client.Close()
+			connCancel()
+			sessCancel()
+			return config.HostProfile{}, purgeErr
+		}
+	}
+	if saveErr := s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); saveErr != nil {
+		if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+			(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
+			s.disconnectLocked() // consumes s.mu
+		} else {
+			s.mu.Unlock()
+		}
+		_ = client.Close()
+		connCancel()
+		sessCancel()
+		s.SetTransientError(api.PresentError(saveErr))
+		return config.HostProfile{}, saveErr
+	}
+	if activeErr := s.cfg.SetActiveHost(profile.ID); activeErr != nil {
+		if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+			(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
+			s.disconnectLocked() // consumes s.mu
+		} else {
+			s.mu.Unlock()
+		}
+		_ = client.Close()
+		connCancel()
+		sessCancel()
+		s.SetTransientError(api.PresentError(activeErr))
+		return config.HostProfile{}, activeErr
+	}
+	s.connGen++
+	s.appliedRefreshSeq = 0
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
+	myGen = s.connGen
+	committedGen.Store(myGen)
+	orgCancels = s.resetRoomOrgSyncLocked()
+	s.switchWorkspaceLocked(prevActiveScope, "")
+	s.workspaceKey = config.BindCredentials("", phoneKey.Private)
+	s.identityHostID = ""
+	s.profileAddedAt = profile.AddedAt
+	prevConnectCancel = s.connectCancel
+	s.connectCancel = connCancel
+	prevSessionCancel = s.connSessionCancel
+	s.connSessionCtx = sessCtx
+	s.connSessionCancel = sessCancel
+	prevStreamCancel = s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
+	prevClient = s.client
 	s.client = client
+	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
+	if tr := client.RelayTransport(); tr != nil {
+		if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
+			s.lastWelcomeInstallSeq = liveSeq
+		}
+	}
+	prevCache = s.cacheStore
+	s.cacheStore = nil
+	s.pendingRoutines = nil
+	s.streamSeen = false
+	s.refreshRunning = false
+	s.refreshPending = false
+	s.phase = PhaseConnecting
+	s.sseState = realtime.StateDisconnected
+	s.transientError = ""
+	s.relayPendingCode = ""
 	s.syncClientRouteLocked(client)
 	if !s.rttPinned {
 		s.rttMs = int(client.LastRTT().Milliseconds())
 	}
 	if pending {
 		s.relayPendingCode = pendingCode
-		s.phase = PhaseConnecting
 		s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": s.relayPendingCode})
+		if sessCtx.Err() == nil {
+			s.bgWG.Add(1)
+			startWaiter = true
+		}
 	}
 	s.suspendSeq++
 	s.mu.Unlock()
+
+	invokeCancelFuncs(orgCancels)
+	if prevConnectCancel != nil {
+		prevConnectCancel()
+	}
+	if prevSessionCancel != nil {
+		prevSessionCancel()
+	}
+	if prevStreamCancel != nil {
+		prevStreamCancel()
+	}
+	if prevClient != nil {
+		_ = prevClient.Close()
+	}
+	if prevCache != nil {
+		_ = prevCache.Close()
+	}
 	s.syncSuspendTargets()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 	s.notify()
 
 	if pending {
 		connCancel()
-		go s.waitRelayApproval(sessCtx, myGen, profile.ID, client, sess)
+		if startWaiter {
+			go func() {
+				defer s.bgWG.Done()
+				s.waitRelayApproval(sessCtx, myGen, profile.ID, client, sess)
+			}()
+		}
 		return profile, nil
 	}
 
