@@ -30,6 +30,13 @@ type Phone struct {
 	// control frames.
 	Pending          bool
 	ConfirmationCode string
+	// AccountID, SessionID, and SessionExpiresAt describe the live device
+	// Session backing an approved phone connection so the Gateway can enforce
+	// clamped expiry timers and revalidate live sessions on policy changes or
+	// member offboarding.
+	AccountID        string
+	SessionID        string
+	SessionExpiresAt time.Time
 }
 
 // PairRequest is the first handshake payload of a phone that pairs.
@@ -101,7 +108,11 @@ type relayLink struct {
 // Config is everything the Gateway needs; the app builds it from config.
 type Config struct {
 	// TunnelOwner resolves the deployment owner only for a live device Session.
-	TunnelOwner            func(context.Context, Phone) string
+	TunnelOwner func(context.Context, Phone) string
+	// ValidateSession synchronously validates a live phone's device Session
+	// before opening privileged socket streams (/v1/voice-bridge, intranet
+	// tunnels) and when policy updates or revocations require revalidation.
+	ValidateSession        SessionValidator
 	TunnelSettingsPath     string
 	RelayChainSettingsPath string
 	Key                    StaticKey
@@ -144,6 +155,7 @@ type Gateway struct {
 	airGapped        atomic.Bool
 	handler          http.Handler
 	phones           Phones
+	sessionValidator SessionValidator
 	logger           *slog.Logger
 
 	pairing *rateLimiter
@@ -193,7 +205,8 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
-		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
+		sessionValidator: cfg.ValidateSession,
+		logger:           logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
 		pairing:                   newRateLimiter(pairingPerMinute, time.Minute),
 		pendingTimeout:            cfg.PendingTimeout,
 		manualVirtualNetHostsPath: cfg.ManualVirtualNetHostsPath,
@@ -404,17 +417,7 @@ func (g *Gateway) Run(ctx context.Context) {
 // Approve lets a pending phone's live sessions work with its new device
 // Session.
 func (g *Gateway) Approve(phoneID string, digest []byte) {
-	g.mu.Lock()
-	var matched []*session
-	for s := range g.sessions {
-		if s.currentPhone().ID == phoneID {
-			matched = append(matched, s)
-		}
-	}
-	g.mu.Unlock()
-	for _, s := range matched {
-		s.approve(digest)
-	}
+	g.ApproveSession(phoneID, digest, "", "", time.Time{})
 }
 
 // Disconnect closes every live session of a phone, for example after it was
@@ -628,7 +631,9 @@ func (g *Gateway) Connected() map[string]bool {
 	defer g.mu.Unlock()
 	connected := map[string]bool{}
 	for s := range g.sessions {
-		connected[s.currentPhone().ID] = true
+		if !s.isClosing() {
+			connected[s.currentPhone().ID] = true
+		}
 	}
 	return connected
 }

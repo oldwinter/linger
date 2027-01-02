@@ -445,17 +445,27 @@ func (w *sessionRevocationWatch) Close() {
 }
 
 func (a *App) notifySessionTokenRevoked(digest []byte) {
-	if a == nil || a.broker == nil || len(digest) == 0 {
+	if a == nil || len(digest) == 0 {
 		return
 	}
-	topic := realtime.SessionTokenRevokedTopic(hex.EncodeToString(digest))
-	a.broker.Publish(realtime.Event{Topic: topic, Kind: realtime.SessionRevokedKind})
+	if a.broker != nil {
+		topic := realtime.SessionTokenRevokedTopic(hex.EncodeToString(digest))
+		a.broker.Publish(realtime.Event{Topic: topic, Kind: realtime.SessionRevokedKind})
+	}
+	if a.mobileGateway != nil {
+		a.mobileGateway.RevalidateSessionToken(context.Background(), digest)
+	}
 }
 
 func (a *App) notifyAccountSessionsRevoked(accountID string) {
-	if a == nil || a.broker == nil || accountID == "" {
+	if a == nil || accountID == "" {
 		return
 	}
-	topic := realtime.SessionAccountRevokedTopic(accountID)
-	a.broker.Publish(realtime.Event{Topic: topic, Kind: realtime.SessionRevokedKind})
+	if a.broker != nil {
+		topic := realtime.SessionAccountRevokedTopic(accountID)
+		a.broker.Publish(realtime.Event{Topic: topic, Kind: realtime.SessionRevokedKind})
+	}
+	if a.mobileGateway != nil {
+		a.mobileGateway.RevalidateAccountSessions(context.Background(), accountID)
+	}
 }

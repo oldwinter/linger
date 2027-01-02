@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 )
@@ -514,6 +517,32 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 	if r == nil || r.pool == nil {
 		return UpsertSecurityPolicyResult{}, errors.New("database pool is not configured")
 	}
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		res, err := r.upsertSecurityPolicyAndClampSessionsOnce(ctx, pol)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if !pgutil.IsRetryableTransaction(err) || attempt == maxAttempts-1 || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return UpsertSecurityPolicyResult{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if pgutil.IsRetryableTransaction(lastErr) {
+		return UpsertSecurityPolicyResult{}, fmt.Errorf("%w: concurrent security policy update conflict", ErrConflict)
+	}
+	return UpsertSecurityPolicyResult{}, mapPGError(lastErr)
+}
+
+func (r *PostgresRepository) upsertSecurityPolicyAndClampSessionsOnce(ctx context.Context, pol SecurityPolicy) (UpsertSecurityPolicyResult, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return UpsertSecurityPolicyResult{}, err
@@ -523,7 +552,7 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 
 	row, err := q.UpsertEnterpriseSecurityPolicy(ctx, upsertEnterpriseSecurityPolicyParams(pol))
 	if err != nil {
-		return UpsertSecurityPolicyResult{}, mapPGError(err)
+		return UpsertSecurityPolicyResult{}, err
 	}
 
 	var clamped []ClampedSession
@@ -533,9 +562,11 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 			MaxLifetime: pgtype.Interval{Microseconds: maxLife.Microseconds(), Valid: true},
 		})
 		if clampErr != nil {
-			return UpsertSecurityPolicyResult{}, mapPGError(clampErr)
+			return UpsertSecurityPolicyResult{}, clampErr
 		}
 		clamped = make([]ClampedSession, 0, len(clampedRows))
+		affectedAccounts := make([]string, 0, len(clampedRows))
+		seenAccounts := make(map[string]struct{}, len(clampedRows))
 		for _, cr := range clampedRows {
 			clamped = append(clamped, ClampedSession{
 				SessionID:  cr.ID,
@@ -544,6 +575,19 @@ func (r *PostgresRepository) UpsertSecurityPolicyAndClampSessions(ctx context.Co
 				ExpiresAt:  cr.ExpiresAt.Time.UTC(),
 				ExpiredNow: cr.ExpiredNow,
 			})
+			if cr.AccountID != "" {
+				if _, seen := seenAccounts[cr.AccountID]; !seen {
+					seenAccounts[cr.AccountID] = struct{}{}
+					affectedAccounts = append(affectedAccounts, cr.AccountID)
+				}
+			}
+		}
+		if len(affectedAccounts) > 0 {
+			if revokeErr := document.RevokeTenantAccountsDocumentCollaborationTx(
+				ctx, tx, row.TenantID, affectedAccounts, pol.UpdatedByAccountID,
+			); revokeErr != nil {
+				return UpsertSecurityPolicyResult{}, revokeErr
+			}
 		}
 	}
 

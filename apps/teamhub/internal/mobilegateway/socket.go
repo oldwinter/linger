@@ -1,8 +1,10 @@
 package mobilegateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -14,8 +16,59 @@ type socketHead struct {
 	Path string `json:"path"`
 }
 
+type socketResetPayload struct {
+	Code   string `json:"code"`
+	Status int    `json:"status,omitempty"`
+}
+
 // voiceBridgePath carries the authenticated Voice Bridge stream.
 const voiceBridgePath = "/v1/voice-bridge"
+
+func (s *session) authorizeVoiceBridge(ctx context.Context) (Phone, string, int) {
+	phone := s.currentPhone()
+	if s.recv == nil || s.send == nil || len(s.phoneKey) != 32 || phone.Pending || phone.ID == "" || len(phone.SessionDigest) == 0 {
+		return Phone{}, "UNAUTHENTICATED", http.StatusUnauthorized
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if s.gateway != nil && s.gateway.sessionValidator != nil {
+		status, err := s.gateway.sessionValidator(checkCtx, phone)
+		if err != nil || checkCtx.Err() != nil || !bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
+			switch {
+			case errors.Is(err, ErrPhoneRevoked):
+				return Phone{}, "PHONE_REMOVED", http.StatusForbidden
+			case errors.Is(err, ErrSessionExpired):
+				return Phone{}, "SESSION_EXPIRED", http.StatusUnauthorized
+			default:
+				return Phone{}, "UNAUTHENTICATED", http.StatusUnauthorized
+			}
+		}
+		if !status.ExpiresAt.IsZero() && s.updateSessionMetadata(status.AccountID, status.SessionID, status.ExpiresAt) {
+			return Phone{}, "SESSION_EXPIRED", http.StatusUnauthorized
+		}
+		return phone, "", 0
+	}
+	if s.gateway != nil && s.gateway.phones != nil {
+		latest, err := s.gateway.phones.Resume(checkCtx, s.phoneKey)
+		if err != nil || checkCtx.Err() != nil || latest.Pending || latest.ID != phone.ID ||
+			!bytes.Equal(latest.SessionDigest, phone.SessionDigest) ||
+			!bytes.Equal(phone.SessionDigest, s.currentPhone().SessionDigest) {
+			switch {
+			case errors.Is(err, ErrPhoneRevoked), errors.Is(err, ErrUnknownPhone):
+				return Phone{}, "PHONE_REMOVED", http.StatusForbidden
+			case errors.Is(err, ErrSessionExpired):
+				return Phone{}, "SESSION_EXPIRED", http.StatusUnauthorized
+			default:
+				return Phone{}, "UNAUTHENTICATED", http.StatusUnauthorized
+			}
+		}
+		if !latest.SessionExpiresAt.IsZero() && s.updateSessionMetadata(latest.AccountID, latest.SessionID, latest.SessionExpiresAt) {
+			return Phone{}, "SESSION_EXPIRED", http.StatusUnauthorized
+		}
+		return phone, "", 0
+	}
+	return Phone{}, "UNAUTHENTICATED", http.StatusUnauthorized
+}
 
 func (s *session) dispatchSocket(st *stream, raw []byte) {
 	defer st.finish()
@@ -29,13 +82,18 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "NOT_FOUND"})
 		return
 	}
+	phone, rejectCode, rejectStatus := s.authorizeVoiceBridge(st.ctx)
+	if rejectCode != "" {
+		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, socketResetPayload{Code: rejectCode, Status: rejectStatus})
+		return
+	}
 	if s.gateway.voiceBridgeURL == "" {
 		_ = s.emitUrgentJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
 		return
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+s.gateway.voiceBridgeToken)
-	header.Set("X-Linger-Phone-Id", s.currentPhone().ID)
+	header.Set("X-Linger-Phone-Id", phone.ID)
 	dialer := websocket.Dialer{HandshakeTimeout: handshakeTimeout}
 	conn, response, err := dialer.DialContext(st.ctx, s.gateway.voiceBridgeURL, header)
 	if response != nil && response.Body != nil {

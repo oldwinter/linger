@@ -533,8 +533,12 @@ func TestSecurity3625PairedPhoneObeysEnterpriseMaxSessionTTL(t *testing.T) {
 		if !clamped3.Equal(agedPhone3Created.Add(time.Hour)) {
 			t.Fatalf("phone3 expires_at after policy tighten=%s, want %s", clamped3, agedPhone3Created.Add(time.Hour))
 		}
-		if status, _, _ := phone3.do(http.MethodGet, "/v0/me", nil); status != http.StatusUnauthorized {
-			t.Fatalf("aged phone3 GET /v0/me after clamp status=%d, want 401", status)
+		// Policy tightening immediately severs aged phone3's live Noise socket
+		// (closing active tunnels/streams), and Noise resume fails closed with
+		// SESSION_EXPIRED.
+		_ = phone3.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := phone3.next(); err == nil {
+			t.Fatal("aged phone3 live Noise socket remained open after policy tighten")
 		}
 		resumed3 := dialMobilePhone(t, lanURL3, hostKey3, staticKey3, map[string]any{"type": "resume"})
 		if resumed3.hello["type"] != "error" || resumed3.hello["code"] != "SESSION_EXPIRED" {
