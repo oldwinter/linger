@@ -1764,6 +1764,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       env: this.#env,
       platform: this.#platform,
       probeSession,
+      trustedWorktreesBase: this.#stateDir,
     });
     if (!gitRes.ok) {
       return {
