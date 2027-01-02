@@ -9209,6 +9209,7 @@
           setup
             .run({ op: "local.model.check", model: library })
             .then((next) => {
+              if (!isValidSetupState(next)) return;
               state = next;
               render();
             })
@@ -10233,6 +10234,15 @@
         );
       };
 
+      const isPlainSetupObject = (value) =>
+        Boolean(value) && typeof value === "object" && !Array.isArray(value);
+      const isValidSetupState = (next) =>
+        isPlainSetupObject(next) &&
+        isPlainSetupObject(next.localServer) &&
+        isPlainSetupObject(next.localServer.localModels) &&
+        Array.isArray(next.localServer.steps) &&
+        isPlainSetupObject(next.localServer.location);
+
       // Send Diagnostics, while a diagnostics server is set up.
       const fileSize = (bytes) =>
         bytes < 1024 ** 2
@@ -10244,6 +10254,8 @@
         const phase = send?.phase ?? "idle";
         $("send-modal").hidden = phase === "idle";
         if (phase === "idle") return;
+        const sendFiles = Array.isArray(send.files) ? send.files : [];
+        const sendBytes = Number.isFinite(send.bytes) ? send.bytes : 0;
         const title = {
           preparing: "sendPreparing",
           confirm: "sendConfirm",
@@ -10260,8 +10272,8 @@
           lead.textContent =
             phase === "confirm"
               ? t("sendConfirmLead", {
-                  count: send.files.length,
-                  size: fileSize(send.bytes),
+                  count: sendFiles.length,
+                  size: fileSize(sendBytes),
                   host: send.host,
                 })
               : phase === "sending"
@@ -10278,16 +10290,16 @@
         files.hidden = phase !== "confirm";
         if (
           phase === "confirm" &&
-          files.dataset.shown !== send.files.join("\n")
+          files.dataset.shown !== sendFiles.join("\n")
         ) {
           files.replaceChildren(
-            ...send.files.map((file) => {
+            ...sendFiles.map((file) => {
               const item = document.createElement("li");
               item.textContent = file;
               return item;
             }),
           );
-          files.dataset.shown = send.files.join("\n");
+          files.dataset.shown = sendFiles.join("\n");
         }
         $("send-track").hidden = phase !== "sending";
         if (phase === "sending")
@@ -10329,7 +10341,8 @@
         else if (errorId) $(errorId).textContent = "";
         render();
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (isValidSetupState(next)) state = next;
           return true;
         } catch (error) {
           if (errorId === "runtime-signin-error")
@@ -11009,15 +11022,7 @@
           render();
       });
       setup.onState((next) => {
-        if (
-          !next ||
-          typeof next !== "object" ||
-          Array.isArray(next) ||
-          !next.localServer ||
-          typeof next.localServer !== "object" ||
-          Array.isArray(next.localServer)
-        )
-          return;
+        if (!isValidSetupState(next)) return;
         const signedInNow = next.signedIn && !state?.signedIn;
         const localReady =
           next.localServer.phase === "ready" &&
@@ -11029,15 +11034,7 @@
         else render();
       });
       setup.getState().then((initial) => {
-        if (
-          !initial ||
-          typeof initial !== "object" ||
-          Array.isArray(initial) ||
-          !initial.localServer ||
-          typeof initial.localServer !== "object" ||
-          Array.isArray(initial.localServer)
-        )
-          return;
+        if (!isValidSetupState(initial)) return;
         state = initial;
         const phase = initial.localServer.phase;
         show(

@@ -34,6 +34,7 @@ const mountTitlebar = (language: "en" | "zh-CN") => {
     titlebarMessages,
     language,
   );
+  document.documentElement.lang = language;
   document.documentElement.innerHTML = page;
   for (const script of [...document.querySelectorAll("script")]) {
     if (!script.type || script.type === "text/javascript") {
@@ -65,4 +66,102 @@ describe("titlebar.html malformed state handling", () => {
       expect(page.command).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "guards non-object and incomplete locale payloads without corrupting MESSAGES (%s)",
+    async (language) => {
+      const page = mountTitlebar(language);
+      const expectedMaximize =
+        language === "zh-CN" ? "\u6700\u5927\u5316" : "Maximize";
+      const expectedRestore = language === "zh-CN" ? "\u8fd8\u539f" : "Restore";
+
+      page.listener({
+        platform: "linux",
+        focused: true,
+        maximized: false,
+      });
+      expect(document.getElementById("maximize")?.getAttribute("title")).toBe(
+        expectedMaximize,
+      );
+
+      const malformedLocales = [
+        123,
+        "en",
+        {},
+        [],
+        { language: "en", messages: null },
+        { language: 42, messages: [] },
+        { language: "en", messages: "bad" },
+      ];
+      for (const locale of malformedLocales) {
+        expect(() =>
+          page.listener({
+            platform: "linux",
+            focused: true,
+            maximized: false,
+            locale,
+          }),
+        ).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+
+      expect(() =>
+        page.listener({
+          platform: "linux",
+          focused: true,
+          maximized: true,
+        }),
+      ).not.toThrow();
+
+      const maxBtn = document.getElementById("maximize");
+      expect(maxBtn?.getAttribute("title")).toBe(expectedRestore);
+      expect(maxBtn?.getAttribute("aria-label")).toBe(expectedRestore);
+      expect(document.getElementById("maximize-icon")?.innerHTML).toContain(
+        "<path",
+      );
+    },
+  );
+
+  it("hardens messages.html renderStaticMessages and pickMessage against malformed payloads", () => {
+    const page = localizePage(
+      rawPage,
+      messagesRuntime,
+      titlebarMessages,
+      "zh-CN",
+    );
+    document.documentElement.lang = "zh-CN";
+    document.documentElement.innerHTML = page;
+    const msgScript = document.getElementById("linger-messages");
+    expect(msgScript).not.toBeNull();
+    const lookupMatch = /<script>([\s\S]*?)<\/script>/u.exec(messagesRuntime);
+    expect(lookupMatch).not.toBeNull();
+    const harness = new Function(
+      `${lookupMatch![1]}; return { MESSAGES, pickMessage, renderStaticMessages, t };`,
+    )() as {
+      MESSAGES: { language: unknown; messages: unknown };
+      pickMessage: (name: string, values?: Record<string, unknown>) => unknown;
+      renderStaticMessages: (payload?: unknown) => void;
+      t: (name: string) => string;
+    };
+
+    const originalMessages = harness.MESSAGES.messages;
+    for (const bad of [
+      null,
+      123,
+      "en",
+      [],
+      {},
+      { language: 99, messages: null },
+      { language: "en", messages: [] },
+    ]) {
+      expect(() => harness.renderStaticMessages(bad)).not.toThrow();
+      expect(harness.MESSAGES.messages).toBe(originalMessages);
+    }
+    expect(harness.t("restore")).toBe("\u8fd8\u539f");
+
+    harness.MESSAGES.messages = null;
+    expect(() => harness.pickMessage("restore")).not.toThrow();
+    expect(harness.t("restore")).toBe("restore");
+  });
 });

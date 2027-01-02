@@ -1176,3 +1176,74 @@ describe("#3600 mobile EADDRINUSE port validation", () => {
     },
   );
 });
+
+describe("#3672 nested malformed mobile companion payload hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "normalizes non-string customHost, address entries, and pairing.pin without polluting currentState (%s)",
+    async (language) => {
+      const consoleErrors: unknown[] = [];
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation((...args: unknown[]) => consoleErrors.push(args));
+      const mounted = await mountPage({ language });
+
+      const malformedNested = makeState({
+        config: {
+          enabled: true,
+          port: 48210,
+          advertiseMdns: true,
+          tls: true,
+          customHost: 12345 as unknown as string,
+        },
+        addresses: {
+          lan: [123, null, "192.168.1.42"] as unknown as string[],
+          tailscale: [{ bad: true }, "100.64.12.8"] as unknown as string[],
+        },
+        pairing: {
+          pairId: "pair_1",
+          pin: null as unknown as string,
+          pairingUri: "lingerx://pair?v=1",
+          qrSvg: SAMPLE_QR_SVG,
+          expiresAt: Date.now() + 300_000,
+        },
+      });
+
+      expect(() => mounted.pushState(malformedNested)).not.toThrow();
+
+      const addressesText =
+        document.getElementById("addresses")?.textContent ?? "";
+      expect(addressesText).toContain("https://192.168.1.42:48210");
+      expect(addressesText).toContain("https://100.64.12.8:48210");
+      expect(addressesText).not.toContain("12345");
+      expect(addressesText).not.toContain("[object Object]");
+      expect(document.getElementById("pin-display")?.textContent).toBe("");
+      expect(
+        (document.getElementById("input-custom-host") as HTMLInputElement)
+          .value,
+      ).toBe("");
+
+      // Subsequent null state push and control sync must not throw from polluted state.
+      expect(() =>
+        mounted.pushState(null as unknown as MobileCompanionState),
+      ).not.toThrow();
+      const customHostInput = document.getElementById(
+        "input-custom-host",
+      ) as HTMLInputElement;
+      customHostInput.value = "next.tailnet.ts.net";
+      expect(() =>
+        customHostInput.dispatchEvent(new Event("input", { bubbles: true })),
+      ).not.toThrow();
+      expect(
+        document.getElementById("toggle-enabled")?.hasAttribute("disabled"),
+      ).toBe(false);
+
+      // Recovery with a valid state restores PIN formatting and customHost.
+      expect(() => mounted.pushState(makeState())).not.toThrow();
+      expect(document.getElementById("pin-display")?.textContent).toBe(
+        "482 910",
+      );
+      expect(consoleErrors).toHaveLength(0);
+      consoleError.mockRestore();
+    },
+  );
+});

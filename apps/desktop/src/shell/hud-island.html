@@ -2688,7 +2688,7 @@
         /Mac/i.test(navigator.platform || navigator.userAgent);
 
       const initialsFor = (label) => {
-        const trimmed = (label || "A").trim();
+        const trimmed = typeof label === "string" ? label.trim() : "";
         return (trimmed[0] || "A").toUpperCase();
       };
 
@@ -2776,10 +2776,13 @@
       };
 
       const renderRadioPillLine = (radio) => {
-        const city = (radio.city || "").trim();
-        const time = (radio.localTime || "").trim();
+        const city = typeof radio.city === "string" ? radio.city.trim() : "";
+        const time =
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "";
         const station =
-          (radio.stationName || "").trim() ||
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : t("radioBuffering"));
@@ -2926,7 +2929,7 @@
           radio.sourceMode,
         );
         const cityText =
-          (radio.city || "").trim() ||
+          (typeof radio.city === "string" ? radio.city.trim() : "") ||
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : "");
@@ -2934,7 +2937,7 @@
         radioCardCity.hidden = !cityText;
 
         const clockWeather = [
-          (radio.localTime || "").trim(),
+          typeof radio.localTime === "string" ? radio.localTime.trim() : "",
           formatRadioWeatherLabel(radio.weatherLabel),
         ]
           .filter(Boolean)
@@ -2943,7 +2946,9 @@
         radioCardClockWeather.hidden = !clockWeather;
 
         radioCardStation.textContent =
-          (radio.stationName || "").trim() ||
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
           (radio.buffering
             ? t("radioBuffering")
             : t("radioSourceLocalAmbient"));

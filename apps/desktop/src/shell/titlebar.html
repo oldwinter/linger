@@ -201,7 +201,16 @@
 
       const render = (state) => {
         if (!state || typeof state !== "object" || Array.isArray(state)) return;
-        if (state.locale) renderStaticMessages(state.locale);
+        if (
+          state.locale &&
+          typeof state.locale === "object" &&
+          !Array.isArray(state.locale) &&
+          state.locale.messages &&
+          typeof state.locale.messages === "object" &&
+          !Array.isArray(state.locale.messages)
+        ) {
+          renderStaticMessages(state.locale);
+        }
         const body = document.body;
         body.dataset.platform = state.platform;
         body.classList.toggle("blurred", !state.focused);

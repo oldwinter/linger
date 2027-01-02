@@ -2718,3 +2718,60 @@ describe("#3600 setup error boundary contract", () => {
     },
   );
 });
+
+describe("#3672 nested malformed setup state and diagnosticsSend hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects incomplete localServer states before mutating state and guards missing diagnosticsSend.files (%s)",
+    async (language) => {
+      const mounted = await openPage(state("idle"), "welcome", language);
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+
+      const incompletePayloads = [
+        { localServer: {} },
+        { localServer: { localModels: null, steps: [], location: {} } },
+        { localServer: { localModels: {}, steps: "bad", location: {} } },
+        { localServer: { localModels: {}, steps: [], location: null } },
+      ];
+      for (const bad of incompletePayloads) {
+        expect(() => pushRaw(bad)).not.toThrow();
+      }
+
+      // Clicking Continue on welcome must still advance cleanly to settings.
+      expect(() => $("source-continue").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("settings");
+
+      // A run() resolution returning an incomplete state must not pollute state.
+      mounted.run.mockResolvedValueOnce({
+        localServer: {},
+      } as unknown as SetupState);
+      $("location-reset").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(() => $("source-back").click()).not.toThrow();
+      expect(
+        (document.querySelector('[data-step="welcome"]') as HTMLElement).dataset
+          .stage,
+      ).toBe("choose");
+
+      // Missing diagnosticsSend.files must render confirm modal cleanly with 0 errors.
+      const installingWithIncompleteSend = {
+        ...state("installing"),
+        diagnosticsSend: {
+          phase: "confirm",
+          host: "h.local",
+          bytes: 100,
+        },
+      } as unknown as SetupState;
+      expect(() => mounted.push(installingWithIncompleteSend)).not.toThrow();
+      expect($("send-modal").hidden).toBe(false);
+      expect($("send-title").textContent).toContain("h.local");
+      expect($("send-lead").textContent).toContain("1 KB");
+      expect($("send-files").children.length).toBe(0);
+      expect($("send-primary").hidden).toBe(false);
+      expect($("send-close").hidden).toBe(false);
+    },
+  );
+});

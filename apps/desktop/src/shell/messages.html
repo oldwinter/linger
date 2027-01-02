@@ -4,14 +4,19 @@ script in front of the page's own, with the messages in a JSON block. -->
   const MESSAGES = JSON.parse(
     document.getElementById("linger-messages").textContent,
   );
+  const isPlainMessageObject = (value) =>
+    Boolean(value) && typeof value === "object" && !Array.isArray(value);
   // A message's text in the language it resolved to, its plural form picked
   // by `count`.
   const pickMessage = (name, values) => {
-    const hasMessage = Object.prototype.hasOwnProperty.call(
-      MESSAGES.messages,
-      name,
+    const messages =
+      isPlainMessageObject(MESSAGES) && isPlainMessageObject(MESSAGES.messages)
+        ? MESSAGES.messages
+        : null;
+    const hasMessage = Boolean(
+      messages && Object.prototype.hasOwnProperty.call(messages, name),
     );
-    const entry = hasMessage ? MESSAGES.messages[name] : ["en", name];
+    const entry = hasMessage ? messages[name] : ["en", name];
     const language =
       Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : "en";
     const source = Array.isArray(entry) ? entry[1] : "";
@@ -68,10 +73,14 @@ script in front of the page's own, with the messages in a JSON block. -->
   // Static text names its message: data-t for the text, data-t-<attribute>
   // for an attribute.
   const renderStaticMessages = (payload) => {
-    if (payload) {
-      MESSAGES.language = payload.language;
-      MESSAGES.messages = payload.messages;
-      document.documentElement.lang = payload.language;
+    if (isPlainMessageObject(payload)) {
+      if (typeof payload.language === "string") {
+        MESSAGES.language = payload.language;
+        document.documentElement.lang = payload.language;
+      }
+      if (isPlainMessageObject(payload.messages)) {
+        MESSAGES.messages = payload.messages;
+      }
     }
     for (const el of document.querySelectorAll("[data-t]"))
       el.textContent = t(el.dataset.t);
