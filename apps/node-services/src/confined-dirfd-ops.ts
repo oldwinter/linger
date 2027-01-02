@@ -64,6 +64,13 @@ export interface RenameConfinedEntryOptions {
 export interface WriteConfinedFileInDirFdOptions {
   readonly label?: string;
   readonly fileMode?: number;
+  /**
+   * When true, opens the exclusive temp file via `path.join(dirFd.pinned.parentDir, tmpBase)`
+   * before verifying exact Linux `/proc/self/fd` dentry equality and dirfd confinement
+   * prior to writing a single byte, while still executing lstat, rename, and cleanup
+   * strictly through `/proc/self/fd/<dirfd>`.
+   */
+  readonly openViaParentPath?: boolean;
   readonly linuxFdCheck?: {
     readonly platform?: NodeJS.Platform;
     readonly readlink?: (targetPath: string) => Promise<string>;
@@ -207,6 +214,9 @@ export async function writeConfinedFileInDirFd(
 
   const tmpBase = `.${baseName}.${randomUUID()}.tmp`;
   const tmpPath = dirFd.entryPath(tmpBase, label);
+  const openTmpPath = options.openViaParentPath
+    ? path.join(dirFd.pinned.parentDir, tmpBase)
+    : tmpPath;
   const expectedCanonicalTmpPath = path.join(
     dirFd.pinned.canonicalPath,
     tmpBase,
@@ -214,7 +224,7 @@ export async function writeConfinedFileInDirFd(
 
   let handle: FileHandle;
   try {
-    handle = await open(tmpPath, OPEN_EXCLUSIVE_WRITE_FLAGS, fileMode);
+    handle = await open(openTmpPath, OPEN_EXCLUSIVE_WRITE_FLAGS, fileMode);
   } catch (error) {
     if (isNodeError(error, "ELOOP")) {
       throw new Error(`${label} must not be a symlink`, { cause: error });
