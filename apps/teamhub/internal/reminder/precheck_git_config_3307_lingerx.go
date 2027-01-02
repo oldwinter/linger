@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +80,9 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 
 	var fileEnv []string
 	for _, cfgDir := range configDirs {
+		if err := verifyConfinedGitReftableTablesList(resolvedRoot, cfgDir); err != nil {
+			return false
+		}
 		for _, baseName := range []string{"config", "config.worktree"} {
 			cfgPath := filepath.Join(cfgDir, baseName)
 			info, lerr := os.Lstat(cfgPath)
@@ -133,12 +135,9 @@ func resolveConfinedGitCommonDir(resolvedRoot, gitDir string) (commonDir string,
 	if !ok || target == "" || target != strings.TrimSpace(target) {
 		return "", false, errors.New("git commondir target is invalid")
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(gitDir, target)
-	}
-	resolvedCommon, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
+	resolvedCommon, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, gitDir, target)
 	if dirErr != nil {
-		return "", false, fmt.Errorf("git commondir escapes confined workspace: %w", dirErr)
+		return "", false, errors.New("git commondir cannot be resolved safely inside confined workspace")
 	}
 	return filepath.Clean(resolvedCommon), true, nil
 }

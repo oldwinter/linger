@@ -357,9 +357,11 @@ func (m *MemoryRepository) clampSSOSessionExpiryLocked(accountID, tenantID strin
 			return
 		}
 		for _, pol := range m.policies {
-			if pol.TenantID == tid && pol.MaxSessionTTLHours > 0 {
-				if capAt := now.Add(time.Duration(pol.MaxSessionTTLHours) * time.Hour); capAt.Before(effective) {
-					effective = capAt
+			if pol.TenantID == tid {
+				if policyMax := sessionTTLHoursDuration(pol.MaxSessionTTLHours); policyMax > 0 {
+					if capAt := now.Add(policyMax); capAt.Before(effective) {
+						effective = capAt
+					}
 				}
 			}
 		}

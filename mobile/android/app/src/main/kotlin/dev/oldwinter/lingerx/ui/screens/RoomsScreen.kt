@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1086,7 +1087,11 @@ private fun FlushRoomRow(
     onLongClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val rowBg = if (selected) colors.selectedRow else colors.canvasFlush
+    val interactionSource = remember { MutableInteractionSource() }
+    val rowBg = rememberRowPressBackground(
+        interactionSource = interactionSource,
+        baseColor = if (selected) colors.selectedRow else colors.canvasFlush,
+    )
     val hasUnread = room.unreadMessageCount > 0L
     val previewText = when {
         hidePreview -> room.description.orEmpty()
@@ -1118,13 +1123,16 @@ private fun FlushRoomRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 64.dp)
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = null,
                     role = Role.Button,
                     onClick = onClick,
                     onLongClickLabel = stringResource(R.string.participation_actions_title),
                     onLongClick = onLongClick,
                 )
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1169,7 +1177,7 @@ private fun FlushRoomRow(
                         justNowLabel = justNowLabel,
                     ),
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     maxLines = 1,
                 )
             }
@@ -1191,35 +1199,39 @@ private fun FlushRoomRow(
                     Text(
                         text = stringResource(R.string.participation_left_label),
                         style = TownTheme.typography.badge,
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                         maxLines = 1,
                     )
                 }
                 Text(
                     text = previewText,
-                    style = TownTheme.typography.meta,
+                    style = TownTheme.typography.meta.copy(lineHeight = 18.sp),
                     color = if (hasUnread) colors.inkSecondary else colors.inkMuted,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (hasUnread) {
                     val urgent = presence == AvatarPresence.WARNING || presence == AvatarPresence.DANGER
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (urgent) colors.unread else colors.ink)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = room.unreadMessageCount.coerceAtMost(99).toString(),
-                            style = TownTheme.typography.navLabel.tabular().copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 10.5.sp,
-                            ),
-                            color = colors.onPrimary,
-                        )
+                    if (urgent) {
+                        BotNeedsYouPill(count = room.unreadMessageCount.coerceAtMost(99).toInt())
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.ink)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = room.unreadMessageCount.coerceAtMost(99).toString(),
+                                style = TownTheme.typography.navLabel.tabular().copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 10.5.sp,
+                                ),
+                                color = colors.onPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -1270,13 +1282,14 @@ internal fun PendingRequestRow(
         )
     }
     val shape = TownTheme.shapes.card
-    val bg = colors.attentionSurface
+    val bg = colors.surfaceElevated
+    val borderColor = if (presentation.isDanger) colors.danger.copy(alpha = 0.45f) else colors.needsYouBorder
     val title = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) presentation.primarySummary
         else resolvedTitle.ifBlank { presentation.primarySummary }
     BoxWithConstraints(
         modifier.padding(horizontal = 15.dp, vertical = 5.dp).fillMaxWidth()
             .clip(shape).background(bg)
-            .border(0.5.dp, if (presentation.isDanger) colors.danger else colors.borderHairline, shape)
+            .border(if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline, borderColor, shape)
             .clickable(role = Role.Button, onClick = onClick).padding(15.dp),
     ) {
         val stacked = maxWidth < 284.dp || LocalDensity.current.fontScale > 1.18f

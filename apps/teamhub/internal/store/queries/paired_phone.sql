@@ -24,8 +24,8 @@ RETURNING id;
 
 -- name: GetPairedPhoneByKey :one
 SELECT p.id, p.account_id, p.session_id, p.removed_at, p.approved_at, p.confirmation_code, p.created_at,
-       s.token_hash AS session_token_hash, s.expires_at AS session_expires_at,
-       s.revoked_at AS session_revoked_at
+       s.token_hash AS session_token_hash, s.created_at AS session_created_at,
+       s.expires_at AS session_expires_at, s.revoked_at AS session_revoked_at
 FROM paired_phones p
 LEFT JOIN auth_sessions s ON s.id = p.session_id
 WHERE p.public_key = $1
@@ -49,6 +49,25 @@ UPDATE auth_sessions
 SET revoked_at = coalesce(revoked_at, now()),
     revoked_reason = CASE WHEN revoked_at IS NULL THEN sqlc.arg(reason)::text ELSE revoked_reason END
 WHERE id = $1;
+
+-- name: ClampPhoneSessionExpiry :exec
+-- Lowers a paired-phone device Session's expires_at to its policy maximum
+-- lifetime from created_at (bounded by now() + max_lifetime when created_at is
+-- mildly ahead of now(), while always preserving expires_at > created_at).
+UPDATE auth_sessions
+SET expires_at = CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > created_at
+        THEN LEAST(expires_at, created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE LEAST(expires_at, created_at + sqlc.arg(max_lifetime)::interval)
+    END
+WHERE id = sqlc.arg(id)
+  AND sqlc.arg(max_lifetime)::interval > interval '0'
+  AND revoked_at IS NULL
+  AND expires_at > CASE
+      WHEN now() + sqlc.arg(max_lifetime)::interval > created_at
+        THEN LEAST(created_at + sqlc.arg(max_lifetime)::interval, now() + sqlc.arg(max_lifetime)::interval)
+      ELSE created_at + sqlc.arg(max_lifetime)::interval
+    END;
 
 -- name: TouchPairedPhone :exec
 UPDATE paired_phones SET last_seen_at = now() WHERE id = $1 AND removed_at IS NULL;

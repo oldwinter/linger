@@ -132,17 +132,20 @@ export interface DiagnosticsUploadOptions {
 
 const readOnlyNoFollowFlags = (): number =>
   fsConstants.O_RDONLY |
-  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0)) |
+  (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
 
-const openRegularBundleFile = async (
+export async function openRegularBundleFile(
   file: string,
-): Promise<Awaited<ReturnType<typeof open>>> => {
+): Promise<Awaited<ReturnType<typeof open>>> {
   const handle = await open(file, readOnlyNoFollowFlags());
   try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
+    const info = await handle.stat({ bigint: true });
+    if (!info.isFile() || info.nlink !== 1n) {
       throw new DiagnosticsUploadError(
-        "The diagnostics bundle is not a regular file",
+        info.isFile()
+          ? "The diagnostics bundle must not be hardlinked"
+          : "The diagnostics bundle is not a regular file",
         false,
       );
     }
@@ -151,7 +154,7 @@ const openRegularBundleFile = async (
     await handle.close().catch(() => undefined);
     throw error;
   }
-};
+}
 
 const sha256File = async (file: string): Promise<string> => {
   const handle = await openRegularBundleFile(file);
@@ -266,6 +269,7 @@ export const uploadDiagnostics = async (
       `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB`,
       false,
     );
+  const sha256 = await sha256File(options.file);
   let response: Response;
   try {
     response = await fetch(options.endpoint, {
@@ -277,7 +281,7 @@ export const uploadDiagnostics = async (
       body: JSON.stringify({
         schema: DIAGNOSTICS_UPLOAD_SCHEMA,
         size: options.bytes,
-        sha256: await sha256File(options.file),
+        sha256,
         client: { name: "linger-desktop", ...options.client },
       }),
       // A redirect could leave https; receivers answer directly.

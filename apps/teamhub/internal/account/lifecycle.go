@@ -5,6 +5,7 @@
 package account
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -17,12 +18,27 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// SessionMaxLifetimeResolver resolves an optional absolute session lifetime cap
+// (such as an enterprise organization's strictest max_session_ttl_hours) for
+// accountID. Returning capped=false leaves stored expires_at as the sole bound;
+// returning an error fails closed.
+type SessionMaxLifetimeResolver func(ctx context.Context, accountID string) (maxLifetime time.Duration, capped bool, err error)
+
 type Lifecycle struct {
-	pool *pgxpool.Pool
+	pool               *pgxpool.Pool
+	sessionMaxLifetime SessionMaxLifetimeResolver
 }
 
 func NewLifecycle(pool *pgxpool.Pool) *Lifecycle {
 	return &Lifecycle{pool: pool}
+}
+
+// SetSessionMaxLifetimeResolver attaches an optional policy cap checked inside
+// ChangePassword and ChangeEmail after locking the authenticated Session row.
+func (l *Lifecycle) SetSessionMaxLifetimeResolver(fn SessionMaxLifetimeResolver) {
+	if l != nil {
+		l.sessionMaxLifetime = fn
+	}
 }
 
 type RateLimitError struct {

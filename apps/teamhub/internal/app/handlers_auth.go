@@ -192,17 +192,6 @@ func (a *App) resolveSessionLifetimes(ctx context.Context, accountID, primaryTen
 	if primaryTenantID != "" {
 		tenantIDs = append(tenantIDs, primaryTenantID)
 	}
-	if a.sessions != nil && accountID != "" {
-		actors, actorsErr := a.sessions.Actors(ctx, accountID)
-		if actorsErr != nil {
-			return 0, 0, fmt.Errorf("list actors for session lifetime: %w", actorsErr)
-		}
-		for _, actor := range actors {
-			if actor.TenantID != "" {
-				tenantIDs = append(tenantIDs, actor.TenantID)
-			}
-		}
-	}
 	return a.enterprise.EffectiveSessionLifetimes(ctx, accountID, tenantIDs, baseIdle, baseMax)
 }
 

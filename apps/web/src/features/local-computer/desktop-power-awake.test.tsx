@@ -447,6 +447,115 @@ describe("DesktopPowerAwakeSettings", () => {
     expect(setTemporaryPause).toHaveBeenCalledTimes(2);
     expect(setTemporaryPause).toHaveBeenCalledWith(false);
   });
+
+  it("handles battery: null and malformed battery payloads under paused_low_battery without crashing (P1-3)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mock = installDesktopPowerAwake({
+      ...makeState({
+        effectiveState: "paused_low_battery",
+        blocking: false,
+        activeRunCount: 1,
+        keepOnlineActive: false,
+      }),
+      battery: null as unknown as DesktopPowerAwakeStateSnapshot["battery"],
+    });
+
+    render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+
+    const statusBar = await screen.findByTestId("power-awake-live-status");
+    expect(statusBar).toHaveTextContent(/Paused on low battery/i);
+    expect(statusBar.textContent).not.toContain("NaN");
+
+    // Push malformed battery values via onState: NaN, Infinity, non-number string.
+    act(() => {
+      mock.push({
+        ...makeState({
+          effectiveState: "paused_low_battery",
+          blocking: false,
+          activeRunCount: 1,
+          keepOnlineActive: false,
+        }),
+        battery: {
+          supported: true,
+          onBattery: true,
+          percent: Number.NaN,
+          isLow: true,
+        },
+      });
+    });
+    expect(screen.getByTestId("power-awake-live-status")).toHaveTextContent(
+      /Paused on low battery/i,
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+      mock.push({
+        ...makeState({
+          effectiveState: "paused_low_battery",
+          blocking: false,
+          activeRunCount: 1,
+          keepOnlineActive: false,
+        }),
+        battery:
+          "broken" as unknown as DesktopPowerAwakeStateSnapshot["battery"],
+      });
+    });
+    expect(screen.getByTestId("power-awake-live-status")).toHaveTextContent(
+      zhCN.powerAwake.statusLivePausedLowBattery,
+    );
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("degrades cleanly when powerAwake getState/onState throws synchronously or returns non-function unsubscribes (P1-4)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("unsubscribe boom");
+      },
+    ]) {
+      (window as WindowWithDesktop).lingerDesktop = {
+        powerAwake: {
+          getState: vi.fn(() => {
+            throw new Error("sync getState failure");
+          }),
+          update: vi.fn(),
+          setTemporaryPause: vi.fn(),
+          onState: vi.fn(() => offReturn as () => void),
+        },
+      };
+      const { container, unmount } = render(
+        <MemoryRouter>
+          <DesktopPowerAwakeSettings />
+        </MemoryRouter>,
+      );
+      expect(container).toBeEmptyDOMElement();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    (window as WindowWithDesktop).lingerDesktop = {
+      powerAwake: {
+        getState: vi.fn(async () => makeState()),
+        update: vi.fn(),
+        setTemporaryPause: vi.fn(),
+        onState: vi.fn(() => {
+          throw new Error("sync onState failure");
+        }),
+      },
+    };
+    const { unmount } = render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("DesktopPowerAwakeSync", () => {
@@ -649,5 +758,36 @@ describe("DesktopPowerAwakeSync", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
 
     unmount();
+  });
+
+  it("degrades cleanly when computer.getStatus/onStatus or syncActiveRuns throws synchronously or returns non-function unsubscribe (#3689 P1-4)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    (window as WindowWithDesktop).lingerDesktop = {
+      powerAwake: {
+        getState: vi.fn(async () => makeState()),
+        update: vi.fn(),
+        setTemporaryPause: vi.fn(),
+        syncActiveRuns: vi.fn(() => {
+          throw new Error("sync syncActiveRuns boom");
+        }),
+        onState: vi.fn(() => ({}) as unknown as () => void),
+      },
+      computer: {
+        getStatus: vi.fn(() => {
+          throw new Error("sync computer.getStatus boom");
+        }),
+        onStatus: vi.fn(() => ({}) as unknown as () => void),
+      },
+    };
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <DesktopPowerAwakeSync tenantId="tenant-a" />
+      </QueryClientProvider>,
+    );
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 });

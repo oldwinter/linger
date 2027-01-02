@@ -448,3 +448,73 @@ func TestBuildHeartbeatPayloadLegacyVsPolicyAwarePeer(t *testing.T) {
 		t.Fatalf("modern peer missing full host_memory_pressure_policy: %+v", modernPayload.PressurePolicy)
 	}
 }
+
+func TestWindowsPagefileDoesNotEscalateDaemonMemoryPressureWithHealthyRAM(t *testing.T) {
+	prev := CurrentMemoryPressurePolicy()
+	t.Cleanup(func() { SetMemoryPressurePolicy(prev) })
+	SetMemoryPressurePolicy(DefaultMemoryPressurePolicy())
+
+	const gib int64 = 1 << 30
+	snap := func(platform string, availBytes, swapBytes int64) func() hosttelemetry.HostMemorySnapshot {
+		return func() hosttelemetry.HostMemorySnapshot {
+			return hosttelemetry.HostMemorySnapshot{
+				Platform:          platform,
+				RAMTotalBytes:     32 * gib,
+				RAMAvailableBytes: availBytes,
+				SwapUsedBytes:     swapBytes,
+				HasRAMTotal:       true,
+				HasRAMAvailable:   true,
+				HasSwap:           true,
+			}
+		}
+	}
+
+	// 1. Windows 32 GiB workstation with 40% free physical RAM (~12.8 GiB) and
+	// 12 GiB historical pagefile TotalInUse must stay "normal" while faithfully
+	// reporting raw HostSwapUsedBytes for observability.
+	winHealthy := &Daemon{sampleHostMemory: snap("windows", (32*gib*40)/100, 12*gib)}
+	winHealthy.hostMemoryPressureFeature.Store(true)
+	winHealthy.hostMemoryPressurePolicyFeature.Store(true)
+	payload, effective := winHealthy.buildHeartbeatPayload()
+	if effective != "normal" {
+		t.Fatalf("windows 40%% free RAM + 12 GiB pagefile effective = %q, want normal", effective)
+	}
+	if payload.HostMemoryPressure != "" {
+		t.Fatalf("windows policy-aware wire pressure = %q, want empty", payload.HostMemoryPressure)
+	}
+	if payload.HostSwapUsedBytes == nil || *payload.HostSwapUsedBytes != uint64(12*gib) {
+		t.Fatalf("windows raw HostSwapUsedBytes = %v, want %d", payload.HostSwapUsedBytes, uint64(12*gib))
+	}
+	if got := winHealthy.CurrentHostMemoryPressure(); got != "normal" {
+		t.Fatalf("CurrentHostMemoryPressure() = %q, want normal", got)
+	}
+
+	// 2. Windows 32 GiB host with tight RAM headroom (< 20%) + high pagefile
+	// escalates cleanly to warning and critical.
+	winTightWarn := &Daemon{sampleHostMemory: snap("windows", (32*gib*18)/100, 5*gib)}
+	if _, _, _, _, eff := winTightWarn.sampleHostMemorySnapshot(); eff != "warning" {
+		t.Fatalf("windows 18%% free RAM + 5 GiB pagefile = %q, want warning", eff)
+	}
+	winTightCrit := &Daemon{sampleHostMemory: snap("windows", (32*gib*18)/100, 12*gib)}
+	if _, _, _, _, eff := winTightCrit.sampleHostMemorySnapshot(); eff != "critical" {
+		t.Fatalf("windows 18%% free RAM + 12 GiB pagefile = %q, want critical", eff)
+	}
+
+	// 3. Windows host with critically low RAM (< 8%) and 0 pagefile escalates to critical.
+	winLowRAM := &Daemon{sampleHostMemory: snap("windows", (32*gib*6)/100, 0)}
+	if _, _, _, _, eff := winLowRAM.sampleHostMemorySnapshot(); eff != "critical" {
+		t.Fatalf("windows 6%% free RAM + 0 pagefile = %q, want critical", eff)
+	}
+
+	// 4. Non-Windows (macOS / Linux) swap thresholds remain intact even at 40% free RAM.
+	for _, platform := range []string{"darwin", "linux"} {
+		dWarn := &Daemon{sampleHostMemory: snap(platform, (32*gib*40)/100, 5*gib)}
+		if _, _, _, _, eff := dWarn.sampleHostMemorySnapshot(); eff != "warning" {
+			t.Fatalf("%s 40%% free RAM + 5 GiB swap = %q, want warning", platform, eff)
+		}
+		dCrit := &Daemon{sampleHostMemory: snap(platform, (32*gib*40)/100, 12*gib)}
+		if _, _, _, _, eff := dCrit.sampleHostMemorySnapshot(); eff != "critical" {
+			t.Fatalf("%s 40%% free RAM + 12 GiB swap = %q, want critical", platform, eff)
+		}
+	}
+}

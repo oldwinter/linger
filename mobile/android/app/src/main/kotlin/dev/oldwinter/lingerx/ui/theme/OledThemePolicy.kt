@@ -43,6 +43,11 @@ object OledThemePolicy {
         codePlateBorder = HairlineBorder,
         dockGlass = Color(0xF0050507),
         attentionSurface = Color(0xFF141821),
+        composerSurface = ElevatedCardHigh,
+        composerBorder = Color(0xFF262933),
+        composerActionBg = ElevatedHover,
+        bubbleOwnBorder = Color(0x16FFFFFF),
+        rowPressed = ElevatedCardHigh,
     )
 
     fun resolveTownColors(

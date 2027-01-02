@@ -20,7 +20,7 @@ func readHostPhysicalRAMBytes() int64 {
 }
 
 func sampleHostMemoryFastPlatform() HostMemorySnapshot {
-	var snap HostMemorySnapshot
+	snap := HostMemorySnapshot{Platform: "linux"}
 	raw, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return snap

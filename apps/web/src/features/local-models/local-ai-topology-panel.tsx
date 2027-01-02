@@ -865,7 +865,18 @@ export function LocalAiTopologyPanel({
                       {activeMultimodal.length > 0
                         ? t(m.mediaMultimodalReady, {
                             models: activeMultimodal
-                              .map((item) => item.engine || item.id)
+                              .map((item) => {
+                                const engine =
+                                  typeof item.engine === "string"
+                                    ? item.engine.trim()
+                                    : "";
+                                const id =
+                                  typeof item.id === "string"
+                                    ? item.id.trim()
+                                    : "";
+                                return engine || id;
+                              })
+                              .filter(Boolean)
                               .join(", "),
                           })
                         : t(m.mediaMultimodalIdle)}

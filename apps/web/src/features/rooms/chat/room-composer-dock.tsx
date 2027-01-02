@@ -9,8 +9,8 @@ import {
   pluginRuntimeStatus,
   splitPluginModelId,
 } from "@/features/local-computer/local-plugin";
-import { pluginsMessages } from "@/features/plugins/plugins.messages";
 import { formatLocale } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
@@ -47,6 +47,18 @@ import {
 import { composerMessages } from "./composer.messages";
 
 const SYNC_RETRY_COOLDOWN_MS = 600;
+
+// Keep the two blocked-plugin labels inline so Room Chat's static closure does
+// not pull in the entire plugins management message catalog.
+const PLUGIN_MANAGE_MESSAGE: Message<string> = {
+  id: "plugins.manage",
+  source: "Manage plugins",
+};
+const PLUGIN_UNAVAILABLE_MESSAGE: Message<string> = {
+  id: "plugins.unavailable",
+  source:
+    "This Agent\u2019s runtime plugin is not ready. Check the plugin or choose another runtime.",
+};
 
 function tenantIdFromScope(scopeId: string): string | undefined {
   const separator = scopeId.indexOf(":");
@@ -171,11 +183,11 @@ function DirectPeerAvailability({
           tone="neutral"
           action={
             <Link className="shrink-0 underline" to={state.blockedPlugin}>
-              {t(pluginsMessages.manage)}
+              {t(PLUGIN_MANAGE_MESSAGE)}
             </Link>
           }
         >
-          {t(pluginsMessages.unavailable)}
+          {t(PLUGIN_UNAVAILABLE_MESSAGE)}
         </ChatComposerNotice>
       ) : !dismissed && state.runtimeStatusUnavailable ? (
         <ChatComposerNotice

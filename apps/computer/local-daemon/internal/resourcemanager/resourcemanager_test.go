@@ -1481,6 +1481,80 @@ func TestCustomThresholdsGovernNonNativeHostMemoryPressure(t *testing.T) {
 	}
 }
 
+func TestWindowsPagefilePressureGatedOnPhysicalRAMHeadroom(t *testing.T) {
+	t.Parallel()
+	const gib int64 = 1 << 30
+
+	newSvc := func(platform string, availPct float64, swapGB int64) *Service {
+		total := 32 * gib
+		avail := int64(float64(total) * (availPct / 100.0))
+		return NewService(Dependencies{
+			StateDirectory:   t.TempDir(),
+			DaemonPID:        500,
+			DaemonInstanceID: "daemon-500",
+			SampleHostMemory: func() hosttelemetry.HostMemorySnapshot {
+				return hosttelemetry.HostMemorySnapshot{
+					Platform:          platform,
+					RAMTotalBytes:     total,
+					RAMAvailableBytes: avail,
+					SwapUsedBytes:     swapGB * gib,
+					HasRAMTotal:       true,
+					HasRAMAvailable:   true,
+					HasSwap:           true,
+				}
+			},
+			ScanHostProcesses: func() ([]rawOSProcess, error) { return nil, nil },
+		})
+	}
+
+	// Windows 32 GiB workstation with 35%-45% free physical RAM and 12 GiB
+	// pagefile TotalInUse must stay "normal" while reporting raw swap usage.
+	for _, availPct := range []float64{35, 45} {
+		svc := newSvc("windows", availPct, 12)
+		health := svc.Health()
+		if health.HostMemoryPressure != "normal" {
+			t.Fatalf("windows %.0f%% free RAM + 12 GiB pagefile health pressure = %q, want normal", availPct, health.HostMemoryPressure)
+		}
+		if health.HostSwapUsedBytes != 12*gib {
+			t.Fatalf("windows health HostSwapUsedBytes = %d, want %d", health.HostSwapUsedBytes, 12*gib)
+		}
+		snap, err := svc.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Host.MemoryPressure != "normal" || snap.Host.SwapUsedBytes != 12*gib {
+			t.Fatalf("windows %.0f%% snapshot host = %+v, want normal pressure with 12 GiB raw swap", availPct, snap.Host)
+		}
+	}
+
+	// Windows host with low physical RAM headroom (< 20%) + high pagefile
+	// escalates cleanly to warning and critical.
+	if got := newSvc("windows", 18, 5).Health().HostMemoryPressure; got != "warning" {
+		t.Fatalf("windows 18%% free RAM + 5 GiB pagefile = %q, want warning", got)
+	}
+	if got := newSvc("windows", 18, 12).Health().HostMemoryPressure; got != "critical" {
+		t.Fatalf("windows 18%% free RAM + 12 GiB pagefile = %q, want critical", got)
+	}
+	if got := newSvc("windows", 12, 12).Health().HostMemoryPressure; got != "critical" {
+		t.Fatalf("windows 12%% free RAM + 12 GiB pagefile = %q, want critical", got)
+	}
+
+	// Windows host with critically low RAM (< 8%) and 0 pagefile escalates to critical.
+	if got := newSvc("windows", 6, 0).Health().HostMemoryPressure; got != "critical" {
+		t.Fatalf("windows 6%% free RAM + 0 pagefile = %q, want critical", got)
+	}
+
+	// Non-Windows (macOS / Linux) swap thresholds remain intact at 40% free RAM.
+	for _, platform := range []string{"darwin", "linux"} {
+		if got := newSvc(platform, 40, 5).Health().HostMemoryPressure; got != "warning" {
+			t.Fatalf("%s 40%% free RAM + 5 GiB swap = %q, want warning", platform, got)
+		}
+		if got := newSvc(platform, 40, 12).Health().HostMemoryPressure; got != "critical" {
+			t.Fatalf("%s 40%% free RAM + 12 GiB swap = %q, want critical", platform, got)
+		}
+	}
+}
+
 func TestBinaryNameExtractionAndRedaction(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1_700_000_500, 0)

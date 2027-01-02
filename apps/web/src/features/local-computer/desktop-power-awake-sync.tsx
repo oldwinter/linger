@@ -9,6 +9,8 @@ import {
 import { roomBackgroundTasksQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubRoomBackgroundTask } from "@/features/teamhub/teamhub-types";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
+
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const CACHE_FRESHNESS_MS = 60_000;
 const ACTIVE_BACKGROUND_TASK_LIVE_STATUSES = new Set([
@@ -172,37 +174,35 @@ export function DesktopPowerAwakeSync({
     const computer = desktopComputer();
     if (!computer) return;
     let active = true;
-    void computer
-      .getStatus()
-      .then((status) => {
-        if (!active) return;
-        const id =
-          typeof status?.computerId === "string" && status.computerId.trim()
-            ? status.computerId.trim()
-            : undefined;
-        setLocalComputerId(id);
-      })
+    const applyStatus = (
+      status: { readonly computerId?: unknown } | undefined,
+    ) => {
+      if (!active) return;
+      const id =
+        typeof status?.computerId === "string" && status.computerId.trim()
+          ? status.computerId.trim()
+          : undefined;
+      setLocalComputerId(id);
+    };
+    void invokeBridge(() => computer.getStatus())
+      .then(applyStatus)
       .catch(() => undefined);
-    const off =
-      typeof computer.onStatus === "function"
-        ? computer.onStatus((status) => {
-            if (!active) return;
-            const id =
-              typeof status?.computerId === "string" && status.computerId.trim()
-                ? status.computerId.trim()
-                : undefined;
-            setLocalComputerId(id);
-          })
-        : undefined;
+    const off = subscribeBridge(() => computer.onStatus?.(applyStatus));
     return () => {
       active = false;
-      off?.();
+      off();
     };
   }, [canSync]);
 
   useEffect(() => {
     if (!canSync || !bridge?.syncActiveRuns) return;
     let lastSerialized: string | undefined;
+
+    const pushIds = (ids: readonly string[]) => {
+      void invokeBridge(() => bridge.syncActiveRuns?.(ids)).catch(
+        () => undefined,
+      );
+    };
 
     const pushIfChanged = (force = false) => {
       const ids = readPassiveActiveRunIds(
@@ -214,7 +214,7 @@ export function DesktopPowerAwakeSync({
       const serialized = ids.join("\n");
       if (!force && serialized === lastSerialized) return;
       lastSerialized = serialized;
-      void bridge.syncActiveRuns?.(ids).catch(() => undefined);
+      pushIds(ids);
     };
 
     pushIfChanged(true);
@@ -235,7 +235,7 @@ export function DesktopPowerAwakeSync({
       const serialized = ids.join("\n");
       if (ids.length > 0 || serialized !== lastSerialized) {
         lastSerialized = serialized;
-        void bridge.syncActiveRuns?.(ids).catch(() => undefined);
+        pushIds(ids);
       }
     }, HEARTBEAT_INTERVAL_MS);
 
@@ -248,7 +248,9 @@ export function DesktopPowerAwakeSync({
   useEffect(() => {
     if (!bridge || typeof bridge.syncActiveRuns !== "function") return;
     return () => {
-      void bridge.syncActiveRuns?.([]).catch(() => undefined);
+      void invokeBridge(() => bridge.syncActiveRuns?.([])).catch(
+        () => undefined,
+      );
     };
   }, [bridge]);
 

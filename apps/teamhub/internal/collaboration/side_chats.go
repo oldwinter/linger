@@ -660,13 +660,14 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 	}
 
 	var (
-		parent         store.Room
-		human          store.Actor
-		agent          store.Actor
-		isDirect       bool
-		isGroupStd     bool
-		memberActorIDs []string
-		activeAgents   []store.Actor
+		parent               store.Room
+		human                store.Actor
+		agent                store.Actor
+		isDirect             bool
+		isGroupStd           bool
+		memberActorIDs       []string
+		activeAgents         []store.Actor
+		departedParentLeftAt map[string]pgtype.Timestamptz
 	)
 	if !isBtw {
 		parent, human, isDirect, err = authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
@@ -713,8 +714,14 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 			for _, member := range parentMembers {
 				if member.ID != human.ID {
 					memberActorIDs = append(memberActorIDs, member.ID)
+					if member.ParentLeftAt.Valid {
+						if departedParentLeftAt == nil {
+							departedParentLeftAt = make(map[string]pgtype.Timestamptz)
+						}
+						departedParentLeftAt[member.ID] = member.ParentLeftAt
+					}
 				}
-				if member.Kind == "agent" {
+				if member.Kind == "agent" && !member.ParentLeftAt.Valid {
 					activeAgents = append(activeAgents, store.Actor{
 						ID: member.ID, TenantID: member.TenantID, Kind: member.Kind,
 						DisplayName: member.DisplayName, AccountID: member.AccountID,
@@ -876,6 +883,10 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 		return httpapi.SideChatSummary{}, internal("mark Side Chat Room", err)
 	}
 
+	if err := applyInheritedDepartedSideChatStates(ctx, queries, created.Room.ID, departedParentLeftAt); err != nil {
+		return httpapi.SideChatSummary{}, internal("inherit departed Side Chat participation states", err)
+	}
+
 	if boundWorkItemID != "" {
 		if err := bindSideChatToWorkItemInTx(ctx, queries, accountID, parent.TenantID, human.ID, created.Room.ID, boundWorkItemID); err != nil {
 			return httpapi.SideChatSummary{}, err
@@ -887,7 +898,7 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 	// Direct Room side chats, 'collaboration' for Group Room side chats and /btw cabins).
 	slices.Sort(agentIDs)
 	for _, agentID := range agentIDs {
-		if err := agentruntimestate.EnsurePerRoomMetaContexts(ctx, queries, agentID); err != nil {
+		if err := agentruntimestate.EnsurePerRoomMetaContextsForRooms(ctx, queries, agentID, []string{created.Room.ID}); err != nil {
 			return httpapi.SideChatSummary{}, internal("materialize Side Chat Meta Context", err)
 		}
 	}
@@ -1082,34 +1093,9 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 		return summary, nil
 	}
 
-	if err := lockSideChatParentAndChildRooms(ctx, queries, roomID, sideChatID); err != nil {
-		return httpapi.SideChatSummary{}, err
-	}
-	parent, human, _, err := authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
+	parent, human, _, err := lockAndAuthorizeSideChatUpdate(ctx, queries, accountID, roomID, sideChatID, promote, setArchived, archivedValue)
 	if err != nil {
 		return httpapi.SideChatSummary{}, err
-	}
-	sideChat, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: sideChatID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return httpapi.SideChatSummary{}, err
-	}
-	if !sideChat.SideChatOfRoomID.Valid || sideChat.SideChatOfRoomID.String != parent.ID || sideChat.DeletionStartedAt.Valid {
-		return httpapi.SideChatSummary{}, pgx.ErrNoRows
-	}
-	if sideChat.SideChatKind == string(httpapi.Btw) {
-		if sideChat.OwnerHumanActorID.String != human.ID {
-			return httpapi.SideChatSummary{}, pgx.ErrNoRows
-		}
-		if promote {
-			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
-		}
-	} else if parent.ChannelKind.Valid {
-		return httpapi.SideChatSummary{}, ErrSideChatParentNotDirect
-	}
-	if parent.ArchivedAt.Valid && ((setArchived && !archivedValue) || promote) {
-		return httpapi.SideChatSummary{}, ErrRoomArchived
 	}
 
 	if archiveIfIdle {
@@ -1188,29 +1174,9 @@ func (s *Service) deleteSideChat(ctx context.Context, accountID, roomID, sideCha
 		return nil
 	}
 
-	if err := lockSideChatParentAndChildRooms(ctx, queries, roomID, sideChatID); err != nil {
-		return err
-	}
-	sideChat, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: sideChatID, AccountID: textValue(accountID),
-	})
+	sideChat, err := lockAndAuthorizeSideChatDelete(ctx, queries, accountID, roomID, sideChatID)
 	if err != nil {
 		return err
-	}
-	if !sideChat.SideChatOfRoomID.Valid || sideChat.SideChatOfRoomID.String != roomID || sideChat.DeletionStartedAt.Valid {
-		return pgx.ErrNoRows
-	}
-	human, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: sideChat.TenantID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return internal("load Side Chat deleter", err)
-	}
-	if sideChat.SideChatKind != string(httpapi.Btw) {
-		return ErrDirectRoomImmutable
-	}
-	if sideChat.OwnerHumanActorID.String != human.ID {
-		return pgx.ErrNoRows
 	}
 	if err := s.DeleteRoomInTx(ctx, tx, accountID, sideChat.ID); err != nil {
 		return err
@@ -1255,40 +1221,11 @@ func (s *Service) recapSideChat(ctx context.Context, accountID, roomID, sideChat
 		return result, nil
 	}
 
-	// Revocation on parent removal: caller MUST still be an active, participating
-	// member of the parent Room to Recap or Steer into it.
-	parent, human, isDirect, err := authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
+	parent, human, sideChat, isDirect, isBtw, err := lockAndAuthorizeSideChatRecap(ctx, queries, accountID, roomID, sideChatID, wantSteer)
 	if err != nil {
 		return httpapi.SideChatRecapResult{}, err
 	}
-	if !roomParticipationAllowed(ctx, queries, accountID, parent.ID) {
-		return httpapi.SideChatRecapResult{}, ErrRoomParticipationLeft
-	}
-	if parent.ArchivedAt.Valid {
-		return httpapi.SideChatRecapResult{}, ErrRoomArchived
-	}
-
-	sideChat, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: sideChatID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return httpapi.SideChatRecapResult{}, err
-	}
-	if !sideChat.SideChatOfRoomID.Valid || sideChat.SideChatOfRoomID.String != parent.ID || sideChat.DeletionStartedAt.Valid {
-		return httpapi.SideChatRecapResult{}, pgx.ErrNoRows
-	}
-	isBtw := sideChat.SideChatKind == string(httpapi.Btw)
 	isGroupStd := !isBtw && !isDirect
-	if isBtw {
-		if sideChat.OwnerHumanActorID.String != human.ID {
-			return httpapi.SideChatRecapResult{}, pgx.ErrNoRows
-		}
-	} else if parent.ChannelKind.Valid {
-		return httpapi.SideChatRecapResult{}, ErrSideChatParentNotDirect
-	}
-	if isGroupStd && wantSteer {
-		return httpapi.SideChatRecapResult{}, ErrSideChatInvalidInput
-	}
 
 	var (
 		peer  store.GetSideChatDirectPeerForAccountRow

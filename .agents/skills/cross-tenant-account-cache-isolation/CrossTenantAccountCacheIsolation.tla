@@ -754,9 +754,9 @@ LkgSaveRejected ==
   /\ opCount < MaxOps /\ (lkgMemAcct /= "none" \/ opCount = 0)
   /\ LkgSaveRejectedFor
 
-(* Models the sampled-clock TTL boundary outside ApplyFallback's lookupLocked linearization
-   point: lookupLocked samples c.now() once under c.mu (antigravity_lkg_cache.go:184-189), so
-   wall-clock expiry after lookupLocked returns is not observed by the in-flight fallback
+(* Models the sampled-clock TTL boundary outside ApplyFallback's Phase 3 linearization
+   point: lookupOrApplyFallback Phase 3 samples c.now() under c.mu (antigravity_lkg_cache.go:455-460), so
+   wall-clock expiry after Phase 3 re-verification is not observed by the in-flight fallback
    and is observed only by subsequent lookups or daemon restart reload. *)
 LkgExpire ==
   /\ opCount < MaxOps /\ ~lkgLookupActive
@@ -776,7 +776,7 @@ LkgInvalidate ==
   /\ SetWitness("lkg", "cleared", "none", "none", "none", "none", "none", "none")
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgFbVars>>
 
-(* Step 1 of ApplyFallback: acquires c.mu and executes lookupLocked (antigravity_lkg_cache.go:156-191,260-272).
+(* Step 1 of ApplyFallback: executes lookupOrApplyFallback Phase 3 under c.mu (antigravity_lkg_cache.go:426-468,617-633).
    On hit, retains c.mu (lkgLookupActive) until LkgApplyFallbackComplete returns,
    mutually excluding concurrent LkgInvalidate, LkgSaveReady, and LkgLookupBegin; any
    conflict or expiry immediately purges BOTH memory and disk and releases c.mu. *)
@@ -804,7 +804,7 @@ LkgLookupBegin ==
        /\ LkgLookupBeginFor(queryAcct, queryExec)
 
 (* Step 2 of ApplyFallback: finishes buildAntigravityLKGFallbackDiagnostic under c.mu and
-   releases c.mu (antigravity_lkg_cache.go:260-295). Because c.mu excludes concurrent
+   releases c.mu (antigravity_lkg_cache.go:426-468,617-661). Because c.mu excludes concurrent
    LkgInvalidate and LkgSaveReady (while LkgExpire models sampled-once lookup clock
    linearization and LkgRestartReload models quiescent LKG-only reconstruction),
    served_post_invalidation is provably unreachable and forbidden by
@@ -820,7 +820,7 @@ LkgApplyFallbackComplete ==
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, opCount>>
 
 (* Models quiescent LKG-only reconstruction via NewAntigravityLKGCacheWithClock -> loadFromDisk
-   (antigravity_lkg_cache.go:80-99,345-374) while leaving cooldown/op/refresh state untouched,
+   (antigravity_lkg_cache.go:98-114,742-806) while leaving cooldown/op/refresh state untouched,
    not a concurrent constructor racing under c.mu. *)
 LkgRestartReloadFor ==
   /\ opCount < MaxOps /\ ~lkgLookupActive

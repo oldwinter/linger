@@ -8,6 +8,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import { DesktopPreventSleep } from "./desktop-prevent-sleep";
 import type { DesktopSettingsSnapshot } from "./use-desktop-prevent-sleep";
 
@@ -15,9 +18,11 @@ function setDesktop(lingerDesktop: unknown) {
   Object.assign(window, { lingerDesktop });
 }
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  await setLanguage("en");
+  vi.restoreAllMocks();
 });
 
 describe("DesktopPreventSleep", () => {
@@ -150,5 +155,138 @@ describe("DesktopPreventSleep", () => {
       resolveGet({ preventSleep: false });
     });
     expect(toggle).toBeChecked();
+  });
+
+  it("blocks same-frame double-clicks, recovers from sync throw and async reject without deadlock, and redacts raw IPC errors in en and zh-CN (#3689 P1-5)", async () => {
+    const rawLeakyMessage =
+      "Error invoking remote method 'desktop.settings.set': open /Users/demo/.lingerx/settings.json http://127.0.0.1:48220/?token=Bearer%20sk-secret";
+    let resolveFirst!: (value: DesktopSettingsSnapshot) => void;
+    let rejectSecond!: (reason: Error) => void;
+    let attempt = 0;
+
+    const set = vi.fn((patch: { preventSleep: boolean }) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise<DesktopSettingsSnapshot>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (attempt === 2) {
+        return new Promise<DesktopSettingsSnapshot>((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      }
+      if (attempt === 3) {
+        throw new Error(rawLeakyMessage);
+      }
+      return Promise.resolve({ preventSleep: patch.preventSleep });
+    });
+
+    setDesktop({
+      settings: {
+        get: vi.fn(async () => ({ preventSleep: false })),
+        set,
+        onChange: vi.fn(() => () => {}),
+      },
+    });
+
+    render(<DesktopPreventSleep />);
+    const toggle = await screen.findByRole("switch", { name: "Keep online" });
+
+    // Same-frame double-click emits strictly 1x settings.set call.
+    act(() => {
+      toggle.click();
+      toggle.click();
+    });
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(set).toHaveBeenCalledWith({ preventSleep: true });
+
+    await act(async () => {
+      resolveFirst({ preventSleep: true });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).toBeChecked();
+
+    // Async rejection unlocks switch and shows safe localized alert.
+    act(() => {
+      toggle.click();
+      toggle.click();
+    });
+    expect(set).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      rejectSecond(new Error(rawLeakyMessage));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    const rejectAlert = screen.getByRole("alert");
+    expect(rejectAlert).toHaveTextContent(
+      "Could not update sleep setting. Try again.",
+    );
+    expect(rejectAlert.textContent).not.toMatch(
+      /\/Users\/demo|settings\.json|127\.0\.0\.1:48220|Bearer|sk-secret/,
+    );
+
+    // Synchronous throw does NOT deadlock disabled={true}, shows localized alert, and unlocks for retry.
+    fireEvent.click(toggle);
+    expect(set).toHaveBeenCalledTimes(3);
+    await waitFor(() => expect(toggle).toBeEnabled());
+    const syncAlert = screen.getByRole("alert");
+    expect(syncAlert).toHaveTextContent(
+      "Could not update sleep setting. Try again.",
+    );
+    expect(syncAlert.textContent).not.toMatch(
+      /\/Users\/demo|settings\.json|127\.0\.0\.1:48220|Bearer|sk-secret/,
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      zhCN.computers.preventSleepFailed,
+    );
+
+    // Retry succeeds cleanly after sync throw.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(set).toHaveBeenCalledTimes(4);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("handles synchronous settings.get/onChange throws and non-function unsubscribes cleanly (#3689 P1-4)", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("unsubscribe boom");
+      },
+    ]) {
+      setDesktop({
+        settings: {
+          get: vi.fn(() => {
+            throw new Error("sync get boom");
+          }),
+          set: vi.fn(),
+          onChange: vi.fn(() => offReturn),
+        },
+      });
+      const { container, unmount } = render(<DesktopPreventSleep />);
+      expect(container).toBeEmptyDOMElement();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    setDesktop({
+      settings: {
+        get: vi.fn(async () => ({ preventSleep: true })),
+        set: vi.fn(),
+        onChange: vi.fn(() => {
+          throw new Error("sync onChange boom");
+        }),
+      },
+    });
+    const { unmount } = render(<DesktopPreventSleep />);
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 });

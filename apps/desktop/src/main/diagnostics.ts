@@ -31,7 +31,7 @@ import {
   type PreparedDiagnostics,
 } from "./diagnostics-upload.js";
 import { LOCAL_INSTANCE, type Module, type ModuleContext } from "./modules.js";
-import { savedSecretValues, savedSecretValuesAsync } from "./provider-keys.js";
+import { savedSecretValuesAsync } from "./provider-keys.js";
 import type { StatusModule } from "./status.js";
 import {
   ROLLBACK_HISTORY_FILENAME,
@@ -107,6 +107,7 @@ const EXTRA_EXCLUDED_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
   "shadow",
   "master.passwd",
   "credentials",
+  ".gitconfig",
 ]);
 
 export const excludedFromDiagnostics = (file: string): boolean => {
@@ -121,7 +122,7 @@ export const excludedFromDiagnostics = (file: string): boolean => {
     name.endsWith(".env") ||
     // Installer job inputs carry model API keys.
     name.endsWith(".input.json") ||
-    /\.(key|pem|p12|pfx|jks|kdbx|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(
+    /\.(key|pem|p8|p12|pfx|jks|kdbx|keychain|keychain-db|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(
       name,
     ) ||
     name.includes("credential") ||
@@ -515,13 +516,14 @@ export const readRecentRedactedLogs = async (
   const homes = [
     ...new Set((options.homes ?? []).map((home) => path.resolve(home))),
   ];
+  const [providerSecrets, localModelSecrets] = await Promise.all([
+    Promise.all(
+      homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
+    ),
+    Promise.all(homes.map((home) => localmodelsSecretValues(home))),
+  ]);
   const keys = [
-    ...new Set([
-      ...homes.flatMap((home) => savedSecretValues(home, LOCAL_INSTANCE)),
-      ...(
-        await Promise.all(homes.map((home) => localmodelsSecretValues(home)))
-      ).flat(),
-    ]),
+    ...new Set([...providerSecrets.flat(), ...localModelSecrets.flat()]),
   ].sort((a, b) => b.length - a.length);
   const withoutHome = homeRedactor(options.userHome ?? os.homedir());
 
@@ -668,13 +670,14 @@ export const collectDiagnostics = async (
   const homes = [...new Set(options.homes.map((home) => path.resolve(home)))];
   // The saved keys themselves, wherever a service printed them. Sort longest
   // first so a shorter key never shadows a longer key containing it.
+  const [providerSecrets, localModelSecrets] = await Promise.all([
+    Promise.all(
+      homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
+    ),
+    Promise.all(homes.map((home) => localmodelsSecretValues(home))),
+  ]);
   const keys = [
-    ...new Set([
-      ...homes.flatMap((home) => savedSecretValues(home, LOCAL_INSTANCE)),
-      ...(
-        await Promise.all(homes.map((home) => localmodelsSecretValues(home)))
-      ).flat(),
-    ]),
+    ...new Set([...providerSecrets.flat(), ...localModelSecrets.flat()]),
   ].sort((a, b) => b.length - a.length);
   const withoutHome = homeRedactor(options.userHome ?? os.homedir());
   let remainingTotalBytes = MAX_TOTAL_DIAGNOSTICS_BYTES;

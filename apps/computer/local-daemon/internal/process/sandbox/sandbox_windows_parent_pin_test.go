@@ -422,7 +422,7 @@ func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 	}
 
 	// 2. Fail-closed on nil, 0-ACE, deny-only, and callback ACEs.
-	if _, err := buildParentPinSealedSDDL(nil); !errors.Is(err, errNilWindowsDACL) {
+	if _, err := buildParentPinSealedSDDL(nil, false); !errors.Is(err, errNilWindowsDACL) {
 		t.Fatalf("buildParentPinSealedSDDL(nil) = %v, want errNilWindowsDACL", err)
 	}
 	for _, tc := range []struct {
@@ -442,7 +442,7 @@ func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 		if daclErr != nil || dacl == nil {
 			t.Fatalf("%s DACL: dacl=%v err=%v", tc.name, dacl, daclErr)
 		}
-		_, buildErr := buildParentPinSealedSDDL(dacl)
+		_, buildErr := buildParentPinSealedSDDL(dacl, false)
 		if buildErr == nil {
 			t.Fatalf("%s: expected error, got nil", tc.name)
 		}
@@ -467,7 +467,7 @@ func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 	if err != nil || dacl == nil {
 		t.Fatalf("sd.DACL: dacl=%v err=%v", dacl, err)
 	}
-	outSDDL, err := buildParentPinSealedSDDL(dacl)
+	outSDDL, err := buildParentPinSealedSDDL(dacl, false)
 	if err != nil {
 		t.Fatalf("buildParentPinSealedSDDL: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 			if daclErr != nil || poisonDACL == nil {
 				t.Fatalf("DACL %s: %v", tc.name, daclErr)
 			}
-			pinSDDL, buildErr := buildParentPinSealedSDDL(poisonDACL)
+			pinSDDL, buildErr := buildParentPinSealedSDDL(poisonDACL, false)
 			if buildErr != nil {
 				t.Fatalf("buildParentPinSealedSDDL(%s): %v", tc.name, buildErr)
 			}

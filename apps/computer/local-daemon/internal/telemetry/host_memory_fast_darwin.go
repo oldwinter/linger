@@ -12,7 +12,7 @@ func readHostPhysicalRAMBytes() int64 {
 }
 
 func sampleHostMemoryFastPlatform() HostMemorySnapshot {
-	var snap HostMemorySnapshot
+	snap := HostMemorySnapshot{Platform: "darwin"}
 
 	if total := HostPhysicalRAMBytes(); total > 0 {
 		snap.RAMTotalBytes = total

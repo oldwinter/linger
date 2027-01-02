@@ -42,10 +42,11 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		case "--no-pager":
 			idx++
 		case "-C":
-			if idx+2 >= len(args) {
+			rest := args[idx:]
+			if len(rest) < 3 {
 				return parsedReadOnlyGitInvocation{}, false
 			}
-			dir := args[idx+1]
+			dir := rest[1]
 			if dir == "" || strings.HasPrefix(dir, "-") || !validateGitPathOperandLexical(dir) {
 				return parsedReadOnlyGitInvocation{}, false
 			}
@@ -272,16 +273,7 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 		if dir == "" || dir != strings.TrimSpace(dir) || !validateGitPathOperandLexical(dir) {
 			return fmt.Errorf("git -C path %q rejected: invalid path", dir)
 		}
-		relEffective, err := filepath.Rel(resolvedRoot, effectiveDir)
-		if err != nil || !isWithinPrecheckRel(relEffective) {
-			return errors.New("git -C directory escapes confined workspace")
-		}
-		candidateRel := filepath.Join(relEffective, dir)
-		confinedDir, err := confineServerPrecheckPath(resolvedRoot, candidateRel)
-		if err != nil {
-			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
-		}
-		resolvedDir, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, confinedDir)
+		resolvedDir, err := resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, effectiveDir, dir)
 		if err != nil {
 			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
 		}
@@ -526,12 +518,9 @@ func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (str
 	if !hasPrefix || target == "" || target != strings.TrimSpace(target) {
 		return "", errors.New("gitdir pointer target is invalid")
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(repoDir, target)
-	}
-	resolvedTarget, err := resolveDirectoryInsideRoot(resolvedRoot, target)
+	resolvedTarget, err := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, repoDir, target)
 	if err != nil {
-		return "", fmt.Errorf("gitdir pointer escapes confined workspace: %w", err)
+		return "", errors.New("gitdir pointer cannot be resolved safely inside confined workspace")
 	}
 	return resolvedTarget, nil
 }
@@ -550,6 +539,9 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 	if err := verifyConfinedGitDirTree(gitDir, false, visited); err != nil {
 		return err
 	}
+	if err := verifyConfinedGitReftableTablesList(resolvedRoot, gitDir); err != nil {
+		return err
+	}
 	if err := verifyConfinedGitAlternates(resolvedRoot, gitDir, visited); err != nil {
 		return err
 	}
@@ -560,6 +552,9 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 	}
 	if hasCommon {
 		if err := verifyConfinedGitDirTree(resolvedCommon, false, visited); err != nil {
+			return err
+		}
+		if err := verifyConfinedGitReftableTablesList(resolvedRoot, resolvedCommon); err != nil {
 			return err
 		}
 		if err := verifyConfinedGitAlternates(resolvedRoot, resolvedCommon, visited); err != nil {
@@ -625,6 +620,11 @@ func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[st
 			case linfo.IsDir():
 				if cur.depth+1 > maxGitDirWalkDepth {
 					return errors.New("git metadata directory nesting exceeds safety depth")
+				}
+				if !isObjectsRoot && isGitReftableDirRelPath(childRel, childPath) {
+					if err := verifyConfinedGitReftableDir(childPath); err != nil {
+						return err
+					}
 				}
 				stack = append(stack, walkItem{dir: childPath, rel: childRel, depth: cur.depth + 1})
 			case linfo.Mode().IsRegular():
@@ -754,11 +754,7 @@ func verifyConfinedGitObjectsAlternates(
 		if strings.ContainsRune(line, '\r') || strings.HasPrefix(line, "\"") || line != strings.TrimSpace(line) {
 			return errors.New("git alternates entry is invalid")
 		}
-		target := line
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(cleanObjectsDir, target)
-		}
-		resolvedAlt, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
+		resolvedAlt, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, cleanObjectsDir, line)
 		if dirErr != nil {
 			return errors.New("git alternates target escapes confined workspace")
 		}
@@ -776,35 +772,11 @@ func verifyConfinedGitObjectsAlternates(
 }
 
 func resolveDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(target))
-	if err != nil {
-		return "", err
-	}
-	resolved = filepath.Clean(resolved)
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || !isWithinPrecheckRel(rel) {
-		return "", errors.New("target escapes confined workspace")
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
-		return "", errors.New("target is not a directory")
-	}
-	return resolved, nil
+	return resolveConfinedDirectoryNoLexicalClean(resolvedRoot, resolvedRoot, target)
 }
 
 func resolveNonProtectedDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
-	resolved, err := resolveDirectoryInsideRoot(resolvedRoot, target)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || !isWithinPrecheckRel(rel) {
-		return "", errors.New("target escapes confined workspace")
-	}
-	if rel != "." && isProtectedPrecheckPath(rel) {
-		return "", errors.New("target enters protected workspace directory")
-	}
-	return resolved, nil
+	return resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, resolvedRoot, target)
 }
 
 func resolveConfinedGitEffectiveDir(resolvedRoot, workDir string, globalCDirs []string) (string, error) {
@@ -816,8 +788,7 @@ func resolveConfinedGitEffectiveDir(resolvedRoot, workDir string, globalCDirs []
 		if cDir == "" || cDir != strings.TrimSpace(cDir) || strings.HasPrefix(cDir, "-") || !validateGitPathOperandLexical(cDir) {
 			return "", errors.New("git -C path rejected")
 		}
-		stepDir := filepath.Join(effectiveDir, filepath.FromSlash(cDir))
-		resolvedStep, stepErr := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, stepDir)
+		resolvedStep, stepErr := resolveConfinedNonProtectedDirectoryNoLexicalClean(resolvedRoot, effectiveDir, cDir)
 		if stepErr != nil {
 			return "", stepErr
 		}

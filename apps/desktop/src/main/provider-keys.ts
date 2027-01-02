@@ -1,7 +1,15 @@
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import fs from "node:fs";
 import path from "node:path";
 import { parseEnv } from "node:util";
+
+import { openConfinedRegularFileSync } from "./companion/workspace-path-guard.js";
+import {
+  readBoundedRegularFile,
+  readOnlyNoFollowFlags,
+} from "./diagnostics-fs.js";
+import { normalizePlatformPath } from "./local-models-storage.js";
+
+const MAX_USER_ENV_BYTES = 64 * 1024;
 
 // The personal provider keys the setup page takes, by the names the services
 // read. The installer keeps them in the instance's user.env, which a person
@@ -26,13 +34,99 @@ const HAND_EDITED_KEYS = [
   "OPENAI_LIVE_API_KEY",
 ];
 
-// user.env in `home`; unreadable counts as empty.
+function isSafeInstanceSegment(instance: string): boolean {
+  return (
+    instance.length > 0 &&
+    instance !== "." &&
+    instance !== ".." &&
+    !instance.includes("/") &&
+    !instance.includes("\\") &&
+    !instance.includes("\0")
+  );
+}
+
+function resolveConfinedUserEnvSync(
+  home: string,
+  instance: string,
+): { readonly rootReal: string; readonly expectedFile: string } | undefined {
+  if (!home || !isSafeInstanceSegment(instance)) return undefined;
+  const resolvedHome = path.resolve(home);
+  const targetPath = path.resolve(userEnvironmentFile(resolvedHome, instance));
+  const rel = path.relative(resolvedHome, targetPath);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    return undefined;
+  }
+  const homeInfo = fs.lstatSync(resolvedHome, { bigint: true });
+  if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) {
+    return undefined;
+  }
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = resolvedHome;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]!);
+    const info = fs.lstatSync(cursor, { bigint: true });
+    if (info.isSymbolicLink()) return undefined;
+    if (i < segments.length - 1 && !info.isDirectory()) return undefined;
+  }
+  const rootReal = normalizePlatformPath(
+    fs.realpathSync.native(resolvedHome),
+    process.platform,
+  );
+  return {
+    rootReal,
+    expectedFile: path.join(rootReal, rel),
+  };
+}
+
+// user.env in `home`; unreadable, symlinked, hardlinked, non-regular, or
+// oversized files count as empty without blocking the main event loop.
 function readUserEnvironment(
   home: string,
   instance: string,
 ): Record<string, string | undefined> {
   try {
-    return parseEnv(readFileSync(userEnvironmentFile(home, instance), "utf8"));
+    const confined = resolveConfinedUserEnvSync(home, instance);
+    if (!confined) return {};
+    const opened = openConfinedRegularFileSync(
+      confined.rootReal,
+      confined.expectedFile,
+      {
+        enforceWorkspaceSensitivity: false,
+        openFlags: readOnlyNoFollowFlags(),
+      },
+    );
+    if (!opened.ok) return {};
+    try {
+      if (opened.sizeBytes === 0 || opened.sizeBytes > MAX_USER_ENV_BYTES) {
+        return {};
+      }
+      const buffer = Buffer.alloc(opened.sizeBytes);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const bytesRead = fs.readSync(
+          opened.fd,
+          buffer,
+          offset,
+          buffer.length - offset,
+          offset,
+        );
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      return parseEnv(buffer.subarray(0, offset).toString("utf8"));
+    } finally {
+      try {
+        fs.closeSync(opened.fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   } catch {
     return {};
   }
@@ -43,9 +137,14 @@ async function readUserEnvironmentAsync(
   instance: string,
 ): Promise<Record<string, string | undefined>> {
   try {
-    return parseEnv(
-      await readFile(userEnvironmentFile(home, instance), "utf8"),
+    if (!home || !isSafeInstanceSegment(instance)) return {};
+    const resolvedHome = path.resolve(home);
+    const raw = await readBoundedRegularFile(
+      userEnvironmentFile(resolvedHome, instance),
+      MAX_USER_ENV_BYTES,
+      resolvedHome,
     );
+    return raw ? parseEnv(raw) : {};
   } catch {
     return {};
   }

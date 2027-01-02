@@ -438,14 +438,14 @@ func confineServerPrecheckPath(resolvedRoot, rawPath string) (string, error) {
 
 	realPath, err := evalPrecheckSymlinksWithMissingTail(candidate)
 	if err != nil {
-		return "", errors.New("path cannot be resolved safely inside confined workspace")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	realRel, err := filepath.Rel(resolvedRoot, realPath)
 	if err != nil || !isWithinPrecheckRel(realRel) {
-		return "", errors.New("symlink target escapes confined workspace")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	if realRel != "." && isProtectedPrecheckPath(realRel) {
-		return "", errors.New("symlink target points to a protected workspace path")
+		return "", errConfinedWorkspacePathUnsafe
 	}
 	if err := rejectHardLinkPrecheckFile(realPath); err != nil {
 		return "", err
@@ -497,6 +497,9 @@ func isWithinPrecheckRel(rel string) bool {
 }
 
 func evalPrecheckSymlinksWithMissingTail(target string) (string, error) {
+	if slices.Contains(strings.Split(strings.ReplaceAll(target, `\`, "/"), "/"), "..") {
+		return "", errConfinedWorkspacePathUnsafe
+	}
 	cleaned := filepath.Clean(target)
 	var missing []string
 	cur := cleaned

@@ -3,6 +3,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { engineBadgeCopy } from "./local-model-engine";
 import { localModelsMessages as m } from "./local-models.messages";
@@ -615,6 +616,21 @@ export interface ModelSourceFailure {
   message?: string;
 }
 
+const BYOK_SYSCALL_TAIL_RE =
+  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
+
+function sanitizeByokGatewayDetail(rawDetail: string): string {
+  const trimmed = rawDetail.trim();
+  if (!trimmed) return "";
+  // TeamHub's scrubComputerMessage explicitly preserves the benign system
+  // binary token '/bin/ps' in Bifrost identity errors; validate every other
+  // token strictly through formatSafeUiError and BYOK_SYSCALL_TAIL_RE so
+  // sockets, host paths, pipes, errno tails, and stack frames are rejected.
+  const candidate = trimmed.replaceAll("'/bin/ps'", "'ps'");
+  if (BYOK_SYSCALL_TAIL_RE.test(candidate)) return "";
+  return formatSafeUiError({ message: candidate }, "") ? trimmed : "";
+}
+
 /**
  * Why a model-source switch failed, preserving owner-visible Computer detail
  * when the contract provides it.
@@ -624,9 +640,17 @@ export function modelSourceFailureCopy(
   t: Translate,
 ) {
   if (error?.code === "BYOK_GATEWAY_FAILED") {
-    const detail = error.details
-      ?.find((entry) => entry.field === "gateway")
-      ?.reason.trim();
+    const rawDetail = Array.isArray(error.details)
+      ? error.details.find(
+          (entry) =>
+            entry !== null &&
+            typeof entry === "object" &&
+            entry.field === "gateway" &&
+            typeof entry.reason === "string",
+        )?.reason
+      : undefined;
+    const detail =
+      typeof rawDetail === "string" ? sanitizeByokGatewayDetail(rawDetail) : "";
     return detail
       ? t(m.sourceByokGatewayFailedDetail, { detail })
       : t(m.sourceByokGatewayFailed);
@@ -634,7 +658,11 @@ export function modelSourceFailureCopy(
   if (error?.code === "MODEL_SOURCE_UNCONFIRMED") {
     return modelSourceErrorCopy(error.code, t);
   }
-  return byokFailureCopy(error?.code, error?.message ?? "", t);
+  return byokFailureCopy(
+    error?.code,
+    typeof error?.message === "string" ? error.message : "",
+    t,
+  );
 }
 
 /** Why a request to a BYOK endpoint (a test or a model listing) failed. */
