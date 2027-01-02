@@ -1,4 +1,4 @@
-import { authorizationLink, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useEffect, useId, useState } from "react";
 
@@ -10,8 +10,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
+  isRejectedPairingLink,
   nonEmptyString,
   pairingPartsFor,
+  safePairingLink,
+  safePairingOptions,
 } from "./channels/channel-payload-guards";
 import { channelsMessages as messages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
@@ -28,29 +31,10 @@ interface ViewProps {
   submit: (value: string) => Promise<boolean>;
 }
 
-function safeLink(value?: unknown) {
-  return authorizationLink(value, window.location.hostname);
-}
-
-function isRejectedPairingLink(rawValue: unknown, safeUrl: URL | undefined) {
-  if (safeUrl) return false;
-  if (rawValue === undefined || rawValue === null) return false;
-  if (typeof rawValue === "string") return rawValue.length > 0;
-  return true;
-}
-
-function safeOptions(options: unknown): NonNullable<Part["options"]> {
-  if (!Array.isArray(options)) return [];
-  return options.filter(
-    (option): option is NonNullable<Part["options"]>[number] =>
-      isRecord(option) && typeof option.value === "string",
-  );
-}
-
 function PairingQr({ name, value }: { name: string; value: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
-  const sanitizedUrl = safeLink(value);
+  const sanitizedUrl = safePairingLink(value);
   const sanitizedHref = sanitizedUrl?.toString();
   useEffect(() => {
     if (!copied) return;
@@ -109,6 +93,8 @@ function PairingField({
   const [value, setValue] = useState("");
   const id = useId();
   const select = part.type === "select";
+  const options = select ? safePairingOptions(part.options) : [];
+  if (select && options.length === 0) return null;
   const label =
     textFor(part, language) ||
     (code
@@ -148,9 +134,12 @@ function PairingField({
             placeholder={t(messages.pairingChoose)}
             value={value}
           >
-            {safeOptions(part.options).map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                {textFor(option, language)}
+            {options.map((option, index) => (
+              <SelectItem
+                key={`${option.value}-${String(index)}`}
+                value={option.value}
+              >
+                {textFor(option, language) ?? option.value.trim()}
               </SelectItem>
             ))}
           </Select>
@@ -210,7 +199,7 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
               <PairingQr key={key} name={name} value={part.value} />
             ) : null;
           case "link": {
-            const url = safeLink(part.value);
+            const url = safePairingLink(part.value);
             if (url) {
               return (
                 <a
@@ -231,6 +220,14 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
             ) : null;
           }
           case "select":
+            return safePairingOptions(part.options).length > 0 ? (
+              <PairingField
+                key={key}
+                part={part}
+                {...actions}
+                code={session.status === "need_verify_code"}
+              />
+            ) : null;
           case "input":
             return (
               <PairingField
@@ -241,7 +238,12 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
               />
             );
           case "confirm":
-          case "notice":
+          case "notice": {
+            const confirmOptions =
+              part.type === "confirm" ? safePairingOptions(part.options) : [];
+            if (part.type === "confirm" && confirmOptions.length === 0) {
+              return null;
+            }
             return (
               <div
                 key={key}
@@ -261,15 +263,15 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
                 ) : null}
                 {part.type === "confirm" ? (
                   <div className="flex flex-row-reverse flex-wrap justify-center gap-2">
-                    {safeOptions(part.options).map((option, i) => (
+                    {confirmOptions.map((option, i) => (
                       <Button
-                        key={option.value}
+                        key={`${option.value}-${String(i)}`}
                         type="button"
                         disabled={busy}
                         tone={i === 0 ? "primary" : "ghost"}
                         onClick={() => void submit(option.value)}
                       >
-                        {textFor(option, language)}
+                        {textFor(option, language) ?? option.value.trim()}
                       </Button>
                     ))}
                   </div>
@@ -281,6 +283,7 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
                 ) : null}
               </div>
             );
+          }
         }
       })}
       {!hasNotice &&
