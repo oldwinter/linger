@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { isMeetingRoutineVisible } from "../../interface-mode/meeting-routine-visibility";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
+
+import {
+  findEditableSavedMeetingRoutine,
+  isMeetingRoutineVisible,
+} from "../../interface-mode/meeting-routine-visibility";
 import { findPendingOutboxReview } from "../../privacy-hold-lingerx/outbox-review";
 import {
   arbitrateComposerEave,
@@ -311,5 +316,92 @@ describe("shared eave visibility predicates", () => {
         suggest: false,
       }),
     ).toBe(true);
+  });
+
+  it("matches server-shaped routines without a top-level kind field across weekly, cron, once_wait, and event_listener cadences", () => {
+    const base = {
+      room_id: "room-1",
+      created_by_actor_id: "actor-jenny",
+      mention_actor_id: "actor-codex",
+      name: "Scheduled check",
+      instruction: "Run check",
+      enabled: true,
+      revision: 1,
+      created_at: "2026-07-21T12:00:00Z",
+      updated_at: "2026-07-21T12:00:00Z",
+    };
+    const weekly: TeamHubRoutine = {
+      ...base,
+      id: "r-weekly",
+      cadence: {
+        kind: "weekly",
+        weekdays: ["friday"],
+        hour: 17,
+        minute: 0,
+        timezone: "UTC",
+      },
+    };
+    const cron: TeamHubRoutine = {
+      ...base,
+      id: "r-cron",
+      cadence: {
+        kind: "cron",
+        cron_expression: "0 9 * * 1-5",
+        timezone: "UTC",
+      },
+    };
+    const onceWaitGithub: TeamHubRoutine = {
+      ...base,
+      id: "r-wait-gh",
+      cadence: {
+        kind: "once_wait",
+        wait_event_source: "github",
+        wait_event_key: "org/repo#1",
+        run_at: "2026-08-01T00:00:00Z",
+        timezone: "UTC",
+      },
+    };
+    const eventListener: TeamHubRoutine = {
+      ...base,
+      id: "r-listener",
+      cadence: {
+        kind: "event_listener",
+        timezone: "UTC",
+      },
+    };
+    const quotaResetWait: TeamHubRoutine = {
+      ...base,
+      id: "r-quota-reset",
+      cadence: {
+        kind: "once_wait",
+        wait_event_source: "quota_reset",
+        run_at: "2026-08-01T00:00:00Z",
+        timezone: "UTC",
+      },
+    };
+    const routines: readonly TeamHubRoutine[] = [
+      weekly,
+      cron,
+      onceWaitGithub,
+      eventListener,
+      quotaResetWait,
+    ];
+
+    expect(findEditableSavedMeetingRoutine(routines, "r-weekly")?.id).toBe(
+      "r-weekly",
+    );
+    expect(findEditableSavedMeetingRoutine(routines, "r-cron")?.id).toBe(
+      "r-cron",
+    );
+    expect(findEditableSavedMeetingRoutine(routines, "r-wait-gh")?.id).toBe(
+      "r-wait-gh",
+    );
+    expect(findEditableSavedMeetingRoutine(routines, "r-listener")?.id).toBe(
+      "r-listener",
+    );
+    expect(
+      findEditableSavedMeetingRoutine(routines, "r-quota-reset"),
+    ).toBeUndefined();
+    expect(findEditableSavedMeetingRoutine(routines, null)).toBeUndefined();
   });
 });

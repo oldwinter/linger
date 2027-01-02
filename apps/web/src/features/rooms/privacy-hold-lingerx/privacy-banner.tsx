@@ -9,6 +9,7 @@ export function PrivacyBanner({
   preview,
   disabled,
   editDisabled,
+  embedded = false,
   onContinue,
   onEdit,
   onCancel,
@@ -17,6 +18,7 @@ export function PrivacyBanner({
   preview?: string;
   disabled?: boolean;
   editDisabled?: boolean;
+  embedded?: boolean;
   onContinue: () => void;
   onEdit: () => void;
   onCancel: () => void;
@@ -25,7 +27,11 @@ export function PrivacyBanner({
   return (
     <section
       role="alert"
-      className="room-readable mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-app-warning/40 bg-[var(--app-status-warning-surface)] p-3 text-sm text-app-ink"
+      className={
+        embedded
+          ? "flex flex-wrap items-center gap-3 p-1 text-sm text-app-ink"
+          : "room-readable mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-app-warning/40 bg-[var(--app-status-warning-surface)] p-3 text-sm text-app-ink"
+      }
     >
       <div className="flex min-w-0 flex-1 basis-64 items-start gap-2">
         <Icon

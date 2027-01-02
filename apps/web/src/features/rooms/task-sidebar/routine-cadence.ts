@@ -25,9 +25,17 @@ import {
   validateRRuleClient,
   weekdayName,
 } from "./routine-rrule";
+import { isEditableRoutine, isScheduled } from "./routine-editable";
 import { routinesMessages as m } from "./routines.messages";
 
-export { formatClock, sanitizeExternalTargetDisplay, WEEKDAYS, weekdayName };
+export {
+  formatClock,
+  isEditableRoutine,
+  isScheduled,
+  sanitizeExternalTargetDisplay,
+  WEEKDAYS,
+  weekdayName,
+};
 
 export const WORKFLOW_CONCLUSIONS = [
   "failure",
@@ -74,18 +82,6 @@ export const KNOWN_RESULTS_TO_MODES = new Set<string>([
 
 export type CadenceKind = TeamHubRoutineCadence["kind"];
 export type EditableCadenceKind = CadenceKind;
-
-const EDITABLE_CADENCE_KINDS = new Set<string>([
-  "daily",
-  "weekly",
-  "every_n_hours",
-  "every_n_minutes",
-  "once",
-  "cron",
-  "rrule",
-  "once_wait",
-  "event_listener",
-]);
 
 const DEFAULT_ONCE_WAIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const GITHUB_RUN_URL_PATTERN =
@@ -176,37 +172,6 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
   resultsToTarget: "",
   workItemId: "",
 });
-
-export function isScheduled(
-  routine: TeamHubRoutine,
-): routine is TeamHubScheduledRoutine {
-  return (
-    routine != null &&
-    routine.cadence != null &&
-    typeof routine.cadence === "object" &&
-    typeof routine.cadence.kind === "string" &&
-    routine.cadence.kind.length > 0
-  );
-}
-
-/**
- * Every known scheduled Automation type is editable through RoutineDialog,
- * except system-managed `quota_reset` waits (which TeamHub forbids editing)
- * and unknown future cadence kinds.
- */
-export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
-  const kind = routine?.cadence?.kind;
-  if (typeof kind !== "string" || !EDITABLE_CADENCE_KINDS.has(kind)) {
-    return false;
-  }
-  if (
-    kind === "once_wait" &&
-    routine.cadence.wait_event_source === "quota_reset"
-  ) {
-    return false;
-  }
-  return true;
-}
 
 /**
  * Reports whether a disabled `once` or `once_wait` Automation has already

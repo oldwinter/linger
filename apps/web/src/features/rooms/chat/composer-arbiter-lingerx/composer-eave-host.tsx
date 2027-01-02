@@ -32,7 +32,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
-  hasEditableSavedMeetingRoutine,
+  findEditableSavedMeetingRoutine,
   isMeetingRoutineVisible,
   readMeetingRoutineDismissed,
   readStoredMeetingRoutineId,
@@ -258,7 +258,9 @@ export function arbitrateRoomComposerEave(input: {
       {
         kind: "meeting_routine",
         active: input.hasMeetingRoutine,
-        token: input.savedRoutineId ?? input.lastMessageId ?? "",
+        token: input.savedRoutineId
+          ? `saved:${input.savedRoutineId}`
+          : `suggest:${input.lastMessageId ?? ""}`,
       },
     ],
     {
@@ -370,9 +372,8 @@ export function useMeetingRoutineEaveState(input: {
     ...roomRoutinesQueryOptions(input.client, input.tenantId, input.roomId),
     enabled: Boolean(input.enabled && savedId),
   });
-  const hasSavedRoutine = hasEditableSavedMeetingRoutine(
-    query.data?.items,
-    savedId,
+  const hasSavedRoutine = Boolean(
+    findEditableSavedMeetingRoutine(query.data?.items, savedId),
   );
   const active = Boolean(
     input.enabled &&
@@ -671,52 +672,44 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
     switch (activeEave.kind) {
       case "high_risk_send_guard":
         stripContent = props.pendingHighRiskSend ? (
-          <Suspense fallback={null}>
-            <ComposerHighRiskSendGuard
-              channel={props.pendingHighRiskSend.channel}
-              onEditDraft={props.onEditHighRiskDraft}
-              onMaskAndSend={() => props.onConfirmHighRiskSend(true)}
-              onSendOriginal={() => props.onConfirmHighRiskSend(false)}
-              preview={props.pendingHighRiskSend.preview}
-            />
-          </Suspense>
+          <ComposerHighRiskSendGuard
+            channel={props.pendingHighRiskSend.channel}
+            onEditDraft={props.onEditHighRiskDraft}
+            onMaskAndSend={() => props.onConfirmHighRiskSend(true)}
+            onSendOriginal={() => props.onConfirmHighRiskSend(false)}
+            preview={props.pendingHighRiskSend.preview}
+          />
         ) : null;
         break;
       case "airlock_manual_continue":
         stripContent = props.manualContinueNotice ? (
-          <Suspense fallback={null}>
-            <AirlockManualContinueBanner
-              onDismiss={props.onDismissManualContinue}
-              onNavigateToOriginRoom={
-                props.manualContinueOriginRoomId &&
-                props.manualContinueOriginRoomName
-                  ? () => {
-                      props.onDismissManualContinue();
-                      if (props.manualContinueOriginRoomId) {
-                        props.onNavigateToRoom(
-                          props.manualContinueOriginRoomId,
-                        );
-                      }
+          <AirlockManualContinueBanner
+            onDismiss={props.onDismissManualContinue}
+            onNavigateToOriginRoom={
+              props.manualContinueOriginRoomId &&
+              props.manualContinueOriginRoomName
+                ? () => {
+                    props.onDismissManualContinue();
+                    if (props.manualContinueOriginRoomId) {
+                      props.onNavigateToRoom(props.manualContinueOriginRoomId);
                     }
-                  : undefined
-              }
-              originRoomName={props.manualContinueOriginRoomName}
-            />
-          </Suspense>
+                  }
+                : undefined
+            }
+            originRoomName={props.manualContinueOriginRoomName}
+          />
         ) : null;
         break;
       case "airlock_decision":
         stripContent = props.airlockOverview?.computer_id ? (
-          <Suspense fallback={null}>
-            <RoomAirlockDecisionBanner
-              computerId={props.airlockOverview.computer_id}
-              currentRoomId={props.roomId}
-              decisions={props.pendingAirlockDecisions}
-              onAutoResume={props.onAutoResumeAfterDecision}
-              onManualContinueRequired={props.onManualContinueRequired}
-              tenantId={props.tenantId}
-            />
-          </Suspense>
+          <RoomAirlockDecisionBanner
+            computerId={props.airlockOverview.computer_id}
+            currentRoomId={props.roomId}
+            decisions={props.pendingAirlockDecisions}
+            onAutoResume={props.onAutoResumeAfterDecision}
+            onManualContinueRequired={props.onManualContinueRequired}
+            tenantId={props.tenantId}
+          />
         ) : null;
         break;
       case "outbox_review":
@@ -727,14 +720,12 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
         break;
       case "live_airlock_bar":
         stripContent = props.airlockOverview ? (
-          <Suspense fallback={null}>
-            <ComposerLiveAirlockBar
-              channel={props.privacyChannel}
-              draftBody={props.deferredDraftBody}
-              onMaskInDraft={props.onReplaceDraftBody}
-              overview={props.airlockOverview}
-            />
-          </Suspense>
+          <ComposerLiveAirlockBar
+            channel={props.privacyChannel}
+            draftBody={props.deferredDraftBody}
+            onMaskInDraft={props.onReplaceDraftBody}
+            overview={props.airlockOverview}
+          />
         ) : null;
         break;
       case "high_risk_send_notice":
@@ -747,6 +738,7 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
             actorDisplayNames={props.actorDisplayNames}
             canManageAll={props.isDirectRoom || props.isRoomOwner}
             currentActorId={props.currentActorId}
+            embedded
             items={props.queuedMessages.visibleItems}
             onCancel={props.queuedMessages.cancelMessage}
             onDismissError={props.queuedMessages.dismissError}
@@ -762,6 +754,7 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
         stripContent = (
           <ActiveGoalBar
             activeGoal={props.activeGoal.activeGoal}
+            embedded
             errorNotice={props.activeGoal.errorNotice}
             forceStopEscalated={props.activeGoal.forceStopEscalated}
             forceStopPending={props.activeGoal.forceStopPending}
@@ -823,37 +816,33 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
         break;
       case "model_setup":
         stripContent = props.modelSetupIssue ? (
-          <Suspense fallback={null}>
-            <ModelSetup
-              computerId={props.modelSetupIssue.computer_id}
-              computer={props.modelSetupIssue.display_name}
-              tenantId={props.tenantId}
-            />
-          </Suspense>
+          <ModelSetup
+            computerId={props.modelSetupIssue.computer_id}
+            computer={props.modelSetupIssue.display_name}
+            tenantId={props.tenantId}
+          />
         ) : null;
         break;
       case "meeting_routine":
         stripContent =
           props.directAgentPeer && props.meetingRoutine.enabled ? (
-            <Suspense fallback={null}>
-              <MeetingRoutine
-                key={JSON.stringify([
-                  props.accountId,
-                  props.tenantId,
-                  props.roomId,
-                ])}
-                suggest={props.meetingRoutine.suggest}
-                onDismiss={props.meetingRoutine.onDismiss}
-                onEditingChange={props.meetingRoutine.onEditingChange}
-                onSavedIdChange={props.meetingRoutine.onSavedIdChange}
-                busy={props.meetingRoutine.busy}
-                accountId={props.accountId}
-                roomId={props.roomId}
-                tenantId={props.tenantId}
-                roomName={props.meetingRoutine.roomName}
-                agent={props.directAgentPeer}
-              />
-            </Suspense>
+            <MeetingRoutine
+              key={JSON.stringify([
+                props.accountId,
+                props.tenantId,
+                props.roomId,
+              ])}
+              suggest={props.meetingRoutine.suggest}
+              onDismiss={props.meetingRoutine.onDismiss}
+              onEditingChange={props.meetingRoutine.onEditingChange}
+              onSavedIdChange={props.meetingRoutine.onSavedIdChange}
+              busy={props.meetingRoutine.busy}
+              accountId={props.accountId}
+              roomId={props.roomId}
+              tenantId={props.tenantId}
+              roomName={props.meetingRoutine.roomName}
+              agent={props.directAgentPeer}
+            />
           ) : null;
         break;
       default:
@@ -920,14 +909,16 @@ export function ComposerEaveHost(props: ComposerEaveHostProps) {
       ) : null}
 
       {activeEave && !isModelRecoveryActive && stripContent ? (
-        <ComposerEaveStrip
-          activeEave={activeEave}
-          onCycleNext={props.onCycleNextEave}
-          onDeferCurrent={props.onDeferCurrentEave}
-          queuedCount={queuedCount}
-        >
-          {stripContent}
-        </ComposerEaveStrip>
+        <Suspense fallback={null}>
+          <ComposerEaveStrip
+            activeEave={activeEave}
+            onCycleNext={props.onCycleNextEave}
+            onDeferCurrent={props.onDeferCurrentEave}
+            queuedCount={queuedCount}
+          >
+            {stripContent}
+          </ComposerEaveStrip>
+        </Suspense>
       ) : !activeEave ? (
         /* Tier 5 self-gating suggestions mount only when no higher-priority eave is active. */
         <>

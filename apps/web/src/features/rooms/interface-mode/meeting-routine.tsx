@@ -15,12 +15,9 @@ import {
   roomRoutinesQueryOptions,
 } from "../room-queries";
 import { RoutineDialog } from "../task-sidebar/routine-dialog";
+import { cadenceLabel, isScheduled } from "../task-sidebar/routine-cadence";
 import {
-  cadenceLabel,
-  isScheduled,
-  isEditableRoutine,
-} from "../task-sidebar/routine-cadence";
-import {
+  findEditableSavedMeetingRoutine,
   isMeetingRoutineVisible,
   meetingRoutineDismissKey,
   meetingRoutineStorageKey,
@@ -85,9 +82,7 @@ export function MeetingRoutine({
     ...roomRoutinesQueryOptions(client, tenantId, roomId),
     enabled: Boolean(savedId),
   });
-  const routine = (Array.isArray(query.data?.items) ? query.data.items : [])
-    .filter(isScheduled)
-    .find((item) => item.id === savedId && isEditableRoutine(item));
+  const routine = findEditableSavedMeetingRoutine(query.data?.items, savedId);
   const summary = routine
     ? t(m.summary, {
         name: routine.name,

@@ -30,6 +30,7 @@ import {
 import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
 import {
   INITIAL_PRIVACY_SHIELD_STATUS,
+  type ComposerPrivacyShieldHandle,
   type ComposerPrivacyShieldStatus,
 } from "@/features/local-jury/composer-privacy-shield-status";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
@@ -774,7 +775,8 @@ export function RoomChatComposerSection({
         />
       </Suspense>
     ) : null;
-  const [privacyOpenNonce, setPrivacyOpenNonce] = useState(0);
+  const privacyShieldRef = useRef<ComposerPrivacyShieldHandle>(null);
+  const togglePrivacyShield = () => privacyShieldRef.current?.toggleOpen();
   const [privacyShieldStatus, setPrivacyShieldStatus] =
     useState<ComposerPrivacyShieldStatus>(INITIAL_PRIVACY_SHIELD_STATUS);
   const modelRecoveryVisibility =
@@ -987,6 +989,7 @@ export function RoomChatComposerSection({
       interactions.selectedContextMessages.length,
     ),
     composer: interactions.composerRef,
+    embeddedBanner: true,
     onDismiss: (action) => {
       setPendingHighRiskSend(null);
       if (action === "cancel")
@@ -1680,7 +1683,7 @@ export function RoomChatComposerSection({
     computerSelectedName: computer.selected?.display_name,
     computerShortId: computer.shortId,
     onClearComputer: () => computer.choose(undefined),
-    onOpenPrivacy: () => setPrivacyOpenNonce((n) => n + 1),
+    onOpenPrivacy: togglePrivacyShield,
     privacyStatus: privacyShieldStatus,
     t,
   });
@@ -1813,6 +1816,7 @@ export function RoomChatComposerSection({
               delivery={delivery}
               composer={interactions.composerRef}
               draftScope={draftScope}
+              embedded
             />
           }
           pendingAirlockDecisions={pendingAirlockDecisions}
@@ -1924,7 +1928,7 @@ export function RoomChatComposerSection({
               computer,
               localJuryEnabled,
               onOpenJury: openJuryDialog,
-              onOpenPrivacy: () => setPrivacyOpenNonce((n) => n + 1),
+              onOpenPrivacy: togglePrivacyShield,
               plusCtx,
               privacyStatus: privacyShieldStatus,
             })
@@ -1939,7 +1943,6 @@ export function RoomChatComposerSection({
                 agentWorking={agentWorking}
                 directAgentRuntime={directAgentRegistration?.runtime}
                 draftBody={deferredDraftBody}
-                externalOpenNonce={privacyOpenNonce}
                 hideTrigger
                 onChannelSync={handleChannelSync}
                 onDraftCheckerSync={handleDraftCheckerSync}
@@ -1947,6 +1950,7 @@ export function RoomChatComposerSection({
                 onOverviewSync={handleOverviewSync}
                 onReplaceDraftBody={handleReplaceDraftBody}
                 onStatusSync={setPrivacyShieldStatus}
+                ref={privacyShieldRef}
                 roomId={roomId}
                 teamHubClient={client}
                 tenantId={tenantId}

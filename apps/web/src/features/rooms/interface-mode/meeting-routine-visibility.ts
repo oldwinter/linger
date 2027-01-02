@@ -1,4 +1,12 @@
-import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRoutine,
+  TeamHubScheduledRoutine,
+} from "@/features/teamhub/teamhub-types";
+
+import {
+  isEditableRoutine,
+  isScheduled,
+} from "../task-sidebar/routine-editable";
 
 export function meetingRoutineStorageKey(
   accountId: string,
@@ -49,30 +57,21 @@ export function readMeetingRoutineDismissed(
   }
 }
 
-const EDITABLE_SCHEDULED_CADENCE_KINDS: Record<string, true> = {
-  daily: true,
-  every_n_hours: true,
-  every_n_minutes: true,
-  once: true,
-  rrule: true,
-  weekly: true,
-};
-
 /**
- * Lightweight scheduled + editable check matching `MeetingRoutine` without
- * pulling `routine-cadence.ts` into the Room Chat static import closure.
+ * Finds the saved, editable scheduled Routine shared between `MeetingRoutine`
+ * and the composer eave arbiter using the single source of truth in
+ * `routine-editable.ts` without pulling `routine-cadence.ts` into the Room
+ * Chat static closure.
  */
-export function hasEditableSavedMeetingRoutine(
+export function findEditableSavedMeetingRoutine(
   items: readonly TeamHubRoutine[] | undefined,
   savedId: string | null,
-): boolean {
-  if (!savedId || !Array.isArray(items)) return false;
-  return items.some(
-    (item) =>
-      item.id === savedId &&
-      item.kind === "scheduled" &&
-      Boolean(item.cadence) &&
-      Boolean(EDITABLE_SCHEDULED_CADENCE_KINDS[item.cadence.kind]),
+): TeamHubScheduledRoutine | undefined {
+  if (!savedId || !Array.isArray(items)) return undefined;
+  const routines: readonly TeamHubRoutine[] = items;
+  return routines.find(
+    (item): item is TeamHubScheduledRoutine =>
+      item.id === savedId && isScheduled(item) && isEditableRoutine(item),
   );
 }
 

@@ -12,8 +12,10 @@ import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
   useCallback,
+  type Ref,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -97,6 +99,7 @@ import {
 import {
   computeComposerPrivacyShieldStatus,
   computePrivacyPopoverPosition,
+  type ComposerPrivacyShieldHandle,
   type ComposerPrivacyShieldStatus,
 } from "./composer-privacy-shield-status";
 
@@ -110,7 +113,7 @@ export interface ComposerPrivacyShieldProps {
   readonly directAgentRuntime?: TeamHubTenantAgent["runtime"];
   readonly teamHubClient?: TeamHubClient;
   readonly hideTrigger?: boolean;
-  readonly externalOpenNonce?: number;
+  readonly ref?: Ref<ComposerPrivacyShieldHandle>;
   readonly onReplaceDraftBody?: (nextBody: string) => void;
   readonly onOpenJury?: (seedTopic?: string) => void;
   readonly onOverviewSync?: (
@@ -597,13 +600,13 @@ export function ComposerPrivacyShield({
   computerId: computerIdProp,
   directAgentRuntime,
   draftBody,
-  externalOpenNonce = 0,
   hideTrigger = false,
   onChannelSync,
   onDraftCheckerSync,
   onOverviewSync,
   onReplaceDraftBody,
   onStatusSync,
+  ref,
   roomId,
   teamHubClient,
   tenantId,
@@ -616,21 +619,18 @@ export function ComposerPrivacyShield({
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const [open, setOpen] = useState(false);
-  const lastExternalOpenNonceRef = useRef(externalOpenNonce);
-  useEffect(() => {
-    if (
-      externalOpenNonce > 0 &&
-      externalOpenNonce !== lastExternalOpenNonceRef.current
-    ) {
-      lastExternalOpenNonceRef.current = externalOpenNonce;
-      setOpen((current) => {
-        if (!current && document.activeElement instanceof HTMLElement) {
+  useImperativeHandle(
+    ref,
+    () => ({
+      toggleOpen: () => {
+        if (!open && document.activeElement instanceof HTMLElement) {
           previousFocusRef.current = document.activeElement;
         }
-        return !current;
-      });
-    }
-  }, [externalOpenNonce]);
+        setOpen(!open);
+      },
+    }),
+    [open],
+  );
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
     undefined,
   );

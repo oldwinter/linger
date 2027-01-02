@@ -7,6 +7,11 @@ import { localJuryMessages as m } from "./local-jury.messages";
 import type { PrivacyChannelStatus } from "./privacy-channel";
 import type { AirlockRedactionPreview } from "./redaction-preview";
 
+/** Lets the composer toggle the hidden-trigger popover from a chip or menu click. */
+export interface ComposerPrivacyShieldHandle {
+  readonly toggleOpen: () => void;
+}
+
 export interface ComposerPrivacyShieldStatus {
   readonly available: boolean;
   readonly attention: boolean;

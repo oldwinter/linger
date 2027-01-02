@@ -22,11 +22,24 @@ export function ComposerEaveQueueControls({
   queuedCount,
 }: ComposerEaveQueueControlsProps) {
   const t = useT();
-  const canCycle =
-    queuedCount > 0 && activeEave.deferrable && Boolean(onCycleNext);
-  const canDismiss =
-    queuedCount > 0 && activeEave.deferrable && Boolean(onDeferCurrent);
-  if (!canCycle && !canDismiss) return null;
+  if (queuedCount <= 0) return null;
+
+  const canCycle = activeEave.deferrable && Boolean(onCycleNext);
+  const canDismiss = activeEave.deferrable && Boolean(onDeferCurrent);
+  if (!canCycle && !canDismiss) {
+    return (
+      <div className="flex shrink-0 items-center gap-1 self-start pt-0.5">
+        <span
+          aria-label={t(m.eaveQueuedCount, { count: queuedCount })}
+          className="inline-flex h-6 shrink-0 items-center rounded-md px-1.5 text-[11px] font-medium tabular-nums text-app-muted"
+          data-testid="composer-eave-queued-indicator"
+          title={t(m.eaveQueuedCount, { count: queuedCount })}
+        >
+          {t(m.eaveQueuedCount, { count: queuedCount })}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className="flex shrink-0 items-center gap-1 self-start pt-0.5">

@@ -30,6 +30,7 @@ interface QueuedMessagesBarProps {
   actorDisplayNames?: Readonly<Record<string, string>>;
   canManageAll?: boolean;
   currentActorId?: string;
+  embedded?: boolean;
   items: readonly TeamHubRoomQueuedMessage[];
   onCancel: (
     messageId: string,
@@ -56,6 +57,7 @@ export function QueuedMessagesBar({
   actorDisplayNames,
   canManageAll = false,
   currentActorId,
+  embedded = false,
   items,
   onCancel,
   onDismissError,
@@ -179,10 +181,16 @@ export function QueuedMessagesBar({
   return (
     <div
       aria-label={t(composerMessages.queuedMessagesLabel)}
-      className="room-readable mb-1.5"
+      className={embedded ? undefined : "room-readable mb-1.5"}
       data-testid="queued-messages-bar"
     >
-      <div className="rounded-xl border border-border bg-app-surface-soft/75 px-2.5 py-1.5 text-xs">
+      <div
+        className={
+          embedded
+            ? "text-xs"
+            : "rounded-xl border border-border bg-app-surface-soft/75 px-2.5 py-1.5 text-xs"
+        }
+      >
         {hasItems ? (
           <>
             <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-app-muted">

@@ -41,11 +41,13 @@ export function OutboxReview({
   delivery,
   composer,
   draftScope,
+  embedded = false,
 }: {
   privacy: ReturnType<typeof usePrivacyHold>;
   delivery: ReturnType<typeof useRoomMessageDelivery>;
   composer: RefObject<MessageComposerHandle | null>;
   draftScope: RoomDraftScope;
+  embedded?: boolean;
 }) {
   const { audience } = privacy;
   const pending = findPendingOutboxReview(delivery.outgoing, audience);
@@ -60,6 +62,7 @@ export function OutboxReview({
       preview={pending.body}
       disabled={busy || privacy.waiting}
       editDisabled={privacy.waiting || !canEdit}
+      embedded={embedded}
       onContinue={() => {
         if (privacy.ready()) delivery.retryReviewed(pending, audience);
       }}

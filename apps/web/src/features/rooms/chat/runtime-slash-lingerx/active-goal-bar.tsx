@@ -15,6 +15,7 @@ import {
 
 export interface ActiveGoalBarProps {
   readonly activeGoal: ActiveGoalRecord | null;
+  readonly embedded?: boolean;
   readonly errorNotice: string | null;
   readonly forceStopEscalated?: boolean;
   readonly forceStopPending: boolean;
@@ -40,6 +41,7 @@ export interface ActiveGoalBarProps {
  */
 export function ActiveGoalBar({
   activeGoal,
+  embedded = false,
   errorNotice,
   forceStopEscalated = false,
   forceStopPending,
@@ -102,12 +104,18 @@ export function ActiveGoalBar({
 
   return (
     <div
-      className="mb-1.5 flex flex-col gap-1"
+      className={
+        embedded ? "flex flex-col gap-1" : "mb-1.5 flex flex-col gap-1"
+      }
       data-testid="active-goal-bar-container"
     >
       {activeGoal ? (
         <div
-          className="flex min-h-8 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-app-border/70 bg-app-surface-soft/80 px-3 py-1.5 text-xs"
+          className={
+            embedded
+              ? "flex min-h-6 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs"
+              : "flex min-h-8 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-app-border/70 bg-app-surface-soft/80 px-3 py-1.5 text-xs"
+          }
           data-goal-run-id={activeGoal.runId}
           data-goal-status={displayState}
           data-testid="active-goal-bar"
